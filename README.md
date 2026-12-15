@@ -1,5 +1,7 @@
 # FCC · FactoryCC 工厂蓝图编译器
 
+代码在哪？代码Coming Soon
+
 把 [Factory Planner](https://mods.factorio.com/mod/factoryplanner) 已经算好的生产计划变成可以粘贴的《异星工厂》蓝图。FCC 根据配方、设备、插件和目标产量安排机器，铺设传送带与管道，布置电杆，再检查连接与供需。你可以先在离线网页试用示例，也可以在单人游戏里直接拿取蓝图。
 
 **Windows x64** · **Factorio 2.1.22+（2.1 系列）** · **Factory Planner 2.1.19+** · **中文界面**
