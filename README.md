@@ -8,16 +8,18 @@
 
 [下载最新版](https://github.com/EZ4Chen/FCC/releases/latest) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
+**0.2.4 更新**　修复 Factory Planner 2.1.20 起部分成品被列为副产物、编译提示“计划没有交付目标”的问题。请将游戏 Mod 和后端一起更新到 0.2.4，重启后端并重新导入原计划。通过 `--install` 安装的玩家，请退出游戏后在新目录重新执行 `.\FactoryCC.exe --install`。
+
 ## 选一个后端
 
-| 0.2.3 发行包 | 适用场景 |
+| 0.2.4 发行包 | 适用场景 |
 | --- | --- |
-| [CPU 版](https://github.com/EZ4Chen/FCC/releases/download/v0.2.3/FactoryCC-Backend-CPU-0.2.3-win-x64.zip) | 推荐大多数玩家使用。无需独立显卡。 |
-| [CUDA 版](https://github.com/EZ4Chen/FCC/releases/download/v0.2.3/FactoryCC-Backend-CUDA-0.2.3-win-x64.zip) | 适合具有 NVIDIA 计算能力 [8.9](https://developer.nvidia.com/cuda/gpus) 和相应驱动的设备。本版只包含 `sm_89` 内核，在「计算」中可选择 GPU 辅助寻路。 |
+| [CPU 版](https://github.com/EZ4Chen/FCC/releases/download/v0.2.4/FactoryCC-Backend-CPU-0.2.4-win-x64.zip) | 推荐大多数玩家使用。无需独立显卡。 |
+| [CUDA 版](https://github.com/EZ4Chen/FCC/releases/download/v0.2.4/FactoryCC-Backend-CUDA-0.2.4-win-x64.zip) | 适合具有 NVIDIA 计算能力 [8.9](https://developer.nvidia.com/cuda/gpus) 和相应驱动的设备。本版只包含 `sm_89` 内核，在「计算」中可选择 GPU 辅助寻路。 |
 
 两个版本的布局和复核功能相同。CUDA 只加速寻路中的反向距离计算，小型计划用 CPU 可能更快。解压后让 **`FactoryCC.exe` 和 `factorycc.dll` 留在同一个文件夹**，请勿混用不同版本的文件。
 
-游戏内的 Mod 由 [Factorio 模组站](https://mods.factorio.com/) 单独分发，上架后搜索 `factorycc` 即可找到。只查看产线和导出计划时可以单独使用 Mod。要在游戏中编译蓝图，还需要运行本机后端。
+游戏内的 Mod 由 [Factorio 模组站](https://mods.factorio.com/mod/factorycc) 单独分发。只查看产线和导出计划时可以单独使用 Mod。要在游戏中编译蓝图，还需要运行本机后端。
 
 ## 一分钟试用
 
