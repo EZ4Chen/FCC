@@ -8,22 +8,21 @@
 
 [下载最新版](https://github.com/EZ4Chen/FCC/releases/latest) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
-**0.2.4 更新**　修复 Factory Planner 2.1.20 起部分成品被列为副产物、编译提示“计划没有交付目标”的问题。请将游戏 Mod 和后端一起更新到 0.2.4，重启后端并重新导入原计划。通过 `--install` 安装的玩家，请退出游戏后在新目录重新执行 `.\FactoryCC.exe --install`。
+**0.2.5 更新**　支持插件塔共享布局、当前工厂自动同步、副产物保留与集中输出、Bob 机械臂取放规划和本地错误报告。游戏内编译需要 **同版本的 Mod 和后端**。如果游戏端暂时只能安装 0.2.4，请继续使用 [0.2.4 后端](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.4)，等 Mod 更新后再一起升级。
 
-## 选一个后端
+## 下载后端
 
-| 0.2.4 发行包 | 适用场景 |
-| --- | --- |
-| [CPU 版](https://github.com/EZ4Chen/FCC/releases/download/v0.2.4/FactoryCC-Backend-CPU-0.2.4-win-x64.zip) | 推荐大多数玩家使用。无需独立显卡。 |
-| [CUDA 版](https://github.com/EZ4Chen/FCC/releases/download/v0.2.4/FactoryCC-Backend-CUDA-0.2.4-win-x64.zip) | 适合具有 NVIDIA 计算能力 [8.9](https://developer.nvidia.com/cuda/gpus) 和相应驱动的设备。本版只包含 `sm_89` 内核，在「计算」中可选择 GPU 辅助寻路。 |
+[**FactoryCC 0.2.5 · Windows x64 · CPU 和可选 CUDA**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.5/FactoryCC-Backend-0.2.5-win-x64.zip)
 
-两个版本的布局和复核功能相同。CUDA 只加速寻路中的反向距离计算，小型计划用 CPU 可能更快。解压后让 **`FactoryCC.exe` 和 `factorycc.dll` 留在同一个文件夹**，请勿混用不同版本的文件。
+解压后让 **`FactoryCC.exe` 和 `factorycc.dll` 留在同一个文件夹**，请勿混用不同版本的文件。从旧版升级需要退出旧后端。使用 Steam 联动时，请在新目录重新运行 `.\FactoryCC.exe --install`。
+
+同一个安装包可以在没有独立显卡的电脑上使用。在游戏的「搜索 → 粗布线」或网页的「计算」中可以关闭引导、选择 CPU 或选择 CUDA。仅在本机 NVIDIA 显卡和驱动能够加载内核时显示 CUDA 选项。CUDA 加速粗布线的批量反向距离计算，布局、详细布线和静态复核仍由 CPU 处理。小任务用 CPU 可能更快。
 
 游戏内的 Mod 由 [Factorio 模组站](https://mods.factorio.com/mod/factorycc) 单独分发。只查看产线和导出计划时可以单独使用 Mod。要在游戏中编译蓝图，还需要运行本机后端。
 
 ## 一分钟试用
 
-1. 解压其中一个后端包，在包含两个文件的目录打开 PowerShell。
+1. 解压后端包，在包含两个文件的目录打开 PowerShell。
 2. 运行 `.\FactoryCC.exe --web`。浏览器会打开本机网页，默认地址是 [127.0.0.1:18432](http://127.0.0.1:18432/)。
 3. 点击「编译蓝图」，试用内置示例。切换到「实体布局」，按物料查看路线，勾选「电网覆盖」检查供电。
 4. 复核通过后，点击「复制蓝图」，在游戏中用「导入字符串」打开。退出后端前请先导出想保留的设计。
@@ -50,15 +49,17 @@
 ### 从计划到蓝图
 
 1. 在单人存档中打开 Factory Planner，选中已经求解的工厂。
-2. 按 **Ctrl + Shift + F** 或输入 `/fcc`，选择「导入 Planner 规划」。产线图会显示输入、目标和副产物。
+2. 按 **Ctrl + Shift + F** 或输入 `/fcc`。FCC 会读取当前已求解的工厂，展示输入、目标和副产物。切换工厂或更改计划后请等界面同步，再重新编译。
 3. 点击「编译蓝图」。初次建议保留机数、配方和插件，选择自动外形与静态复核。按需要指定原料入口、传送带、机械臂和电杆。
 4. 查看验收报告和一次性启动投料说明。清空光标，点击「拿取蓝图」，用游戏原生预览选择落点。程序不会自动施工。
 
-想改在网页继续操作，可以点击「导出快照」，将游戏用户目录下 `script-output\factorycc` 中导出的 JSON 拖入网页。更换配方、模组、研究或计划后请重新导入。
+想改在网页继续操作，可以点击「导出快照」，将游戏用户目录下 `script-output\factorycc` 中导出的 JSON 拖入网页。在网页中使用更改后的计划时，请重新导出并拖入新快照。
 
 ## 看懂结果
 
 - **空间和费用**　主体面积用于优选，排除了物品入口专用的首对地下带和标识常量运算器。预留用地与拼接时请看完整尺寸。物流计价用于方案间比较。
+- **插件塔**　在 Factory Planner 中按每台机器需要多少座插件塔设置 Coverage，同时选好塔及其插件。FCC 会尝试让多台机器共享，检查每台实际收到的覆盖数。报告分别列出塔的实体数量、覆盖次数和用电。
+- **副产物**　可选右上角或右下角集中外排，优先保留厂内回用量。厂外必须及时接走剩余物料。
 - **复杂产线**　持续接收成品和副产物，避免反向堵塞。部分闭合配方需要启动料，报告会列出木箱、独立机器人配送或启动液入口。网页的「定位启动投料」可以查看具体位置。
 - **模组能力**　可选支持 [Bob’s Adjustable Inserters](https://mods.factorio.com/mod/bobinserters)。取放范围受原型与当前研究限制。其他模组的可用设备以本次采集结果为准。使用自定义取放坐标的蓝图需要相应的游戏环境。
 - **静态复核**　检查计划流量、实体冲突、连接与供电。实际吞吐还受启动库存、输入供应和下游拥堵影响。请按计划提供原料、电力以及足够的成品出口。
@@ -71,11 +72,11 @@
 
 **如何更新或停用？** 退出游戏与后端，更新 Mod，并在新解压目录重新运行 `.\FactoryCC.exe --install`。安装位置不变时可保留 Steam 启动选项。停用时先移除 FCC 的启动命令，保留你原先的游戏参数，再移除本机程序并停用 Mod。
 
-**如何反馈？** 请在 [Issues](https://github.com/EZ4Chen/FCC/issues) 提供后端版本、CPU 或 CUDA、游戏与模组版本、最小复现步骤和错误提示。提交前请移除个人路径、存档名等隐私信息。
+**如何反馈？** 请在 [Issues](https://github.com/EZ4Chen/FCC/issues) 提供后端版本、粗布线方式、游戏与模组版本、复现步骤和错误编号。可在出错界面导出本地报告，游戏端写入 `script-output/factorycc/reports/`。报告可能包含生产计划、模组清单和编译设置，分享前请核对内容并移除隐私信息。
 
 ## English quick start
 
-FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. Use Windows x64 and choose the CPU package unless you have a compatible NVIDIA GPU (this CUDA build targets `sm_89`).
+FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. Match the backend and Factorio mod versions for in-game compilation.
 
 - **Offline demo** — Extract both files together. Open PowerShell in that directory and run `.\FactoryCC.exe --web`. Click **编译蓝图** to compile the bundled example and **复制蓝图** to copy the result.
 - **In game** — Enable Factory Planner and the matching FactoryCC mod from the Factorio Mod Portal. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single player, select a solved factory and press **Ctrl + Shift + F**.
