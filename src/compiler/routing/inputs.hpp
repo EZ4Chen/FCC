@@ -1,0 +1,97 @@
+#pragma once
+#include "search/state.hpp"
+
+namespace physical {
+// The player selects a maximum grade for every external item inlet. Thus
+// all candidate ports of one material can use the same tier. Cut the
+// actual withdrawals at equal intervals, before constructing any rows.
+// The cut has a physical consequence: a straddling machine gets two arms.
+struct InletPlan {
+    struct Share {int inlet; double rate;};
+    using Shares=vector<Share>;
+    vector<map<string,Shares>> shares;
+    map<string,int> counts;
+    const Shares& get(int machine,const string& key)const{
+        static const Shares none;
+        if(shares.empty()||machine<0)return none;
+        auto& m=shares.at(machine);
+        auto it=m.find(key);
+        return it==m.end()?none:it->second;
+    }
+    bool split(int id)const{
+        return !shares.empty()&&ranges::any_of(shares[id],[](auto& entry){return entry.second.size()>1;});
+    }
+    bool separate(int a,int b)const{
+        if(shares.empty())return false;
+        if(split(a)||split(b))return true;
+        for(auto& [k,part]:shares[a]){
+            auto& other=get(b,k);
+            if(!other.empty()&&part.front().inlet!=other.front().inlet)return true;
+        }
+        return false;
+    }
+    // Without a clock, a machine upstream of a shared pickup can run at
+    // nameplate speed. In each repeating, symmetric bundle put the spare
+    // capacity on its common tail, fed from the two sides. The middle
+    // machine then receives exactly the residual from each side. Do not
+    // redistribute work across recipes, direct connections or metered rows.
+    static void loadTails(const Problem& p,const vector<bool>& mapped,vector<double>& load){
+        if(!p.centralized||p.quota)return;
+        double capacity=p.hw.capacity(p.maxTier,true);
+        for(auto& m:p.modules){
+            if(m.count<2||!m.draw.empty()||!m.charge.empty()||
+               find(mapped.begin()+m.first,mapped.begin()+m.first+m.count,true)!=mapped.begin()+m.first+m.count)continue;
+            const Pin* input=nullptr;
+            for(auto& x:m.pins)if(x.amount<0){
+                if(input||x.fluid){input=nullptr;break;}
+                input=&x;
+            }
+            if(!input||p.retention.contains(input->key))continue;
+            double total=p.boundary.at(input->key);
+            if(total<=capacity+eps||abs(total+input->amount*m.crafts)>eps)continue;
+            int ports=int(ceil((total-eps)/capacity)),groups=gcd(m.count,ports),width=m.count/groups;
+            if((ports/groups)%2||width<3)continue;
+            double tail=m.crafts/groups-(width-1)*m.cap;
+            if(tail<=eps||tail>=m.cap-eps)continue;
+            for(int i=0;i<m.count;++i)load[m.first+i]=i%width==width/2?tail:m.cap;
+        }
+    }
+    InletPlan(const Problem& p,const vector<double>& load,const vector<int>& order){
+        if(!p.centralized)return;
+        double cap=p.hw.capacity(p.maxTier,true);
+        map<string,vector<pair<int,double>>> jobs;
+        for(int id:order)for(auto& x:p.module(id).pins){
+            if(x.fluid||x.amount>=0||p.boundary.at(x.key)<=cap+eps||p.retention.contains(x.key))continue;
+            jobs[x.key].emplace_back(id,-x.amount*load[id]);
+        }
+        if(jobs.empty())return;
+        shares.resize(load.size());
+        for(auto& [key,items]:jobs){
+            double amount=p.boundary.at(key);
+            int n=int(ceil((amount-eps)/cap));
+            counts[key]=n;
+            double target=amount/n;
+            // Prefer whole withdrawals in each bucket. Preserve station
+            // order unless a complete withdrawal fits the gap further on.
+            int inlet=0;
+            double free=target;
+            for(auto i=items.begin();i!=items.end();++i){
+                if(i->second>free+eps){
+                    auto fit=find_if(i+1,items.end(),[&](auto& v){return abs(v.second-free)<=eps;});
+                    if(fit!=items.end())iter_swap(i,fit);
+                }
+                auto [machine,rate]=*i;
+                while(rate>eps){
+                    if(inlet>=n)throw Blocked("external supply mismatch",-1,key);
+                    double take=min(rate,free);
+                    shares[machine][key].push_back({inlet,take});
+                    rate-=take;
+                    free-=take;
+                    if(free<=eps){++inlet;free=target;}
+                }
+            }
+            require(inlet==n&&abs(free-target)<eps,"unassigned input quantity "+key);
+        }
+    }
+};
+}

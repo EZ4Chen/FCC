@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23087764'/%3E%3Cpath d='M5 9h6l10 14h6M5 23h6L21 9h5' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
+<title>FactoryCC · 工厂蓝图编译器</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" type="module"></script>
+</head>
+<body>
+<header>
+  <a class="logo" href="/" title="FactoryCC 首页">
+    <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="9" fill="#087764"/>
+      <path d="M7 10h6l10 16h6M7 26h6l10-16h5M10 18h16" stroke="white" fill="none" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round"/>
+      <circle cx="27" cy="10" r="4" fill="#ffce76" stroke="#087764" stroke-width="1.5"/></svg>
+    FactoryCC
+  </a>
+  <span id="backend">连接本机服务…</span>
+  <div class="grow"></div>
+  <button type="button" id="sample" class="link">示例计划</button>
+  <button type="button" id="open" class="outline"><svg viewBox="0 0 20 20"><path d="M2 15V5h6l2 2h8v8zM10 10v6m-3-3 3 3 3-3"/></svg>导入计划</button>
+  <input type="file" accept=".json,application/json" hidden id="file">
+  <button type="button" id="help" class="circle" aria-label="使用说明" title="使用说明">?</button>
+</header>
+<main>
+  <aside>
+    <div class="asideTitle"><h2>编译设置</h2><button type="button" id="reset" class="link">还原设置</button></div>
+    <nav id="tabs" aria-label="编译设置">
+      <button type="button" data-tab="layout" aria-pressed="true">布局</button>
+      <button type="button" data-tab="inputs" aria-pressed="false">进料</button>
+      <button type="button" data-tab="hardware" aria-pressed="false">设备</button>
+      <button type="button" data-tab="advanced" aria-pressed="false">计算</button>
+    </nav>
+    <form id="settings">
+      <fieldset id="fields" disabled>
+        <section id="layout">
+          <div class="line"><h3>厂区外形</h3><button type="button" class="auto" id="auto" aria-pressed="true">自动紧凑</button></div>
+          <div id="shapes" class="shapes"></div>
+          <input id="ratio" type="range" min="0" max="4" step="1" aria-label="厂区外形">
+          <p class="note" id="ratioHint"></p>
+          <hr>
+          <label>生产设备<select id="fixed"><option value="fixed">固定机数、配方和插件</option><option value="resize">按供需重新分配设备</option></select></label>
+          <label>交付方式<select id="delivery"><option value="belt">传送带与管道</option><option value="chest">成品入箱</option></select></label>
+          <div id="surplusBlock" hidden>
+            <label>副产物出口<select id="surplus_output"><option value="">随成品交付</option><option value="top-right">右上角集中外排</option><option value="bottom-right">右下角集中外排</option></select></label>
+            <p class="note">集中外排只送出厂内用剩的量。请在厂外持续接收，避免堵塞。</p>
+          </div>
+          <div id="retentionBlock" hidden>
+            <h3>厂内优先 · 外排保留量</h3>
+            <p class="note">留空按厂内首批需求合计。留底可以供厂内使用，外排只取余量。</p>
+            <div id="retentionRows"></div>
+          </div>
+          <label>优化偏好<select id="objective"><option value="">保留前沿，优先主体面积</option><option value="area">主体面积最小优先</option><option value="economy">最低物流费用优先</option></select></label>
+          <label>末端限产<select id="regulation"><option value="off">关闭</option><option value="quota">按完工脉冲限产</option></select></label>
+          <label>每组机器上限<input id="limit" type="number" min="1" max="32" required></label>
+          <label>主体面积上限（格）<input id="max_area" type="number" min="1" max="300000" placeholder="留空不设上限"></label>
+          <p class="note">主体按实体外框计，只排除每个物品入口的两个地下带端点和标识常量运算器。拼接按完整尺寸计算。</p>
+        </section>
+        <section id="inputs" hidden>
+          <div id="startup" hidden>
+            <h3>一次性启动投料</h3>
+            <div id="charges"></div>
+            <label id="boxChoice">启动箱<select id="startup_mode"><option value="manual">木箱 · 手动放入</option><option value="request">申请箱 · 独立物流网</option></select></label>
+            <hr>
+          </div>
+          <label>原料入口<select id="input_layout"><option value="distributed">分散输入 · 就近供货</option><option value="centralized">集中输入 · 同料并排</option></select></label>
+          <p id="gap" class="note"></p>
+          <label>单条入口带速上限<select id="input_tier"><option value="0">由允许的设备决定</option><option value="1">15 / 秒</option><option value="2">30 / 秒</option><option value="3">45 / 秒</option><option value="4">60 / 秒</option></select></label>
+          <hr><h3>进料方向与贯通带</h3>
+          <div id="edges"></div>
+          <p id="edgeHint" class="note"></p>
+          <div id="reservePanel" hidden><hr><label class="check"><input id="reserve" type="checkbox">库存反馈</label>
+            <p class="note">为指定工序保留液体。只允许勾选的工序消耗高于保留线的余量。此模式固定设备清单。</p>
+            <div id="reserveRows"></div>
+          </div>
+        </section>
+        <section id="hardware" hidden>
+          <p class="note" id="catalog"></p><label id="armOption" hidden><input type="checkbox" id="adjustable"> Bob 机械臂参与布局</label><div id="deviceRows"></div>
+          <details id="rejected" hidden><summary>不可用的设备</summary><div></div></details>
+        </section>
+        <section id="advanced" hidden>
+          <label>寻路加速<select id="guide"></select></label>
+          <label class="check"><input id="feedback" type="checkbox">将布线和供电反馈给布局</label>
+          <hr><h3>搜索预算</h3>
+          <div id="budgets"></div>
+          <p class="note">搜索预算决定尝试次数。只有完成布线、供电和物料复核的方案才能交付。</p>
+          <hr><h3>运行环境</h3><p id="runtime" class="note"></p>
+        </section>
+      </fieldset>
+    </form>
+    <div class="submit">
+      <div id="message" role="alert" hidden></div>
+      <div class="line"><label for="accept">验收</label><select id="accept" aria-label="验收方式"></select></div>
+      <button id="compile" type="submit" form="settings" class="primary" disabled><svg viewBox="0 0 20 20"><path d="m6 4 10 6-10 6z"/></svg>编译蓝图</button>
+    </div>
+  </aside>
+  <article>
+    <div class="document">
+      <div class="line">
+        <h1 id="title">等待导入</h1><span id="badge"></span>
+        <div class="grow"></div>
+        <button id="report" class="outline" disabled>验收报告</button>
+        <button id="copy" class="primary" disabled><svg viewBox="0 0 20 20"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M13 5V3H3v10h2"/></svg>复制蓝图</button>
+        <button id="save" class="outline" disabled>导出 <span aria-hidden="true">⌄</span></button>
+      </div>
+      <div id="figures"></div>
+    </div>
+    <div id="board">
+      <div class="viewbar">
+        <div id="views" class="segments">
+          <button id="graph" aria-pressed="true">生产关系</button><button id="physical" aria-pressed="false" disabled>实体布局</button>
+        </div>
+        <label id="gridOption" hidden class="check"><input type="checkbox" id="power">电网覆盖</label>
+        <select id="highlight" hidden aria-label="高亮物料"></select>
+        <div class="grow"></div>
+        <div class="segments">
+          <button type="button" id="less" aria-label="缩小">−</button><button type="button" id="fit" title="适应画布">适应画布</button><button type="button" id="more" aria-label="放大">＋</button>
+        </div>
+      </div>
+      <canvas id="canvas" aria-label="可缩放平移的生产关系和实体布局" tabindex="0"></canvas>
+      <div id="legend"></div>
+      <div id="hover" hidden></div>
+      <div id="drop" hidden>松开以导入计划 JSON</div>
+    </div>
+    <div id="foot">
+      <div id="summary" role="status"></div>
+      <button id="verify" class="outline" disabled>复核当前方案</button>
+    </div>
+  </article>
+</main>
+<dialog id="dialog" aria-labelledby="dialogTitle">
+  <div class="line"><h2 id="dialogTitle"></h2><div class="grow"></div><button id="close" aria-label="关闭" class="circle">×</button></div>
+  <div id="details"></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

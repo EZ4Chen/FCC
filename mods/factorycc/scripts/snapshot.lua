@@ -1,0 +1,265 @@
+local Snapshot = {}
+local capture_ports = require("scripts.fluid_ports")
+local capture_hardware = require("scripts.hardware")
+local function prepare_surface(s)
+  s.request_to_generate_chunks({0,0}, 1); s.force_generate_chunk_requests()
+  local tiles={}; for x=-32,32 do for y=-32,32 do tiles[#tiles+1]={name="lab-dark-1",position={x,y}} end end
+  s.set_tiles(tiles)
+end
+
+function Snapshot.blocked_property(recipe,surface)
+  for _,c in pairs(recipe.surface_conditions or {}) do
+    local value=(surface or game.surfaces[1]).get_property(c.property)
+    if (c.min and value<c.min) or (c.max and value>c.max) then return c.property end
+  end
+end
+
+-- Intersect recipe and entity constraints using the installed planet data.
+-- During export only the throwaway prototype surface is changed.
+local function locations(recipe,entity,surface,tower)
+  local conditions={}
+  for _,p in ipairs{recipe,entity,tower} do
+    for _,c in pairs(p.surface_conditions or {}) do conditions[#conditions+1]=c end
+  end
+  if #conditions==0 then return nil end
+  local names={}
+  for name,planet in pairs(game.planets) do
+    local ok=true
+    for _,c in ipairs(conditions) do
+      local value=planet.prototype.surface_properties[c.property] or prototypes.surface_property[c.property].default_value
+      if (c.min and value<c.min) or (c.max and value>c.max) then ok=false;break end
+    end
+    if ok then names[#names+1]=name end
+  end
+  if script.active_mods['space-age'] then
+    local space={gravity=0,pressure=0,['magnetic-field']=0,['solar-power']=100}
+    local ok=true
+    for _,c in ipairs(conditions) do
+      local v=space[c.property]
+      if v==nil or (c.min and v<c.min) or (c.max and v>c.max) then ok=false;break end
+    end
+    if ok and #names==0 then names[1]='platform' end
+  end
+  table.sort(names)
+  if names[1] then
+    local props=names[1]=='platform' and {gravity=0,pressure=0,['magnetic-field']=0,['solar-power']=100} or game.planets[names[1]].prototype.surface_properties
+    for _,c in ipairs(conditions) do
+      surface.set_property(c.property,props[c.property] or prototypes.surface_property[c.property].default_value)
+    end
+  end
+  return names
+end
+
+local function install_modules(entity,plan)
+  local modules={}
+  for _,m in ipairs(plan.module_set and plan.module_set.modules or {}) do
+    local item={name=m.proto.name,count=m.amount,quality=m.quality_proto and m.quality_proto.name or "normal"}
+    local inv=entity.get_module_inventory()
+    if not inv or inv.insert(item)~=item.count then
+      error(entity.name.." 未接受计划插件 "..item.name.." × "..item.count,0)
+    end
+    modules[#modules+1]=item
+  end
+  return modules
+end
+
+-- FP's amount is the number affecting EACH machine. amount_per_machine
+-- is an estimate for electricity accounting. Measure the actual combination
+-- on this disposable surface so game profiles and quality apply exactly once.
+local function measure_beacons(machine,plan,proto)
+  local placed={}
+  if not proto then return nil,placed end
+  local n=plan.amount
+  local quality=plan.quality_proto and plan.quality_proto.name or "normal"
+  local radius=proto.get_supply_area_distance(quality)
+  local side=proto.tile_width
+  local w,h=machine.prototype.tile_width,machine.prototype.tile_height
+  if n%1~=0 or n<1 or n>256 or side~=proto.tile_height or not proto.electric_energy_source_prototype
+    or radius%1~=0 or radius<1 or radius>64 then
+    error("无法按网格验证插件塔 "..proto.name.." 的范围、供电或数量。",0)
+  end
+  local modules
+  local function add(x,y)
+    if #placed>=n or (x+side>0 and x<w and y+side>0 and y<h) then return end
+    local t=machine.surface.create_entity{name=proto.name,quality=quality,force=machine.force,
+        position={x+side/2,y+side/2}}
+    if not t then error("无法测量插件塔 "..proto.name,0) end
+    modules=install_modules(t,plan)
+    placed[#placed+1]=t
+  end
+  -- Pack disjoint rings, starting with the outside corners. A standard
+  -- 3x3 machine admits four towers on either side and two at either end.
+  local lo,rx,ry=1-radius-side,w+radius-1,h+radius-1
+  while #placed<n and lo<=rx and lo<=ry do
+    for x=lo,rx,side do
+      add(x,lo)
+      if ry-lo>=side then add(x,ry) end
+    end
+    for y=lo+side,ry-side,side do
+      add(lo,y)
+      if rx-lo>=side then add(rx,y) end
+    end
+    lo,rx,ry=lo+side,rx-side,ry-side
+  end
+  if #placed~=n or machine.beacons_count~=n or #machine.get_beacons()~=n then
+    error(machine.name.." 计划每台受 "..n.." 座 "..proto.name.." 影响，实测仅有 "..machine.beacons_count.." 座生效。请核对范围和接收限制。",0)
+  end
+  local inv=placed[1].get_module_inventory()
+  return {amount=n,quality=quality,radius=radius,watts=proto.get_max_energy_usage(quality)*60,
+          module_slots=inv and #inv or 0,module_inventory=defines.inventory.beacon_modules,
+          prototype={type=proto.type,name=proto.name,width=side,height=side,blueprint_modules=modules}},placed
+end
+
+function Snapshot.capture(packed, force, config)
+  if not packed or not packed.top_floor then error("请先选中并求解 Factory Planner 工厂。",0) end
+  config=config or {}; storage.task_sequence=(storage.task_sequence or 0)+1
+  local token=tostring(game.tick).."-"..force.index.."-"..storage.task_sequence
+  local snapshot={schema_version=1,token=token,planner=packed,mods=script.active_mods,recipes={},evaluated={},fluids={},rules={},item_stack_sizes={}}
+  local surface=game.create_surface("factorio-bus-export-"..token,
+    {width=0,height=0,autoplace_controls={},default_enable_all_autoplace_controls=false})
+  -- Own the temporary surface before any chunk generation or tile edits can fail.
+  local ok,err=pcall(function()
+    prepare_surface(surface)
+    for name,p in pairs(prototypes.fluid) do snapshot.fluids[name]={default_temperature=p.default_temperature,max_temperature=p.max_temperature} end
+    local function walk(floor,path)
+      for index,line in ipairs(floor.lines or {}) do
+        local here=path.."/"..(index-1)
+        if line.class=="Floor" then walk(line,here)
+        elseif line.active~=false and line.machine.amount>0 then
+          local name=line.recipe.proto.name; local recipe=prototypes.recipe[name]
+          if not recipe then error("配方原型已失效："..name,0) end
+          local special={}
+          local products={}
+          for _,p in ipairs(recipe.products) do
+            local copy={}; for k,v in pairs(p) do copy[k]=v end
+            if p.probability and p.probability~=1 or not p.amount then special[#special+1]="probability" end
+            products[#products+1]=copy
+          end
+          snapshot.recipes[name]={name=name,energy=recipe.energy,ingredients=recipe.ingredients,products=products,special_mechanics=special,
+            blocked_property=Snapshot.blocked_property(recipe),enabled=force.recipes[name].enabled}
+          for _,list in ipairs{recipe.ingredients,recipe.products} do for _,item in ipairs(list) do
+            if item.type=='item' then snapshot.item_stack_sizes[item.name]=prototypes.item[item.name].stack_size end
+          end end
+          local quality=line.machine.quality_proto and line.machine.quality_proto.name or "normal"
+          local proto=prototypes.entity[line.machine.proto.name]
+          local perishable={}
+          local function check_lifetime(id)
+            local ticks=prototypes.item[id].get_spoil_ticks("normal")
+            if ticks>0 then perishable[id]=ticks end
+          end
+          for _,v in ipairs(recipe.ingredients) do if v.type=='item' then check_lifetime(v.name) end end
+          local tower
+          if line.beacon and line.beacon.amount and line.beacon.amount~=0 then
+            tower=prototypes.entity[line.beacon.proto.name]
+            if not tower or tower.type~="beacon" then error("插件塔原型已失效 "..line.beacon.proto.name,0) end
+          end
+          local planets=locations(recipe,proto,surface,tower)
+          local machine=surface.create_entity{name=proto.name,position={0.5*proto.tile_width,0.5*proto.tile_height},quality=quality,force=force}
+          if not machine then error("无法评估计划机器："..proto.name,0) end
+          -- Electric furnaces select the recipe from their input at runtime.
+          if machine.type~='furnace' then
+            machine.set_recipe(name)
+            if not machine.get_recipe() then error("计划机器不接受配方："..name,0) end
+          else
+            local compatible=false
+            for _,category in pairs(recipe.categories) do
+              if proto.crafting_categories[category] then compatible=true end
+            end
+            if not compatible then error("计划熔炉不接受配方："..name,0) end
+          end
+          local modules=install_modules(machine,line.machine)
+          local beacon,towers=measure_beacons(machine,line.beacon,tower)
+          local ports={}
+          for _,direction in ipairs{0,4,8,12} do
+            machine.direction=direction
+            capture_ports(machine,ports)
+          end
+          local effects=machine.effects or {}; local consumption=effects.consumption or 0
+          local peak=proto.get_max_energy_usage(quality)*60*math.max(0.2,1+consumption)
+          local fuel
+          local burner=proto.burner_prototype
+          if burner then
+            local wanted=line.machine.fuel and line.machine.fuel.proto.name
+            for _,id in ipairs(wanted and {wanted} or {'nutrients','bioflux','coal'}) do
+              local item=prototypes.item[id]
+              if item and item.fuel_value>0 and not item.burnt_result then
+                for _,category in pairs(item.fuel_categories or {}) do
+                  if burner.fuel_categories[category] then
+                    fuel={name=id,per_second=peak/(item.fuel_value*burner.effectivity)}
+                    snapshot.item_stack_sizes[id]=item.stack_size;check_lifetime(id)
+                    break
+                  end
+                end
+              end
+              if fuel then break end
+            end
+            if wanted and not fuel then error('不兼容的燃料或需要排灰 '..wanted,0) end
+          end
+          local drain=proto.electric_energy_source_prototype and proto.electric_energy_source_prototype.drain*60 or 0
+          -- Entity productivity covers the machine and its modules. Research
+          -- belongs to the force's recipe. The recipe cap applies to their sum.
+          local productivity=machine.productivity_bonus+force.recipes[name].productivity_bonus
+          snapshot.evaluated[here]={beacon=beacon,perishable=perishable,fuel=fuel,crafting_speed=machine.crafting_speed,
+            productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),
+            quality_probability=math.max(0,effects.quality or 0),planets=planets,module_slots=proto.module_inventory_size,module_inventory=defines.inventory.crafter_modules,
+            peak_power_watts=peak,joules_per_craft=peak*recipe.energy/machine.crafting_speed,
+            prototype={name=proto.name,type=proto.type,width=proto.tile_width,height=proto.tile_height,idle_power_watts=drain,
+              fluid_ports=ports,blueprint_modules=modules,electric=proto.electric_energy_source_prototype~=nil}}
+          for _,t in ipairs(towers) do t.destroy() end
+          machine.destroy()
+        end
+      end
+    end
+    walk(packed.top_floor,"floor")
+    snapshot.hardware=capture_hardware(force)
+    -- A planner export must also work in a world that has replaced the
+    -- default kit. Project the requested single-device rules from the
+    -- same catalogue as the optimizer. Never invent a missing prototype.
+    local items=snapshot.hardware.items
+    local rules={item_stack_sizes=snapshot.item_stack_sizes,chests={},poles={},
+                 lane_policy="dedicated",profile="exported_game_rules"}
+    snapshot.rules=rules
+    local belt=config.belt or "fast-transport-belt"
+    if items[belt] and items[belt].kind=='belt' then
+      rules.belt={name=belt,lane_capacity=items[belt].speed/2}
+    end
+    local name=config.inserter or "fast-inserter"
+    local arm=items[name]
+    if arm and arm.kind=='arm' then
+      local pick,drop=arm.pickup,arm.drop
+      local configs={}
+      for i,r in ipairs{{1,0,0,1},{0,-1,1,0},{-1,0,0,-1},{0,1,-1,0}} do
+        configs[#configs+1]={direction=(i-1)*4,pickup={r[1]*pick[1]+r[2]*pick[2],r[3]*pick[1]+r[4]*pick[2]},
+          drop={r[1]*drop[1]+r[2]*drop[2],r[3]*drop[1]+r[4]*drop[2]},capacity=arm.rotation*60,
+          capacity_evidence={kind="kinematic_upper_bound",version=script.active_mods.base,requires_runtime_validation=true}}
+      end
+      rules.inserter={name=name,peak_power_watts=arm.watts,configurations=configs,
+        filter_count=arm.filters,allow_custom_vectors=prototypes.entity[name].allow_custom_vectors}
+    end
+    local pole=config.pole or "medium-electric-pole"
+    local p=items[pole]
+    if p and p.kind=='pole' then
+      rules.poles[1]={name=pole,width=p.size[1],height=p.size[2],coverage_width=p.radius*2,
+        wire_distance=p.wire,max_connections=p.connections,design_rule={p.radius*2,p.wire,p.size[1],p.size[2]}}
+    end
+    if items.pipe then
+      rules.pipe={name="pipe",capacity=1200,capacity_evidence={kind="declared_service_limit",requires_runtime_validation=true},max_extent=320}
+    end
+    for role,id in pairs{input='requester-chest',output='passive-provider-chest'} do
+      local box=prototypes.entity[id]
+      if box then
+        rules.chests[role]={name=id,width=box.tile_width,height=box.tile_height,
+          inventory_size=box.get_inventory_size(defines.inventory.chest,'normal')}
+      end
+    end
+    local root=items['big-electric-pole']
+    if root then
+      rules.external_power_root={name='big-electric-pole',wire_distance=root.wire,max_connections=root.connections}
+    end
+  end)
+  game.delete_surface(surface)
+  if not ok then error(err,0) end
+  snapshot.signature=helpers.encode_string(helpers.table_to_json({planner=packed,mods=script.active_mods,rules=snapshot.rules,hardware=snapshot.hardware,evaluated=snapshot.evaluated}))
+  return snapshot
+end
+return Snapshot

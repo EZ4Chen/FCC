@@ -1,0 +1,390 @@
+-- The backend supplies both the installed catalogue and initial choices.
+-- Only explicit hardware and layout preferences follow the player across
+-- plans. Flow, feed rules and production choices belong to a single snapshot.
+local W=require("scripts.widgets")
+local row,label,title,number=W.row,W.label,W.title,W.number
+local F={area_note="计算主体面积时，先排除每个物品入口专用的两个地下带端点和常量运算器，再取其余全部实体的外接矩形。电杆和其他功能设施都计入。"}
+local groups={
+  {"belts","传送带与配套地下带",true},{"arms","机械臂",true},{"poles","供电设施",true},
+  {"chests","成品箱"},{"pipes","管道"},{"buried_pipes","地下管道"},{"tanks","读数储罐"}
+}
+local shapes={{"auto","自动紧凑"},{"tall","瘦高    1 ∶ 2"},{"portrait","偏高    2 ∶ 3"},
+  {"square","正方    1 ∶ 1"},{"landscape","偏宽    3 ∶ 2"},{"wide","矮胖    2 ∶ 1"}}
+local edges={{"","自动安排"},{"left","从左侧进料"},{"right","从右侧进料"},{"top","从上侧进料"},{"bottom","从下侧进料"},
+  {"left+","左进右出 · 贯通"},{"right+","右进左出 · 贯通"},{"top+","上进下出 · 贯通"},{"bottom+","下进上出 · 贯通"}}
+local budgets={{"workers","CPU 线程"},{"islands","独立起点"},{"rounds","迭代轮数"},{"samples","每轮样本"},
+  {"passes","内循环上限"},{"seed","随机种子"},{"max_area","主体面积上限（格，可留空）"}}
+
+local function keys(t)
+  local list={}
+  for k in pairs(t) do list[#list+1]=k end
+  table.sort(list)
+  return list
+end
+local function set(values)
+  local chosen={}
+  for _,v in ipairs(values) do chosen[v]=true end
+  return chosen
+end
+local function used(c,k)
+  if k=="tanks" then
+    for _,v in pairs(c.form.outlet_rules or {}) do if v.kind=="fluid" then return true end end
+    for _,charge in ipairs(c.form.startup or {}) do if charge.kind=="fluid" then return true end end
+    return c.inventory
+  end
+  if k=="chests" then return c.form.settings.delivery=="chest" end
+  if k=="pipes" or k=="buried_pipes" then return c.form.fluids end
+  return true
+end
+
+local function preferences(index)
+  storage.fcc_preferences=storage.fcc_preferences or {}
+  local p=storage.fcc_preferences[index]
+  if not p then
+    p={devices={}}
+    storage.fcc_preferences[index]=p
+  end
+  return p
+end
+local function init(c)
+  local d=c.form
+  local f=d.settings
+  local p=preferences(c.index)
+  if p.shape then f.optimization.shape=p.shape end
+  if p.limit then f.limit=p.limit end
+  if p.objective then f.objective=p.objective end
+  if f.adjustable~=nil and p.adjustable~=nil then f.adjustable=p.adjustable end
+  c.devices={}
+  for _,group in ipairs(groups) do
+    local k=group[1]
+    local saved=p.devices[k]
+    if saved then
+      local available={}
+      for _,v in ipairs(d.options[k]) do
+        if saved[v.name] then available[v.name]=true end
+      end
+      c.devices[k]=available
+    else
+      c.devices[k]=set(f.allowed_devices[k] or d.defaults[k] or {})
+    end
+  end
+  c.rules=f.input_rules or {}
+  c.inventory=f.reserves~=nil
+  c.stock={}
+  for fluid in pairs(d.consumers) do c.stock[fluid]={chosen={}} end
+  for _,r in ipairs(f.reserves or {}) do c.stock[r.fluid]={minimum=r.minimum,chosen=set(r.consumers)} end
+end
+
+local function field(parent,caption)
+  local r=row(parent)
+  local t=label(r,caption,W.BLUE,208)
+  t.tooltip=caption
+  return r
+end
+local function select_one(parent,caption,items,value,tags,n)
+  local r=caption and field(parent,caption) or parent
+  local labels,values,index={},{},0
+  for i=1,n or #items do
+    labels[i],values[i]=items[i][2],items[i][1]
+    if values[i]==value then index=i end
+  end
+  tags.values=values
+  local e=r.add{type="drop-down",items=labels,selected_index=index,tags=tags}
+  e.style.width=caption and 282 or 156
+  return e
+end
+local function integer(parent,caption,value,tags)
+  local r=field(parent,caption)
+  local e=r.add{type="textfield",numeric=true,allow_decimal=false,allow_negative=false,
+    text=value and tostring(value) or "",tags=tags}
+  e.style.width=130
+  return e
+end
+
+local function layout(parent,c,w)
+  local f=c.form.settings
+  local o=f.optimization
+  local g=c.form.graph
+  label(parent,("计划  %d / %d 台机器    %d 道工序    %d 种物料    %d 条依赖    %d 个机器端口")
+    :format(g.machines,g.machine_limit,g.steps,g.nets,g.edges,g.machine_ports),W.BLUE,w).tooltip=
+    "每对有供需关系的工序按方向计一次。端口按各工序的计划台数展开，含燃料。机器本身占地 "..g.machine_area.." 格，未计物流和供电。"
+  select_one(parent,"厂区外形",shapes,o.shape or "auto",{cc="optimization",key="shape"})
+  select_one(parent,"生产设备",{{"fixed","固定机器、插件和配方"},{"resize","按交付量重算台数"}},
+    f.fixed_machines and "fixed" or "resize",{cc="machines"}).enabled=not (c.inventory or c.form.startup)
+  select_one(parent,"交付方式",{{"belt","传送带或管道"},{"chest","成品箱"}},f.delivery,{cc="setting",key="delivery"})
+  if next(c.form.surplus or {}) then
+    select_one(parent,"副产物出口",{{"","随成品交付"},{"top-right","右上角集中外排"},{"bottom-right","右下角集中外排"}},
+      f.surplus_output or "",{cc="setting",key="surplus_output"})
+    label(parent,"集中外排只送出厂内用剩的量。请在厂外持续接收，避免堵塞。",W.DIM,w)
+  end
+  if next(c.form.outlet_rules or {}) then
+    label(parent,"厂内优先 · 外排保留量",W.GOLD,w)
+    label(parent,"留空按所有用料机器的首批需求合计。厂内可使用留底，外排只取余量。",W.DIM,w)
+    for _,key in ipairs(keys(c.form.outlet_rules)) do
+      local v=c.form.outlet_rules[key]
+      local e=integer(parent,title(v.kind,key),f.outlet_reserves and f.outlet_reserves[key],{cc="outlet_minimum",key=key})
+      label(e.parent,"自动 "..number(v.first),W.DIM)
+    end
+  end
+  select_one(parent,"末端限产",{{"off","关闭"},{"quota","按完工脉冲限产"}},f.regulation,
+    {cc="setting",key="regulation"}).enabled=f.delivery~="chest"
+  select_one(parent,"选取方案",{{"","保留前沿，先看最小主体面积"},{"area","优先主体面积"},{"economy","优先物流成本"}},
+    f.objective or "",{cc="setting",key="objective"})
+  integer(parent,"每组机器上限",f.limit,{cc="limit"})
+  label(parent,c.form.startup and "启动投料按计划中的固定机数配置。"
+    or c.inventory and "库存分流启用时保留计划中的设备和加工量。"
+    or f.fixed_machines and "保留本次导入的机器、插件、燃料及计划加工量。"
+    or "按交付量和原料上限重新计算使用的台数。",W.DIM,w)
+end
+local function edge_hint(rules)
+  local axis
+  for _,r in pairs(rules) do
+    if r.through then
+      local side=(r.edge=="left" or r.edge=="right") and "左右" or "上下"
+      if axis and axis~=side then return "贯通带需要沿同一方向拼接，请统一选择左右或上下。" end
+      axis=side
+    end
+  end
+  if not axis then return "物品带可从对面接续下一座。贯通时按整条带的运量计算理论拼接座数。" end
+  for _,r in pairs(rules) do
+    if not r.through and ((r.edge=="left" or r.edge=="right")==(axis=="左右")) then
+      return "普通入口会被拼接面遮挡，请改为自动安排，或选择另外两侧。"
+    end
+  end
+  return axis.."拼接，其他入口应避开拼接面。具体位置和理论座数在编译后显示。"
+end
+local function inputs(parent,c,w)
+  local f=c.form.settings
+  if c.form.startup then
+    local boxes=false
+    label(parent,"一次性启动投料",W.GOLD)
+    for _,v in ipairs(c.form.startup) do
+      if v.kind=="item" then
+        boxes=true
+        if v.shared then
+          label(parent,{"",title("item",v.material),"    ",v.machines," 台机器共用回收带，每段带头放 ",v.count," 件。箱数和位置见编译报告。"},W.BLUE,w)
+        else
+          label(parent,{"",title("item",v.material),"    ",v.machines," 个箱，每箱 ",v.count," 件，合计 ",v.count*v.machines," 件。"},W.BLUE,w)
+        end
+      else
+        label(parent,{"",title("fluid",v.material),"    独立入口，",number(v.temperature)," °C。储罐达到标记值后自动停泵，随后请断开外源。"},W.BLUE,w)
+      end
+    end
+    if boxes then
+      select_one(parent,"启动箱",{{"manual","木箱 · 手动放入"},{"request","申请箱 · 独立物流网"}},f.startup_mode,{cc="setting",key="startup_mode"})
+    end
+  end
+  select_one(parent,"原料入口",{{"distributed","分散输入 · 就近供货"},{"centralized","集中输入 · 同料并排"}},
+    f.input_layout,{cc="setting",key="input_layout"})
+  select_one(parent,"每条带速上限",{{0,"按允许带组选择"},{1,"15 / 秒"},{2,"30 / 秒"},{3,"45 / 秒"},{4,"60 / 秒"}},
+    f.input_tier,{cc="setting",key="input_tier"})
+  label(parent,f.input_layout=="centralized" and "同料入口并排，同种物品按入口均分需求。同侧不同原料组之间至少留两格。"
+    or "允许同种原料由多个入口供给不同机列。",W.DIM,w)
+  for _,k in ipairs(keys(c.form.supplies)) do
+    local n=c.form.supplies[k]
+    local rule=c.rules[k]
+    local value=rule and rule.edge..(rule.through and "+" or "") or ""
+    select_one(parent,{"",title(n.kind,k),"  ",number(n.supply)," /s"},edges,value,
+      {cc="edge",key=k},n.kind=="item" and #edges or 5)
+  end
+  label(parent,edge_hint(c.rules),W.DIM,w).name="edge_hint"
+end
+local function description(v,adjustable)
+  if v.kind=="belt" then return number(v.speed).."/s  ·  地下跨度 "..v.span..(v.splitter and "  ·  可分流" or "") end
+  if v.kind=="pole" then return v.size[1].." × "..v.size[2].."  ·  供电半径 "..v.radius.."  ·  线长 "..v.wire end
+  if v.kind=="arm" then
+    local reach=adjustable and v.adjustment and "可达 "..v.adjustment or "固定 "..v.reach.." 格"
+    return reach.."  ·  抓取 "..v.hand.."  ·  "..number(v.rotation*21600).."°/秒  ·  "..number(v.watts/1000).." kW"..(v.full and "  ·  满手再转运" or "")
+  end
+  if v.kind=="pipe-to-ground" then return "地下跨度 "..v.span end
+  if v.kind=="tank" then return "容量 "..number(v.volume).."  ·  信号线长 "..v.wire end
+  if v.kind=="chest" then return v.size[1].." × "..v.size[2].."  ·  "..v.slots.." 槽" end
+  return "四向连接"
+end
+local function device_text(box,v,adjustable)
+  local tip=v.name..(v.tunnel and "   "..v.tunnel or "")..(v.splitter and "   "..v.splitter or "")
+  if v.kind=="arm" then
+    tip=tip.."\n默认臂长 "..v.reach.." 格，伸缩 "..number(v.extension*60).." 格/秒。"
+    if adjustable and v.adjustment then
+      tip=tip.."\nBob "..v.adjustment..(v.vectors.offset and " · 可调落点" or " · 默认落点").."。格数按最外圈计算。"
+    end
+    tip=tip.."\n旋转与伸缩同时进行。实际搬运量还受供料、带速和抓取量影响。"
+  end
+  box.caption={"",title("entity",v.name),"    ",description(v,adjustable)}
+  box.tooltip=tip
+end
+local function devices(parent,c,w)
+  for _,group in ipairs(groups) do
+    local k,caption,multi=group[1],group[2],group[3]
+    if used(c,k) then
+      local opts=c.form.options[k]
+      if #opts==0 then
+        label(parent,"无可用"..caption,W.GOLD,w)
+      elseif multi then
+        local heading=row(parent)
+        label(heading,caption,W.GOLD)
+        if k=="arms" and c.form.settings.adjustable~=nil then
+          heading.add{type="checkbox",state=c.form.settings.adjustable,tags={cc="adjustable"},
+            caption="启用 Bob 可调取放",tooltip="按队伍科技和各机型权限选择取放格，布局时一起考虑旋转角度、伸缩行程和落点。"}
+        end
+        for _,v in ipairs(opts) do
+          local e=parent.add{type="checkbox",state=c.devices[k][v.name] or false,tags={cc="device",key=k,name=v.name}}
+          device_text(e,v,c.form.settings.adjustable)
+          e.style.maximal_width=w
+        end
+      else
+        local items,selected={}
+        for _,v in ipairs(opts) do
+          if c.devices[k][v.name] then selected=v.name end
+          items[#items+1]={v.name,{"",title("entity",v.name),"  ",description(v)}}
+        end
+        select_one(parent,caption,items,selected,{cc="single",key=k})
+      end
+    end
+  end
+  if next(c.form.rejected) then
+    label(parent,"未参与搜索的设备",W.GOLD)
+    for _,k in ipairs(keys(c.form.rejected)) do label(parent,k.."    "..c.form.rejected[k],W.DIM,w) end
+  end
+end
+local function stock(parent,c,w)
+  parent.add{type="checkbox",caption="按储罐库存分流",state=c.inventory,tags={cc="inventory"}}
+  label(parent,"勾选可以消耗余量的工序，填写储罐读数下限。只有读数高于下限时这些工序才工作。",W.DIM,w)
+  if not c.inventory then return end
+  local assigned={}
+  for _,r in pairs(c.stock) do
+    for id in pairs(r.chosen) do assigned[id]=true end
+  end
+  for _,fluid in ipairs(keys(c.stock)) do
+    local r=c.stock[fluid]
+    integer(parent,{"",title("fluid",fluid),"  保留线"},r.minimum,{cc="minimum",key=fluid}).enabled=next(r.chosen)~=nil
+    for _,v in ipairs(c.form.consumers[fluid]) do
+      local chosen=r.chosen[v.id] or false
+      local e=parent.add{type="checkbox",caption={"",v.ordinal,"  ",title("recipe",v.recipe)," × ",v.count},
+        state=chosen,tags={cc="consumer",key=fluid,name=v.id},tooltip=v.id}
+      e.enabled=chosen or not assigned[v.id]
+    end
+  end
+end
+local function search(parent,c,w)
+  local o=c.form.settings.optimization
+  local names={off="关闭 · 直接详布",cpu="CPU 距离场",cuda="CUDA 批量距离场"}
+  local choices={}
+  for _,k in ipairs(c.guides) do choices[#choices+1]={k,names[k]} end
+  select_one(parent,"粗布线",choices,o.guide,{cc="optimization",key="guide"})
+  parent.add{type="checkbox",caption="将布线与供电结果反馈给布局",state=o.feedback,tags={cc="feedback"}}
+  for _,v in ipairs(budgets) do integer(parent,v[2],o[v[1]],{cc="budget",key=v[1]}) end
+  label(parent,F.area_note,W.DIM,w)
+  label(parent,"主体面积上限留空时自动估算。可用加速设备由本机编译服务决定。",W.DIM,w)
+end
+local pages={layout=layout,inputs=inputs,devices=devices,stock=stock,search=search}
+function F.draw(parent,c,w)
+  if not c.devices then init(c) end
+  pages[c.tab](parent,c,w)
+end
+
+function F.accept(parent,c)
+  local choices={}
+  local chest=(c.tab=="report" and c.delivery or c.form.settings.delivery)=="chest"
+  for _,k in ipairs(c.accepts) do
+    if k=="static" or (not chest and k==(c.form.startup and "cold" or "warm")) then
+      choices[#choices+1]={k,k=="static" and "静态复核" or k=="cold" and "FB 冷启动" or "FB 热启动"}
+    end
+  end
+  if chest then c.accept="static" end
+  local picker=select_one(parent,nil,choices,c.accept,{cc="accept"})
+  if #choices==1 then
+    picker.tooltip=chest and "入箱交付仅支持静态复核。" or "本机后端未启用独立的 FB 实测环境。"
+  end
+end
+
+function F.change(c,e)
+  local t=e.tags
+  local a,k=t.cc,t.key
+  local value=t.values and t.values[e.selected_index]
+  local f=c.form.settings
+  local refresh=false
+  if a=="device" then c.devices[k][t.name]=e.state or nil
+  elseif a=="single" then c.devices[k]={[value]=true}
+  elseif a=="limit" then f.limit=tonumber(e.text)
+  elseif a=="machines" then f.fixed_machines=value=="fixed" refresh=true
+  elseif a=="budget" then f.optimization[k]=tonumber(e.text)
+  elseif a=="adjustable" then
+    f.adjustable=e.state
+    -- Keep the user at the same position in a long modded catalogue.
+    local by_name={}
+    for _,v in ipairs(c.form.options.arms) do by_name[v.name]=v end
+    for _,box in pairs(e.parent.parent.children) do
+      if box.tags.cc=="device" and box.tags.key=="arms" then
+        device_text(box,by_name[box.tags.name],f.adjustable)
+      end
+    end
+  elseif a=="feedback" then f.optimization.feedback=e.state
+  elseif a=="optimization" then f.optimization[k]=value
+  elseif a=="setting" then
+    f[k]=value~="" and value or nil
+    if k=="delivery" and value=="chest" then f.regulation="off" c.accept="static" end
+    refresh=k=="delivery" or k=="input_layout"
+  elseif a=="edge" then
+    local edge=value:match("^(%a+)")
+    c.rules[k]=edge and {edge=edge,through=value:sub(-1)=="+" or nil} or nil
+    e.parent.parent.edge_hint.caption=edge_hint(c.rules)
+  elseif a=="inventory" then
+    c.inventory=e.state
+    if c.inventory then f.fixed_machines=true end
+    refresh=true
+  elseif a=="minimum" then c.stock[k].minimum=tonumber(e.text)
+  elseif a=="outlet_minimum" then
+    f.outlet_reserves=f.outlet_reserves or {}
+    f.outlet_reserves[k]=tonumber(e.text)
+    if not next(f.outlet_reserves) then f.outlet_reserves=nil end
+  elseif a=="consumer" then c.stock[k].chosen[t.name]=e.state or nil refresh=true
+  elseif a=="accept" then c.accept=value end
+  local p=preferences(c.index)
+  if a=="device" or a=="single" then p.devices[k]=c.devices[k]
+  elseif a=="adjustable" then p.adjustable=f.adjustable
+  elseif a=="optimization" and k=="shape" then p.shape=value
+  elseif a=="setting" and k=="objective" then p.objective=f.objective
+  elseif a=="limit" and f.limit and f.limit>=1 and f.limit<=32 then p.limit=f.limit end
+  return refresh
+end
+
+function F.settings(c)
+  local f=c.form.settings
+  if not f.limit then error("请填写每组机器上限。",0) end
+  for _,v in ipairs(budgets) do
+    if v[1]~="max_area" and not f.optimization[v[1]] then error("请填写"..v[2].."。",0) end
+  end
+  local out={optimization=f.optimization,limit=f.limit,fixed_machines=f.fixed_machines,
+    outlet_reserves=f.outlet_reserves,
+    delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,objective=f.objective,input_tier=f.input_tier,
+    input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}
+  for _,group in ipairs(groups) do
+    local k=group[1]
+    if used(c,k) then
+      local names={}
+      for _,v in ipairs(c.form.options[k]) do
+        if c.devices[k][v.name] then names[#names+1]=v.name end
+      end
+      if #names==0 then error("请至少选择一种"..group[2].."。",0) end
+      out.allowed_devices[k]=names
+    end
+  end
+  if c.inventory then
+    out.reserves={}
+    for _,fluid in ipairs(keys(c.stock)) do
+      local r=c.stock[fluid]
+      if next(r.chosen) then
+        if not r.minimum then error("请填写 "..fluid.." 的储罐读数下限。",0) end
+        local consumers={}
+        for _,v in ipairs(c.form.consumers[fluid]) do
+          if r.chosen[v.id] then consumers[#consumers+1]=v.id end
+        end
+        out.reserves[#out.reserves+1]={fluid=fluid,minimum=r.minimum,consumers=consumers}
+      end
+    end
+    if #out.reserves==0 then error("请选择至少一道可以消耗余量的工序。",0) end
+  end
+  return out
+end
+return F

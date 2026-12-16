@@ -1,0 +1,41 @@
+#include "service.hpp"
+#include <windows.h>
+#include <format>
+#include <mutex>
+
+namespace fcc {
+// Local events contain no session, document, blueprint or file name. Only
+// the user-facing export attaches a reproducible copy of the failed input.
+J diagnostic(const string& peer,const string& operation,const string& stage,bool cuda,
+             const exception& error,double ms,J context){
+    auto problem=dynamic_cast<const Issue*>(&error);
+    auto syntax=dynamic_cast<const J::parse_error*>(&error);
+    string text=error.what();
+    if(syntax)text=format("JSON 格式有误，请检查第 {} 字节附近的内容。",syntax->byte);
+    if(text.size()>2048){
+        size_t end=2048;
+        while(end&&(static_cast<unsigned char>(text[end])&0xc0)==0x80)--end;
+        text.resize(end);
+    }
+    string code=problem?problem->code:syntax?"INVALID_JSON":operation+".failed";
+    SYSTEMTIME now{};
+    GetSystemTime(&now);
+    string day=format("{:04}-{:02}-{:02}",now.wYear,now.wMonth,now.wDay);
+    J data={{"id","FCC-"+id().substr(0,12)},{"code",code},{"operation",operation},{"stage",stage},
+            {"error",text},{"source",peer=="web"?"web":"mod"},{"backend",FCC_VERSION},
+            {"cuda_available",cuda},{"elapsed_ms",ms},
+            {"utc",format("{}T{:02}:{:02}:{:02}Z",day,now.wHour,now.wMinute,now.wSecond)}};
+    if(problem&&!problem->details.empty())context["details"]=problem->details;
+    if(!context.empty())data["context"]=move(context);
+    // Reporting must not replace the original error on a read-only profile.
+    try{
+        static mutex files;
+        lock_guard lock(files);
+        auto folder=appDirectory()/"logs";
+        fs::create_directories(folder);
+        ofstream log(folder/("errors-"+day+".jsonl"),ios::binary|ios::app);
+        log<<data.dump(-1,' ',false,J::error_handler_t::replace)<<'\n';
+    }catch(const exception&){}
+    return data;
+}
+}

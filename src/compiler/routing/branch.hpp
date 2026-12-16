@@ -1,0 +1,360 @@
+#pragma once
+#include "routing/routing.hpp"
+#include "placement/equipment.hpp"
+
+namespace physical {
+
+// A site is an explicit decision on one already allocated track. Paths
+// outside the two incident connections are frozen, including tunnel layers.
+struct ForkSite {
+    int track;
+    Point trunk;
+    int dir,side;
+    bool reverse;
+    int release=-1;
+    int together=1;
+    bool closeEdge=false;
+    Point leaf()const{return trunk+delta[(dir+side+4)%4];}
+    Point input()const{return trunk-delta[dir];}
+    Point onward()const{return trunk+delta[dir];}
+    Point takeoff()const{return leaf()+delta[dir];}
+    auto operator<=>(const ForkSite&)const=default;
+};
+void to_json(J& j,const ForkSite& v){
+    j={{"track",v.track},{"x",v.trunk.x},{"y",v.trunk.y},
+       {"dir",v.dir},{"side",v.side},{"reverse",v.reverse}};
+    if(v.release>=0)j["release"]=v.release;
+    if(v.together>1)j["together"]=v.together;
+    if(v.closeEdge)j["close_edge"]=true;
+}
+void from_json(const J& j,ForkSite& v){
+    v={j.at("track"),{j.at("x"),j.at("y")},j.at("dir"),j.at("side"),j.at("reverse"),j.value("release",-1),
+       j.value("together",1),j.value("close_edge",false)};
+    require(j==J(v)&&v.together>=1&&(!v.closeEdge||v.together>1)&&v.dir>=0&&v.dir<4&&(v.side==-1||v.side==1),"invalid splitter site");
+}
+struct SupplyCut {
+    int circuit,track,previous=-1,next=-1;
+    int begin=-1,end=-1;
+    Point a,b;
+    int heading,exit;
+    int potential=0;
+};
+struct ForkReport {
+    vector<ForkSite> sites;
+    int probes=0,legal=0,serial=0,retained=0;
+};
+
+// Build cuts on dedicated external supply trunks only. A grouped input
+// that has several belts still owns a separate tree on each belt. Never
+// duplicate material or redirect a priority outlet to another consumer.
+vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
+    vector<SupplyCut> cuts;
+    for(int ci=0;ci<int(s.circuits.size());++ci){
+        auto& c=s.circuits[ci];
+        if(c.fluid||c.input<=0||c.output||c.tracks.size()+int(c.through)<2||
+           p.hw.belts.at(c.tier).splitter.empty())continue;
+        if(!ranges::all_of(c.tracks,[&](int id){
+            auto& t=s.tracks[id];
+            return t.mate<0&&!t.ordered&&!t.intakeOrder&&t.enterOnTap&&
+                   ranges::all_of(t.taps,[](auto& u){return u.machine>=0&&u.amount<0;});
+        }))continue;
+        map<Point,int> index;
+        vector<int> cost{0};
+        for(int k:c.path){
+            auto& a=s.assets[k];index[a.p]=int(cost.size())-1;
+            cost.push_back(cost.back()+p.hw.prices.at(a.name));
+        }
+        map<int,const Asset*> takeoffs;
+        for(auto& b:c.branches)takeoffs[b.track]=&s.assets[b.splitter];
+        for(int j=0;j+1<int(c.tracks.size())+int(c.through);++j){
+            int id=c.tracks[j];
+            if(takeoffs.contains(id))continue;
+            auto& t=s.tracks[id];
+            SupplyCut v{ci,id};
+            v.a=c.inlet();v.heading=c.inward;
+            if(j){
+                int prev=v.previous=c.tracks[j-1];
+                if(auto it=takeoffs.find(prev);it!=takeoffs.end()){
+                    v.heading=it->second->dir;v.a=it->second->p+delta[v.heading];
+                }else{
+                    auto& before=s.tracks[prev];v.a=before.end();v.heading=before.dir;
+                }
+            }
+            if(j+1<int(c.tracks.size())){
+                int next=v.next=c.tracks[j+1];
+                if(auto it=takeoffs.find(next);it!=takeoffs.end()){
+                    v.exit=it->second->dir;v.b=it->second->p-delta[v.exit];
+                }else{
+                    auto& after=s.tracks[next];v.b=after.start();v.exit=after.heading();
+                }
+            }else{
+                v.exit=c.inward;v.b=s.outlet(c)-delta[v.exit];
+            }
+            v.begin=index.at(v.a);v.end=index.at(v.b)+1;
+            require(v.begin>=2&&v.begin<v.end,"supply cut is not on the trunk");
+            int width=distance(t.taps.front().p,t.taps.back().p)+1;
+            int keep=10*distance(v.a,v.b)/max(10,p.hw.channels.reach+1);
+            v.potential=cost[v.end]-cost[v.begin]-
+                (width+keep)*p.hw.channels.price[1]-p.hw.prices.at(p.hw.belts[c.tier].splitter);
+            cuts.push_back(v);
+        }
+    }
+    ranges::stable_sort(cuts,greater<>(),&SupplyCut::potential);
+    return cuts;
+}
+
+// A second net may monopolize a cut. Rank connections by how many
+// resources they use in the direct corridor. Keep every other leg fixed.
+struct MovableLeg {
+    int job=-1,circuit=-1,begin=0,end=0,src=-1,dst=-1;
+    int pressure=0;
+};
+vector<MovableLeg> obstructing(const FactoryState& s,const Routing& routing,const SupplyCut& v){
+    vector<MovableLeg> options(1); // Always try the unchanged surroundings first.
+    for(int j=0;j<int(routing.legs.size());++j){
+        auto& r=routing.legs[j];
+        int pressure=0;
+        for(int id=r.begin+1;id+1<r.end;++id){
+            auto z=s.assets[id].p;
+            int d=distance(z,v.a)+distance(z,v.b)-distance(v.a,v.b);
+            pressure+=max(0,6-d);
+        }
+        if(!pressure)continue;
+        for(int i=0;i<int(s.circuits.size());++i){
+            auto& c=s.circuits[i];
+            if(i==v.circuit||c.fluid||!c.branches.empty()||c.opposedOutput)continue;
+            auto it=ranges::find(c.path,r.begin);
+            if(it==c.path.end())continue;
+            int begin=int(it-c.path.begin()),end=begin+r.end-r.begin;
+            if(end>int(c.path.size())||c.path[end-1]!=r.end-1)continue;
+            bool paired=(r.dst>=0&&s.tracks[r.dst].mate>=0)||(r.src>=0&&s.tracks[r.src].mate>=0);
+            if(!paired)options.push_back({j,i,begin,end,r.src,r.dst,pressure});
+            break;
+        }
+    }
+    stable_sort(options.begin()+1,options.end(),[](auto& a,auto& b){return a.pressure>b.pressure;});
+    if(options.size()>3)options.resize(3);
+    return options;
+}
+
+void removeBeltAssets(FactoryState& next,Routing& routing,const vector<bool>& removed){
+    // Only belt assets were replaced. All pre-route identifiers
+    // (inserters, pipes, reserve grid) precede the first live belt.
+    vector<int> remap(next.assets.size()+1);
+    int kept=0;
+    for(int i=0;i<int(next.assets.size());++i){
+        remap[i]=kept;
+        if(removed[i])continue;
+        if(kept!=i)next.assets[kept]=move(next.assets[i]);
+        ++kept;
+    }
+    remap.back()=kept;
+    next.assets.resize(kept);
+    auto reindex=[&](vector<int>& path){
+        for(int& id:path){
+            require(!removed.at(id),"shared cut through a branch");
+            id=remap[id];
+        }
+    };
+    for(auto& c:next.circuits){
+        reindex(c.path);
+        for(auto& limb:c.branches){limb.splitter=remap.at(limb.splitter);reindex(limb.path);}
+    }
+    erase_if(routing.legs,[&](auto& leg){
+        if(remap[leg.end]-remap[leg.begin]!=leg.end-leg.begin)return true;
+        leg.begin=remap[leg.begin];leg.end=remap[leg.end];return false;
+    });
+}
+
+// Remove exactly the changed intervals. Reconstruct occupation on all
+// remaining layers, including the unmodified limbs of earlier forks.
+struct FrozenWindow {
+    // Distinguish planned belts from machines and clearances on the same board.
+    static constexpr int pendingBelt=-3;
+    const Problem& p;
+    const FactoryState& s;
+    SupplyCut cut;
+    MovableLeg release;
+    Board fixed;
+    vector<int> locks;
+    vector<bool> removed;
+    FrozenWindow(const Problem& problem,const FactoryState& source,const SupplyCut& window,
+                 const MovableLeg& movable={})
+        :p(problem),s(source),cut(window),release(movable),fixed(p,s),removed(s.assets.size()){
+        auto& c=s.circuits[cut.circuit];
+        for(int i=cut.begin;i<cut.end;++i)removed[c.path[i]]=true;
+        if(release.job>=0){
+            auto& path=s.circuits[release.circuit].path;
+            for(int k=release.begin;k<release.end;++k)removed[path[k]]=true;
+            fixed.claim(s.assets[path[release.begin]].p,pendingBelt);
+            fixed.claim(s.assets[path[release.end-1]].p,pendingBelt);
+        }
+        fixed.machines(p,s);fixed.protectGaps(p,s);
+        for(int id=0;id<int(s.assets.size());++id)if(!removed[id]){
+            auto& a=s.assets[id];
+            int side=p.hw.side(a.name);
+            for(int y=0;y<side;y++)for(int x=0;x<side;x++)fixed.claim(a.p+Point{x,y},id);
+            if(p.hw.twoTiles(a.name))fixed.claim(secondCell(a.p,a.dir),id);
+            if(a.branchSide)fixed.claim(a.other(),id);
+        }
+        auto anchor=p.hw.supply(s.powerPrototype).front().size;
+        for(int y=0;y<anchor;y++)for(int x=0;x<anchor;x++)fixed.wall[fixed.index(s.anchor+Point{x,y})]=1;
+        auto reserve=[&](const vector<int>& ids){
+            for(int i=0;i<int(ids.size());++i){
+                int id=ids[i];
+                auto& a=s.assets[id];
+                if(a.kind!=1||removed[id])continue;
+                int other=ids.at(i+1);
+                require(!removed[other],"split through an underground span");
+                int layer=1+a.dir%2+2*(beltGrade(p,a)-1);
+                int width=distance(a.p,s.assets[other].p);
+                for(int k=0;k<=width;++k)
+                    locks.push_back(layer*fixed.n+fixed.index(a.p+delta[a.dir]*k));
+            }
+            int last=ids.back();
+            if(!removed[last]){
+                auto& a=s.assets[last];
+                fixed.wall[fixed.index(a.p+delta[a.dir])]=1;
+            }
+        };
+        for(auto& v:s.circuits)if(!v.fluid){
+            reserve(v.path);
+            for(auto& b:v.branches)reserve(b.path);
+        }
+    }
+    void strip(FactoryState& next,Routing& routing)const{
+        auto& circuit=next.circuits[cut.circuit];
+        circuit.path.erase(circuit.path.begin()+cut.begin,circuit.path.begin()+cut.end);
+        if(release.job>=0){
+            auto& path=next.circuits[release.circuit].path;
+            path.erase(path.begin()+release.begin,path.begin()+release.end);
+        }
+        removeBeltAssets(next,routing,removed);
+    }
+    void terminal(Point head,Point tail,int direction){
+        Point clearance=tail+delta[direction];
+        if(clearance==cut.a||clearance==cut.b)throw Blocked("branch terminal collision");
+        int id=fixed.surface[fixed.index(clearance)];
+        if(id==pendingBelt||(id>=0&&!p.hw.pole(s.assets[id].name)))
+            throw Blocked("branch terminal collision");
+        fixed.wall[fixed.index(clearance)]=1;
+        for(Point q=head;q!=tail;q=q+delta[direction])fixed.claim(q,pendingBelt);
+        fixed.claim(tail,pendingBelt);
+    }
+};
+
+struct BranchWindow:FrozenWindow {
+    bool backward;
+    Point head,tail;
+    int direction;
+    BranchWindow(const Problem& problem,const FactoryState& source,const SupplyCut& window,
+                 const MovableLeg& movable,bool reverse)
+        :FrozenWindow(problem,source,window,movable),backward(reverse){
+        const auto& t=s.tracks[cut.track];
+        head=t.taps.front().p;tail=t.taps.back().p;direction=t.dir;
+        if(reverse){swap(head,tail);direction=(direction+2)%4;}
+        terminal(head,tail,direction);
+        fixed.claim(cut.a);fixed.claim(cut.b);
+    }
+    bool fits(const ForkSite& site)const{
+        auto clear=[&](Point q){return !fixed.wall[fixed.index(q)];};
+        return site.trunk.x>=0&&site.trunk.x<s.width&&site.trunk.y>=0&&site.trunk.y<s.height&&
+            clear(site.trunk)&&clear(site.leaf())&&
+            (site.input()==cut.a||clear(site.input()))&&
+            (site.onward()==cut.b||clear(site.onward()))&&
+            (site.takeoff()==head||clear(site.takeoff()));
+    }
+    // Orientations, row endpoints and real obstacles all affect the
+    // best splitter position. Reverse labels score all sites in one pass.
+    vector<pair<int,ForkSite>> proposals()const{
+        int tier=s.circuits[cut.circuit].tier;
+        array<Request,3> goals{{{-1,0,fixed.index(cut.a),(cut.heading+2)%4,tier,p.hw.count(),-1,0,0},
+                                {-1,0,fixed.index(cut.b),cut.exit,tier,p.hw.count(),-1,0,0},
+                                {-1,0,fixed.index(head),direction,tier,p.hw.count(),-1,0,0}}};
+        vector<int> costs(12*fixed.n);
+        guide::cpu({fixed.wall.data(),fixed.w,p.hw.channels.reach},fixed.n,goals.data(),3,costs.data());
+        auto cost=[&](int i,Point q,int d){return costs[(i*fixed.n+fixed.index(q))*4+d];};
+        vector<pair<int,ForkSite>> best;
+        for(int y=0;y<s.height;y++)for(int x=0;x<s.width;x++){
+            if(fixed.wall[fixed.index({x,y})])continue;
+            for(int d=0;d<4;d++)for(int side:{-1,1}){
+                ForkSite v{cut.track,{x,y},d,side,backward,release.job};
+                if(!fits(v))continue;
+                int u=cost(0,v.input(),(d+2)%4),a=cost(1,v.onward(),d),b=cost(2,v.takeoff(),d);
+                if(max({u,a,b})>=guide::unreachable)continue;
+                best.emplace_back(u+a+b,v);
+            }
+        }
+        size_t k=min<size_t>(best.size(),5);
+        partial_sort(best.begin(),best.begin()+k,best.end());best.resize(k);
+        return best;
+    }
+    // Negotiate three new connections and at most one displaced leg.
+    // Unchanged belts, pipes, labels and underground resources stay locked.
+    void apply(const ForkSite& v,FactoryState& next,Routing& routing)const{
+        if(!fits(v))throw Blocked("splitter footprint");
+        auto wall=fixed.wall;
+        for(auto q:{v.trunk,v.leaf(),v.input(),v.onward(),v.takeoff()})wall[fixed.index(q)]=1;
+        int grade=s.circuits[cut.circuit].tier;
+        auto request=[&](Point a,int h,Point b,int end){
+            return Request{fixed.index(a),h,fixed.index(b),end,grade,p.hw.count(),-1,0,0};
+        };
+        vector<Request> jobs{request(cut.a,cut.heading,v.input(),v.dir),
+                        request(v.onward(),v.dir,cut.b,cut.exit),
+                        request(v.takeoff(),v.dir,head,direction)};
+        if(release.job>=0){
+            auto& c=s.circuits[release.circuit];
+            Point a=s.assets[c.path[release.begin]].p,b=s.assets[c.path[release.end-1]].p;
+            int h=release.src<0?c.inward:s.tracks[release.src].dir;
+            int end=release.dst<0?c.inward:s.tracks[release.dst].heading();
+            jobs.push_back({fixed.index(a),h,fixed.index(b),end,c.tier,p.hw.count(),-1,0,0});
+        }
+        int ends[4]{},stats[4]{};
+        Congestion feedback;
+        vector<Step> steps(4*fixed.n);
+        int ok=routeChannels(fixed.w,fixed.n,wall.data(),locks.data(),int(locks.size()),
+                 jobs.data(),int(jobs.size()),8,5+8*7,steps.data(),int(steps.size()),ends,stats,
+                 &feedback,nullptr,nullptr,nullptr,p.hw.channels);
+        require(ok!=-3,"branch channel solver resource error");
+        if(ok<0)throw Blocked("priority outlet is inaccessible");
+        strip(next,routing);
+        auto& circuit=next.circuits[cut.circuit];
+        auto append=[&](vector<int>& path,int job,int src,int dst){
+            int begin=int(next.assets.size());
+            const auto& key=job==3?next.circuits[release.circuit].key:circuit.key;
+            if(int hits=feedback.contention.at(job))routing.contention[key]+=hits;
+            for(int i=job?ends[job-1]:0;i<ends[job];++i){
+                auto& step=steps[i];
+                auto& name=p.hw.belts.at(step.level).type(step.kind);
+                path.push_back(next.add(fixed.point(step.cell),name,step.dir,step.kind,key));
+            }
+            routing.legs.push_back({src,dst,begin,int(next.assets.size())});
+        };
+        auto& belt=p.hw.belts.at(grade);
+        vector<int> spine;
+        append(spine,0,cut.previous,cut.track);
+        int splitter=next.add(v.trunk,belt.splitter,v.dir,0,circuit.key);
+        next.assets[splitter].branchSide=v.side;
+        spine.push_back(splitter);
+        append(spine,1,cut.track,cut.next);
+        circuit.path.insert(circuit.path.begin()+cut.begin,spine.begin(),spine.end());
+        auto& branch=circuit.branches.emplace_back(Branch{cut.track,splitter,{}});
+        append(branch.path,2,-1,cut.track);
+        auto& t=next.tracks[cut.track];
+        if(backward)ranges::reverse(t.taps);
+        t.dir=direction;t.leaveOnTap=false;
+        for(Point q=head;q!=tail;){
+            q=q+delta[direction];
+            branch.path.push_back(next.add(q,belt.name,direction,0,t.key));
+        }
+        if(release.job>=0){
+            vector<int> row;
+            append(row,3,release.src,release.dst);
+            auto& path=next.circuits[release.circuit].path;
+            path.insert(path.begin()+release.begin,row.begin(),row.end());
+        }
+        next.shipments=solve_static({p,next}).shipments;
+        routing.rounds+=stats[0];routing.conflicts+=stats[2];
+    }
+};
+}

@@ -1,0 +1,238 @@
+#include "emit/blueprint.hpp"
+#include <fcc/bench.hpp>
+#include <format>
+#include <limits>
+
+namespace fcc {
+namespace {
+J realized(const J& ir,const J& reply){
+    if(ir.at("fixed_machines")==true)return ir;
+    J installed=ir;
+    installed["modules"]=reply.at("machines");
+    installed["nets"]=reply.at("nets");
+    installed["fixed_machines"]=true;
+    validate(installed);
+    ensure(installed.at("nets").size()==ir.at("nets").size(),"设备选择改变了物料集合");
+    for(auto& [k,n]:ir.at("nets").items()){
+        auto curr=installed.at("nets").at(k);
+        ensure(curr.at("supply").get<double>()<=n.at("supply").get<double>()+1e-7&&
+               (curr.at("supply")==0)==(n.at("supply")==0),"设备选择超出原料限额 "+k);
+        curr["supply"]=n.at("supply");
+        ensure(curr==n,"设备选择改变交付目标 "+k);
+    }
+    map<string,const J*> original;
+    for(auto& m:ir.at("modules"))original.emplace(str(m.at("id")),&m);
+    for(auto& m:installed.at("modules")){
+        auto keys=m.value("sources",J::array({m.at("id")}));
+        ensure(keys.is_array()&&!keys.empty()&&keys.front()==m.at("id"),"设备选择缺少工序来源");
+        for(auto& k:keys){
+            const auto& src=*original.at(str(k));
+            auto matches=[&](const J& candidate){
+                for(auto field:{"machine","speed","watts","size","upgrades","inventory","fluid_ports","bonus","electric","machine_type","module_slots","beacon"})
+                    if(m.value(field,J(nullptr))!=candidate.value(field,J(nullptr)))return false;
+                return true;
+            };
+            bool permitted=keys.size()==1&&matches(src);
+            if(src.contains("equipment"))for(auto& v:src.at("equipment"))permitted|=matches(v);
+            ensure(permitted&&src.at("recipe")==m.at("recipe")&&src.at("cycle")==m.at("cycle")&&
+                   src.value("fuel",J(nullptr))==m.value("fuel",J(nullptr)),"工序或设备超出可选清单 "+str(k));
+            auto expected=src.at("ports");
+            for(auto& pin:expected)if(pin.at("side")=="out"){
+                double exempt=pin.value("exempt",0.);
+                pin["amount"]=exempt+(pin.at("amount").get<double>()-exempt)*(1.+m.at("bonus").get<double>())/
+                               (1.+src.at("bonus").get<double>());
+            }
+            ensure(expected.size()==m.at("ports").size(),"设备选择改变了工序接口");
+            for(size_t i=0;i<expected.size();++i){
+                auto pin=m.at("ports").at(i);
+                ensure(nearly(pin.at("amount"),expected.at(i).at("amount")),"产能计价与插件效果不符");
+                pin["amount"]=expected.at(i).at("amount");
+                ensure(pin==expected.at(i),"设备选择改变物料类型");
+            }
+            original.erase(str(k));
+        }
+    }
+    ensure(original.empty(),"设备选择遗漏原有工序");
+    return installed;
+}
+J boundary(const J& ir,const string& key){
+    J totals=J::object();
+    for(auto& [k,n]:ir.at("nets").items())if(n.contains(key)&&n.at(key)>0)totals[k]=n.at(key);
+    return totals;
+}
+J wires(const J& layout,bool copper){
+    J result=J::array();
+    for(auto key:{"quota_wires","reserve_wires","startup_wires","copper"})if(copper||string_view(key)!="copper")
+        for(auto& w:layout.at(key))result.push_back(w);
+    return result;
+}
+string blueprint(const J& ir,const J& layout){
+    auto entities=layout.at("entities");
+    // Mods can change a vanilla furnace into a recipe-selectable assembler.
+    // Use the installed prototype per line, including for modded furnaces.
+    set<string> automatic;
+    for(auto& m:ir.at("modules")){
+        auto name=str(m.at("machine"));
+        if(m.contains("machine_type")?m.at("machine_type")=="furnace":
+           one(name,{"electric-furnace","steel-furnace","stone-furnace","recycler"}))
+            automatic.insert(str(m.at("id")));
+    }
+    size_t index=0;
+    for(auto& row:layout.at("machines")){
+        if(automatic.contains(str(row.at(0))))entities.at(index).erase("recipe");
+        ++index;
+    }
+    string name=str(ir.at("name"));
+    if(name.empty())for(auto& [k,n]:ir.at("nets").items())if(n.at("demand")>0){if(!name.empty())name+=" + ";name+=k;}
+    // Keep the field sequence of the single-blueprint exporter for byte-exact replay.
+    string text=R"({"blueprint":{"item":"blueprint","label":)"+J(name).dump()+R"(,"version":)"+
+         to_string((2LL<<48)+(1LL<<32))+R"(,"entities":)"+canonical(entities);
+    auto links=wires(layout,true);
+    if(!links.empty())text+=R"(,"wires":)"+canonical(links);
+    if(ranges::any_of(layout.at("ports"),[](const J& p){return p.contains("continuation");}))
+        text+=R"(,"snap-to-grid":)"+canonical({{"x",layout.at("width")},{"y",layout.at("height")}});
+    text+="}}";
+    return "0"+encode(text);
+}
+} // namespace
+
+Result materialize(const J& source,const J& hardware,const J& decision,const J& compiled){
+    auto ir=realized(source,compiled);
+    Result result;
+    result.layout=compiled.at("layout");
+    result.metrics=compiled.at("metrics");
+    auto& layout=result.layout;auto& metrics=result.metrics;
+    auto proof=audit(ir,hardware,layout,metrics);
+    auto signal=wires(layout,false);
+    string sig=signal.empty()?digest(layout.at("entities")):digest(J::array({layout.at("entities"),signal}));
+    J stamp={{"sig",sig},{"area",metrics.at("area")},{"bill",metrics.at("bill")}};
+    J placement={{"physical",decision}};
+    result.design={{"schema","factorycc.synthesis.v1"},{"production",source},{"placement",placement},{"options",J::object()},
+                 {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
+    result.summary=stamp;
+    if(!proof.at("beacons").is_null())result.summary["beacons"]=proof.at("beacons");
+    for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization"})result.summary[k]=metrics.at(k);
+    if(metrics.contains("exchange"))result.summary["exchange"]=metrics.at("exchange");
+    result.summary.update(J{{"machines",layout.at("machines").size()},{"entities",layout.at("entities").size()},
+        {"ports",layout.at("ports")},{"targets",boundary(ir,"demand")},{"surplus",boundary(ir,"surplus")},{"inputs",boundary(ir,"supply")},
+        {"branches",0},{"reserves",layout.at("reserves")},{"retention",layout.at("retention")},{"startup",layout.at("startup")}});
+    auto location=[&](J& obj,int id){
+        auto& pos=layout.at("entities").at(id-1).at("position");
+        obj["column"]=1+layout.at("width").get<int>()/2+int(floor(pos.at("x").get<double>()));
+        obj["row"]=1+layout.at("height").get<int>()/2+int(floor(pos.at("y").get<double>()));
+    };
+    if(ir.contains("surplus_output")){
+        // Verify the actual blueprint mouths independently of the placer's
+        // port ordering, including parallel belts and isolated pipe mouths.
+        bool top=ir.at("surplus_output")=="top-right",horizontal=false;
+        if(ir.contains("input_rules"))for(auto& rule:ir.at("input_rules"))
+            horizontal|=rule.value("through",false)&&(rule.at("edge")=="left"||rule.at("edge")=="right");
+        const int w=layout.at("width"),h=layout.at("height");
+        map<int,string> lanes;
+        map<string,double> rates;
+        result.summary["surplus_output"]=ir.at("surplus_output");
+        for(auto& port:result.summary["ports"])if(port.at("role")=="output"){
+            auto k=str(port.at("item"));
+            auto& net=ir.at("nets").at(k);
+            if(!net.contains("surplus"))continue;
+            int id=stoi(str(port.at("entity_id")));
+            location(port,id);
+            int x=port.at("column"),y=port.at("row");
+            int lane=horizontal?w-x:top?y-1:h-y;
+            ensure(port.at("position")==layout.at("entities").at(id-1).at("position")&&
+                   (horizontal?y==(top?1:h):x==w)&&port.at("edge")==(horizontal?(top?"top":"bottom"):"right")&&
+                   lanes.emplace(lane,k).second,"副产物出口位置不符 "+k);
+            rates[k]+=port.at("required_rate").get<double>();
+            port["surplus"]=true;
+            if(ir.at("delivery")=="belt"&&net.at("demand")>net.at("surplus"))port["combined"]=true;
+        }
+        for(auto& [k,n]:ir.at("nets").items())if(n.contains("surplus"))
+            ensure(nearly(rates[k],n.at(ir.at("delivery")=="belt"?"demand":"surplus").get<double>()),"副产物外排流量不符 "+k);
+        set<string> groups;
+        int previous=0;
+        string last;
+        bool pipe=false;
+        for(auto& [lane,k]:lanes){
+            bool fluid=ir.at("nets").at(k).at("kind")=="fluid";
+            ensure(lane==previous+1+int(pipe&&fluid)&&(k==last||groups.insert(k).second),"副产物出口未按物料集中 "+k);
+            previous=lane;last=k;pipe=fluid;
+        }
+    }
+    for(auto& u:result.summary["retention"])location(u,u.at("reader"));
+    for(auto& u:result.summary["startup"])location(u,u.at(u.at("kind")=="fluid"?"port":"box"));
+    if(!layout.at("startup_network").is_null()){
+        auto& net=result.summary["startup_network"]=layout.at("startup_network");
+        location(net,net.at("provider"));
+        auto& devices=hardware.at("startup");
+        auto it=find_if(devices.begin(),devices.end(),[](auto& item){return item.at("kind")=="roboport";});
+        ensure(it!=devices.end(),"启动网络缺少机器人指令平台原型");
+        auto& hub=*it;
+        net["radius"]=hub.at("radius");
+        net["side"]=hub.at("size").at(0);
+        net["watts"]=hub.at("watts");
+        auto& robot=net["robot_entry"]=J::object();
+        location(robot,net.at("roboports").at(0));
+    }
+    // Count the exported vectors, including belt-side offsets. The dot and
+    // cross products give the two thresholds exactly on the 1/256 grid.
+    int adjusted=0,quarter=0,eighth=0;
+    for(const auto& e:layout.at("entities"))if(e.contains("pickup_position")){
+        const auto& a=e.at("pickup_position");const auto& b=e.at("drop_position");
+        double x=a.at(0),y=a.at(1),u=b.at(0),v=b.at(1);
+        double dot=x*u+y*v;
+        ++adjusted;
+        if(dot>=0)++quarter;
+        if(dot>=abs(x*v-y*u))++eighth;
+    }
+    result.summary["adjustable_arms"]=adjusted;
+    result.summary["arms_le_90"]=quarter;
+    result.summary["arms_le_45"]=eighth;
+    // Count handoffs from the actual edge list. Belt arms never enter these
+    // numbers, even when they happen to have the same swing angle.
+    int direct=0,shortTurn=0;
+    double directRate=0;
+    for(auto& path:layout.at("paths"))if(path.contains("direct")){
+        ++direct;directRate+=path.at("direct").at(2).get<double>();
+        auto& e=layout.at("entities").at(path.at("assets")[0].get<int>()-1);
+        if(e.contains("pickup_position")){
+            auto& a=e.at("pickup_position");auto& b=e.at("drop_position");
+            if(a[0].get<double>()*b[0].get<double>()+a[1].get<double>()*b[1].get<double>()>=0)++shortTurn;
+        }
+    }
+    if(direct)result.summary["direct_transfers"]={{"count",direct},{"le_90",shortTurn},{"rate",directRate}};
+    J branches=J::array();
+    for(auto& path:layout.at("paths"))if(path.contains("branches"))for(auto& b:path.at("branches")){
+        J row={{"key",path.at("key")}};
+        for(auto key:{"splitter","incoming","rate","onward"})row[key]=b.at(key);
+        branches.push_back(move(row));
+    }
+    result.summary["branches"]=branches.size();
+    result.summary["branch_flows"]=move(branches);
+    map<pair<string,string>,vector<double>> groups;
+    for(auto& p:result.summary["ports"])if(p.at("role")=="input"&&p.contains("loader")){
+        location(p,stoi(str(p.at("entity_id"))));
+        auto& name=layout.at("entities").at(stoi(str(p.at("entity_id")))-1).at("name");
+        for(auto& kit:hardware.at("belts"))if(kit.at("tunnel")==name)p["capacity"]=kit.at("speed");
+        if(ir.value("input_layout","distributed")=="centralized"){
+            double q=p.at("required_rate");
+            ensure(q<=p.at("capacity").get<double>()+1.e-6,"取料量超过入口带速");
+            groups[{str(p.at("item")),str(p.at("edge"))}].push_back(q);
+        }
+    }
+    for(auto& [key,ports]:groups)if(ports.size()>1){
+        double target=ir.at("nets").at(key.first).at("supply").get<double>()/ports.size(),error=0;
+        for(double q:ports)error=max(error,abs(q-target));
+        ensure(error<=1.e-6,"同料集中入口未均分 "+key.first);
+        result.summary["input_balance"].push_back({{"material",key.first},{"edge",key.second},
+            {"count",ports.size()},{"per_port",target},{"max_deviation",error}});
+    }
+    result.code=blueprint(ir,layout);
+    stamp["body_area"]=metrics.at("body_area");
+    stamp["static"]=move(proof);
+    result.report={{"mode","static"},{"passed",true},{"attempts",J::array({stamp})},{"accepted",sig}};
+    result.layout["ir"]=move(ir);
+    return result;
+}
+// FB meters read gross intake. A through belt also has an outgoing flow,
+// so its raw meter must never be compared to this factory's net demand.
+} // namespace fcc

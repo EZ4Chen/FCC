@@ -1,0 +1,686 @@
+#pragma once
+#include "search/hardware.hpp"
+#include <fcc/model/retention.hpp>
+#include <ranges>
+#include <random>
+#include <set>
+#include <numeric>
+#include <map>
+#include <iostream>
+#include <iomanip>
+#include <optional>
+#include <future>
+#include <atomic>
+#include <thread>
+#include <sstream>
+#include <unordered_set>
+#include <chrono>
+#include <cstdio>
+
+namespace physical {
+using namespace std;
+constexpr double eps = 1e-6;
+constexpr int inletGap=2;
+constexpr double fluidPortRate=1200.;
+struct Point {
+    int x=0, y=0;
+    auto operator<=>(const Point&) const = default;
+    Point operator+(Point p) const {return {x+p.x,y+p.y};}
+    Point operator-(Point p) const {return {x-p.x,y-p.y};}
+    Point operator*(int k) const {return {x*k,y*k};}
+};
+constexpr Point delta[]={{0,-1},{1,0},{0,1},{-1,0}};
+// Index by the direction of travel into the site. Lane numbers increase
+// from left to right on a horizontal edge and from top to bottom otherwise.
+constexpr array<string_view,4> edgeName={"bottom","left","top","right"};
+int laneAt(Point q,int dir){return (dir%2!=0)?q.y:q.x;}
+int edgeDistance(Point q,int d,int w,int h){
+    return array{h-1-q.y,q.x,q.y,w-1-q.x}.at(d);
+}
+Point rotateBy(Point p,int turns){
+    for(int k=0;k<turns;k++)p={-p.y,p.x};
+    return p;
+}
+Point corner(Point size,int turns){
+    Point r=rotateBy(size-Point{1,1},turns);
+    return {min(0,r.x),min(0,r.y)};
+}
+Point fluidFace(int slot,int turns,int size){
+    int k=slot%size;
+    Point faces[4]={{k,-1},{k,size},{-1,k},{size,k}};
+    return rotateBy(faces[slot/size],turns)-corner({size,size},turns);
+}
+int distance(Point a,Point b){return abs(a.x-b.x)+abs(a.y-b.y);}
+void to_json(J& j,const Point& p){j=J::array({p.x,p.y});}
+struct Pin { string key; double amount; bool fluid; int slot; };
+struct Socket {
+    int slot;
+    string key;
+    int towardMachine(int size,int turn)const{
+        return (array{2,0,1,3}[slot/size]+turn)%4;
+    }
+};
+J upgradeRequests(const J& machine){
+    J requests=J::array();int index=0;
+    for(auto& u:machine.at("upgrades")){
+        J slots=J::array();
+        for(int j=0;j<u.at("count").get<int>();j++)
+            slots.push_back({{"inventory",machine.at("inventory")},{"stack",index++}});
+        requests.push_back({{"id",{{"name",u.at("name")},{"quality",u.at("quality")}}},
+                            {"items",{{"in_inventory",slots}}}});
+    }
+    return requests;
+}
+struct Beacon {
+    string name,quality;
+    int side,radius;
+    double watts;
+    J requests;
+    bool operator==(const Beacon&)const=default;
+};
+struct Module {
+    int beacon=-1,beaconCount=0;
+    string key,name,recipe,fuel;
+    int count,size,first;
+    double crafts,cap,bonus;
+    vector<Pin> pins;
+    vector<Socket> sockets;
+    bool single=false,electric=false;
+    map<string,double> draw; // local catalyst withdrawals per craft
+    map<string,int> charge;
+    set<string> sharedCharge,filtered,stochastic;
+    J requests=J::array();
+};
+enum class Guidance { Off, CPU, CUDA };
+struct Reserve {
+    string fluid;
+    int minimum;
+    vector<int> consumers;
+    int release=0;
+};
+// Endpoints are in the coordinate frame of the arm base, never the
+// machine. A lane bias is one representable step of 51/256 of a tile.
+struct Stroke {
+    Point from{},to{},bias{};
+    bool active()const{return from!=Point{};}
+    bool operator==(const Stroke&) const = default;
+    Stroke rotate(int n)const{return {rotateBy(from,n),rotateBy(to,n),rotateBy(bias,n)};}
+    bool legal(const Hardware::Arm& a,int direction)const{
+        if(!active())return to==Point{}&&bias==Point{};
+        return from!=to&&a.accepts(from.x,from.y)&&a.accepts(to.x,to.y)&&
+               abs(bias.x)+abs(bias.y)<=1&&
+               (a.offset||(bias==delta[direction]*-1&&to==bias*max(abs(to.x),abs(to.y))));
+    }
+    double swings(const Hardware::Arm& a)const{
+        if(!active())return a.swings;
+        double x=to.x+bias.x*(51./256),y=to.y+bias.y*(51./256);
+        double turn=atan2(abs(from.x*y-from.y*x),from.x*x+from.y*y);
+        double travel=abs(hypot(x,y)-hypot(double(from.x),double(from.y)));
+        // A straight arm set to a different reach has the same angular
+        // cycle as its prototype when extension fits inside that cycle.
+        if(turn>=acos(-1.)-eps&&travel/a.extension<=.5/a.rotation)return a.swings;
+        double ticks=max({1.,ceil(turn/(2*acos(-1.)*a.rotation)-eps),ceil(travel/a.extension-eps)});
+        return 30./ticks;
+    }
+    double rate(const Hardware::Arm& a,int stack=0,bool direct=false)const{
+        int hand=stack?stack:a.hand;
+        // Retain the engineering allowance for loading and unloading.
+        // Rotation and radial travel overlap in each half-cycle.
+        double freq=swings(a);
+        // An inventory-to-inventory transfer need not track moving items
+        // on a belt. The hand and the slower of the two motions still bind.
+        if(direct)return hand*freq;
+        return min(hand*freq,a.rate*freq/a.swings);
+    }
+};
+// Enumerate only unlocked actions, once per solve. Both straight prototype
+// actions and adjustable vectors participate in the same capacity test.
+struct DirectMoves {
+    struct Move {
+        const Hardware::Arm* arm;
+        Point from,to;
+        int dir;
+        Stroke stroke;
+        double rate;
+    };
+    vector<Move> options;
+    double upper=0;
+    explicit DirectMoves(const Hardware& hw){
+        for(auto& a:hw.arms)if(!a.full){
+            auto add=[&](int d,Stroke stroke){
+                if(!stroke.legal(a,d))return;
+                Point origin=delta[d]*a.reach;
+                double rate=stroke.rate(a,0,true);
+                options.push_back({&a,stroke.active()?stroke.from:origin,stroke.active()?stroke.to:origin*-1,d,stroke,rate});
+                upper=max(upper,rate);
+            };
+            for(int i=0;i<4;++i)add(i,{});
+            if(!a.spans)continue;
+            vector<Point> targets;
+            for(int y=-3;y<=3;++y)for(int x=-3;x<=3;++x)
+                if(a.accepts(x,y))targets.push_back({x,y});
+            for(Point from:targets)for(Point to:targets)if(from!=to){
+                int dir=abs(to.x)>abs(to.y)?(to.x>0?3:1):(to.y>0?0:2);
+                if(a.offset){
+                    add(dir,{from,to,{}});
+                    for(auto bias:delta)add(dir,{from,to,bias});
+                }else add(dir,{from,to,delta[dir]*-1});
+            }
+        }
+    }
+};
+struct Problem {
+    const Hardware& hw;
+    DirectMoves moves;
+    Guidance guidance=Guidance::Off;
+    bool compareGuides=false;
+    vector<Module> modules;
+    vector<Beacon> beacons;
+    vector<Reserve> reserves;
+    retention::Rules retention;
+    map<string,double> primingFluids;
+    bool requester=false;
+    vector<int> owner;
+    map<string,double> boundary;
+    // Boundary balance includes both requested and incidental production.
+    // Only the latter bypasses storage when a corner has been selected.
+    map<string,double> surplus;
+    bool topSurplus=false;
+    int limit, maxTier;
+    bool lightning,inventory,quota,centralized;
+    struct Entry {int dir;bool through;};
+    map<string,Entry> entries;
+    int repeatAxis=-1;
+    // Keep each copy's separate supplies and finished products accessible.
+    int productDir()const{return repeatAxis==1?2:1;}
+    int outDir(const string& key)const{
+        if(repeatAxis==1&&surplus.contains(key))return topSurplus?0:2;
+        return productDir();
+    }
+    double outgoing(const string& key)const{
+        if(!inventory)return max(0.,-boundary.at(key));
+        auto it=surplus.find(key);
+        return it==surplus.end()?0.:it->second;
+    }
+    double storage(const string& key)const{return max(0.,-boundary.at(key)-outgoing(key));}
+    Entry entry(const string& key)const{
+        auto it=entries.find(key);
+        return it==entries.end()?Entry{productDir(),false}:it->second;
+    }
+    set<string> bounded;
+    double pace=1;
+    double fixtureRating=0;
+    Problem(const J& ir,const Hardware& profile):hw(profile),moves(profile),retention(retention::derive(ir)){
+        auto inletLayout=ir.value("input_layout",string("distributed"));
+        require(inletLayout=="distributed"||inletLayout=="centralized","invalid input layout");
+        centralized=inletLayout=="centralized";
+        lightning=ir.at("planet")=="fulgora";
+        inventory=ir.at("delivery")=="chest";
+        quota=ir.value("regulation","off")=="quota";
+        require(!quota||!inventory,"delivery pacing requires external outlets");
+        limit=ir.at("limit");
+        maxTier=hw.count();
+        int input=ir.value("input_tier",0);
+        if(input)while(maxTier&&hw.capacity(maxTier,true)>input*15.+eps)--maxTier;
+        require(maxTier>0,"input rate incompatible with allowed belt kits");
+        require(!inventory||!hw.chest.empty(),"missing inventory device");
+        auto corner=ir.value("surplus_output",string{});
+        topSurplus=corner=="top-right";
+        require(corner.empty()||topSurplus||corner=="bottom-right","invalid surplus corner");
+        for(auto& [k,n]:ir.at("nets").items()){
+            require(n.at("kind")!="fluid"||hw.pipeReach>0,"missing fluid devices");
+            if(ir.contains("input_limits")&&ir.at("input_limits").contains(k))bounded.insert(k);
+            boundary[k]=n.at("supply").get<double>()-n.at("demand").get<double>();
+            if(!corner.empty()&&n.contains("surplus")){
+                double q=n.at("surplus");
+                require(q>0&&q<=-boundary[k],"invalid surplus quantity "+k);
+                surplus.emplace(k,q);
+            }
+        }
+        require(corner.empty()||!surplus.empty(),"no surplus outlets");
+        if(ir.contains("input_rules")){
+            auto& rules=ir.at("input_rules");
+            require(rules.is_object(),"invalid input rules");
+            for(auto& [k,v]:rules.items()){
+                require(boundary.contains(k)&&boundary.at(k)>0&&v.is_object(),"expected external input");
+                auto name=v.at("edge").get<string>();
+                auto it=ranges::find(edgeName,name);
+                require(it!=edgeName.end()&&v.size()==1u+v.contains("through"),"invalid input edge");
+                int dir=int(it-edgeName.begin());
+                bool through=v.value("through",false);
+                if(through){
+                    require(ir.at("nets").at(k).at("kind")=="item","through supply needs a belt");
+                    require(repeatAxis<0||repeatAxis==dir%2,"inconsistent repetition axes");
+                    repeatAxis=dir%2;
+                }
+                entries.emplace(k,Entry{dir,through});
+            }
+            for(auto& [_,rule]:entries)
+                require(rule.through||rule.dir%2!=repeatAxis,"ordinary supply blocked by adjacent copy");
+        }
+        // If productivity has freed raw input, use half of the common
+        // headroom against discretization, never more than nameplate speed.
+        double scale=numeric_limits<double>::infinity();
+        if(quota)for(auto& [k,q]:boundary)if(q>0){
+            double budget=ir.contains("input_limits")?ir.at("input_limits").value(k,q):q;
+            scale=min(scale,budget/q);
+        }
+        for(auto& v:ir.at("modules")){
+            Module m{};
+            m.bonus=v.at("bonus");
+            m.key=v.at("id");m.name=v.at("machine");m.recipe=v.at("recipe");
+            m.count=v.at("count");m.size=v.at("size").at(0);m.first=int(owner.size());
+            m.crafts=v.at("crafts");m.cap=v.at("speed").get<double>()/v.at("cycle").get<double>();
+            require(m.count>0&&m.count<=4096-int(owner.size()),"machine budget exceeded");
+            require(m.size>=2&&m.size<=7&&m.size==v.at("size").at(1),
+                    "unsupported footprint "+m.name+" "+m.key);
+            require(!v.contains("loads")&&!v.contains("locked_loads"),"unsupported load lock "+m.key);
+            m.electric=v.value("electric",m.size>=3);
+            // The FB test supply is sized by the sum of installed nameplate
+            // ratings. This reserve is independent of electrical coverage and
+            // actual consumption. Burner fuel is accounted as a material port.
+            fixtureRating+=v.at("watts").get<double>()*m.count;
+            m.requests=upgradeRequests(v);
+            if(v.contains("beacon")){
+                auto& b=v.at("beacon");
+                Beacon spec{b.at("name"),b.at("quality"),b.at("size").at(0),b.at("radius"),b.at("watts"),upgradeRequests(b)};
+                m.beaconCount=b.at("count");
+                require(m.beaconCount>0&&m.beaconCount<=256&&spec.side>=1&&spec.side<=32&&spec.radius>=1&&spec.radius<=64,
+                        "invalid beacon footprint or effect count");
+                auto it=ranges::find(beacons,spec);
+                m.beacon=int(it-beacons.begin());
+                if(it==beacons.end())beacons.push_back(move(spec));
+            }
+            vector<Pin> inputs,outputs;
+            auto ports=v.at("ports");
+            if(v.contains("fuel")){
+                auto fuel=v.at("fuel");fuel["side"]="in";ports.push_back(fuel);
+                m.fuel=fuel.at("net");
+            }
+            auto socket=[&](const J& f){
+                if(f.at("direction")!=0||!hw.acceptsPipe(f))return -1;
+                int x=int(floor(f.at("x").get<double>())), y=int(floor(f.at("y").get<double>()));
+                int z=m.size;
+                if(x>=0&&x<z&&(y==-1||y==z))return y<0?x:z+x;
+                if(y>=0&&y<z&&(x==-1||x==z))return (x<0?2:3)*z+y;
+                return -1;
+            };
+            set<int> occupied;
+            map<int,string> boxes;
+            for(auto& p:ports){
+                string k=p.at("net"); bool out=p.at("side")=="out";
+                if(out&&(p.contains("probability")||p.value("variable_amount",false)))m.stochastic.insert(k);
+                double qty=p.at("amount").get<double>()*(out?1:-1);
+                if(ir.at("nets").at(k).at("kind")=="fluid"){
+                    bool found=false;
+                    for(auto& f:v.at("fluid_ports")){
+                        int slot=socket(f);
+                        string role=f.value("role","input-output");
+                        if(slot<0||f.value("filter",k)!=k||
+                           (role!="input-output"&&role!=(out?"output":"input")))continue;
+                        int box=f.value("index",-1);
+                        if(box>=0&&boxes.contains(box)&&boxes.at(box)!=k)continue;
+                        if(!occupied.insert(slot).second)continue;
+                        if(box>=0)boxes[box]=k;
+                        m.pins.push_back({k,qty,true,slot});found=true;break;
+                    }
+                    require(found,"unmapped fluid port "+m.key+" "+k);m.single=true;
+                }else{
+                    auto& side=out?outputs:inputs;
+                    auto same=ranges::find(side,k,&Pin::key);
+                    if(same==side.end())side.push_back({k,qty,false,0});
+                    else same->amount+=qty; // fuel and ingredients can share a pickup
+                }
+            }
+            // An unused outlet can still inject fluid into a passing pipe.
+            // Filtered input-only boxes draw solely their assigned ingredient.
+            for(auto& f:v.at("fluid_ports")){
+                int slot=socket(f),box=f.value("index",-1);
+                if(slot<0)continue;
+                auto key=f.value("filter",boxes.contains(box)?boxes.at(box):string{});
+                bool emits=ranges::any_of(m.pins,[&](auto& pin){
+                    return pin.fluid&&pin.key==key&&pin.amount>0;
+                });
+                if(emits||(!key.empty()&&f.value("role","")=="input-output"))
+                    m.sockets.push_back({slot,move(key)});
+            }
+            // Send the net surplus downstream. Keep the gross withdrawal as
+            // an explicit ordered tap, so both the arm and the cut are sized.
+            for(auto& pin:outputs){
+                auto back=ranges::find(inputs,pin.key,&Pin::key);
+                if(back==inputs.end())continue;
+                require(pin.amount+back->amount>=-eps||retention.contains(pin.key),"missing makeup circuit "+pin.key);
+                m.draw[pin.key]=-back->amount;
+                pin.amount=abs(pin.amount+back->amount)<=eps?0.:pin.amount+back->amount;
+                inputs.erase(back);
+                m.single=true;
+            }
+            if(outputs.size()>1)m.single=true;
+            for(const auto& pin:outputs)
+                if(outputs.size()>1||inventory||m.draw.contains(pin.key))m.filtered.insert(pin.key);
+            int faces=m.single?4:m.size>=3?7:2;
+            int exports=int(ranges::count_if(outputs,[](auto& pin){return pin.amount>0;}));
+            require((exports<=1||inputs.size()+outputs.size()<=6)&&int(inputs.size())<=faces,
+                    "unsupported solid faces "+m.key);
+            stable_sort(inputs.begin(),inputs.end(),[](auto& a,auto& b){return a.amount<b.amount;});
+            if(inputs.size()>=4)m.single=true;
+            for(int i=0;i<int(inputs.size());++i){inputs[i].slot=i;m.pins.push_back(inputs[i]);}
+            for(auto pin:outputs){pin.slot=4;m.pins.push_back(pin);}
+            if(quota)scale=min(scale,m.cap*m.count/m.crafts);
+            owner.insert(owner.end(),m.count,int(modules.size()));modules.push_back(move(m));
+        }
+        if(ir.contains("startup")){
+            requester=ir.value("startup_mode","manual")=="request";
+            for(auto& v:ir.at("startup")){
+                string key=v.at("material");
+                require(boundary.at(key)<=eps,"startup cannot replace a continuous input");
+                if(v.at("kind")=="fluid"){
+                    require(hw.pumpWatts>0&&hw.tank.size>0&&hw.tank.volume>0&&
+                            primingFluids.emplace(key,v.at("temperature").get<double>()).second,"invalid priming inlet");
+                }else{
+                    // Only solid charges name particular machine instances.
+                    // A fluid charge binds to the network after sizing.
+                    require(ir.at("fixed_machines")==true,"solid startup needs fixed production");
+                    auto it=ranges::find(modules,v.at("line").get<string>(),&Module::key);
+                    require(it!=modules.end()&&it->count==v.at("machines")&&
+                            hw.starterBox==(requester?"requester-chest":"wooden-chest"),"invalid priming chest");
+                    int count=v.at("count");
+                    require(count>=1&&it->charge.emplace(key,count).second&&
+                        (it->draw.contains(key)||ranges::any_of(it->pins,[&](auto& pin){
+                            return pin.key==key&&pin.amount<0&&!pin.fluid;
+                        })),"invalid priming material");
+                    if(v.value("shared",false)){
+                        require(it->draw.contains(key)&&ranges::any_of(it->pins,[&](const Pin& pin){
+                            return pin.key==key&&pin.amount>eps;
+                        }),"shared startup needs a positive solid return");
+                        it->sharedCharge.insert(key);
+                    }
+                    it->single=true;
+                }
+            }
+        }
+        if(quota)pace=1+max(0.,scale-1)*.5;
+        if(ir.contains("reserves")){
+            require(ir.at("fixed_machines")&&!hw.tank.name.empty()&&ir.at("reserves").is_array()&&!ir.at("reserves").empty(),
+                    "fluid reserves require fixed machines and a reading tank");
+            set<int> bound;
+            set<string> keys;
+            for(auto& r:ir.at("reserves")){
+                require(r.at("minimum").is_number_integer()&&r.at("consumers").is_array(),"invalid reserve rule");
+                Reserve rule{r.at("fluid"),r.at("minimum"),{}};
+                require(keys.insert(rule.fluid).second&&rule.minimum>0&&rule.minimum<hw.tank.volume,
+                        "duplicate fluid or invalid reserve threshold");
+                for(auto& id:r.at("consumers")){
+                    auto m=ranges::find(modules,id.get<string>(),&Module::key);
+                    require(m!=modules.end()&&hw.circuitReach.contains(m->name)&&
+                            ranges::any_of(m->pins,[&](auto& pin){
+                                return pin.fluid&&pin.key==rule.fluid&&pin.amount<0;
+                            }),"invalid controlled consumer");
+                    require(!quota||m->crafts>=m->count*(m->cap-eps)||
+                        ranges::none_of(m->pins,[&](auto& pin){return pin.amount>0&&boundary.at(pin.key)<0;}),
+                        "quota and reserve cannot control the same machine");
+                    for(int i=m->first;i<m->first+m->count;i++){
+                        require(bound.insert(i).second,"multiple rules on one machine");
+                        rule.consumers.push_back(i);
+                    }
+                }
+                require(!rule.consumers.empty(),"missing reserve consumers");
+                reserves.push_back(move(rule));
+            }
+        }
+        for(auto& [key,rule]:retention)if(rule.fluid){
+            require(hw.pumpPerTick>0&&hw.tank.size>0&&hw.pumpWire>=1,"missing metered outlet hardware");
+            auto r=ranges::find(reserves,key,&Reserve::fluid);
+            if(r==reserves.end()){
+                reserves.push_back({key,0,{}});
+                r=prev(reserves.end());
+            }
+            // Account for the sensor/actuator delay even at rated pump
+            // throughput, with consumer-side restrictions taking precedence.
+            // The priming pump can deliver the threshold-crossing stroke
+            // and three more strokes while its decider latches. None of
+            // this one-time charge may be admitted as production.
+            int strokes=primingFluids.contains(key)?4:2;
+            r->release=max(rule.minimum,r->minimum)+int(ceil(strokes*hw.pumpPerTick));
+            require(r->release<hw.tank.volume&&outgoing(key)<=60*hw.pumpPerTick+eps,"outlet reserve or pump capacity");
+        }
+    }
+    const Module& module(int i)const{return modules.at(owner.at(i));}
+};
+int portPitch(int height,int count){
+    if(count<=1)return 3;
+    return clamp((height-2)/count,1,3);
+}
+struct Machine { Point origin; int turn; double load; };
+struct Asset {
+    Point p; string name; int dir,kind; string net; int stack=0;
+    // A splitter is anchored at the trunk tile. Its second tile and
+    // priority takeoff are on the same side relative to belt travel.
+    int branchSide=0; // -1 left, +1 right
+    Stroke stroke{};
+    int beacon=-1; // index of a measured tower configuration, independent of the owning bank
+    static Asset straight(Point base,Hardware::Pick pick,int dir,const string& key,int stack=0){
+        Asset a{base,pick.arm->name,dir,0,key,stack};
+        if(pick.distance!=pick.arm->reach){
+            auto axis=delta[dir];
+            a.stroke={axis*pick.distance,axis*(-pick.distance),axis*-1};
+            require(a.stroke.legal(*pick.arm,dir),"locked inserter distance");
+        }
+        return a;
+    }
+    Point pickup(const Hardware& hw)const{
+        return p+(stroke.active()?stroke.from:delta[dir]*hw.at(name).reach);
+    }
+    Point drop(const Hardware& hw)const{
+        return p+(stroke.active()?stroke.to:delta[dir]*(-hw.at(name).reach));
+    }
+    double armRate(const Hardware& hw,bool direct=false,const string& material={})const{
+        auto& a=hw.at(name);
+        require(stroke.legal(a,dir)&&stack>=0&&stack<=min(255,a.hand),"invalid inserter stroke or hand");
+        return stroke.rate(a,min(stack?stack:a.hand,hw.stackCap(material.empty()?net:material)),direct);
+    }
+    // Both ingredients occupy the same arm. Use the same time budget in
+    // candidate selection and in the final check of the installed arm.
+    double sharedLoad(const Hardware& hw,const string& a,double qa,const string& b,double qb)const{
+        return abs(qa)/armRate(hw,false,a)+abs(qb)/armRate(hw,false,b);
+    }
+    static Hardware::Pick sharedPickup(const Hardware& hw,const string& a,double qa,
+                                       const string& b,double qb){
+        Hardware::Pick best{};
+        double utilization=0;
+        for(auto& arm:hw.arms){
+            if(arm.full||!arm.covers(2))continue;
+            Hardware::Pick choice{&arm,2,hw.beltRate(arm,a)};
+            auto installed=straight({},choice,1,a);
+            double load=installed.sharedLoad(hw,a,qa,b,qb);
+            if(load>1+eps)continue;
+            if(!best.arm||tie(arm.weight,load,arm.name)<tie(best.arm->weight,utilization,best.arm->name)){
+                best=choice;utilization=load;
+            }
+        }
+        return best;
+    }
+    Point other()const{return p+delta[(dir+branchSide+4)%4];}
+    bool operator==(const Asset&) const = default;
+};
+struct Tap {
+    int machine; Point p; double amount; int arm; int chest=-1;
+    int buffer=-1;
+};
+struct Track {
+    string key;
+    int group,dir,tier=0;
+    vector<Tap> taps;
+    // Two distinct supplies may enter a terminal belt from opposite sides.
+    int mate=-1;
+    Point feed{};
+    int entry=-1;
+    vector<Point> manifold{};
+    // Nonzero for sockets that tunnel straight under the adjacent trunk.
+    Point bypass{};
+    // For a live connection, the first/last pickup square can be the
+    // route endpoint itself. The router then owns that tile, including turns.
+    bool enterOnTap=false,leaveOnTap=false,ordered=false;
+    retention::Port port=retention::Port::none;
+    int inletGroup=-1;
+    // Feed dedicated machines, then fractional supplements, then the
+    // common tail which takes one integer batch from each feeder.
+    int intakeOrder=0;
+    double rate()const{double v=0;for(auto& t:taps)v+=t.amount;return v;}
+    Point start()const{return mate>=0?feed:enterOnTap?taps.front().p:taps.front().p-delta[dir];}
+    int heading()const{return mate<0?dir:entry;}
+    Point end()const{return leaveOnTap?taps.back().p:taps.back().p+delta[dir];}
+};
+struct Branch {
+    int track,splitter;
+    vector<int> path;
+};
+struct Circuit {
+    string key;
+    bool fluid;
+    int tier;
+    vector<int> tracks;
+    double input,output;
+    Point boundary{};
+    vector<int> path;
+    int marker=-1;
+    // A mandatory entrance passes under its signal; it can also cross
+    // occupied edge tracks before resurfacing within the chosen tier's reach.
+    int span=0;
+    bool opposedOutput=false;
+    int inward=1; // direction of travel at the boundary
+    bool through=false; // carry unused capacity to the next copy, not a product
+    // Each priority outlet serves one consumer row. The main path
+    // retains upstream and downstream connections, including a join.
+    vector<Branch> branches;
+    int outletPump=-1;
+    const Branch* branchAt(int id)const{
+        for(auto& v:branches)if(v.splitter==id)return &v;
+        return nullptr;
+    }
+    Point inlet()const{return boundary+delta[inward]*(span+1);}
+};
+struct Shipment {string key; int from,to; double rate;};
+struct Direct {Shipment flow; int arm;};
+struct Quota {
+    int id,credit,debit,constant;
+    int increment,cost,phase;
+    int reserve=-1,gate=-1;
+};
+
+// Survives bank renumbering on the next placement. Peak is the busiest
+// installed cut of this material, including any reserved through traffic.
+struct TransportLoad {
+    int circuits=0,conflicts=0;
+    double peak=0;
+};
+using TransportDemand=map<string,TransportLoad>;
+
+struct ChargeSite {
+    int machine,count;
+    string key;
+    array<Asset,3> equipment;
+};
+struct Charge {
+    int machine,arm,box,indicator,count;
+    string key;
+};
+struct Fill {
+    string key;
+    int port,pump,tank,indicator,marker,threshold;
+    Point tap;
+};
+struct FactoryState {
+    int version=0,width=0,height=0;
+    vector<Machine> machines;
+    vector<Asset> assets;
+    vector<Track> tracks;
+    vector<Circuit> circuits;
+    vector<Shipment> shipments;
+    vector<Direct> direct;
+    vector<Tap> deposits;
+    Point anchor{};
+    string powerPrototype;
+    vector<Quota> quotas;
+    vector<Charge> charges;
+    int provider=-1,providerMark=-1;
+    vector<int> roboports;
+    vector<Fill> fills;
+    vector<int> tanks; // One asset per reserve, in contract order.
+    vector<array<int,3>> signals; // Two entity numbers and the red/green connector.
+    int lanes(int d)const{return (d%2!=0)?height:width;}
+    Point edge(int d,int lane)const{
+        return array<Point,4>{{{lane,height-1},{0,lane},{lane,0},{width-1,lane}}}.at(d);
+    }
+    Point outlet(const Circuit& c)const{
+        return c.through?edge((c.inward+2)%4,laneAt(c.boundary,c.inward)):c.boundary;
+    }
+    int addArm(Point p,Hardware::Pick pick,int dir,const string& key){
+        int i=int(assets.size());assets.push_back(Asset::straight(p,pick,dir,key));return i;
+    }
+    int add(Point p,string name,int d=0,int kind=0,string k=""){
+        int i=int(assets.size());assets.push_back({p,move(name),d,kind,move(k)});return i;
+    }
+};
+double peakRate(const Problem& p,const FactoryState& s,const Tap& u){
+    return u.machine<0?abs(u.amount):abs(u.amount)*p.module(u.machine).cap/s.machines[u.machine].load;
+}
+struct Group {int first,n; Point pos{}; int turn=0,variant=0;};
+struct Draft {
+    vector<Group> groups;
+    int gap=2;
+    double aspect=1;
+};
+// The tile pitch of a repeated blueprint and the footprint of its working
+// plant are different quantities. Keep the pitch as a final tie breaker.
+// Retain the existing area and logistics priorities. Between otherwise
+// identical layouts prefer the one requiring fewer installed towers.
+struct Score {int bodyArea,bill,area,beacons=0; auto operator<=>(const Score&)const=default;};
+int towerCount(const Problem& p,const FactoryState& s){
+    return p.beacons.empty()?0:int(ranges::count_if(s.assets,[](auto& a){return a.beacon>=0;}));
+}
+struct Bounds {
+    Point lo{INT_MAX,INT_MAX},hi{};
+    void include(Point q,int n){
+        lo.x=min(lo.x,q.x);lo.y=min(lo.y,q.y);
+        hi.x=max(hi.x,q.x+n);hi.y=max(hi.y,q.y+n);
+    }
+    Point size()const{return hi-lo;}
+    int area()const{auto v=size();return v.x*v.y;}
+};
+Point secondCell(Point a,int dir){return a+delta[(dir%2!=0)?1:2];}
+struct Footprint {
+    Bounds occupied,body,material;
+    // Inlet identity comes from the routed circuit. A buried crossing,
+    // a fluid port or a constant controlling a clock must never disappear.
+    Footprint(const Problem& p,const FactoryState& s,int omit=-1){
+        for(int i=0;i<int(s.machines.size());++i)body.include(s.machines[i].origin,p.module(i).size);
+        occupied=material=body;
+        vector<unsigned char> input(s.assets.size());
+        for(auto& c:s.circuits)if(c.input&&!c.fluid){
+            input.at(c.marker)=input.at(c.path.at(0))=input.at(c.path.at(1))=1;
+        }
+        for(int i=0;i<int(s.assets.size());++i){
+            if(i==omit)continue;
+            auto& a=s.assets[i];
+            bool logistics=!input[i]&&a.name!="constant-combinator"&&!p.hw.twoTiles(a.name)
+                          &&a.name!="lightning-rod"&&!p.hw.pole(a.name);
+            auto add=[&](Point q,int n){
+                occupied.include(q,n);
+                if(!input[i])body.include(q,n);
+                if(logistics)material.include(q,n);
+            };
+            add(a.p,p.hw.side(a.name));
+            if(a.branchSide)add(a.other(),1);
+            if(p.hw.twoTiles(a.name))add(secondCell(a.p,a.dir),1);
+        }
+    }
+};
+int installedBill(const Problem& p,const FactoryState& s){
+    int bill=0;for(auto& a:s.assets)bill+=p.hw.prices.at(a.name);
+    return bill;
+}
+Score score(const Problem& p,const FactoryState& s){
+    return {Footprint(p,s).body.area(),installedBill(p,s),s.width*s.height,towerCount(p,s)};
+}
+}

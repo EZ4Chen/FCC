@@ -1,0 +1,385 @@
+{
+  "circuit_reach": {
+    "assembling-machine-1": 9,
+    "assembling-machine-2": 9,
+    "assembling-machine-3": 9,
+    "big-electric-pole": 32,
+    "centrifuge": 9,
+    "chemical-plant": 9,
+    "electric-furnace": 9,
+    "medium-electric-pole": 9,
+    "oil-refinery": 9,
+    "small-electric-pole": 7.5,
+    "steel-furnace": 9,
+    "stone-furnace": 9,
+    "substation": 18
+  },
+  "items": {
+    "big-electric-pole": {
+      "connections": 5,
+      "kind": "pole",
+      "radius": 2,
+      "size": [
+        2,
+        2
+      ],
+      "wire": 32
+    },
+    "bulk-inserter": {
+      "bulk": true,
+      "drop": [
+        0,
+        1.2
+      ],
+      "extension": 0.1,
+      "filters": 5,
+      "full": false,
+      "hand": 12,
+      "kind": "arm",
+      "pickup": [
+        0,
+        -1
+      ],
+      "rotation": 0.04,
+      "size": [
+        1,
+        1
+      ],
+      "watts": 169000,
+      "wire": 9
+    },
+    "decider-combinator": {
+      "kind": "startup-control",
+      "size": [
+        1,
+        2
+      ],
+      "wire": 9
+    },
+    "express-loader": {
+      "kind": "loader",
+      "size": [
+        1,
+        2
+      ],
+      "speed": 45
+    },
+    "express-splitter": {
+      "kind": "splitter",
+      "size": [
+        2,
+        1
+      ],
+      "speed": 45
+    },
+    "express-transport-belt": {
+      "kind": "belt",
+      "size": [
+        1,
+        1
+      ],
+      "speed": 45,
+      "tunnel": "express-underground-belt",
+      "wire": 9
+    },
+    "express-underground-belt": {
+      "kind": "tunnel",
+      "size": [
+        1,
+        1
+      ],
+      "span": 9,
+      "speed": 45
+    },
+    "fast-inserter": {
+      "bulk": false,
+      "drop": [
+        0,
+        1.2
+      ],
+      "extension": 0.1,
+      "filters": 5,
+      "full": false,
+      "hand": 3,
+      "kind": "arm",
+      "pickup": [
+        0,
+        -1
+      ],
+      "rotation": 0.04,
+      "size": [
+        1,
+        1
+      ],
+      "watts": 59300,
+      "wire": 9
+    },
+    "fast-loader": {
+      "kind": "loader",
+      "size": [
+        1,
+        2
+      ],
+      "speed": 30
+    },
+    "fast-splitter": {
+      "kind": "splitter",
+      "size": [
+        2,
+        1
+      ],
+      "speed": 30
+    },
+    "fast-transport-belt": {
+      "kind": "belt",
+      "size": [
+        1,
+        1
+      ],
+      "speed": 30,
+      "tunnel": "fast-underground-belt",
+      "wire": 9
+    },
+    "fast-underground-belt": {
+      "kind": "tunnel",
+      "size": [
+        1,
+        1
+      ],
+      "span": 7,
+      "speed": 30
+    },
+    "inserter": {
+      "bulk": false,
+      "drop": [
+        0,
+        1.2
+      ],
+      "extension": 0.035,
+      "filters": 5,
+      "full": false,
+      "hand": 3,
+      "kind": "arm",
+      "pickup": [
+        0,
+        -1
+      ],
+      "rotation": 0.014000000000000002,
+      "size": [
+        1,
+        1
+      ],
+      "watts": 15100.000000000002,
+      "wire": 9
+    },
+    "loader": {
+      "kind": "loader",
+      "size": [
+        1,
+        2
+      ],
+      "speed": 15
+    },
+    "long-handed-inserter": {
+      "bulk": false,
+      "drop": [
+        0,
+        2.2
+      ],
+      "extension": 0.05,
+      "filters": 5,
+      "full": false,
+      "hand": 3,
+      "kind": "arm",
+      "pickup": [
+        0,
+        -2
+      ],
+      "rotation": 0.02,
+      "size": [
+        1,
+        1
+      ],
+      "watts": 21400,
+      "wire": 9
+    },
+    "medium-electric-pole": {
+      "connections": 5,
+      "kind": "pole",
+      "radius": 3.5,
+      "size": [
+        1,
+        1
+      ],
+      "wire": 9
+    },
+    "passive-provider-chest": {
+      "kind": "chest",
+      "size": [
+        1,
+        1
+      ],
+      "slots": 48
+    },
+    "pipe": {
+      "categories": [
+        "default"
+      ],
+      "kind": "pipe",
+      "links": {
+        "0": "normal",
+        "12": "normal",
+        "4": "normal",
+        "8": "normal"
+      },
+      "size": [
+        1,
+        1
+      ]
+    },
+    "pipe-to-ground": {
+      "categories": [
+        "default"
+      ],
+      "kind": "pipe-to-ground",
+      "links": {
+        "0": "normal",
+        "8": "underground"
+      },
+      "size": [
+        1,
+        1
+      ],
+      "span": 10
+    },
+    "pump": {
+      "inputs": [
+        "default"
+      ],
+      "kind": "startup-pump",
+      "outputs": [
+        "default"
+      ],
+      "per_tick": 20,
+      "size": [
+        1,
+        2
+      ],
+      "watts": 30000,
+      "wire": 9
+    },
+    "requester-chest": {
+      "kind": "startup-box",
+      "size": [
+        1,
+        1
+      ],
+      "slots": 48,
+      "wire": 9
+    },
+    "roboport": {
+      "kind": "roboport",
+      "radius": 25,
+      "robots": 7,
+      "size": [
+        4,
+        4
+      ],
+      "watts": 2100000
+    },
+    "small-electric-pole": {
+      "connections": 5,
+      "kind": "pole",
+      "radius": 2.5,
+      "size": [
+        1,
+        1
+      ],
+      "wire": 7.5
+    },
+    "splitter": {
+      "kind": "splitter",
+      "size": [
+        2,
+        1
+      ],
+      "speed": 15
+    },
+    "storage-tank": {
+      "categories": [
+        "default"
+      ],
+      "kind": "tank",
+      "ports": [
+        [
+          -1,
+          -1,
+          0
+        ],
+        [
+          1,
+          1,
+          4
+        ],
+        [
+          1,
+          1,
+          8
+        ],
+        [
+          -1,
+          -1,
+          12
+        ]
+      ],
+      "size": [
+        3,
+        3
+      ],
+      "volume": 25000,
+      "wire": 9
+    },
+    "substation": {
+      "connections": 5,
+      "kind": "pole",
+      "radius": 9,
+      "size": [
+        2,
+        2
+      ],
+      "wire": 18
+    },
+    "transport-belt": {
+      "kind": "belt",
+      "size": [
+        1,
+        1
+      ],
+      "speed": 15,
+      "tunnel": "underground-belt",
+      "wire": 9
+    },
+    "underground-belt": {
+      "kind": "tunnel",
+      "size": [
+        1,
+        1
+      ],
+      "span": 5,
+      "speed": 15
+    },
+    "wooden-chest": {
+      "kind": "startup-box",
+      "size": [
+        1,
+        1
+      ],
+      "slots": 16,
+      "wire": 9
+    }
+  },
+  "mods": {
+    "base": "2.1.25"
+  },
+  "schema": "factorycc.hardware.v1"
+}

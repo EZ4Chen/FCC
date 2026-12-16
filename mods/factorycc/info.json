@@ -1,0 +1,10 @@
+{
+  "name": "factorycc",
+  "version": "0.2.5",
+  "title": "FactoryCC (FCC) · 工厂蓝图编译器",
+  "author": "EZ4Chen",
+  "homepage": "https://github.com/EZ4Chen/FCC",
+  "factorio_version": "2.1",
+  "description": "自动跟随 Factory Planner 当前工厂，查看产线、供需与副产物，导出快照。单人游戏中生成蓝图需另装主页提供的 Windows x64 后端。中文界面。Follows the current Factory Planner factory. Single-player blueprint compilation requires the separate Windows x64 companion. Chinese UI.",
+  "dependencies": ["base >= 2.1.22", "factoryplanner >= 2.1.19", "? bobinserters"]
+}

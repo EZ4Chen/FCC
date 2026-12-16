@@ -1,0 +1,55 @@
+{
+  "version": 5,
+  "configurePresets": [
+    {
+      "name": "win-x64",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "build/win-x64",
+      "cacheVariables": {
+        "FCC_CUDA": "ON"
+      }
+    },
+    {
+      "name": "cpu-dev",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "build/cpu-dev",
+      "cacheVariables": {
+        "FCC_CUDA": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win-x64",
+      "configurePreset": "win-x64",
+      "configuration": "Release",
+      "jobs": 4
+    },
+    {
+      "name": "cpu-dev",
+      "configurePreset": "cpu-dev",
+      "configuration": "Release",
+      "jobs": 4
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "win-x64",
+      "configurePreset": "win-x64",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cpu-dev",
+      "configurePreset": "cpu-dev",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+execute_process(COMMAND "${TOOL}" --list-elf "${ENGINE}" OUTPUT_VARIABLE cubins COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${TOOL}" --list-ptx "${ENGINE}" OUTPUT_VARIABLE ptx COMMAND_ERROR_IS_FATAL ANY)
+string(REGEX MATCHALL "sm_[0-9]+[a-z]?" arches "${cubins}")
+list(REMOVE_DUPLICATES arches)
+list(LENGTH arches count)
+if(count LESS 2 OR NOT ptx MATCHES "[.]ptx")
+  message(FATAL_ERROR "The release needs multiple CUDA architectures and PTX.")
+endif()

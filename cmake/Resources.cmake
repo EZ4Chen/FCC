@@ -1,0 +1,12 @@
+# Rebuild the resource object whenever a payload or the paired engine changes.
+file(SHA256 "${ENGINE}" digest)
+file(WRITE "${OUTPUT}" "#pragma code_page(65001)\nFCC_ENGINE_HASH RCDATA BEGIN \"${digest}\" END\n")
+foreach(path IN LISTS ASSETS)
+  get_filename_component(name "${path}" NAME)
+  if(path STREQUAL "${ZLIB}/LICENSE")
+    set(name "LICENSE-zlib")
+  endif()
+  string(MAKE_C_IDENTIFIER "FCC_${name}" key)
+  string(TOUPPER "${key}" key)
+  file(APPEND "${OUTPUT}" "${key} RCDATA \"${path}\"\n")
+endforeach()

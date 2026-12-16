@@ -1,14 +1,12 @@
 # FCC · FactoryCC 工厂蓝图编译器
 
-代码在哪？代码Coming Soon
-
 把 [Factory Planner](https://mods.factorio.com/mod/factoryplanner) 已经算好的生产计划变成可以粘贴的《异星工厂》蓝图。FCC 根据配方、设备、插件和目标产量安排机器，铺设传送带与管道，布置电杆，再检查连接与供需。你可以先在离线网页试用示例，也可以在单人游戏里直接拿取蓝图。
 
 **Windows x64** · **Factorio 2.1.22+（2.1 系列）** · **Factory Planner 2.1.19+** · **中文界面**
 
-[下载最新版](https://github.com/EZ4Chen/FCC/releases/latest) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
+[下载后端](https://github.com/EZ4Chen/FCC/releases/latest) · [游戏 Mod](https://mods.factorio.com/mod/factorycc) · [从源码构建](#从源码构建) · [工程结构](docs/architecture.md) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
-**0.2.5 更新**　支持插件塔共享布局、当前工厂自动同步、副产物保留与集中输出、Bob 机械臂取放规划和本地错误报告。游戏内编译需要 **同版本的 Mod 和后端**。如果游戏端暂时只能安装 0.2.4，请继续使用 [0.2.4 后端](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.4)，等 Mod 更新后再一起升级。
+**0.2.5 更新**　支持插件塔共享布局、当前工厂自动同步、副产物保留与集中输出、Bob 机械臂取放规划和本地错误报告。游戏内编译需要 **同版本的 Mod 和后端**。
 
 ## 下载后端
 
@@ -74,6 +72,32 @@
 
 **如何反馈？** 请在 [Issues](https://github.com/EZ4Chen/FCC/issues) 提供后端版本、粗布线方式、游戏与模组版本、复现步骤和错误编号。可在出错界面导出本地报告，游戏端写入 `script-output/factorycc/reports/`。报告可能包含生产计划、模组清单和编译设置，分享前请核对内容并移除隐私信息。
 
+## 从源码构建
+
+在 Windows x64 上安装 Visual Studio 2022 的「使用 C++ 的桌面开发」工作负载、Windows SDK 和 CMake 3.24 或更高版本。在开发者 PowerShell 里运行下面的命令。首次配置会下载并校验 [三个开源依赖](THIRD_PARTY_NOTICES.md)。
+
+```powershell
+git clone https://github.com/EZ4Chen/FCC.git
+cd FCC
+cmake --preset cpu-dev
+cmake --build --preset cpu-dev
+ctest --preset cpu-dev
+.\build\cpu-dev\bin\Release\FactoryCC.exe --web
+```
+
+这个预设可以直接编译和复核蓝图，不需要 Python 或 CUDA。生成的 [游戏 Mod](mods/factorycc) 压缩包位于 `build/cpu-dev/`。要构建同时支持 CPU 和 CUDA 的后端，请安装带有 `nvcc` 和 `cuobjdump` 的 CUDA Toolkit。本项目在 CUDA 12.6 上验证过以下步骤。
+
+```powershell
+cmake --preset win-x64
+cmake --build --preset win-x64
+ctest --preset win-x64
+cmake --build --preset win-x64 --target package
+```
+
+在 `build/win-x64/` 下分别取得 `FactoryCC-Backend-<版本>-win-x64.zip` 和 `factorycc_<版本>.zip`。两种预设使用同一套 C++20 编译器源码。需要了解从生产计划到可重放设计的流程，请看[工程结构](docs/architecture.md)和[操作手册](docs/guide.md)。
+
+**源码归档**　首次公开源码晚于 `v0.2.5` 的发布。该标签下 GitHub 自动生成的 Source code 归档只有当时的说明文件。请克隆本仓库或下载 [main 源码](https://github.com/EZ4Chen/FCC/archive/refs/heads/main.zip)。
+
 ## English quick start
 
 FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. Match the backend and Factorio mod versions for in-game compilation.
@@ -82,4 +106,8 @@ FCC turns a solved Factory Planner plan into a Factorio blueprint. The current i
 - **In game** — Enable Factory Planner and the matching FactoryCC mod from the Factorio Mod Portal. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single player, select a solved factory and press **Ctrl + Shift + F**.
 - **Help** — Use `.\FactoryCC.exe --readme` for the bundled manual and `.\FactoryCC.exe --licenses` for third-party notices.
 
-本仓库提供使用说明和 Windows 二进制发行包。FactoryCC 编译器源码未公开。GitHub 自动生成的源码归档只包含本仓库中的说明文件。
+- **Build** — Use Visual Studio 2022, Windows SDK and CMake 3.24+. Run `cmake --preset cpu-dev`, `cmake --build --preset cpu-dev` and `ctest --preset cpu-dev`. The `win-x64` preset also requires the CUDA Toolkit.
+
+## 许可证
+
+Copyright © 2026 EZ4Chen. FCC 自有代码采用 [GNU GPL 第 3 版（GPL-3.0-only）](LICENSE)。第三方组件及外部工具见[第三方声明](THIRD_PARTY_NOTICES.md)。

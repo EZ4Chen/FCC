@@ -1,0 +1,221 @@
+#include <fcc/bench.hpp>
+#include <format>
+#include <limits>
+
+namespace fcc {
+namespace {
+J installedModules(const J& m){
+    int slot=0;J requests=J::array();
+    for(auto& mod:m.at("upgrades")){
+        J slots=J::array();
+        for(int i=0;i<mod.at("count").get<int>();++i)
+            slots.push_back({{"inventory",m.at("inventory")},{"stack",slot++}});
+        requests.push_back({{"id",{{"name",mod.at("name")},{"quality",mod.at("quality")}}},
+                            {"items",{{"in_inventory",move(slots)}}}});
+    }
+    return requests;
+}
+// Reconstruct the effect graph from exported entity centres, sizes, quality
+// and installed inventory. Do not trust a requested or estimated tower count.
+J auditBeacons(const J& layout,const map<string,const J*>& modules,map<string,int>& prices,map<string,int>& sizes){
+    const auto& rows=layout.at("machines");
+    const auto& entities=layout.at("entities");
+    map<pair<string,string>,const J*> types;
+    set<string> towers;
+    for(auto& [id,m]:modules)if(m->contains("beacon")){
+        auto& b=m->at("beacon");
+        string name=str(b.at("name"));int z=b.at("size").at(0);
+        auto [it,first]=types.emplace(pair{name,str(b.at("quality"))},&b);
+        if(!first)for(auto k:{"watts","radius","size","inventory"})
+            ensure(it->second->at(k)==b.at(k),"同一插件塔的原型数据不同 "+name);
+        if(towers.insert(name).second)
+            ensure(prices.emplace(name,0).second&&sizes.emplace(name,z).second,"插件塔与其他实体重名 "+name);
+        ensure(sizes.at(name)==z,"插件塔尺寸不一致 "+name);
+    }
+    if(types.empty())return nullptr;
+    int count=0,connections=0,devices=0,items=0,tiles=0,maxShared=0;
+    double watts=0;
+    vector<int> coverage(rows.size());
+    vector<const J*> receiver;
+    for(auto& row:rows)receiver.push_back(modules.at(str(row.at(0))));
+    for(size_t j=rows.size();j<entities.size();++j){
+        auto& e=entities.at(j);
+        string name=str(e.at("name"));
+        if(!towers.contains(name))continue;
+        auto& b=*types.at({name,str(e.at("quality"))});
+        int z=b.at("size").at(0),radius=b.at("radius");
+        auto& pos=e.at("position");double x=pos.at("x"),y=pos.at("y");
+        ++count;tiles+=z*z;watts+=b.at("watts").get<double>();
+        int hits=0;
+        for(size_t i=0;i<rows.size();++i){
+            auto& m=*receiver[i];
+            auto& center=entities.at(i).at("position");
+            double limit=.5*(m.at("size").at(0).get<int>()+z)+radius;
+            if(abs(center.at("x").get<double>()-x)>=limit||abs(center.at("y").get<double>()-y)>=limit)continue;
+            ensure(m.contains("beacon"),"插件塔误覆盖未指定工序 "+str(m.at("id")));
+            auto& expected=m.at("beacon");
+            ensure(expected.at("name")==name&&expected.at("quality")==e.at("quality")&&
+                   e.value("items",J::array())==installedModules(expected),"插件塔型号、品质或插件与计划不一致 "+str(m.at("id")));
+            ++hits;++coverage[i];
+        }
+        ensure(hits>0,"存在未覆盖任何机器的插件塔");
+        for(auto& part:e.value("items",J::array()))items+=int(part.at("items").at("in_inventory").size());
+        maxShared=max(maxShared,hits);connections+=hits;
+    }
+    for(size_t i=0;i<rows.size();++i){
+        const auto& m=*receiver[i];
+        int expected=m.contains("beacon")?m.at("beacon").at("count").get<int>():0;
+        ensure(coverage[i]==expected,"每台插件塔覆盖数与计划不符 "+str(m.at("id")));
+        devices+=expected>0;
+    }
+    ensure(count>0,"缺少已计划的插件塔");
+    return {{"count",count},{"machines",devices},{"connections",connections},{"average",double(connections)/count},
+            {"maximum",maxShared},{"modules",items},{"watts",watts},{"tiles",tiles}};
+}
+} // namespace
+
+// The imported IR already includes productivity. A complete assignment is
+// a feasibility certificate: compare every port's gross rate with the issued
+// shipments, including catalyst returns, direct transfers and burner fuel.
+J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
+    auto start=Clock::now();
+    int w=layout.at("width"),h=layout.at("height");
+    ensure(metrics.at("verified")==true&&metrics.at("width")==w&&metrics.at("height")==h&&
+           int64_t(w)*h==metrics.at("area").get<int>()&&int64_t(w)*h<=300000,"布局尺寸或物理复核不符");
+    using Key=tuple<int,string,bool>;
+    map<Key,double> expected,actual;
+    map<string,const J*> modules;
+    map<string,double> work;
+    set<pair<string,int>> instances;
+    set<string> probabilistic;
+    int machines=0;
+    for(auto& m:ir.at("modules")){
+        modules.emplace(str(m.at("id")),&m);
+        machines+=m.at("count").get<int>();
+    }
+    ensure(layout.at("machines").size()==size_t(machines),"设备数量改变");
+    auto& entities=layout.at("entities");
+    int index=0;
+    for(auto& row:layout.at("machines")){
+        string key=str(row.at(0));
+        const auto& m=*modules.at(key);
+        int n=number(row.at(1),0,m.at("count").get<int>()-1,key);
+        ensure(instances.emplace(key,n).second,"设备编号重复 "+key);
+        const auto& entity=entities.at(index++);
+        ensure(entity.at("name")==m.at("machine")&&entity.at("recipe")==m.at("recipe"),"机器与原工序不一致 "+key);
+        double load=row.at(2);
+        ensure(load>=0&&load<=m.at("speed").get<double>()/m.at("cycle").get<double>()+1e-6,"单机负载超限 "+key);
+        work[key]+=load;
+        ensure(entity.value("items",J::array())==installedModules(m),"安装插件与清单不符 "+key);
+        for(auto& p:m.at("ports")){
+            string k=str(p.at("net"));
+            expected[{index,k,p.at("side")=="out"}]+=load*p.at("amount").get<double>();
+            if(p.contains("probability")||p.contains("variable_amount"))probabilistic.insert(k);
+        }
+        if(m.contains("fuel")){
+            auto& fuel=m.at("fuel");
+            expected[{index,str(fuel.at("net")),false}]+=load*fuel.at("amount").get<double>();
+        }
+    }
+    for(auto& [key,m]:modules)ensure(nearly(work[key],m->at("crafts")),"工序负载不足 "+key);
+    for(auto& [key,net]:ir.at("nets").items()){
+        expected[{0,key,true}]=net.at("supply");
+        expected[{0,key,false}]=net.at("demand");
+    }
+    for(auto& f:layout.at("shipments")){
+        string k=str(f.at(0));int from=f.at(1),to=f.at(2);double q=f.at(3);
+        ensure((from||to)&&q>0&&isfinite(q)&&from>=0&&to>=0&&from<=machines&&to<=machines,"非法供货 "+k);
+        actual[{from,k,true}]+=q;actual[{to,k,false}]+=q;
+    }
+    J supplied=J::object(),delivered=J::object();
+    double ratio=numeric_limits<double>::infinity();
+    for(auto& [key,net]:ir.at("nets").items()){
+        if(net.at("supply")>0){
+            double q=actual[{0,key,true}];
+            if(ir.contains("input_limits")&&ir.at("input_limits").contains(key))
+                ensure(q<=ir.at("input_limits").at(key).get<double>()+1.e-6,"实际取料超过限额 "+key);
+            supplied[key]=q;
+        }
+        if(net.at("demand")>0){
+            double q=actual[{0,key,false}];
+            ratio=min(ratio,q/net.at("demand").get<double>());
+            delivered[key]=q;
+        }
+    }
+    ensure(isfinite(ratio)&&nearly(ratio,1.),"实物流量未覆盖所有目标");
+    double residual=0;
+    for(auto& [pt,q]:actual)ensure(expected.contains(pt),"未声明供货 "+get<1>(pt));
+    for(auto& [pt,q]:expected){
+        residual=max(residual,abs(q-actual[pt]));
+        ensure(nearly(q,actual[pt]),"单机路径流量不符 "+get<1>(pt));
+    }
+    // Independently reconstruct the working rectangle from blueprint IDs,
+    // prototype dimensions and the first pair in each solid inlet path.
+    map<int,int> mouths;
+    map<int,double> inletDemand;
+    set<int> transfers;
+    for(auto& path:layout.at("paths")){
+        auto& ids=path.at("assets");
+        if(path.contains("direct")){
+            auto& d=path.at("direct");
+            ensure(ids.size()==1&&transfers.insert(ids[0].get<int>()).second&&d.at(0)!=d.at(1)&&
+                   d.at(2).get<double>()<=path.at("capacity").get<double>()+1.e-6,"重复直插或机械臂运力不足");
+        }
+        if(ids.size()>=2){
+            mouths.emplace(ids[0],ids[1]);
+            for(auto& u:path.at("taps"))inletDemand[ids[0]]-=u.at(3).get<double>();
+        }
+    }
+    set<int> fixtures;
+    for(auto& port:layout.at("ports"))if(port.at("role")=="input"&&port.contains("loader")){
+        int id=stoi(str(port.at("entity_id"))),label=port.at("marker_id"),end=mouths.at(id);
+        auto& a=entities.at(id-1);auto& b=entities.at(end-1);
+        ensure(nearly(inletDemand.at(id),port.at("required_rate")),"入口与实际取料点的供需不符 "+str(port.at("item")));
+        ensure(a.at("type")=="input"&&b.at("type")=="output"&&a.at("name")==b.at("name")&&
+               entities.at(label-1).at("name")=="constant-combinator"&&
+               fixtures.insert(id).second&&fixtures.insert(end).second&&fixtures.insert(label).second,
+               "物品入口组件与路径不一致");
+    }
+    map<string,int> sizes;
+    set<string> splitters;
+    for(auto& m:ir.at("modules"))sizes[str(m.at("machine"))]=m.at("size").at(0);
+    map<string,int> prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0}};
+    for(auto& [kind,group]:profile.items())if(kind!="circuit_reach")for(auto& v:group){
+        int cost=v.at("weight");
+        prices[str(v.at("name"))]=cost;
+        sizes[str(v.at("name"))]=v.at("size").at(0);
+        if(v.contains("splitter"))splitters.insert(str(v.at("splitter")));
+        if(v.contains("tunnel"))prices[str(v.at("tunnel"))]=5*cost;
+        if(v.contains("splitter"))prices[str(v.at("splitter"))]=8*cost;
+    }
+    auto beacons=auditBeacons(layout,modules,prices,sizes);
+    ensure(metrics.value("tower_count",0)==(beacons.is_null()?0:beacons.at("count").get<int>()),"导出插件塔数量与布局不符");
+    int64_t bill=0;
+    int x0=w,y0=h,x1=0,y1=0;
+    for(size_t i=0;i<entities.size();++i){
+        auto& e=entities.at(i);
+        double x=e.at("position").at("x").get<double>()+w/2,y=e.at("position").at("y").get<double>()+h/2;
+        string name=str(e.at("name"));
+        int dx=sizes.contains(name)?sizes.at(name):1,dy=dx;
+        bool horizontal=e.at("direction").get<int>()%8!=0;
+        if(splitters.contains(name))(horizontal?dy:dx)=2;
+        if(one(name,{"arithmetic-combinator","decider-combinator","pump"}))(horizontal?dx:dy)=2;
+        x-=dx*.5;y-=dy*.5;
+        ensure(e.at("entity_number")==i+1&&x>=0&&y>=0&&x+dx<=w&&y+dy<=h&&
+               floor(x)==x&&floor(y)==y,"实体编号、占格或坐标越界");
+        if(!fixtures.contains(int(i)+1)){
+            x0=min(x0,int(x));y0=min(y0,int(y));x1=max(x1,int(x)+dx);y1=max(y1,int(y)+dy);
+        }
+        if(i>=size_t(machines))bill+=prices.at(name);
+    }
+    int area=(x1-x0)*(y1-y0);
+    ensure(metrics.at("body_origin")==J{x0,y0}&&metrics.at("body_span")==J{x1-x0,y1-y0}&&
+           area==metrics.at("body_area"),"导出实体与主体面积不一致");
+    ensure(area<=ir.value("optimization",J::object()).value("max_area",300000),"主体超过面积上限");
+    ensure(bill==metrics.at("bill"),"已安装设备账单与编译结果不一致");
+    return {{"passed",true},{"checker","FactoryCC.native.flow"},{"source","production_ir"},{"unit","per_second"},
+            {"inputs",move(supplied)},{"outputs",move(delivered)},{"ratio",ratio},
+            {"beacons",move(beacons)},{"max_residual",residual},{"shipments",layout.at("shipments").size()},
+            {"expected_products",probabilistic},{"elapsed_ms",elapsed(start)}};
+}
+} // namespace fcc

@@ -1,0 +1,155 @@
+#pragma once
+#include "search/state.hpp"
+#include "routing/controls.hpp"
+
+namespace physical {
+
+int beltGrade(const Problem& p,const Asset& a){
+    int grade=p.hw.grades.at(a.name);
+    require(p.hw.belts[grade].type(a.kind)==a.name,"physical layer does not match belt type");
+    return grade;
+}
+
+struct EquipmentChange {
+    int belts=0,pairs=0,arms=0,saving=0,stacks=0;
+};
+// A dedicated bounded intake sees discrete swings. Align the hand with
+// whole crafts or equal subdivisions, near one second of peak intake.
+// This limits bursts without reducing the rated throughput of the tap.
+int intakeStack(const Problem& p,const FactoryState& s,const Track& t,const Tap& u){
+    const auto& a=p.hw.at(s.assets.at(u.arm).name);
+    const auto& m=p.module(u.machine);
+    // A completion clock already determines the intake cadence. A second
+    // fixed batch can run out of phase with it, even at the same mean rate.
+    int hand=p.hw.hand(a,t.key);
+    if(hand<=1||paced(p,s,u.machine)||m.draw.contains(t.key)||t.key==m.fuel)return 0;
+    auto it=ranges::find_if(m.pins,[&](auto& pin){return pin.amount<0&&pin.key==t.key;});
+    if(it==m.pins.end())return 0;
+    double lot=round(-it->amount);
+    if(lot<1||abs(lot+it->amount)>eps)return 0;
+    double rate=peakRate(p,s,u),target=max(1.,ceil(rate-eps));
+    double best=numeric_limits<double>::infinity();
+    int limit=0;
+    for(int n=1;n<=min(255,hand);++n){
+        if(s.assets.at(u.arm).stroke.rate(a,n)+eps<rate||(fmod(lot,n)!=0&&fmod(n,lot)!=0))continue;
+        double error=max(n/target,target/n);
+        if(error<=best){best=error;limit=n;}
+    }
+    return limit<hand?limit:0;
+}
+EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=false){
+    EquipmentChange changes;
+    vector<int> demand(s.assets.size());
+    struct Span {int input,output,length,grade;};
+    vector<Span> spans;
+    for(auto& c:s.circuits)if(!c.fluid){
+        map<Point,double> taps;
+        double downstream=c.output;
+        int sources=0;
+        bool dedicated=batchInputs&&c.input>0&&c.output==0&&p.bounded.contains(c.key)&&c.tracks.size()==1;
+        if(dedicated){
+            const auto& t=s.tracks.at(c.tracks.front());
+            dedicated=t.mate<0&&!t.ordered&&ranges::all_of(t.taps,[&](auto& u){
+                return u.amount<0&&u.machine>=0&&u.machine==t.taps.front().machine;
+            });
+        }
+        for(int id:c.tracks){
+            auto& row=s.tracks.at(id);
+            map<int,int> pickups;
+            for(int i=int(row.taps.size())-1;i>=0;--i){
+                auto& u=row.taps[i];
+                if(u.amount>=0||u.machine<0)continue;
+                // Parallel arms do not split an exact fraction in game.
+                // Keep the whole machine load to the last reachable arm.
+                auto [position,first]=pickups.emplace(u.machine,i);
+                (void)first;
+                taps[row.taps[int(position->second)].p]+=peakRate(p,s,u);
+            }
+            for(auto& u:row.taps)if(u.amount<0&&u.machine>=0)taps.try_emplace(u.p,0.);
+        }
+        for(int id:c.tracks)for(auto& u:s.tracks.at(id).taps){
+            if(u.amount<0){
+                // A running consumer can take more than its mean contract rate.
+                // Leave the entire remaining nameplate demand on one lane when
+                // narrowing a trunk. Do not throttle injection onto the trunk.
+                double peak=peakRate(p,s,u);
+                if(u.machine<0)taps[u.p]=peak;
+                downstream+=peak;
+            }else{++sources;taps[u.p]=-1.;}
+            auto& arm=s.assets[u.arm];
+            // Only slow an unshared arm whose peak demand at nameplate speed
+            // remains well below a single-item swing rate.
+            if(u.buffer<0&&!arm.stroke.active()&&p.hw.at(arm.name).reach==1&&!p.hw.at(arm.name).bulk&&s.tracks[id].mate<0&&
+               peakRate(p,s,u)<=.45+eps){
+                auto cheaper=p.hw.pick(c.key,peakRate(p,s,u),1,true,u.machine>=0&&p.module(u.machine).filtered.contains(c.key));
+                int saving=p.hw.at(arm.name).weight-cheaper.arm->weight;
+                if(saving>0){
+                    arm=Asset::straight(arm.p,cheaper,arm.dir,arm.net,arm.stack);
+                    ++changes.arms;changes.saving+=saving;
+                }
+            }
+            if(dedicated&&!s.tracks[id].intakeOrder&&!p.hw.at(arm.name).full){
+                arm.stack=intakeStack(p,s,s.tracks[id],u);
+                if(arm.stack)++changes.stacks;
+            }
+        }
+        auto sizePath=[&](const vector<int>& path,double load,bool through){
+            for(int i=0;i<int(path.size());i++){
+                int id=path[i];auto& a=s.assets[id];
+                if(a.branchSide){load-=taps.at(a.p);continue;}
+                int grade=sources?c.tier:clamp(p.hw.tier(load*1.07),1,beltGrade(p,a));
+                if(auto it=taps.find(a.p);it!=taps.end()){
+                    if(it->second<0)--sources;
+                    else load-=it->second;
+                }
+                // Reserve the installed inlet speed all the way to the next site.
+                if(through||((c.input||c.output)&&a.p==c.boundary))grade=c.tier;
+                demand[id]=max(demand[id],grade);
+                if(a.kind==1){
+                    int out=path.at(i+1);
+                    spans.push_back({id,out,distance(a.p,s.assets.at(out).p),beltGrade(p,a)});
+                }
+            }
+        };
+        for(auto& branch:c.branches){
+            double load=0;
+            for(auto& tap:s.tracks.at(branch.track).taps)load+=taps.at(tap.p);
+            taps[s.assets.at(branch.splitter).p]=load;
+            sizePath(branch.path,load,false);
+        }
+        sizePath(c.path,downstream,c.through);
+    }
+    for(int i=0;i<int(demand.size());i++)if(demand[i]&&s.assets[i].kind==0){
+        auto& a=s.assets[i];int tier=beltGrade(p,a);
+        if(tier>demand[i]){
+            a.name=p.hw.belts[demand[i]].name;
+            ++changes.belts;changes.saving+=p.hw.channels.price[tier]-p.hw.channels.price[demand[i]];
+        }
+    }
+
+    // Shorter tunnels may use a lower grade only if their whole axis/layer
+    // span is free. Visit the lowest layers first to account for every pair.
+    stable_sort(spans.begin(),spans.end(),[](auto a,auto b){return a.grade<b.grade;});
+    set<tuple<int,int,Point>> occupied;
+    for(auto span:spans){
+        auto& a=s.assets[span.input];
+        auto& b=s.assets[span.output];
+        int minTier=max(demand[span.input],demand[span.output]);
+        int grade=minTier;
+        auto resource=[&](int j){return tuple{grade,a.dir%2,a.p+delta[a.dir]*j};};
+        for(;grade<span.grade;grade++){
+            if(span.length>p.hw.belts[grade].span)continue;
+            int j=0;
+            while(j<=span.length&&!occupied.contains(resource(j)))++j;
+            if(j>span.length)break;
+        }
+        for(int j=0;j<=span.length;j++)
+            require(occupied.insert(resource(j)).second,"overlapping underground span");
+        if(grade<span.grade){
+            a.name=b.name=p.hw.belts[grade].tunnel;
+            ++changes.pairs;changes.saving+=10*(p.hw.channels.price[span.grade]-p.hw.channels.price[grade]);
+        }
+    }
+    return changes;
+}
+}

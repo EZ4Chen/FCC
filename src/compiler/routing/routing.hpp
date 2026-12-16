@@ -1,0 +1,493 @@
+#pragma once
+#include <span>
+#include "placement/place.hpp"
+#include "cuda/guide.hpp"
+#include <queue>
+namespace physical {
+// A tank is a metering tap on a complete pipe network. It may attach to
+// several pipes of its own fluid, but never substitutes for a pipe segment.
+template<class F>
+void tankPorts(const Hardware::Tank& t,Point origin,int turn,F visit){
+    Point center=origin+Point{t.size/2,t.size/2};
+    for(auto [x,y,d]:t.ports){
+        int face=(d/4+turn)%4;
+        visit(center+rotateBy({x,y},turn)+delta[face],face);
+    }
+}
+
+template<class Put>
+vector<int> placeTanks(const Problem& p,FactoryState& s,Board& b,const vector<int>& fluid,Put put){
+    if(p.reserves.empty())return {};
+    auto& tank=p.hw.tank;
+    vector<int> mouths(b.n,-1);
+    int w=tank.size;
+    for(auto& rule:p.reserves){
+        auto it=ranges::find(s.circuits,rule.fluid,&Circuit::key);
+        require(it!=s.circuits.end()&&it->fluid&&!it->path.empty(),"missing metered fluid circuit");
+        auto& c=*it;
+        auto fill=ranges::find_if(s.fills,[&](auto& v){return v.key==rule.fluid;});
+        if(fill!=s.fills.end()){
+            // The startup tank already reads the internal pipe. Its red
+            // latch and the green export threshold read the same inventory.
+            s.tanks.push_back(fill->tank);
+            auto& placed=s.assets.at(fill->tank);
+            tankPorts(tank,placed.p,placed.dir,[&](Point q,int){mouths[b.index(q)]=fill->tank;});
+            continue;
+        }
+        Point selected{},connection{};
+        int turn=0;
+        double cost=numeric_limits<double>::infinity();
+        for(int y=0;y+w<=s.height;++y)for(int x=0;x+w<=s.width;++x){
+            Point cornerPos{x,y};
+            bool fits=true;
+            for(int j=0;j<w&&fits;++j)for(int i=0;i<w;++i){
+                int k=b.index({x+i,y+j});
+                if(b.wall[k]||mouths[k]>=0){fits=false;break;}
+            }
+            if(!fits)continue;
+            double signalCost=0;
+            if(c.outletPump>=0)signalCost=.4*distance(cornerPos+Point{w/2,w/2},s.assets[c.outletPump].p);
+            for(int id:rule.consumers){
+                auto& m=p.module(id);
+                auto center=s.machines[id].origin*2+Point{m.size,m.size};
+                auto z=cornerPos*2+Point{w,w}-center;
+                double length=.5*hypot(double(z.x),double(z.y));
+                double reach=min(tank.wire,p.hw.circuitReach.at(m.name));
+                signalCost+=length*.2+max(0.,length-reach)*3;
+            }
+            if(signalCost>=cost)continue;
+            for(int d=0;d<4;d++){
+                Point tap{};
+                int link=INT_MAX;
+                bool valid=true;
+                tankPorts(tank,cornerPos,d,[&](Point q,int){
+                    int k=b.index(q),id=fluid[k];
+                    if(c.outletPump>=0&&q==c.boundary){valid=false;return;}
+                    if(mouths[k]>=0||(b.wall[k]&&(id<0||s.assets[id].net!=c.key||s.assets[id].name!=p.hw.pipe))){
+                        valid=false;return;
+                    }
+                    for(int face=0;face<4;++face){
+                        int neighbor=fluid[b.index(q+delta[face])];
+                        if(neighbor>=0&&s.assets[neighbor].net!=c.key&&
+                           (s.assets[neighbor].name==p.hw.pipe||s.assets[neighbor].dir==(face+2)%4))return;
+                    }
+                    for(int pipe:c.path)if(s.assets[pipe].name==p.hw.pipe&&
+                                           (c.outletPump<0||s.assets[pipe].p!=c.boundary)){
+                        int length=distance(q,s.assets[pipe].p);
+                        if(length<link){link=length;tap=q;}
+                    }
+                });
+                if(valid&&link<INT_MAX&&signalCost+link<cost){
+                    selected=cornerPos;turn=d;connection=tap;cost=signalCost+link;
+                }
+            }
+        }
+        if(!isfinite(cost))throw Blocked("no room for metering tank",-1,c.key);
+        int id=s.add(selected,tank.name,turn,0,c.key);
+        s.tanks.push_back(id);
+        for(int j=0;j<w;++j)for(int i=0;i<w;++i)b.claim(selected+Point{i,j},id);
+        tankPorts(tank,selected,turn,[&](Point q,int){mouths[b.index(q)]=id;});
+        if(fluid[b.index(connection)]<0)put(c,connection);
+    }
+    return mouths;
+}
+
+void pipes(const Problem& p,FactoryState& s,Board& b){
+    if(none_of(s.circuits.begin(),s.circuits.end(),[](auto& c){return c.fluid;}))return;
+    const int step[]={-b.w,1,b.w,-1};
+    vector<int> fluid(b.n,-1);
+    vector<bool> external(b.n);
+    // One bit per axis. A crossing is legal, an overlapping run is not.
+    vector<unsigned char> buried(b.n);
+    auto claim=[&](int axis,int i){
+        int mask=1<<axis;
+        bool clear=!(buried[i]&mask);
+        buried[i]|=mask;
+        return clear;
+    };
+    auto put=[&](Circuit& c,Point q,int d=-1){
+        int id=s.add(q,d<0?p.hw.pipe:p.hw.buried,max(0,d),0,c.key);
+        c.path.push_back(id);b.wall[b.index(q)]=1;fluid[b.index(q)]=id;
+    };
+    for(auto& c:s.circuits)if(c.fluid){
+        if(c.input){
+            int d=c.inward;
+            put(c,c.boundary,(d+2)%4);put(c,c.inlet()-delta[d],d);put(c,c.inlet());
+            for(int x=0;x<=c.span;x++)claim(d%2,b.index(c.boundary+delta[d]*x));
+        }else if(c.output){
+            // The outlet pipe is on the far side of a one-way pump. It
+            // cannot be a routing target or a contact of the internal tree.
+            external[b.index(c.boundary)]=c.outletPump>=0;
+            put(c,c.boundary);
+            put(c,c.boundary-delta[c.inward]*(c.outletPump>=0?3:1));
+        }
+        for(auto& fill:s.fills)if(fill.key==c.key)put(c,fill.tap);
+        for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            for(auto& tap:t.taps){
+                if(t.bypass==Point{})put(c,tap.p);
+                else{
+                    int d=0;
+                    while(d<4&&delta[d]*2!=t.bypass)++d;
+                    require(d<4,"invalid manifold crossing");
+                    put(c,tap.p,(d+2)%4);put(c,tap.p+t.bypass,d);
+                    for(int k=0;k<=2;k++)if(!claim(d%2,b.index(tap.p+delta[d]*k)))
+                        throw Blocked("pipe span collision",t.group,c.key);
+                }
+            }
+            for(auto q:t.manifold)put(c,q);
+        }
+    }
+    // Every outlet constrains the facing pipe, including ports not
+    // chosen as taps. A buried end facing away from a mouth remains legal.
+    vector<array<const string*,4>> sockets(b.n);
+    for(int i=0;i<int(s.machines.size());++i){
+        auto& mod=p.module(i);auto& m=s.machines[i];
+        for(auto& socket:mod.sockets){
+            int cell=b.index(m.origin+fluidFace(socket.slot,m.turn,mod.size));
+            int face=socket.towardMachine(mod.size,m.turn);
+            sockets[cell][face]=&socket.key;
+            int fixed=fluid[cell];
+            if(fixed<0)continue;
+            auto& other=s.assets[fixed];
+            if(external[cell])throw Blocked("outlet bypass",-1,other.net);
+            if(other.net==socket.key||(other.name==p.hw.buried&&other.dir!=face))continue;
+            for(auto& track:s.tracks)if(track.key==socket.key&&
+                    ranges::any_of(track.taps,[&](auto& u){return u.machine==i;}))
+                throw Blocked("fluid outlet contact",track.group,socket.key);
+        }
+    }
+    auto mouths=placeTanks(p,s,b,fluid,put);
+    for(auto& c:s.circuits)if(c.fluid){
+        // Only a *different* fluid can make a cell unsafe. While growing
+        // this one tree, new segments change walls but not that predicate.
+        vector<signed char> safeCell(b.n,-1);
+        auto safe=[&](int i,int face=-1){
+            if(!mouths.empty()&&mouths[i]>=0&&s.assets[mouths[i]].net!=c.key)return false;
+            if(face<0&&safeCell[i]>=0)return bool(safeCell[i]);
+            bool ok=true;
+            for(int d=0;d<4;d++){
+                if(face>=0&&d!=face)continue;
+                if(auto key=sockets[i][d];key&&*key!=c.key){ok=false;break;}
+                int id=fluid[i+step[d]];
+                if(id<0)continue;
+                auto& other=s.assets[id];
+                if((other.net!=c.key||external[i+step[d]]||external[i])&&
+                   (other.name==p.hw.pipe||other.dir==(d+2)%4)){ok=false;break;}
+            }
+            if(face<0)safeCell[i]=ok;
+            return ok;
+        };
+        vector<int> tree;
+        vector<unsigned char> goal(b.n);
+        int remaining=0;
+        for(int id:c.path){
+            auto& asset=s.assets[id];
+            int i=b.index(asset.p);
+            bool plain=asset.name==p.hw.pipe;
+            if(!safe(i,plain?-1:asset.dir))throw Blocked("mixed fluid", -1,c.key);
+            if(!plain||external[i])continue;
+            if(tree.empty())tree.push_back(i);
+            else if(!goal[i]){goal[i]=1;++remaining;}
+        }
+        // Surface segments cost 1. Underground segments cost more on
+        // external feeds than on internal networks (initial fluid fill).
+        // Generate arrivals in increasing cost order so nearby targets
+        // need no tunnel scans. Equal-cost arrivals from an earlier
+        // layer (tunnels) precede surface moves, then larger cell ids win,
+        // exactly as in the multi-source priority queue.
+        const int jump=c.input?10:3;
+        vector<vector<int>> layers(jump+1);
+        vector<int> prev(b.n),dir(b.n),touched;
+        vector<unsigned char> seen(b.n);
+        while(remaining){
+            for(int i:touched)seen[i]=0;
+            touched.clear();
+            for(auto& layer:layers)layer.clear();
+            int target=-1;
+            for(int i:tree){
+                prev[i]=-1;
+                seen[i]=1;
+                if(goal[i])target=max(target,i);
+            }
+            layers[0]=tree;
+            sort(layers[0].rbegin(),layers[0].rend());
+            auto expand=[&](int i,bool underground,vector<int>& arrivals){
+                for(int d=0;d<4;d++){
+                    if(prev[i]>=0&&d==(dir[i]+2)%4)continue;
+                    const int inc=step[d],mask=1<<(d%2);
+                    const int last=underground?p.hw.pipeReach+2:1;
+                    for(int len=underground?2:1;len<=last;len++){
+                        int at=i+inc*len;
+                        if(len>1){
+                            if(len==2&&(b.wall[i+inc]||!safe(i+inc)))break;
+                            if(buried[at-inc]&mask)break;
+                            if(len<4||b.wall[at-inc])continue;
+                        }
+                        if(seen[at]||(b.wall[at]&&!goal[at])||!safe(at))continue;
+                        if(len>1&&!safe(at-inc))continue;
+                        // A cheap jump may overshoot a turn. Neither its
+                        // mouths nor its landing may cover a previous mouth.
+                        bool conflict=false;
+                        for(int u=i;prev[u]>=0;u=prev[u]){
+                            int deltaIndex=step[dir[u]];
+                            if(u-prev[u]==deltaIndex)continue;
+                            auto intersects=[&](int x){
+                                return x==at||(len>1&&(x==at-inc||x==i+inc));
+                            };
+                            if(intersects(u-deltaIndex)||intersects(prev[u]+deltaIndex)){conflict=true;break;}
+                        }
+                        if(!conflict){
+                            dir[at]=d;prev[at]=i;seen[at]=1;
+                            touched.push_back(at);arrivals.push_back(at);
+                            if(goal[at])target=max(target,at);
+                        }
+                    }
+                }
+            };
+            int lastReached=0;
+            for(int price=1;target<0&&price<=lastReached+jump;++price){
+                auto& arrivals=layers[price%layers.size()];
+                arrivals.clear();
+                if(price>=jump)for(int i:layers[(price-jump)%layers.size()])expand(i,true,arrivals);
+                for(int i:layers[(price-1)%layers.size()])expand(i,false,arrivals);
+                if(arrivals.empty())continue;
+                lastReached=price;
+                sort(arrivals.rbegin(),arrivals.rend());
+            }
+            if(target<0)throw Blocked("pipe access", -1,c.key);
+            goal[target]=0;--remaining;
+            for(int at=target;prev[at]>=0;at=prev[at]){
+                auto q=b.point(at),r=b.point(prev[at]);
+                int d=dir[at];tree.push_back(at);
+                if(at!=target)put(c,q);
+                if(distance(q,r)>1){
+                    put(c,r+delta[d],(d+2)%4);put(c,q-delta[d],d);
+                    for(auto z=r+delta[d];z!=q;z=z+delta[d])
+                        if(!claim(d%2,b.index(z)))throw Blocked("pipe span collision",-1,c.key);
+                }
+            }
+        }
+    }
+}
+struct RouteFeedback {
+    vector<int> exits;
+    Congestion failure;
+    vector<pair<int,int>> links;
+    vector<Point> hot;
+};
+// Counters belong to one island. Even blocked attempts contribute to work
+// time. Wall times are measured separately across all workers. Neither set
+// participates in the search or in a replay proof.
+using Clock=chrono::steady_clock;
+using Duration=Clock::duration;
+long long micros(Duration d){return chrono::duration_cast<chrono::microseconds>(d).count();}
+struct Timer {
+    Duration* bucket;
+    Clock::time_point start;
+    explicit Timer(Duration* to):bucket(to){if(to)start=Clock::now();}
+    void stop(){if(bucket){*bucket+=Clock::now()-start;bucket=nullptr;}}
+    ~Timer(){stop();}
+};
+struct SearchWork {
+    ChannelMemo channels;
+#ifdef FCC_CUDA
+    guide::CudaWorkspace* cuda=nullptr;
+#endif
+    long long guideJobs=0,guidePrunes=0;
+    Duration worker{},placement{},pipe{},guide{},detail{},equipment{},power{},review{};
+};
+struct Routing {
+    struct Leg {int src,dst,begin,end;};
+    vector<Leg> legs;
+    map<string,int> contention;
+    RouteExchange exchange;
+    int conflicts=0,rounds=0,worst=-1,length=0;
+    string net;
+};
+// The exact same reconstruction is used to price a tentative exchange
+// and to publish the final maze solution. No sizing or pole state leaks
+// between proposals.
+template<class Steps>
+void installPaths(const Problem& p,FactoryState& s,const Board& b,
+                  const vector<Crossing>& gaps,Steps steps,int count,
+                  const RouteFeedback* feedback,Routing& report){
+    map<int,Crossing> openings;
+    for(auto& gap:gaps)if(gap.level)openings.emplace(gap.first,gap);
+    int job=0;
+    map<int,vector<int>> shared;
+    for(auto& c:s.circuits)if(!c.fluid){
+        auto put=[&](Point q,int d,int kind,int tier){
+            c.path.push_back(s.add(q,p.hw.belts.at(tier).type(kind),d,kind,c.key));
+        };
+        auto append=[&](int group){
+            int begin=int(s.assets.size());
+            for(const auto& step:steps(job))put(b.point(step.cell),step.dir,step.kind,step.level);
+            int length=int(s.assets.size())-begin;
+            if(feedback){
+                auto [src,dst]=feedback->links.at(job);
+                report.legs.push_back({src,dst,begin,int(s.assets.size())});
+            }
+            if(length>report.length){report.worst=group;report.length=length;report.net=c.key;}
+            ++job;
+        };
+        bool upstream=c.input>0;
+        if(upstream){
+            put(c.boundary,c.inward,1,c.tier);
+            put(c.inlet()-delta[c.inward],c.inward,2,c.tier);
+        }
+        for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            if(upstream)append(t.group);
+            upstream=true;
+            if(t.mate>=0&&shared.contains(t.mate)){
+                auto& tail=shared.at(t.mate);c.path.insert(c.path.end(),tail.begin(),tail.end());continue;
+            }
+            Point head=t.mate<0?t.taps.front().p:t.feed+delta[t.entry];
+            auto mark=c.path.size();
+            int cells=1+distance(head,t.taps.back().p)-int(t.enterOnTap)-int(t.leaveOnTap);
+            if(t.enterOnTap)head=head+delta[t.dir];
+            for(int i=0;i<cells;i++){
+                auto q=head+delta[t.dir]*i;
+                auto it=openings.find(b.index(q));
+                if(it==openings.end())put(q,t.dir,0,t.tier);
+                else{
+                    auto& gap=it->second;
+                    put(q,t.dir,1,gap.level);
+                    put(q+delta[t.dir]*gap.length,t.dir,2,gap.level);
+                    i+=gap.length;
+                }
+            }
+            if(t.mate>=0)shared[id].assign(c.path.begin()+mark,c.path.end());
+        }
+        if(c.output||c.through){
+            append(s.tracks[c.tracks.back()].group);
+            put(s.outlet(c),c.inward,0,c.tier);
+        }
+    }
+    require(job==count,"incomplete routing materialization");
+}
+using PriceInstallation=function<ChannelQuote(FactoryState&&,Routing&&)>;
+Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedback* feedback=nullptr,int rounds=52,
+              int effort=0,SearchWork* work=nullptr,const PriceInstallation& price={}){
+    Timer pipeTime(work?&work->pipe:nullptr);
+    pipes(p,s,b);
+    pipeTime.stop();
+    vector<Request> jobs;
+    for(auto& c:s.circuits)if(!c.fluid){
+        Point last=c.inlet();int prev=c.inward;
+        int prior=-1;
+        bool connected=c.input>0;
+        for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            if(connected){
+                jobs.push_back({b.index(last),prev,b.index(t.start()),t.heading(),c.tier,p.hw.count(),-1,0,0});
+                if(feedback)feedback->links.emplace_back(prior,id);
+            }
+            last=t.end();prev=t.dir;connected=true;
+            prior=id;
+        }
+        if(c.output||c.through){
+            jobs.push_back({b.index(last),prev,b.index(s.outlet(c)-delta[c.inward]),c.inward,c.tier,p.hw.count(),-1,0,0});
+            if(feedback)feedback->links.emplace_back(prior,-1);
+        }
+    }
+    Routing report;
+    vector<int> locks;
+    for(auto& c:s.circuits)if(c.input&&!c.fluid){
+        int base=(1+c.inward%2+2*(c.tier-1))*b.n;
+        for(int x=0;x<=c.span;x++)locks.push_back(base+b.index(c.boundary+delta[c.inward]*x));
+    }
+    // A tap used as a global endpoint belongs to its maze request. Only
+    // release strip interiors whose two mouths remain under row ownership.
+    vector<Crossing> gaps;
+    for(auto& t:s.tracks)if(t.dir>=0&&t.mate<0){
+        for(int j=1;j<int(t.taps.size());++j){
+            Point a=t.taps[j-1].p,z=t.taps[j].p;
+            if(t.enterOnTap&&j==1)a=a+delta[t.dir];
+            if(t.leaveOnTap&&j+1==int(t.taps.size()))z=z-delta[t.dir];
+            int len=distance(a,z);
+            if(len<2||len>p.hw.channels.reach)continue;
+            gaps.push_back({b.index(a),t.dir,len,t.tier});
+            for(int k=1;k<len;++k)b.wall[b.index(a+delta[t.dir]*k)]=0;
+        }
+    }
+    vector<Step> steps(4*b.n);
+    vector<int> ends(jobs.size());
+    int stats[4]={};
+    if(!jobs.empty()){
+        vector<int> guides;
+        if(p.guidance!=Guidance::Off){
+            Timer labelTime(work?&work->guide:nullptr);
+            size_t dim=4ULL*b.n;
+            guides.resize(dim*jobs.size());
+            guide::Grid board{b.wall.data(),b.w,p.hw.channels.reach};
+            int count=int(jobs.size());
+            if(p.guidance==Guidance::CPU)guide::cpu(board,b.n,jobs.data(),count,guides.data());
+#ifdef FCC_CUDA
+            else{
+                // Replay and standalone row construction do not have a cache.
+                guide::CudaWorkspace local;
+                auto& gpu=work&&work->cuda?*work->cuda:local;
+                gpu.run(board,b.n,jobs.data(),count,guides.data());
+                if(&gpu==&local)gpu.close();
+                if(p.compareGuides){
+                    vector<int> reference(guides.size());
+                    guide::cpu(board,b.n,jobs.data(),count,reference.data());
+                    require(reference==guides,"CPU and CUDA reverse distances differ");
+                }
+            }
+#endif
+            if(work)work->guideJobs+=count;
+            for(int j=0;j<count;++j)if(guides[dim*j+4*jobs[j].a+jobs[j].h]==guide::unreachable){
+                if(work)++work->guidePrunes;
+                if(feedback){feedback->failure.job=j;feedback->hot.push_back(b.point(jobs[j].a));}
+                throw Blocked("routing access");
+            }
+        }
+        Timer routingTime(work?&work->detail:nullptr);
+        QuoteRoutes assess=[&](const vector<ChannelPath>& paths,const vector<Crossing>& open){
+            Routing trial;
+            FactoryState next=s;
+            auto tiles=[&](int j)->const vector<Step>&{return paths.at(j).tiles;};
+            installPaths(p,next,b,open,tiles,int(paths.size()),feedback,trial);
+            return price(move(next),move(trial));
+        };
+        int res=routeChannels(b.w,b.n,b.wall.data(),locks.data(),int(locks.size()),jobs.data(),int(jobs.size()),rounds,
+                      5+8*(effort?effort:((variant%2!=0)?5:2)),steps.data(),int(steps.size()),ends.data(),stats,
+                      feedback?&feedback->failure:nullptr,&gaps,work?&work->channels:nullptr,guides.empty()?nullptr:guides.data(),
+                      p.hw.channels,price?&report.exchange:nullptr,assess);
+        routingTime.stop();
+        require(res!=-3,"channel solver resource error");
+        if(res<0){
+            if(feedback){
+                // Decode padded layer resources here. A raw routing index
+                // has no geometric meaning after the next resize.
+                if(res==-1)feedback->hot.push_back(b.point(stats[3]));
+                else for(int r:feedback->failure.resources)feedback->hot.push_back(b.point(r%b.n));
+            }
+            Point q=b.point(stats[3]);int closest=INT_MAX,g=-1;string net;
+            for(auto& t:s.tracks)for(auto& tap:t.taps)if(distance(q,tap.p)<closest){
+                closest=distance(q,tap.p);g=t.group;net=t.key;
+            }
+            throw Blocked(res==-1?"routing access":"routing congestion",g,net);
+        }
+    }
+    report.rounds=stats[0];report.conflicts=stats[2];
+    if(feedback){
+        // Each contested resource belongs to one job, even when
+        // both of its endpoints are physical production stops.
+        auto& occupied=feedback->failure.contention;
+        for(size_t i=0;i<occupied.size();++i)if(occupied[i]){
+            auto [a,z]=feedback->links.at(i);
+            report.contention[s.tracks.at(a>=0?a:z).key]+=occupied[i];
+        }
+    }
+    auto tiles=[&](int job){
+        int begin=job?ends.at(job-1):0;
+        return span<const Step>(steps.data()+begin,ends.at(job)-begin);
+    };
+    installPaths(p,s,b,gaps,tiles,int(jobs.size()),feedback,report);
+    return report;
+}
+}

@@ -1,0 +1,62 @@
+#pragma once
+#include <vector>
+#include <functional>
+// A grade is a real surface/underground prototype pair. Geometry and
+// tariffs are independent of its rank in the permitted speed order.
+struct ChannelRules {
+    // The integer-only DLL API has four fixed grades. The physical
+    // compiler builds its own rules from the allowed prototype pairs.
+    int layers=4,reach=11,padding=14;
+    int span[33]={0,5,7,9,11};
+    // The standalone solver optimizes route length. Only a compilation
+    // with installed-equipment prices can request bill-based polishing.
+    enum class Objective { Length, Equipment };
+    Objective objective=Objective::Length;
+    int price[33]={};
+};
+struct Request { int a,h,b,end,minLevel,maxLevel,axis,line,band; };
+struct Step { int cell,dir,kind,level; };
+// A row owns both pickup tiles. It may give up the surface between them by
+// taking a complete tunnel on one available layer. A zero level stays above.
+struct Crossing { int first,dir,length,minLevel,level=0; };
+// The first negotiation sweep depends on the static board, then on the
+// solutions of earlier requests in order. A changed resource invalidates all
+// states whose straight jump or surface step could have inspected that cell.
+// No parent cost survives a change to congestion prices in later sweeps.
+struct ChannelMemo {
+    struct Connection {
+        Request request{};
+        std::vector<int> expanded;
+        std::vector<Step> tiles;
+        std::vector<int> resources;
+    };
+    int stride=0,mode=-1;
+    std::vector<unsigned char> wall;
+    std::vector<int> locks,openings;
+    std::vector<Connection> prefix;
+    long long routed=0,reused=0,epochs=0,polished=0,skipped=0;
+};
+struct ChannelPath {std::vector<Step> tiles;std::vector<int> use;};
+// All costs here are installed costs, including resized underground pairs,
+// power and controls. A negative bill means the layout could not close.
+struct ChannelQuote {int bill=-1;std::vector<int> legs;};
+using QuoteRoutes=std::function<ChannelQuote(const std::vector<ChannelPath>&,
+                                             const std::vector<Crossing>&)>;
+struct RouteExchange {
+    int probes=0,quoted=0,blocked=0,accepted=0,concessions=0,saving=0;
+    int before=-1,after=-1,rescued=0,rejectedCheaper=0;
+};
+struct Congestion {
+    int job=-1,excess=-1;
+    std::vector<int> jobs,resources;
+    // The best epoch has zero conflicts on success. Keep the resources
+    // contested along the way, indexed by the caller's original job ids.
+    std::vector<int> contention;
+};
+int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
+        Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats,
+        Congestion* feedback,std::vector<Crossing>* crossings=nullptr,ChannelMemo* memo=nullptr,const int* guides=nullptr,
+        const ChannelRules& rules=ChannelRules{},RouteExchange* exchange=nullptr,
+        const QuoteRoutes& quote={});
+extern "C" __declspec(dllexport) int solve(int w,int n,const unsigned char *wall,int *locks,int m,
+        Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats);

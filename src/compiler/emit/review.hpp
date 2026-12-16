@@ -1,0 +1,597 @@
+#pragma once
+#include "routing/flow.hpp"
+#include "placement/beacons.hpp"
+#include "routing/routing.hpp"
+#include "placement/equipment.hpp"
+#include "routing/controls.hpp"
+#include "routing/reservoir.hpp"
+#include "search/startup.hpp"
+namespace physical {
+using Wires=vector<array<int,2>>;
+struct Evidence {
+    Score score;
+    Balance balance;
+    Footprint footprint;
+};
+// Rebuild occupancy and connectivity from individual devices, installed assets
+// and sockets only. No packing group or router cache enters this function.
+Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,TransportDemand* demand=nullptr){
+    Board b(p,s);b.machines(p,s);
+    set<int> powered;
+    vector<int> degree(s.assets.size());
+    int poleCount=0;
+    for(int i=0;i<int(s.assets.size());++i){
+        auto& a=s.assets[i];
+        auto pole=p.hw.pole(a.name);
+        int size=p.hw.side(a.name);
+        for(int y=0;y<size;++y)for(int x=0;x<size;++x)b.claim(a.p+Point{x,y},i);
+        if(p.hw.twoTiles(a.name))b.claim(secondCell(a.p,a.dir),i);
+        require(bool(a.branchSide)==p.hw.splitters.contains(a.name),"invalid splitter footprint");
+        if(a.branchSide){
+            require(abs(a.branchSide)==1&&a.dir>=0&&a.dir<4&&!a.kind,"invalid splitter orientation");
+            b.claim(a.other(),i);
+        }
+        if(pole){
+            require(s.powerPrototype.empty()||s.powerPrototype==pole->name,"wrong power prototype");
+            ++poleCount;
+            if(a.p==s.anchor){powered.insert(i);degree[i]=1;}
+        }
+    }
+    require(powered.size()==1,"missing electrical anchor");
+    auto at=[&](Point q){return b.surface.at(b.index(q));};
+    for(int i=0;i<int(s.machines.size());++i){
+        auto& mod=p.module(i);auto& m=s.machines[i];
+        for(auto& socket:mod.sockets){
+            int id=at(m.origin+fluidFace(socket.slot,m.turn,mod.size));
+            if(id<0)continue;
+            auto& a=s.assets[id];
+            if(a.name==p.hw.pipe||(a.name==p.hw.buried&&a.dir==socket.towardMachine(mod.size,m.turn)))
+                require(a.net==socket.key,"unexpected machine fluid contact");
+        }
+    }
+    for(auto [i,j]:wires){
+        auto& src=s.assets.at(i);auto& dst=s.assets.at(j);
+        auto a=p.hw.pole(src.name);auto z=p.hw.pole(dst.name);
+        require(a&&z&&powered.contains(i)&&powered.insert(j).second&&
+                ++degree[i]<=a->connections&&++degree[j]<=z->connections,"invalid power tree");
+        Point span=center2(src.p,*a)-center2(dst.p,*z);
+        require(.5*hypot(double(span.x),double(span.y))<=min(a->wire,z->wire)+eps,"invalid copper span");
+    }
+    require(int(powered.size())==poleCount,"disconnected pole");
+    auto supply=[&](Point q,int side=1){
+        for(int id:powered){
+            auto& a=s.assets[id];
+            if(covers(q,a.p,*p.hw.pole(a.name),side))return;
+        }
+        throw runtime_error("unpowered device");
+    };
+    for(int i=0;i<int(s.machines.size());++i)if(int z=p.module(i).size;p.module(i).electric)
+        supply(s.machines[i].origin,z);
+    checkBeacons(p,s);
+    set<int> used=powered;
+    for(int i=0;i<int(s.assets.size());++i)if(auto& a=s.assets[i];a.beacon>=0){
+        supply(a.p,p.beacons.at(a.beacon).side);used.insert(i);
+    }
+    reviewClocks(p,s,used);
+    reviewReserves(p,s,b,used);
+    if(p.lightning){
+        vector<Point> rods;
+        for(int i=0;i<int(s.assets.size());i++)if(s.assets[i].name=="lightning-rod"){
+            supply(s.assets[i].p);rods.push_back(s.assets[i].p);used.insert(i);
+        }
+        for(int y=0;y<s.height;y++)for(int x=0;x<s.width;x++)
+            require(ranges::any_of(rods,[&](Point q){return protectedBy({x,y},q);}),
+                    "unprotected site");
+    }
+    auto inside=[&](Point q,int id){
+        auto r=q-s.machines.at(id).origin;
+        return min(r.x,r.y)>=0&&max(r.x,r.y)<p.module(id).size;
+    };
+    reviewStartup(p,s,used,supply,inside);
+    set<tuple<string,int,int>> directEdges;
+    for(auto& link:s.direct){
+        auto& a=s.assets.at(link.arm);supply(a.p);
+        auto& f=link.flow;
+        require(directEdges.emplace(f.key,f.from,f.to).second&&p.hw.arm(a.name)&&!p.hw.at(a.name).full&&
+                a.net==f.key&&f.rate<=a.armRate(p.hw,true)+eps&&
+                inside(a.pickup(p.hw),link.flow.from)&&inside(a.drop(p.hw),link.flow.to)
+                &&used.insert(link.arm).second,"invalid direct handoff");
+    }
+    auto inspectChest=[&](const Tap& u,const string& key){
+        auto& box=s.assets.at(u.chest);
+        auto& a=s.assets.at(u.arm);
+        supply(a.p);
+        bool pickup=u.machine<0?a.pickup(p.hw)==u.p&&u.amount<0:
+                                   inside(a.pickup(p.hw),u.machine)&&u.amount>0;
+        auto endpoint=a.drop(p.hw)-box.p;
+        require(p.inventory&&box.name==p.hw.chest&&box.net==key&&
+                p.boundary.at(key)<0&&p.hw.arm(a.name)&&a.net==key&&
+                min(endpoint.x,endpoint.y)>=0&&max(endpoint.x,endpoint.y)<p.hw.chestSide&&pickup&&used.insert(u.arm).second,
+                "invalid storage connection");
+        used.insert(u.chest);
+    };
+    for(auto& u:s.deposits)inspectChest(u,s.assets.at(u.chest).net);
+    b.protectGaps(p,s);
+    set<int> onward;
+    map<int,int> sharing;
+    if(p.centralized){
+        map<pair<string,int>,vector<double>> groups;
+        for(auto& c:s.circuits)if(c.input>0&&!c.fluid){
+            double withdrawals=0;
+            for(int id:c.tracks)withdrawals-=s.tracks.at(id).rate();
+            require(abs(withdrawals-c.input)<eps,"inlet demand differs from physical taps");
+            groups[{c.key,c.inward}].push_back(withdrawals);
+        }
+        for(auto& [key,ports]:groups){
+            double share=p.boundary.at(key.first)/ports.size();
+            for(double rate:ports)if(abs(rate-share)>eps)throw Blocked("unbalanced grouped input",-1,key.first);
+        }
+    }
+    for(auto& c:s.circuits){
+        if(c.input){
+            require(c.fluid||c.tier<=p.maxTier,"inlet above requested belt tier");
+            auto& marker=s.assets.at(c.marker);
+            auto& a=s.assets.at(c.path.at(0));
+            auto& b2=s.assets.at(c.path.at(1));
+            int dir=c.inward;
+            require(c.boundary==s.edge(dir,laneAt(c.boundary,dir)),"invalid inlet side");
+            auto rule=p.entry(c.key);
+            require(c.through==rule.through&&
+                    ((!p.centralized&&!p.entries.contains(c.key)&&p.repeatAxis<0)||dir==rule.dir),
+                    "inlet violates edge contract");
+            if(c.through){
+                auto& end=s.assets.at(c.path.back());
+                require(!c.fluid&&c.output==0&&end.kind==0&&end.p==s.outlet(c)&&end.dir==dir&&
+                        onward.insert(c.path.back()).second,"invalid through connection");
+            }
+            int markerOffset=distance(marker.p,c.boundary);
+            require(marker.name=="constant-combinator"&&marker.net==c.key&&markerOffset>0&&
+                    markerOffset<c.span&&marker.p==c.boundary+delta[dir]*markerOffset&&
+                    used.insert(c.marker).second,"missing input signal");
+            require(a.p==c.boundary&&c.span>=2&&b2.p==a.p+delta[dir]*c.span&&
+                    s.assets.at(c.path.at(2)).p==c.inlet()&&a.name==b2.name&&b2.dir==dir,
+                    "misplaced input pair");
+            if(c.fluid)require(a.name==p.hw.buried&&a.dir==(dir+2)%4,"incorrect fluid inlet");
+            else require(a.name==p.hw.belts.at(c.tier).tunnel&&a.dir==dir&&
+                         a.kind==1&&b2.kind==2,"incorrect belt inlet");
+        }
+        auto* load=demand?&(*demand)[c.key]:nullptr;
+        if(load){
+            ++load->circuits;
+            if(c.fluid)load->peak=max(load->peak,max(c.input,c.output)/fluidPortRate);
+        }
+        map<int,int> index;
+        int tail=c.tracks.back();
+        auto& terminal=s.tracks.at(tail);
+        int partner=terminal.mate;
+        int junction=-1;
+        if(partner>=0){
+            auto& other=s.tracks.at(partner);
+            junction=at(terminal.feed+delta[terminal.entry]);
+            require(other.mate==tail&&other.dir==terminal.dir&&other.key!=terminal.key&&
+                    (other.entry+2)%4==terminal.entry&&terminal.dir%2!=terminal.entry%2&&
+                    junction>=0&&junction==at(other.feed+delta[other.entry])&&
+                    terminal.tier==other.tier&&terminal.rate()<0&&other.rate()<0&&
+                    c.output==0&&terminal.taps.size()==other.taps.size(),"invalid two-lane join");
+        }
+        bool common=false;
+        map<int,int> leaf;
+        set<int> branches;
+        if(!c.branches.empty()){
+            require(!c.fluid&&c.input>0&&!c.output&&partner<0,"invalid supply tree");
+            for(auto& branch:c.branches){
+                require(!branch.path.empty()&&branches.insert(branch.track).second&&
+                        ranges::find(c.tracks,branch.track)!=c.tracks.end(),"invalid takeoff");
+                auto& t=s.tracks.at(branch.track);
+                require(t.mate<0&&!t.ordered&&ranges::all_of(t.taps,[](auto& tap){return tap.amount<0;}),
+                        "branch must end at a consumer");
+            }
+        }
+        for(int i=0;i<int(c.path.size());++i){
+            int id=c.path[i];
+            if(id==junction){
+                require(i>0&&at(terminal.feed)==c.path[i-1]&&s.assets.at(id).dir==terminal.dir,"bad side load");
+                common=true;
+            }
+            if(common&&used.contains(id)){
+                require(sharing.contains(id)&&sharing.at(id)==partner,"unexpected belt reuse");
+                sharing.erase(id);
+            }else{
+                require(s.assets.at(id).net==c.key&&used.insert(id).second,"bad asset reference");
+                if(common)sharing[id]=tail;
+            }
+            index[id]=int(index.size());
+            if(s.assets.at(id).branchSide){
+                const auto* branch=c.branchAt(id);
+                require(branch&&i>0&&i+1<int(c.path.size()),"missing splitter branch");
+                for(int u:branch->path){
+                    auto& a=s.assets.at(u);
+                    require(!a.branchSide&&a.net==c.key&&used.insert(u).second,"bad branch asset");
+                    index[u]=int(index.size());
+                    leaf.emplace(u,branch->track);
+                }
+            }
+        }
+        for(auto& branch:c.branches)
+            require(leaf.contains(branch.path.front())&&leaf.at(branch.path.front())==branch.track,
+                    "disconnected supply branch");
+        require(common==(partner>=0),"missing mixed belt");
+        if(c.input||c.output)require(index.contains(at(c.boundary)),"missing boundary");
+        if(c.fluid){
+            bool controlled=c.output&&p.retention.contains(c.key);
+            require(controlled==(c.outletPump>=0),"missing outlet isolation");
+            set<int> wet;vector<int> stack{c.path.at(controlled?1:0)};
+            if(controlled){
+                auto& valve=s.assets.at(c.outletPump);
+                auto d=delta[c.inward];
+                require(valve.name=="pump"&&valve.net==c.key&&valve.dir==c.inward&&
+                        at(c.boundary-d)==c.outletPump&&at(c.boundary-d*2)==c.outletPump&&
+                        s.assets.at(c.path[0]).p==c.boundary&&s.assets.at(c.path[1]).p==c.boundary-d*3&&
+                        used.insert(c.outletPump).second,"invalid outlet pump");
+                supply(valve.p);
+                for(auto step:delta){
+                    int j=at(c.boundary+step);
+                    if(j<0)continue;
+                    auto& neighbor=s.assets[j];
+                    if(neighbor.name==p.hw.pipe||(neighbor.name==p.hw.buried&&neighbor.p+delta[neighbor.dir]==c.boundary))
+                        throw Blocked("outlet bypass",-1,c.key);
+                }
+                wet.insert(c.path.front());
+            }
+            while(!stack.empty()){
+                int id=stack.back();stack.pop_back();if(!wet.insert(id).second)continue;
+                auto& a=s.assets.at(id);
+                for(int d=0;d<4;d++){
+                    if(a.name!=p.hw.pipe&&a.dir!=d)continue;
+                    int j=at(a.p+delta[d]);if(j<0)continue;
+                    auto& o=s.assets[j];
+                    if(o.name==p.hw.pipe||(o.name==p.hw.buried&&o.dir==(d+2)%4)){
+                        if(o.net!=c.key)throw Blocked("pipe mixing",-1,c.key);
+                        stack.push_back(j);
+                    }
+                }
+                if(a.name==p.hw.buried){
+                    bool paired=false;
+                    for(int n=1;n<=p.hw.pipeReach;++n){
+                        int j=at(a.p-delta[a.dir]*n);if(j<0)continue;
+                        auto& o=s.assets[j];
+                        if(o.name!=p.hw.buried||o.dir!=(a.dir+2)%4)continue;
+                        if(o.net!=c.key)throw Blocked("pipe pairing",-1,c.key);
+                        stack.push_back(j);paired=true;break;
+                    }
+                    require(paired,"orphan pipe-to-ground");
+                }
+            }
+            require(ranges::all_of(c.path,[&](int id){return wet.contains(id);}),"disconnected pipe");
+        }else{
+            if(c.opposedOutput){
+                require(c.output>0&&!c.input&&partner<0,"invalid two-lane output");
+                double lanes[2]{};
+                for(int i:c.path){
+                    auto& a=s.assets.at(i);
+                    require(a.dir==1&&a.kind==0&&beltGrade(p,a)==c.tier,
+                            "two-lane collector must be a straight belt");
+                }
+                for(int t:c.tracks)for(auto& u:s.tracks[t].taps){
+                    auto& a=s.assets.at(u.arm);
+                    auto bias=a.stroke.active()?a.stroke.bias:delta[a.dir]*-1;
+                    require(u.amount>0&&abs(bias.y)==1,"invalid collector drop");
+                    lanes[bias.y<0]+=u.amount;
+                }
+                double peak=max(lanes[0],lanes[1]);
+                require(peak<=p.hw.capacity(c.tier)+eps,"collector lane overload");
+                if(load)load->peak=max(load->peak,peak/p.hw.capacity(c.tier));
+            }
+            map<int,double> transfers;
+            for(int t:c.tracks)for(auto& u:s.tracks.at(t).taps)transfers[at(u.p)]+=u.amount;
+            // Charge each leaf once at its junction. A splitter is fed
+            // on one side only. The other side must not import an extra
+            // source and the prioritized output must face its own branch.
+            for(auto& branch:c.branches){
+                auto& a=s.assets.at(branch.splitter);
+                auto& first=s.assets.at(branch.path.front());
+                auto v=delta[a.dir];
+                int spare=at(a.other()-v);
+                if(spare>=0){
+                    auto& w=s.assets.at(spare);
+                    if((p.hw.grades.contains(w.name)||w.branchSide)&&w.dir==a.dir&&w.kind!=1)
+                        throw Blocked("second splitter input",-1,c.key);
+                }
+                require(a.name==p.hw.belts.at(c.tier).splitter&&first.p==a.other()+v&&
+                        first.dir!=(a.dir+2)%4&&(!first.kind||first.dir==a.dir),"broken priority outlet");
+                transfers[branch.splitter]=s.tracks.at(branch.track).rate();
+            }
+            auto directed=[&](const vector<int>& path,double flow,double output,bool through){
+                // Local shipments exclude spare capacity sent to the next copy.
+                double transit=through?max(0.,p.hw.capacity(c.tier,true)-c.input):0.;
+                bool mixed=false;
+                for(int i=0;i<int(path.size());++i){
+                    if(path[i]==junction)mixed=true;
+                    auto& a=s.assets.at(path[i]);
+                    if(a.dir<0||a.dir>=int(size(delta)))throw runtime_error("invalid belt direction");
+                    auto step=delta[a.dir];
+                    int tier=a.branchSide?c.tier:beltGrade(p,a);
+                    if(through)require(partner<0&&tier>=c.tier,"through belt narrows before next copy");
+                    double nextFlow=flow;
+                    if(auto j=transfers.find(path[i]);j!=transfers.end())nextFlow+=j->second;
+                    double capacity=p.hw.capacity(tier,(c.input>0&&!mixed)||c.opposedOutput);
+                    double used=max(flow,nextFlow)+transit;
+                    require(min(flow,nextFlow)>=-eps&&used<=capacity+eps,"insufficient belt capacity");
+                    if(load)load->peak=max(load->peak,used/capacity);
+                    if((c.input||c.output)&&a.p==c.boundary)require(tier==c.tier,"loader grade mismatch");
+                    flow=nextFlow;
+                    if(i+1==int(path.size())){
+                        int next=at(a.p+step);
+                        require(a.kind!=1,"belt ends inside a tunnel");
+                        if(next>=0&&!p.hw.pole(s.assets[next].name)&&s.assets[next].name!="lightning-rod")
+                            throw Blocked("unintended side feed at "+to_string(a.p.x)+","+to_string(a.p.y)+
+                                          " into "+s.assets[next].name,-1,c.key);
+                        break;
+                    }
+                    auto& o=s.assets.at(path[i+1]);
+                    if(a.kind==1){
+                        int n=distance(a.p,o.p);
+                        require(o.kind==2&&o.dir==a.dir&&o.name==a.name&&n>=2&&n<=p.hw.belts[tier].span&&
+                            a.p+step*n==o.p,"invalid underground pair");
+                        for(int j=1;j<n;j++){
+                            int k=at(a.p+step*j);
+                            if(k>=0&&s.assets[k].name==a.name&&s.assets[k].dir==a.dir)
+                                throw Blocked("intercepted underground belt",-1,c.key);
+                        }
+                    }else require(a.p+step==o.p&&o.dir!=(a.dir+2)%4&&
+                                  (!(o.kind||o.branchSide)||o.dir==a.dir),"broken directed belt");
+                }
+                require(abs(flow-output)<=eps,"outstanding belt flow");
+            };
+            directed(c.path,c.input,c.output,c.through);
+            for(auto& branch:c.branches)
+                directed(branch.path,-s.tracks.at(branch.track).rate(),0.,false);
+        }
+        int previous=-1;
+        for(int t:c.tracks)for(auto& tap:s.tracks.at(t).taps){
+            int q=at(tap.p);require(index.contains(q),"missing socket");
+            require(!s.assets.at(q).branchSide&&
+                    (branches.contains(t)?leaf.contains(q)&&leaf.at(q)==t:!leaf.contains(q)),
+                    "pickup outside assigned supply branch");
+            if(tap.chest>=0){
+                require(!c.fluid&&index[q]>previous&&tap.machine<0,"unreachable collection point");
+                previous=index[q];inspectChest(tap,c.key);continue;
+            }
+            if(tap.buffer>=0){
+                auto& box=s.assets.at(tap.buffer);
+                auto& arm=s.assets.at(tap.arm);
+                Point src=arm.pickup(p.hw),dst=arm.drop(p.hw);
+                if(tap.amount>0)swap(src,dst);
+                require(!c.fluid&&index[q]>previous&&tap.machine<0&&s.tracks.at(t).port!=retention::Port::none&&
+                        box.name=="wooden-chest"&&box.net==c.key&&arm.net==c.key&&
+                        src==tap.p&&dst==box.p&&used.insert(tap.arm).second,"invalid stock transfer");
+                supply(arm.p);used.insert(tap.buffer);previous=index[q];continue;
+            }
+            auto& m=s.machines.at(tap.machine);
+            auto& mod=p.module(tap.machine);
+            if(c.fluid){
+                bool ok=false;
+                for(auto& pin:mod.pins)if(pin.fluid&&pin.key==c.key){
+                    Point local=fluidFace(pin.slot,m.turn,mod.size);
+                    if(m.origin+local==tap.p&&abs(pin.amount*m.load-tap.amount)<=eps)ok=true;
+                }
+                require(ok,"fluid face mismatch");continue;
+            }
+            require(index[q]>previous,"unreachable downstream tap");previous=index[q];
+            auto& a=s.assets.at(tap.arm);supply(a.p);
+            if(p.hw.at(a.name).full){
+                auto pin=ranges::find(mod.pins,c.key,&Pin::key);
+                require(tap.amount<0&&s.tracks[t].mate<0&&!s.tracks[t].ordered&&c.input>0&&a.stack>1&&
+                        pin!=mod.pins.end()&&pin->amount<0&&
+                        abs(remainder(pin->amount,double(a.stack)))<eps,"unbounded wait for full hand");
+            }
+            Point src=a.pickup(p.hw),dst=a.drop(p.hw);
+            if(tap.amount>0)swap(src,dst);
+            auto pt=dst-m.origin;
+            require(src==tap.p&&min(pt.x,pt.y)>=0&&max(pt.x,pt.y)<mod.size,
+                    "wrong inserter face");
+            if(!used.insert(tap.arm).second){
+                require(t==tail&&partner>=0&&sharing.contains(tap.arm)&&sharing.at(tap.arm)==partner,
+                        "unexpected inserter reuse");
+                auto& other=s.tracks[partner];
+                auto j=ranges::find(other.taps,tap.arm,&Tap::arm);
+                // The two materials can require different hand sizes. Their
+                // fractions of the available swing time must fit together.
+                require(j!=other.taps.end()&&j->machine==tap.machine&&
+                        a.sharedLoad(p.hw,c.key,tap.amount,other.key,j->amount)<=1+eps,"shared inserter capacity");
+                sharing.erase(tap.arm);
+            }else if(t==tail&&partner>=0)sharing[tap.arm]=tail;
+        }
+    }
+    // Check both faces of a join. A dangling belt or an open pipe must
+    // not couple two copies outside the intentional continuation.
+    if(p.repeatAxis>=0)for(int d:{p.repeatAxis,p.repeatAxis+2}){
+        for(int i=0;i<s.lanes(d);++i){
+            int from=at(s.edge((d+2)%4,i)),to=at(s.edge(d,i));
+            if(from<0||to<0||onward.contains(from))continue;
+            auto& a=s.assets[from];auto& next=s.assets[to];
+            if((p.hw.grades.contains(a.name)||a.branchSide)&&a.dir==d&&a.kind!=1&&
+               (p.hw.grades.contains(next.name)||next.branchSide))
+                throw Blocked("unexpected belt across join",-1,a.net);
+            if((a.name==p.hw.pipe||(a.name==p.hw.buried&&a.dir==d))&&
+               (next.name==p.hw.pipe||(next.name==p.hw.buried&&next.dir==(d+2)%4)))
+                throw Blocked("unexpected pipe across join",-1,a.net);
+        }
+    }
+    require(sharing.empty()&&used.size()==s.assets.size(),"unused infrastructure");
+    auto verified=solve_static({p,s});
+    require(verified.shipments.size()==s.shipments.size(),"shipment count");
+    for(size_t i=0;i<s.shipments.size();++i){
+        auto& a=s.shipments[i];auto& v=verified.shipments[i];
+        require(a.key==v.key&&a.from==v.from&&a.to==v.to&&abs(a.rate-v.rate)<=eps,"shipment mismatch");
+    }
+    Footprint geometry(p,s);
+    return {{geometry.body.area(),installedBill(p,s),s.width*s.height,towerCount(p,s)},move(verified),geometry};
+}
+
+J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
+    J entities=J::array(),loads=J::array(),ports=J::array(),links=J::array(),flows=J::array(),paths=J::array();
+    int first=int(s.machines.size())+1;
+    auto add=[&](Point pt,const string& name,int d,double offset)->J&{
+        entities.push_back({{"entity_number",entities.size()+1},{"name",name},{"direction",d*4},
+            {"position",{{"x",pt.x+offset-s.width/2},{"y",pt.y+offset-s.height/2}}}});
+        return entities.back();
+    };
+    for(int i=0;i<int(s.machines.size());i++){
+        auto& m=s.machines[i];auto& v=p.module(i);
+        auto& e=add(m.origin,v.name,m.turn,v.size/2.);
+        e["recipe"]=v.recipe;e["quality"]="normal";
+        if(!v.requests.empty())e["items"]=v.requests;
+        loads.push_back({v.key,i-v.first,m.load});
+    }
+    for(auto& a:s.assets){
+        auto& e=add(a.p,a.name,a.dir,p.hw.side(a.name)/2.);
+        if(a.beacon>=0){
+            auto& b=p.beacons.at(a.beacon);
+            e["quality"]=b.quality;
+            if(!b.requests.empty())e["items"]=b.requests;
+        }
+        if(p.hw.twoTiles(a.name)){
+            auto axis=(a.dir%2!=0)?"x":"y";
+            e["position"][axis]=e.at("position").at(axis).get<double>()+.5;
+        }
+        if(a.branchSide){
+            auto offset=a.other()-a.p;
+            e["position"]["x"]=a.p.x+.5+.5*offset.x-s.width/2;
+            e["position"]["y"]=a.p.y+.5+.5*offset.y-s.height/2;
+            e["output_priority"]=a.branchSide<0?"left":"right";
+        }
+        if(a.stroke.active()){
+            auto& h=a.stroke;
+            require(h.legal(p.hw.at(a.name),a.dir),"unavailable inserter vector");
+            e["pickup_position"]={h.from.x,h.from.y};
+            e["drop_position"]={h.to.x+h.bias.x*(51./256),h.to.y+h.bias.y*(51./256)};
+        }
+        if(a.stack)e["override_stack_size"]=a.stack;
+        if(a.kind)e["type"]=a.kind==1?"input":"output";
+        if(a.name==p.hw.chest&&int(&a-s.assets.data())!=s.provider)e["bar"]=1;
+    }
+    // A machine with co-products must sort them physically before they
+    // reach separate boxes or belts. A selective return also keeps spoiled
+    // material out of the next catalyst cycle.
+    auto filter=[&](const Tap& u,const string& key){
+        if(u.machine<0||u.arm<0)return;
+        const auto& m=p.module(u.machine);
+        if(m.filtered.contains(key)){
+            require(p.hw.at(s.assets[u.arm].name).filters>0,"selective transfer requires filtered inserter");
+            entities.at(first-1+u.arm)["use_filters"]=true;
+            entities.at(first-1+u.arm)["filters"]=J::array({
+                {{"index",1},{"name",key},{"quality","normal"},{"comparator","="}}});
+        }
+    };
+    for(auto& t:s.tracks)for(auto& tap:t.taps)if(t.mate<0)filter(tap,t.key);
+    for(auto& u:s.deposits)filter(u,s.assets.at(u.chest).net);
+    for(auto [a,b]:wires)links.push_back({a+first,5,b+first,5});
+    for(auto& f:s.shipments)flows.push_back({f.key,f.from+1,f.to+1,f.rate});
+    J stock=J::array();
+    map<int,size_t> boxes;
+    auto deposit=[&](const Tap& u){
+        auto [entry,firstUse]=boxes.emplace(u.chest,stock.size());
+        if(!firstUse){
+            auto& rate=stock[entry->second]["required_rate"];
+            rate=rate.get<double>()+abs(u.amount);
+            return;
+        }
+        stock.push_back({{"entity_id",u.chest+first},{"item",s.assets.at(u.chest).net},
+                         {"required_rate",abs(u.amount)}});
+    };
+    for(auto& u:s.deposits){
+        deposit(u);
+        paths.push_back({{"key",s.assets.at(u.chest).net},{"tier",0},
+                         {"assets",J::array({u.arm+first,u.chest+first})},{"taps",J::array()}});
+    }
+    for(auto& a:s.direct){
+        auto& f=a.flow;
+        auto& arm=s.assets.at(a.arm);
+        paths.push_back({{"key",f.key},{"tier",0},{"assets",J::array({a.arm+first})},
+                         {"capacity",arm.armRate(p.hw,true)},
+                         {"taps",J::array()},{"direct",J::array({f.from+1,f.to+1,f.rate})}});
+    }
+    for(auto& c:s.circuits){
+        J path=J::array(),taps=J::array();
+        map<Point,int> ids;
+        J branches=J::array();
+        map<Point,double> transfers;
+        double supply=c.through?p.hw.capacity(c.tier,true):c.input;
+        if(!c.branches.empty())for(int id:c.tracks)
+            for(auto& u:s.tracks.at(id).taps)transfers[u.p]+=u.amount;
+        auto addId=[&](int i){path.push_back(i+first);ids[s.assets[i].p]=i+first;};
+        for(int i:c.path){
+            addId(i);
+            if(auto branch=c.branchAt(i)){
+                J branchIds=J::array();
+                for(int j:branch->path){addId(j);branchIds.push_back(j+first);}
+                double draw=-s.tracks.at(branch->track).rate();
+                branches.push_back({{"splitter",i+first},{"assets",move(branchIds)},
+                                    {"rate",draw},{"incoming",supply},{"onward",max(0.,supply-draw)}});
+                supply-=draw;
+            }
+            if(!transfers.empty()){
+                auto t=transfers.find(s.assets.at(i).p);
+                if(t!=transfers.end())supply+=t->second;
+            }
+        }
+        for(int i:c.tracks)for(auto& t:s.tracks[i].taps){
+            if(t.chest>=0)deposit(t);
+            taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,t.amount});
+        }
+        paths.push_back({{"key",c.key},{"tier",c.tier},{"assets",move(path)},{"taps",move(taps)}});
+        if(!branches.empty())paths.back()["branches"]=move(branches);
+        if(c.input||c.output){
+            int id=ids.at(c.boundary);
+            J port={{"item",c.key},{"role",c.input?"input":"output"},{"edge",edgeName[c.input?c.inward:(c.inward+2)%4]},
+                    {"entity_id",to_string(id)},{"position",entities.at(id-1).at("position")},
+                    {"required_rate",c.input+c.output}};
+            if(c.input){
+                int marker=c.marker+first;
+                port["marker_id"]=marker;
+                auto& label=entities.at(marker-1);
+                J signal={{"index",1},{"name",c.key},{"quality","normal"},{"comparator","="},{"count",1}};
+                if(c.fluid)signal["type"]="fluid";
+                J section={{"index",1},{"filters",J::array({signal})}};
+                label["control_behavior"]["sections"]["sections"]=J::array({section});
+                ostringstream note;
+                note<<"计划输入 "<<fixed<<setprecision(3)<<c.input<<"/s";
+                if(c.through){
+                    int end=c.path.back()+first;
+                    double speed=p.hw.capacity(c.tier,true);
+                    int64_t copies=int64_t(floor((speed+1e-8)/c.input));
+                    port["continuation"]={{"entity_id",to_string(end)},{"edge",edgeName[(c.inward+2)%4]},
+                        {"position",entities.at(end-1).at("position")},{"capacity",speed},
+                        {"remaining",max(0.,speed-c.input)},{"copies",copies}};
+                    note<<" · 贯通 "<<speed<<"/s · 理论共 "<<copies<<" 座";
+                }
+                label["player_description"]=note.str();
+            }
+            if(c.fluid){port["material_type"]="fluid";port["rate"]=fluidPortRate;}
+            else{auto& kit=p.hw.belts.at(c.tier);
+                port["loader"]=kit.loader;port["rate"]=floor(kit.loaderSpeed)==kit.loaderSpeed?J(int(kit.loaderSpeed)):J(kit.loaderSpeed);}
+            ports.push_back(port);
+        }
+    }
+    auto controls=emitClocks(p,s,entities,first);
+    J startWires=J::array();
+    auto startup=emitStartup(p,s,entities,first,startWires);
+    auto network=emitNetwork(s,entities,first);
+    J signalWires=J::array();
+    J retention=J::array();
+    auto reserves=emitReserves(p,s,entities,signalWires,retention);
+    double armWatts=0;
+    for(auto& asset:s.assets)if(auto arm=p.hw.arm(asset.name))armWatts+=arm->watts;
+    double towers=0;
+    for(auto& a:s.assets)if(a.beacon>=0)towers+=p.beacons.at(a.beacon).watts;
+    double installed=(p.fixtureRating+towers)*1.6+max(s.machines.size()*1100000.,armWatts)+2000000.+5000.*s.quotas.size();
+    installed+=5000.*ranges::count_if(s.quotas,[](auto& q){return q.gate>=0;});
+    installed+=s.roboports.size()*p.hw.hubWatts;
+    installed+=ranges::count(s.assets,string("pump"),&Asset::name)*p.hw.pumpWatts+5000.*(s.fills.size()+(p.requester?s.charges.size():0));
+    return {{"retention",move(retention)},{"startup_network",move(network)},{"startup",move(startup)},{"startup_wires",move(startWires)},{"reserves",move(reserves)},{"reserve_wires",move(signalWires)},
+            {"quota_wires",move(controls)},{"entities",move(entities)},{"machines",move(loads)},{"ports",move(ports)},{"copper",move(links)},
+            {"stock",move(stock)},{"shipments",move(flows)},{"paths",move(paths)},{"width",s.width},{"height",s.height},
+            {"anchor",s.anchor},{"watts",int64_t(ceil(installed))}};
+}
+}
