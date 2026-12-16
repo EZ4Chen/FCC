@@ -18,6 +18,32 @@ local function full_size(v)
   return "完整布局 "..v.width.." × "..v.height.."（"..v.area.." 格）"
 end
 
+local reasons={no_catalog="快照缺少建造配方",no_placement="缺少放置物品",quality="品质未估价",no_supply="本星球无可用配方或采集路径"}
+local function labor(cost,variable)
+  if not cost.captured or not next(cost.raw) then return "未估价" end
+  return number((variable and cost.variable_us or cost.total_us)/1000000).." 秒"
+end
+local function quote(parent,m,w)
+  local cost,b,p=m.construction,m.selection,m.rated_power
+  label(parent,"布局用料 "..labor(cost,true).."    全厂已估 "..labor(cost),BLUE,w)
+  if b and b.cost_loss then
+    label(parent,"与本次可行方案的单项最低值相比，面积多 "..number(b.area_loss*100).."% ，布局用料工时多 "..number(b.cost_loss*100).."%。取两项中较大的差距最小的方案。",DIM,w)
+  elseif b then
+    label(parent,cost.captured and "候选用料缺少可比较的工时，只比较主体面积。" or "快照缺少建造配方，请从游戏重新导出。",GOLD,w)
+  end
+  label(parent,"额定负载 "..number(p.watts/1e6).." MW    机器 "..number(p.machines/1e6).." MW    插件塔 "..number(p.beacons/1e6).." MW    物流与控制 "..number(p.logistics/1e6).." MW",BLUE,w)
+  if p.unrated>0 then label(parent,"缺少 "..p.unrated.." 个控制器的功率。",GOLD,w) end
+  if cost.captured then
+    label(parent,"工时为标准采集设备的工作秒数。布局用料包括塔内插件、进出料和电网。固定机器及机内插件仅计入全厂清单。功耗单列。",DIM,w)
+  end
+  if #cost.unpriced>0 then
+    label(parent,"未估价    "..#cost.unpriced.." 种",GOLD,w)
+    for _,v in ipairs(cost.unpriced) do
+      label(parent,{"",title(v.reason=="no_placement" and "entity" or "item",v.name),
+        v.quality=="normal" and "" or " · "..v.quality," × ",v.count,"    ",reasons[v.reason]},DIM,w)
+    end
+  end
+end
 local function report(parent,c,w)
   local r=c.result
   local m,a=r.summary,r.assessment
@@ -25,15 +51,22 @@ local function report(parent,c,w)
   if r.rechecking then
     label(parent,"本次复核未完成。以下为上次验收记录，复核通过后可取图。",RED,w)
   end
-  local heading=label(parent,body_size(m).."    物流计价 "..m.bill,GOLD,w)
+  local heading=label(parent,"综合推荐    "..body_size(m),GOLD,w)
   heading.style.font="heading-1"
   heading.tooltip=F.area_note
   label(parent,full_size(m).."    机器 "..m.machines.."    实体 "..m.entities,DIM,w)
   label(parent,"主体排除物品入口专用的两个地下带端点和常量运算器，保留电杆等设施。拼接按完整布局计算。",DIM,w)
+  quote(parent,m,w)
   if m.beacons then
     local b=m.beacons
     label(parent,"插件塔 "..b.count.." 座    塔内插件 "..b.modules.." 个    占地 "..b.tiles.." 格    耗电 "..number(b.watts/1000000).." MW",BLUE,w)
     label(parent,"已核对 "..b.machines.." 台受影响机器，共 "..b.connections.." 次覆盖。每座平均服务 "..number(b.average).." 台，最多 "..b.maximum.." 台。",DIM,w)
+    for _,line in ipairs(b.lines) do
+      local counts={}
+      for _,v in ipairs(line.coverage) do counts[#counts+1]=v.hits.." 塔 × "..v.machines.." 台" end
+      label(parent,{"",title("recipe",line.recipe),"    ",table.concat(counts,"、"),"    计划 ",number(60*line.planned),
+        " / 产能 ",number(60*line.capacity)," 批/分"},BLUE,w)
+    end
   end
   if m.shape then
     local target=m.shape.target
@@ -45,7 +78,7 @@ local function report(parent,c,w)
       "外形偏好综合考虑主体和生产物流范围。后者还会排除电杆与控制设施。"
   end
   if m.power then
-    label(parent,"供电设施 "..m.power.poles.." 座    电网计价 "..m.power.bill.."    物流分支 "..m.branches.." 条",DIM,w)
+    label(parent,"供电设施 "..m.power.poles.." 座    物流分支 "..m.branches.." 条",DIM,w)
   end
   if m.power and m.power.installed then
     for k,count in pairs(m.power.installed) do label(parent,{"",title("entity",k)," × ",count},BLUE,w) end
@@ -56,7 +89,7 @@ local function report(parent,c,w)
   end
   if m.exchange then
     local e=m.exchange
-    label(parent,"联合改线试探 "..e.probes.." 次    接受 "..e.accepted.." 次    节省 "..number(e.saving).." 点",DIM,w)
+    label(parent,"联合改线试探 "..e.probes.." 次    接受 "..e.accepted.." 次",DIM,w)
   end
   if m.adjustable_arms and m.adjustable_arms>0 then
     label(parent,("可调机械臂 %d 只    转角 ≤90° 的有 %d 只，其中 ≤45° 的有 %d 只"):format(
@@ -71,11 +104,11 @@ local function report(parent,c,w)
     local group,list={},{}
     for _,v in ipairs(m.startup) do
       if v.kind=="fluid" then
-        label(parent,{"",title("fluid",v.material),"    顶边左起第 ",v.column," 格，",number(v.temperature)," °C。罐内达到 ",v.threshold," 后停泵，请断开外源。"},BLUE,w)
+        label(parent,{"",title("fluid",v.material),"    顶边左起第 ",v.column," 格，",number(v.temperature)," °C。罐内达到 ",v.threshold," 后停泵，含 ",number(v.margin)," 余量。实际投料还包括管网与机器存量。停泵后请断开外源。"},BLUE,w)
       else
         local k=v.material.."/"..v.count
         if not group[k] then
-          group[k]={item=v.material,count=v.count,mode=v.mode,n=0,column=v.column,row=v.row}
+          group[k]={item=v.material,count=v.count,mode=v.mode,n=0,column=v.column,row=v.row,blocked_sources=v.blocked_sources}
           list[#list+1]=group[k]
         end
         group[k].n=group[k].n+1
@@ -98,6 +131,7 @@ local function report(parent,c,w)
         action=v.n.." 个木箱，每箱 "..v.count.." 件，共 "..total.." 件。按标识手动放入一次。"
       end
       label(parent,{"",title("item",v.item),"    ",action},BLUE,w)
+      F.startup_reason(parent,v.blocked_sources,w)
     end
   end
   local mode=a.mode=="static" and "静态复核" or a.mode=="cold" and "FB 冷启动" or "FB 热启动"
@@ -115,7 +149,7 @@ local function report(parent,c,w)
   else
     for i,step in ipairs(a.attempts) do
       local passed=step[a.mode] and step[a.mode].passed and (not step.control or step.control.passed)
-      label(parent,"第 "..i.." 个方案    主体 "..step.body_area.." 格    完整布局 "..step.area.." 格    物流计价 "..step.bill.."    "..(passed and "通过" or "未通过"),passed and GREEN or RED,w)
+      label(parent,"第 "..i.." 个方案    主体 "..step.body_area.." 格    完整布局 "..step.area.." 格    "..(passed and "通过" or "未通过"),passed and GREEN or RED,w)
       for _,v in ipairs(step[a.mode] and step[a.mode].errors or {}) do label(parent,v,RED,w) end
       for _,v in ipairs(step.control and step.control.errors or {}) do label(parent,v,RED,w) end
     end
@@ -143,6 +177,11 @@ local function report(parent,c,w)
       label(parent,{"",title(v.kind,v.material),"    ",where,"    ",policy},BLUE,w)
       if v.belt_reader then
         label(parent,"回流带末端的机器先启动，其余 "..#v.stages.." 台按箱内和带上库存依次取料。",DIM,w)
+      end
+      if v.accumulation then
+        local a=v.accumulation
+        label(parent,{"","自动攒够 ",title("item",a.material)," × ",a.batch," 后启动。共 ",#v.boxes,
+          " 个缓冲箱。若停矿时仍未攒够，取走部分 ",title("item",v.material)," 即可恢复。"},DIM,w)
       end
       if v.stop_at then
         label(parent,"库存达到 "..number(v.stop_at).." 时停止补料，降到该值以下自动恢复。",DIM,w)
@@ -195,11 +234,16 @@ local function report(parent,c,w)
         "    继续供给 ",number(v.onward)},BLUE,w)
     end
   end
-  if m.frontier and #m.frontier>0 then
-    label(parent,"主体面积与物流成本前沿",GOLD)
-    for i,v in ipairs(m.frontier) do
-      label(parent,i.."    "..body_size(v).."    "..full_size(v).."    物流计价 "..v.bill,DIM,w)
+  if next(m.construction.raw) then
+    label(parent,"全厂基础资源    "..m.construction.planet,GOLD,w)
+    for k,v in pairs(m.construction.raw) do
+      local kind,name=k:match("^([^/]+)/(.+)$")
+      label(parent,{"",title(kind,name)," × ",number(v)},DIM,w)
     end
+  end
+  label(parent,"全厂建造清单",GOLD,w)
+  for _,v in ipairs(m.construction.items) do
+    label(parent,{"",title("item",v.name),v.quality=="normal" and "" or " · "..v.quality," × ",v.count},DIM,w)
   end
   label(parent,"本次结果    "..m.sig:sub(1,16).."    ·    复核使用同一蓝图。调整参数后请重新编译。",DIM,w)
 end
@@ -253,7 +297,7 @@ function B.draw(body,player,w)
     host.enabled=not active
   else
     label(host,"本机编译",GOLD).style.font="heading-1"
-    label(host,"编译使用当前 Planner 工厂和当前游戏的机器、插件与物流设备。不会改动 Planner 计划或放置实体。",DIM,w-24)
+    label(host,"编译使用已导入的规划和当前游戏的机器、插件与物流设备。修改 Planner 后请先点击「同步 FP 规划」。",DIM,w-24)
     label(host,"从已配置的 Steam 启动单人游戏时，FactoryCC 会自动连接本机后端。读取产线图无需连接。",BLUE,w-24)
   end
   local footer=row(body)
@@ -281,7 +325,7 @@ function B.draw(body,player,w)
       button(footer,"复核原图","cc_verify")
       button(footer,"拿取蓝图","cc_take",nil,"加入剪贴板并预览，放置位置由你决定。","fcc_import").enabled=C.deliverable(c)
     else
-      button(footer,"编译蓝图","cc_compile",nil,"按当前工厂及设置提交新任务。","fcc_import")
+      button(footer,"编译蓝图","cc_compile",nil,"按已导入的规划及设置提交新任务。","fcc_import")
     end
   end
 end

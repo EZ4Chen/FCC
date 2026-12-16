@@ -26,7 +26,10 @@ local function fail(c,message,response,op)
 end
 local function require_plan(player,s)
   if not s.packed or s.context~=Plan.context(player,s.g) then
-    error("阵营、科技或计划发生变化，请查看更新后的工厂。",0)
+    local c=C.players[player.index]
+    if c then c.result,c.retry,c.form=nil,nil,nil end
+    s.context=nil
+    error("阵营或科技已变化，请点击「同步 FP 规划」并重新编译。",0)
   end
 end
 
@@ -281,10 +284,9 @@ local function finish(player,s,c,p)
   elseif op=="blueprint" then
     if p.result_id~=c.result.result_id or type(p.code)~="string" then error("蓝图与所选结果不符。",0) end
     if s.tab~=4 or not player.gui.screen.fcc_main then return false end
-    -- The player can change FP while a multi-page download is in flight,
-    -- including when the simulation is paused. Check again at delivery.
-    local ok,graph,_,context=pcall(Plan.read,player,s)
-    if not ok or graph~=s.g or context~=s.context then return "resync" end
+    -- Importing a new plan drops the old client and download. Also
+    -- reject a changed research/force context while this one was in flight.
+    require_plan(player,s)
     deliver(player,p.code)
     return "delivered"
   end

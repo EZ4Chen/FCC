@@ -30,7 +30,7 @@ local function used(c,k)
   if k=="tanks" then
     for _,v in pairs(c.form.outlet_rules or {}) do if v.kind=="fluid" then return true end end
     for _,charge in ipairs(c.form.startup or {}) do if charge.kind=="fluid" then return true end end
-    return c.inventory
+    return c.inventory or c.form.liquid_guards~=nil
   end
   if k=="chests" then return c.form.settings.delivery=="chest" end
   if k=="pipes" or k=="buried_pipes" then return c.form.fluids end
@@ -52,7 +52,6 @@ local function init(c)
   local p=preferences(c.index)
   if p.shape then f.optimization.shape=p.shape end
   if p.limit then f.limit=p.limit end
-  if p.objective then f.objective=p.objective end
   if f.adjustable~=nil and p.adjustable~=nil then f.adjustable=p.adjustable end
   c.devices={}
   for _,group in ipairs(groups) do
@@ -119,17 +118,16 @@ local function layout(parent,c,w)
   end
   if next(c.form.outlet_rules or {}) then
     label(parent,"厂内优先 · 外排保留量",W.GOLD,w)
-    label(parent,"留空按所有用料机器的首批需求合计。厂内可使用留底，外排只取余量。",W.DIM,w)
+    label(parent,"留空按首批需求计算。循环料还要考虑在制量，并多留一批。外排只取余量。",W.DIM,w)
     for _,key in ipairs(keys(c.form.outlet_rules)) do
       local v=c.form.outlet_rules[key]
       local e=integer(parent,title(v.kind,key),f.outlet_reserves and f.outlet_reserves[key],{cc="outlet_minimum",key=key})
-      label(e.parent,"自动 "..number(v.first),W.DIM)
+      label(e.parent,"自动 "..number(v.automatic),W.DIM)
     end
   end
   select_one(parent,"末端限产",{{"off","关闭"},{"quota","按完工脉冲限产"}},f.regulation,
     {cc="setting",key="regulation"}).enabled=f.delivery~="chest"
-  select_one(parent,"选取方案",{{"","保留前沿，先看最小主体面积"},{"area","优先主体面积"},{"economy","优先物流成本"}},
-    f.objective or "",{cc="setting",key="objective"})
+  label(parent,"编译器在满足生产计划的方案中，综合比较主体面积与建造采集工时。",W.DIM,w)
   integer(parent,"每组机器上限",f.limit,{cc="limit"})
   label(parent,c.form.startup and "启动投料按计划中的固定机数配置。"
     or c.inventory and "库存分流启用时保留计划中的设备和加工量。"
@@ -153,22 +151,42 @@ local function edge_hint(rules)
   end
   return axis.."拼接，其他入口应避开拼接面。具体位置和理论座数在编译后显示。"
 end
+function F.startup_reason(parent,sources,w)
+  local seen={}
+  for _,v in ipairs(sources or {}) do
+    if not seen[v.stock] then
+      seen[v.stock]=true
+      label(parent,{"",title(v.fluid and "fluid" or "item",v.stock),v.stop_at and " 库存达到 "..v.stop_at or " 库存达到上限",
+        " 时会暂停联产，首批原料可能攒不齐。请按标记投料一次。"},W.DIM,w)
+    end
+  end
+end
 local function inputs(parent,c,w)
   local f=c.form.settings
+  for _,stock in ipairs(keys(c.form.accumulation)) do
+    local v=c.form.accumulation[stock]
+    label(parent,{"","自动积累 ",title("item",v.material)," × ",v.batch,"，为 ",title("item",stock),
+      " 预留至少 ",v.required," 件空间。无需额外投料。"},W.BLUE,w)
+  end
   if c.form.startup then
     local boxes=false
     label(parent,"一次性启动投料",W.GOLD)
     for _,v in ipairs(c.form.startup) do
       if v.kind=="item" then
         boxes=true
+        F.startup_reason(parent,v.blocked_sources,w)
         if v.shared then
           label(parent,{"",title("item",v.material),"    ",v.machines," 台机器共用回收带，每段带头放 ",v.count," 件。箱数和位置见编译报告。"},W.BLUE,w)
         else
           label(parent,{"",title("item",v.material),"    ",v.machines," 个箱，每箱 ",v.count," 件，合计 ",v.count*v.machines," 件。"},W.BLUE,w)
         end
       else
-        label(parent,{"",title("fluid",v.material),"    独立入口，",number(v.temperature)," °C。储罐达到标记值后自动停泵，随后请断开外源。"},W.BLUE,w)
+        F.startup_reason(parent,v.blocked_sources,w)
+        label(parent,{"",title("fluid",v.material),"    独立入口，",number(v.temperature)," °C。回路在制量 ",number(v.working),"，另留 ",number(v.margin),"。请持续供液到自动停泵。标记是罐内读数，实际投料还包括管网与机器存量。"},W.BLUE,w)
       end
+    end
+    for _,g in ipairs(c.form.liquid_guards or {}) do
+      label(parent,{"",title("fluid",g.fluid),"    回流优先，罐存高于 ",number(g.minimum)," 后才开启回路外的 ",#g.consumers," 道工序。"},W.DIM,w)
     end
     if boxes then
       select_one(parent,"启动箱",{{"manual","木箱 · 手动放入"},{"request","申请箱 · 独立物流网"}},f.startup_mode,{cc="setting",key="startup_mode"})
@@ -344,7 +362,6 @@ function F.change(c,e)
   if a=="device" or a=="single" then p.devices[k]=c.devices[k]
   elseif a=="adjustable" then p.adjustable=f.adjustable
   elseif a=="optimization" and k=="shape" then p.shape=value
-  elseif a=="setting" and k=="objective" then p.objective=f.objective
   elseif a=="limit" and f.limit and f.limit>=1 and f.limit<=32 then p.limit=f.limit end
   return refresh
 end
@@ -357,7 +374,7 @@ function F.settings(c)
   end
   local out={optimization=f.optimization,limit=f.limit,fixed_machines=f.fixed_machines,
     outlet_reserves=f.outlet_reserves,
-    delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,objective=f.objective,input_tier=f.input_tier,
+    delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,input_tier=f.input_tier,
     input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}
   for _,group in ipairs(groups) do
     local k=group[1]

@@ -50,7 +50,6 @@ local function redraw(player,s)
 end
 local function open(player)
   local s=state(player)
-  refresh(player,s)
   Client.monitor(player.index,nil,true)
   redraw(player,s)
   Client.monitor(player.index)
@@ -93,11 +92,11 @@ local function click(event)
     UI.status(player)
     return
   end
-  -- Never apply an action from the previous plan to the new factory.
-  if a=="sync" or a=="export" or (a=="tab" and id==4) or a=="cc_connect" or
-     a=="cc_compile" or a=="cc_verify" or a=="cc_take" or a=="cc_resume" then
-    if refresh(player,s) then redraw(player,s) return end
-    if a=="sync" then return end
+  -- Only this button imports Planner data. Every other action operates
+  -- on the plan the player can see, including while the game is paused.
+  if a=="sync" then
+    if refresh(player,s) then redraw(player,s) end
+    return
   end
   if a=="export" then
     local ok,msg=pcall(Client.export,player,s)
@@ -165,6 +164,13 @@ local function click(event)
 end
 script.on_init(init)
 script.on_configuration_changed(init)
+-- A newly unlocked ingredient recipe can change the cost of any layout,
+-- even if the production graph itself has not changed.
+script.on_event({defines.events.on_research_finished,defines.events.on_research_reversed},function(event)
+  local force=event.research.force.index
+  storage.research_epoch=storage.research_epoch or {}
+  storage.research_epoch[force]=(storage.research_epoch[force] or 0)+1
+end)
 script.on_event({defines.events.on_player_created,defines.events.on_player_joined_game},function(e) setup(game.get_player(e.player_index)) end)
 script.on_event(defines.events.on_player_removed,function(e)
   Client.drop(e.player_index)
@@ -200,8 +206,7 @@ local function advance(index,c,event)
   local s=state(p)
   local ok,action=pcall(Client.advance,p,s,c,event)
   if not ok then Client.error(c,action) action=true end
-  if action=="resync" then refresh(p,s) redraw(p,s)
-  elseif action=="delivered" then UI.close(p)
+  if action=="delivered" then UI.close(p)
   elseif s.tab==4 and p.gui.screen.fcc_main then
     if action and action~="progress" then UI.draw(p,s)
     elseif action=="progress" or game.ticks_played%15==0 then Bench.progress(p.gui.screen.fcc_main,c) end
@@ -238,14 +243,9 @@ script.on_event(defines.events.on_tick,function()
     if c.pending or c.poll_at then advance(index,c) end
   end
 end)
--- FP has no factory-changed event. Closed windows do no polling. On open,
--- export, submit and paste the live selection is always checked immediately.
-script.on_nth_tick(120,function()
+-- This heartbeat only checks the local backend. It never exports a plan.
+script.on_nth_tick(360,function()
   for _,p in pairs(game.connected_players) do
-    if p.gui.screen.fcc_main then
-      local s=state(p)
-      if refresh(p,s) then redraw(p,s) end
-      if game.tick%360==0 and Client.monitor(p.index,nil,true) then UI.status(p) end
-    end
+    if p.gui.screen.fcc_main and Client.monitor(p.index,nil,true) then UI.status(p) end
   end
 end)

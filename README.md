@@ -96,11 +96,11 @@ cmake --build --preset win-x64 --target package
 
 在 `build/win-x64/` 下分别取得 `FactoryCC-Backend-<版本>-win-x64.zip` 和 `factorycc_<版本>.zip`。两种预设使用同一套 C++20 编译器源码。需要了解从生产计划到可重放设计的流程，请看[工程结构](docs/architecture.md)和[操作手册](docs/guide.md)。
 
-**源码归档**　[下载 r2 后端源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.5-r2.zip)。本次仅发布后端，标签内的 Mod 源码仍是旧版。游戏内请使用模组站配套的手动同步版。
+**源码归档**　[下载 0.2.5 r2 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.5-r2.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
 
 ## English quick start
 
-FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. For 0.2.5 r2, use the manual-sync Mod Portal build. The older auto-sync mod in this backend tag uses a different protocol.
+FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. For 0.2.5 r2, use the manual-sync mod. The matching mod source is in [mods/factorycc](mods/factorycc).
 
 - **Offline demo** — Extract both files together. Open PowerShell in that directory and run `.\FactoryCC.exe --web`. Click **编译蓝图** to compile the bundled example and **复制蓝图** to copy the result.
 - **In game** — Enable Factory Planner and the matching FactoryCC mod from the Factorio Mod Portal. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single player, select a solved factory, press **Ctrl + Shift + F** and click **导入 FP 规划**. Use **同步 FP 规划** to pull later changes.

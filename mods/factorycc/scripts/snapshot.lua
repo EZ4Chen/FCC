@@ -1,6 +1,7 @@
 local Snapshot = {}
 local capture_ports = require("scripts.fluid_ports")
 local capture_hardware = require("scripts.hardware")
+local capture_construction = require("scripts.construction")
 local function prepare_surface(s)
   s.request_to_generate_chunks({0,0}, 1); s.force_generate_chunk_requests()
   local tiles={}; for x=-32,32 do for y=-32,32 do tiles[#tiles+1]={name="lab-dark-1",position={x,y}} end end
@@ -66,7 +67,7 @@ end
 -- FP's amount is the number affecting EACH machine. amount_per_machine
 -- is an estimate for electricity accounting. Measure the actual combination
 -- on this disposable surface so game profiles and quality apply exactly once.
-local function measure_beacons(machine,plan,proto)
+local function measure_beacons(machine,plan,proto,recipe,research)
   local placed={}
   if not proto then return nil,placed end
   local n=plan.amount
@@ -78,19 +79,34 @@ local function measure_beacons(machine,plan,proto)
     or radius%1~=0 or radius<1 or radius>64 then
     error("无法按网格验证插件塔 "..proto.name.." 的范围、供电或数量。",0)
   end
+  -- Measure a discrete response curve in the actual mod set. Speed is
+  -- not linear in tower count. Keep the requested reading as an anchor.
   local modules
+  local profile={}
+  local source=machine.prototype.electric_energy_source_prototype
+  local limit=source and 256 or n
+  local function measure()
+    if not source or machine.beacons_count~=#placed then return end
+    local effects=machine.effects or {}
+    local active=machine.prototype.get_max_energy_usage(machine.quality)*60*math.max(0.2,1+(effects.consumption or 0))
+    profile[#profile+1]={count=#placed,speed=machine.crafting_speed,watts=active+source.drain*60,
+      bonus=math.min(machine.productivity_bonus+research,recipe.maximum_productivity or math.huge),
+      quality_probability=math.max(0,effects.quality or 0)}
+  end
+  measure()
   local function add(x,y)
-    if #placed>=n or (x+side>0 and x<w and y+side>0 and y<h) then return end
+    if #placed>=limit or (x+side>0 and x<w and y+side>0 and y<h) then return end
     local t=machine.surface.create_entity{name=proto.name,quality=quality,force=machine.force,
         position={x+side/2,y+side/2}}
     if not t then error("无法测量插件塔 "..proto.name,0) end
     modules=install_modules(t,plan)
     placed[#placed+1]=t
+    measure()
   end
   -- Pack disjoint rings, starting with the outside corners. A standard
   -- 3x3 machine admits four towers on either side and two at either end.
   local lo,rx,ry=1-radius-side,w+radius-1,h+radius-1
-  while #placed<n and lo<=rx and lo<=ry do
+  while #placed<limit and lo<=rx and lo<=ry do
     for x=lo,rx,side do
       add(x,lo)
       if ry-lo>=side then add(x,ry) end
@@ -101,11 +117,12 @@ local function measure_beacons(machine,plan,proto)
     end
     lo,rx,ry=lo+side,rx-side,ry-side
   end
+  while #placed>n do table.remove(placed).destroy() end
   if #placed~=n or machine.beacons_count~=n or #machine.get_beacons()~=n then
     error(machine.name.." 计划每台受 "..n.." 座 "..proto.name.." 影响，实测仅有 "..machine.beacons_count.." 座生效。请核对范围和接收限制。",0)
   end
   local inv=placed[1].get_module_inventory()
-  return {amount=n,quality=quality,radius=radius,watts=proto.get_max_energy_usage(quality)*60,
+  return {amount=n,quality=quality,radius=radius,profile=source and profile or nil,watts=proto.get_max_energy_usage(quality)*60,
           module_slots=inv and #inv or 0,module_inventory=defines.inventory.beacon_modules,
           prototype={type=proto.type,name=proto.name,width=side,height=side,blueprint_modules=modules}},placed
 end
@@ -168,7 +185,7 @@ function Snapshot.capture(packed, force, config)
             if not compatible then error("计划熔炉不接受配方："..name,0) end
           end
           local modules=install_modules(machine,line.machine)
-          local beacon,towers=measure_beacons(machine,line.beacon,tower)
+          local beacon,towers=measure_beacons(machine,line.beacon,tower,recipe,force.recipes[name].productivity_bonus)
           local ports={}
           for _,direction in ipairs{0,4,8,12} do
             machine.direction=direction
@@ -212,6 +229,7 @@ function Snapshot.capture(packed, force, config)
     end
     walk(packed.top_floor,"floor")
     snapshot.hardware=capture_hardware(force)
+    snapshot.construction=capture_construction(force)
     -- A planner export must also work in a world that has replaced the
     -- default kit. Project the requested single-device rules from the
     -- same catalogue as the optimizer. Never invent a missing prototype.
@@ -259,7 +277,8 @@ function Snapshot.capture(packed, force, config)
   end)
   game.delete_surface(surface)
   if not ok then error(err,0) end
-  snapshot.signature=helpers.encode_string(helpers.table_to_json({planner=packed,mods=script.active_mods,rules=snapshot.rules,hardware=snapshot.hardware,evaluated=snapshot.evaluated}))
+  snapshot.signature=helpers.encode_string(helpers.table_to_json({planner=packed,mods=script.active_mods,rules=snapshot.rules,
+    hardware=snapshot.hardware,evaluated=snapshot.evaluated,construction=snapshot.construction}))
   return snapshot
 end
 return Snapshot

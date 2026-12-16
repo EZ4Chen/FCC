@@ -11,6 +11,44 @@ local function modules(machine)
 end
 local function valid(n) return type(n)=="number" and n>=0 and n<math.huge end
 
+-- FP cancels a recipe's own returns before exporting its line ports.
+-- Retain the original, unmodified recipe quantities for display only.
+local function returns(line,temperatures,material)
+  local recipe=prototypes.recipe[line.recipe]
+  if not recipe then return end
+  local found,ingredients={},recipe.ingredients
+  for _,p in ipairs(recipe.products) do
+    if p.type=="item" or p.type=="fluid" then
+      local temp=p.type=="fluid" and (p.temperature or prototypes.fluid[p.name].default_temperature) or nil
+      local selected=temperatures[p.name]
+      local take=0
+      for _,i in ipairs(ingredients) do
+        if i.type==p.type and i.name==p.name and (not temp or ((not selected or temp==selected) and
+            temp>=(i.minimum_temperature or -math.huge) and temp<=(i.maximum_temperature or math.huge))) then
+          take=take+i.amount
+        end
+      end
+      if take>0 then
+        local n=material({proto={category=p.type,name=p.name},amount=0},temp)
+        local v=found[n.id]
+        if not v then
+          v={net=n.id,line=line.id,take=take,give=0,minimum=0}
+          found[n.id]=v
+          line.returns[#line.returns+1]=v
+          n.returns=n.returns or {}
+          n.returns[#n.returns+1]=v
+        end
+        local chance=p.independent_probability or p.probability or 1
+        local bounds=p.shared_probability
+        if bounds and bounds.max then chance=chance*(bounds.max-bounds.min) end
+        local lo,hi=p.amount or p.amount_min,p.amount or p.amount_max
+        v.give=v.give+chance*((lo+hi)/2+(p.extra_count_fraction or 0))
+        if chance==1 then v.minimum=v.minimum+lo end
+      end
+    end
+  end
+end
+
 function P.parse(factory)
   if not factory or not factory.top_floor then error("请先在 Factory Planner 选择并求解工厂。",0) end
   local g={name=type(factory.name)=="string" and factory.name or "Factory Planner",lines={},nets={},
@@ -61,7 +99,7 @@ function P.parse(factory)
         if m.amount==0 then g.skipped=g.skipped+1
         else
           local line={id=#g.lines+1,path=here,recipe=name(l.recipe),machine=name(m),quality=quality(m),
-            amount=m.amount,count=math.max(1,math.ceil(m.amount-1e-8)),inputs={},outputs={},modules=modules(m)}
+            amount=m.amount,count=math.max(1,math.ceil(m.amount-1e-8)),inputs={},outputs={},returns={},modules=modules(m)}
           if l.beacon and name(l.beacon) then
             line.beacon={name=name(l.beacon),quality=quality(l.beacon),amount=l.beacon.amount,
               per=l.beacon.amount_per_machine,modules=modules(l.beacon)}
@@ -80,6 +118,7 @@ function P.parse(factory)
           end
           for _,v in ipairs(l.products or {}) do port(line,v,"outputs","产物") end
           for _,v in ipairs(l.byproducts or {}) do port(line,v,"outputs","副产物") end
+          returns(line,temperatures,material)
         end
       end
     end
@@ -162,21 +201,33 @@ local function same(a,b)
   for k in pairs(b) do if a[k]==nil then return false end end
   return true
 end
+-- Neither Planner's private attachments nor its checklist belong to a
+-- production plan. Don't cache them in the save or send them to the host.
+local function strip_annotations(floor)
+  for _,line in ipairs(floor.lines or {}) do
+    line.comment,line.done=nil,nil
+    if line.class=="Floor" then strip_annotations(line) end
+  end
+end
 function P.read(player,s)
   if not (remote.interfaces["fp-interface"] or {}).export_current_factory then error("未找到 Factory Planner 导出接口。",0) end
   local packed=remote.call("fp-interface","export_current_factory",player.index)
+  if packed then
+    packed.notes,packed.blueprint_strings=nil,nil
+    if packed.top_floor then strip_annotations(packed.top_floor) end
+  end
   if packed and s and s.g and same(s.packed,packed) then
     return s.g,s.packed,P.context(player,s.g)
   end
   local graph=P.parse(packed)
   return graph,packed,P.context(player,graph)
 end
--- Capture from exactly the same export that supplied the graph. A research
--- change unrelated to the loaded recipes or arms leaves the graph usable.
+-- Invalidate cached snapshots when the force's construction recipes change.
 local Snapshot=require("scripts.snapshot")
 function P.context(player,g)
   local force=player.force
-  local signature={force.index,force.inserter_stack_size_bonus,force.bulk_inserter_capacity_bonus}
+  local signature={force.index,force.inserter_stack_size_bonus,force.bulk_inserter_capacity_bonus,
+    storage.research_epoch and storage.research_epoch[force.index] or 0}
   if script.active_mods.bobinserters then
     for _,id in ipairs({"bob-long-inserters-1","bob-long-inserters-2","bob-more-inserters-1","bob-more-inserters-2","bob-near-inserters"}) do
       local t=force.technologies[id]

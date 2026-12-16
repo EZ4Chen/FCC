@@ -11,12 +11,24 @@ local function links(g,focus,external)
         edges[#edges+1]=e
         pairsByKey[key]=e
       end
-      if (#n.sources>1 or n.input and #n.sources>0) and b<=#g.lines then e.shared=true end
+      if (#n.sources>1 or n.input and #n.sources>0) and b<=#g.lines and a~=b then e.shared=true end
       if e.nets[#e.nets]~=n.id then e.nets[#e.nets+1]=n.id end
+    end
+    -- A net producer may itself need a gross input. Connect its possible
+    -- suppliers, without adding the per-craft return to the net balance.
+    local sinks=n.sinks
+    if n.returns then
+      sinks={}
+      local seen={}
+      for _,p in ipairs(n.sinks) do sinks[#sinks+1]=p seen[p.line]=true end
+      for _,p in ipairs(n.returns) do
+        if not focus or p.line==focus then add(p.line,p.line) end
+        if not seen[p.line] then sinks[#sinks+1]=p end
+      end
     end
     if external then
       if n.input then
-        for _,p in ipairs(n.sinks) do
+        for _,p in ipairs(sinks) do
           if not focus or p.line==focus then add(n.input.id,p.line) end
         end
       end
@@ -32,18 +44,18 @@ local function links(g,focus,external)
     if focus then
       local supplies,uses=false,false
       for _,p in ipairs(n.sources) do if p.line==focus then supplies=true break end end
-      for _,p in ipairs(n.sinks) do if p.line==focus then uses=true break end end
-      if supplies then for _,p in ipairs(n.sinks) do add(focus,p.line) end end
+      for _,p in ipairs(sinks) do if p.line==focus then uses=true break end end
+      if supplies then for _,p in ipairs(sinks) do add(focus,p.line) end end
       if uses then for _,p in ipairs(n.sources) do add(p.line,focus) end end
-    elseif #n.sources*#n.sinks>#n.sources+#n.sinks then
+    elseif #n.sources*#sinks>#n.sources+#sinks then
       -- All sources feed the same material pool. Drawing every possible
       -- source/sink pair would imply routes that Planner never specified.
       local id=#g.lines+#g.boundaries+#hubs+1
       hubs[#hubs+1]={id=id,net=n.id,role="shared",amount=n.supply}
       for _,a in ipairs(n.sources) do add(a.line,id) end
-      for _,b in ipairs(n.sinks) do add(id,b.line) end
+      for _,b in ipairs(sinks) do add(id,b.line) end
     else
-      for _,a in ipairs(n.sources) do for _,b in ipairs(n.sinks) do
+      for _,a in ipairs(n.sources) do for _,b in ipairs(sinks) do
         add(a.line,b.line)
       end end
     end

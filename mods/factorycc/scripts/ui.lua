@@ -170,6 +170,16 @@ local function node(parent,s,n,model,cell)
   end
 end
 
+local function batch_flow(g,v)
+  local n=g.nets[v.net]
+  local guaranteed=math.min(v.take,v.minimum)
+  local delta=v.give-v.take
+  local change=(delta<0 and "净耗 " or delta>0 and "净增 " or "净变动 ")..number(math.abs(delta))
+  local variable=v.minimum<v.give-1e-8
+  local output=(variable and "期望产出 " or "产出 ")..number(v.give)
+  return {"",title(n.kind,n.name,n.temperature),"   投入 "..number(v.take).."   "..output,
+    "\n"..(variable and "保证返还 " or "返还 ")..number(guaranteed).."   "..(variable and "期望" or "")..change}
+end
 local function edge_hint(g,model,e)
   local function endpoint(id)
     if g.lines[id] then return title("recipe",g.lines[id].recipe) end
@@ -177,6 +187,16 @@ local function edge_hint(g,model,e)
     return roles[b.role]
   end
   local text={"",endpoint(e.a),"  →  ",endpoint(e.b)}
+  local loop=e.a==e.b and g.lines[e.a] and g.lines[e.a].returns
+  if loop and #loop>0 then
+    text[#text+1]="\n工序内回流 · 每批基础配方，未计生产力加成"
+    for i,v in ipairs(loop) do
+      if i>7 then text[#text+1]="\n…" break end
+      text[#text+1]="\n"
+      text[#text+1]=batch_flow(g,v)
+    end
+    return text
+  end
   for i,id in ipairs(e.nets) do
     if i>7 then text[#text+1]="\n…" break end
     local n=g.nets[id]
@@ -315,9 +335,14 @@ local function devices(parent,s,w)
   if l.fuel and l.fuel.name then label(c,"燃料  "..l.fuel.name,nil,cw) end
   if l.beacon then
     label(c,{"",title("entity",l.beacon.name),"   ",l.beacon.quality},nil,cw)
-    label(c,"每台受 "..number(l.beacon.amount).." 座塔影响",DIM,cw)
+    label(c,"FP 基准 "..number(l.beacon.amount).." 座/台，实际覆盖见编译报告",DIM,cw)
     if l.beacon.per then label(c,"FP 估算用电按每台 "..number(l.beacon.per).." 座分摊",DIM,cw) end
     modules(c,l.beacon.modules,cw)
+  end
+  if l.returns and #l.returns>0 then
+    label(c,"工序内回流 · 每批基础配方",GOLD,cw)
+    for _,v in ipairs(l.returns) do label(c,batch_flow(s.g,v),nil,cw) end
+    label(c,"未计生产力加成。一次投料见编译结果。",DIM,cw)
   end
   label(r,"→",GREEN)
   port_list(r,s,l.outputs,side,"输出  ·  工序合计",GREEN)
@@ -401,12 +426,14 @@ function U.status(player)
   if not frame then return end
   local l=frame.header.backend
   local caption,color,tip=connection(player.index)
-  l.caption="●  "..caption
-  l.style.font_color=color
-  l.tooltip=tip
+  if l.caption~="●  "..caption then
+    l.caption="●  "..caption
+    l.style.font_color=color
+  end
+  if l.tooltip~=tip then l.tooltip=tip end
   local r=Diagnostics.last[player.index]
   local export=frame.header.diagnostic
-  export.visible=r~=nil
+  if export.visible~=(r~=nil) then export.visible=r~=nil end
   if r then
     local d=r.diagnostic
     export.tooltip=d.id.."   "..d.stage.."\n"..d.error.."\n保存到 script-output/factorycc/reports。含 Mod 清单、可用的生产快照与编译设置，不含工厂名称、备注和蓝图。仅写入本机。"
@@ -465,15 +492,15 @@ function U.draw(player,s)
   else label(bar,"生产规划",GOLD) end
   fill(bar)
   if s.packed then
-    local export=button(bar,"导出快照","export",nil,"将当前工厂及设备目录写入 script-output/factorycc，供离线网页导入。")
+    local export=button(bar,"导出快照","export",nil,"将已导入的工厂及设备目录写入 script-output/factorycc，供离线网页导入。")
     export.enabled=not game.is_multiplayer()
     if not export.enabled then export.tooltip="导出编译快照仅支持单人游戏。" end
-    local b=button(bar,"编译蓝图","tab",4,"用当前工厂和本机后端生成可拿取的蓝图。")
+    local b=button(bar,"编译蓝图","tab",4,"编译已导入的规划。如果已在 FP 中修改，请先同步。")
     b.toggled=s.tab==4
     b.enabled=not game.is_multiplayer()
     if not b.enabled then b.tooltip="本机编译仅支持单人游戏。" end
   end
-  button(bar,g and "FP 自动同步" or "刷新 FP","sync",nil,"跟随 Factory Planner 当前工厂。点击立即检查。新计划沿用你的设备和布局偏好，进料规则重新设置，旧蓝图失效。","fcc_import")
+  button(bar,g and "同步 FP 规划" or "导入 FP 规划","sync",nil,"读取 Factory Planner 当前工厂。修改或切换工厂后，请手动同步。计划变化时保留设备和布局偏好，重置进料规则和旧蓝图。","fcc_import")
   if g then
     local tabs=row(body)
     for i,text in ipairs{"产线图","机器组","物料供需"} do
@@ -529,9 +556,9 @@ function U.draw(player,s)
   local content=col(host)
   if not g then
     content.style.padding=24
-    label(content,"等待 Factory Planner 当前工厂",GOLD).style.font="heading-1"
+    label(content,"从 Factory Planner 导入规划",GOLD).style.font="heading-1"
     label(content,s.error or "请在 Factory Planner 中选定并求解工厂。",nil,w-60)
-    label(content,"返回这里会自动同步。查看产线图无需开启本机后端。",DIM,w-60)
+    label(content,"点击右上角的「导入 FP 规划」。查看产线图无需开启本机后端。",DIM,w-60)
   elseif s.tab==1 then
     local anchor=overview(content,s,w,h,model)
     if anchor then sc.scroll_to_element(anchor,"top-third") end
@@ -575,7 +602,7 @@ function U.draw(player,s)
       end
     end
   else
-    label(body,"只读跟随 Factory Planner 当前工厂",DIM)
+    label(body,"使用已导入的规划，修改后请手动同步",DIM)
   end
   if fresh then frame.force_auto_center() player.opened=frame end
 end
