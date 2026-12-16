@@ -123,7 +123,8 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
         auto& a=s.assets[i];int tier=beltGrade(p,a);
         if(tier>demand[i]){
             a.name=p.hw.belts[demand[i]].name;
-            ++changes.belts;changes.saving+=p.hw.channels.price[tier]-p.hw.channels.price[demand[i]];
+            ++changes.belts;
+            changes.saving+=p.hw.prices.at(p.hw.belts[tier].name)-p.hw.prices.at(a.name);
         }
     }
 
@@ -147,7 +148,8 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
             require(occupied.insert(resource(j)).second,"overlapping underground span");
         if(grade<span.grade){
             a.name=b.name=p.hw.belts[grade].tunnel;
-            ++changes.pairs;changes.saving+=10*(p.hw.channels.price[span.grade]-p.hw.channels.price[grade]);
+            ++changes.pairs;
+            changes.saving+=2*(p.hw.prices.at(p.hw.belts[span.grade].tunnel)-p.hw.prices.at(a.name));
         }
     }
     return changes;

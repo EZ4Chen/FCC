@@ -311,7 +311,36 @@ struct Board {
             erase_if(sites,[&](Point t){return abs(q.x-t.x)<side&&abs(q.y-t.y)<side;});
         }
     }
-    void reserve(const Problem& p,FactoryState& s,vector<int>* conflicts=nullptr){
+    // Resolve one witness on failure. The routing grid itself stays compact.
+    J occupant(const Problem& p,const FactoryState& s,Point q,const set<int>& starts,int checked)const{
+        auto inside=[&](Point a,int size){
+            return q.x>=a.x&&q.y>=a.y&&q.x<a.x+size&&q.y<a.y+size;
+        };
+        if(q.x<0||q.y<0||q.x>=s.width||q.y>=s.height)return "boundary";
+        for(int j=0;j<int(s.machines.size());++j)if(inside(s.machines[j].origin,p.module(j).size))
+            return {{"machine",j+1},{"line",p.module(j).key}};
+        for(auto& a:s.assets)if(inside(a.p,p.hw.side(a.name))||
+           (p.hw.twoTiles(a.name)&&q==secondCell(a.p,a.dir)))return {{"device",a.name},{"material",a.net}};
+        for(int j=0;j<int(s.tracks.size());++j){
+            auto& t=s.tracks[j];
+            if(t.dir<0){
+                if(ranges::find(t.manifold,q)==t.manifold.end()&&ranges::none_of(t.taps,[&](auto& u){
+                    return u.p==q||u.p+t.bypass==q;
+                }))continue;
+            }else{
+                Point first=starts.contains(j)?t.taps.front().p:t.start();
+                if(t.mate>=0&&q!=t.feed){
+                    if(t.mate<j)continue;
+                    first=t.feed+delta[t.entry];
+                }
+                Point last=t.mate<0&&!t.ordered&&j>=checked?t.taps.back().p:t.end();
+                if(distance(first,q)+distance(q,last)!=distance(first,last))continue;
+            }
+            return {{"track",j},{"group",t.group},{"material",t.key}};
+        }
+        return inside({0,0},p.hw.supply(s.powerPrototype).front().size)?"supply":"port";
+    }
+    void reserve(const Problem& p,FactoryState& s,ExitConflicts* conflicts=nullptr){
         machines(p,s);
         for(auto& a:s.assets){
             if(p.hw.twoTiles(a.name))claim(secondCell(a.p,a.dir));
@@ -340,8 +369,14 @@ struct Board {
             // This makes a collision with an arm or another row independent
             // of which track happened to be visited first.
             Point last=conflicts&&t.mate<0&&!t.ordered?t.taps.back().p:t.end();
+            set<Point> below;
+            if(t.underArms)for(int j=1;j<int(t.taps.size());++j){
+                Point a=t.taps[j-1].p,z=t.taps[j].p;
+                if(t.tunnel(a,z))for(int k=2;k<distance(a,z)-1;++k)below.insert(a+delta[t.dir]*k);
+            }
             for(Point q=head;;q=q+delta[t.dir]){
-                claim(q);if(q==last)break;
+                if(!below.contains(q))claim(q);
+                if(q==last)break;
             }
         }
         for(auto& c:s.circuits)if(c.output){
@@ -363,10 +398,21 @@ struct Board {
             for(int i=0;i<int(s.tracks.size());++i){
                 auto& t=s.tracks[i];
                 if(t.dir<0||t.ordered||t.mate>=0||t.leaveOnTap)continue;
-                if(wall.at(index(t.end())))conflicts->push_back(i);
-                else claim(t.end());
+                if(!wall.at(index(t.end()))){claim(t.end());continue;}
+                Point opposite=t.taps.front().p-delta[t.dir];
+                bool free=!wall.at(index(opposite));
+                // With two fixed ends a reversal still requires both cells.
+                bool reversible=free&&(starts.contains(i)||t.enterOnTap);
+                if(conflicts->ids.empty()||(conflicts->reversible&&!reversible)){
+                    conflicts->example={{"material",t.key},{"track",i},{"group",t.group},
+                        {"cell",t.end()},{"owner",occupant(p,s,t.end(),starts,i)},
+                        {"opposite",opposite},{"reversible",reversible}};
+                    if(!free)conflicts->example["opposite_owner"]=occupant(p,s,opposite,starts,i);
+                }
+                conflicts->ids.push_back(i);
+                conflicts->reversible&=reversible;
             }
-            if(!conflicts->empty())throw Blocked("occupied exit");
+            if(!conflicts->ids.empty())throw Blocked("occupied exit",-1,conflicts->example.at("material").get<string>());
         }
         protectOutletGaps(p,s);
         reserveInputs(p,s);
@@ -394,11 +440,7 @@ struct Board {
             int tank=s.add({x,3},p.hw.tank.name,0,0,key);
             int latch=s.add({control,1},"decider-combinator",0,0,key);
             int marker=s.add({control,0},"constant-combinator",0,0,key);
-            int threshold=max(1,int(ceil(p.hw.tank.volume/4)));
-            // A loop can export its own catalyst. Lock the priming inlet
-            // before the outlet can consume the first batch.
-            if(auto hold=p.retention.find(key);hold!=p.retention.end())
-                threshold=min(threshold,hold->second.minimum);
+            int threshold=p.primingCutoff(key);
             s.fills.push_back({key,port,pump,tank,latch,marker,threshold,{x+outlet,depth-1}});
         }
         logistics(p,s);

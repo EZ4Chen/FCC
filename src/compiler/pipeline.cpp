@@ -1,4 +1,5 @@
 #include <fcc/compiler.hpp>
+#include <fcc/economy.hpp>
 #include "emit/blueprint.hpp"
 #include <format>
 
@@ -123,11 +124,23 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         map<string,int> failures;
         map<string,int> affected;
         map<string,map<string,int>> byReason;
-        J lane;
+        J lane,exit;
+        int reversed=0,routed=0;
         for(auto& e:search.at("trace")){
             if(e.value("reason","")=="machine footprint")throw Issue("AREA_LIMIT","仅生产机器的占地已超过面积上限",
                 {{"machine_area",e.at("machine_area")},{"limit",e.at("limit")}});
             if(e.contains("error"))++failures[str(e.at("error"))];
+            if(e.contains("exit_conflict")&&(exit.is_null()||(!exit.at("queued").get<bool>()&&
+               e.at("exit_conflict").at("queued").get<bool>()))){
+                exit=e.at("exit_conflict");
+                for(auto k:{"island","generation","version"})exit[k]=e.at(k);
+            }
+            if(e.contains("repair_of")){
+                ++reversed;
+                if(!exit.is_null()&&exit.at("version")==e.at("repair_of")&&exit.at("island")==e.at("island")&&
+                   exit.at("generation")==e.at("generation"))exit["outcome"]=e.value("error",e.value("phase",""));
+            }
+            if(e.contains("request")&&(e.contains("routed")||e.contains("routing_rounds")))++routed;
             if(!e.value("net","").empty()){
                 auto key=str(e.at("net"));
                 ++affected[key];
@@ -150,6 +163,8 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
             throw Issue("CATALYST_LANE_CAPACITY",format("催化剂 {} 回流需要 {:.9g} 件/秒，超过所选传送带的单侧容量 {:.9g} 件/秒。请允许更快的传送带。",
                 str(lane.at("material")),lane.at("required_rate").get<double>(),lane.at("available_rate").get<double>()),
                 lane);
+        if(cause=="storage bank capacity")cause="按当前箱容量和堆叠上限，缓冲区无法容纳所需库存";
+        if(cause=="occupied exit")cause="预留的传送带出口被占用";
         if(cause=="face capacity")cause="机器周围没有足够的机械臂安装位置来满足取放需求";
         if(cause=="no feasible terminal pair")cause="同一条混合带无法在这排机器上同时供应两种原料";
         if(cause=="inserter capacity")cause="当前排布下机械臂的取放速率不足";
@@ -161,53 +176,65 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         if(cause=="beacon interference")cause="相邻机列或拼接副本的插件塔会额外影响机器";
         if(!location.empty())cause+="（"+location+"）";
         if(failures.contains("body area"))cause="工厂主体超过面积上限";
-        throw Issue("NO_LAYOUT","本次预算内没有完整可行的布局"+(cause.empty()?string{}:"。常见原因是"+cause),
-                    {{"failures",failures},{"affected",affected},{"by_reason",byReason},{"search",config}});
+        J details={{"failures",failures},{"affected",affected},{"by_reason",byReason},{"search",config}};
+        if(!exit.is_null()){
+            if(!exit.contains("outcome"))exit["outcome"]=exit.at("queued").get<bool>()?"not tried":"not queued";
+            details["exit_conflict"]=move(exit);
+            details["reversal_attempts"]=reversed;
+            details["routing_attempts"]=routed;
+        }
+        throw Issue("NO_LAYOUT","本次预算内没有完整可行的布局"+(cause.empty()?string{}:"。常见原因是"+cause),move(details));
     }
     for(size_t i=1;i<frontier.size();++i)ensure(frontier.at(i-1).at("body_area")<frontier.at(i).at("body_area")&&
-        frontier.at(i-1).at("bill")>frontier.at(i).at("bill"),"面积和费用前沿无效");
-    bool economy=ir.value("objective","area")=="economy";
-    auto& winner=economy?frontier.back():frontier.front();
+        frontier.at(i-1).at("variable_us")>frontier.at(i).at("variable_us"),"主体面积与采集工时前沿无效");
     auto phase=Clock::now();
     J attempts=J::array(),points=J::array();
     for(auto& row:frontier)points.push_back({{"width",row.at("width")},{"height",row.at("height")},
                                            {"area",row.at("area")},{"bill",row.at("bill")},
+                                           {"variable_us",row.at("variable_us")},{"towers",row.value("tower_count",0)},
                                            {"body_area",row.at("body_area")},{"body_span",row.at("body_span")}});
     progress.stage("整厂静态复核");
     auto rebuild=[&](const J& row){
         const auto& placement=row.at("placement");
         auto replay=invoke(ir,profile,placement,true);
-        for(auto k:{"area","bill","width","height","body_area","body_span","body_origin","occupied","material_span"})
+        for(auto k:{"area","bill","variable_us","unpriced_key","width","height","body_area","body_span","body_origin","occupied","material_span"})
             ensure(replay.at("metrics").at(k)==row.at(k),"重放与入选方案不一致");
         if(row.contains("layout"))ensure(row.at("layout")==replay.at("layout"),"重放实体或物流分配不符");
         return materialize(ir,profile,placement,replay);
     };
-    Result result=rebuild(winner);
-    if(mode!="static"){
-        // A rejected design leaves the feasible set. With a lexicographic
-        // preference the best remaining closed design is always on its frontier.
-        vector<const J*> order;
-        for(auto& row:search.at("archive"))
-            if(row.value("shape_band",-1)==winner.value("shape_band",-1)&&
-               row.value("input_ports",-1)==winner.value("input_ports",-1))order.push_back(&row);
-        if(economy)stable_sort(order.begin(),order.end(),[](auto a,auto b){return a->at("bill")<b->at("bill");});
-        set<string> seen;
-        // All candidates share one time budget, starting at the first FB run.
-        auto deadline=Clock::now()+external.timeout;
+    // Rejected layouts must not define an unattainable ideal for the next
+    // FB attempt. Only the original shape and inlet class can compete.
+    vector<const J*> candidates;
+    const auto& first=frontier.front();
+    for(auto& row:search.at("archive"))
+        if(row.value("shape_band",-1)==first.value("shape_band",-1)&&
+           row.value("input_ports",-1)==first.value("input_ports",-1))candidates.push_back(&row);
+    auto effort=[](const J& row)->economy::Effort{return {row.at("variable_us"),str(row.at("unpriced_key"))};};
+    Result result;
+    auto deadline=Clock::time_point::max();
+    set<string> seen;
+    ensure(!candidates.empty(),"候选集与前沿不一致");
+    while(!candidates.empty()){
+        vector<economy::Candidate> options;
+        for(auto row:candidates)options.push_back({row->at("body_area"),effort(*row),
+                                                   row->at("area"),row->value("tower_count",0)});
+        auto choice=economy::select(options);
+        auto it=candidates.begin()+choice.winner;
+        const auto& winner=**it;
+        auto match=ranges::find_if(frontier,[&](auto& row){return row.at("placement")==winner.at("placement");});
+        ensure(!seen.empty()||match!=frontier.end(),"综合推荐未进入可行前沿");
+        auto next=rebuild(match==frontier.end()?winner:*match);
+        candidates.erase(it);
+        if(!seen.insert(str(next.summary.at("sig"))).second)continue;
+        result=move(next);
+        result.summary["selection"]=choice.balance.report(winner.at("body_area"),effort(winner));
+        if(mode=="static")break;
+        if(deadline==Clock::time_point::max())deadline=Clock::now()+external.timeout;
         measure(result,external,progress,deadline);
-        seen.insert(str(result.summary.at("sig")));
-        for(auto row:order){
-            if(result.report.at("passed")==true)break;
-            if(row->at("placement")==winner.at("placement"))continue;
-            auto next=rebuild(*row);
-            if(!seen.insert(str(next.summary.at("sig"))).second)continue;
-            attempts.push_back(result.report.at("attempts").back());
-            result=move(next);
-            measure(result,external,progress,deadline);
-        }
         attempts.push_back(result.report.at("attempts").back());
-        result.report["attempts"]=move(attempts);
+        if(result.report.at("passed")==true)break;
     }
+    if(mode!="static")result.report["attempts"]=move(attempts);
     result.report["elapsed_ms"]=elapsed(phase);
     result.frontier=move(points);
     result.profile=search.at("profile");

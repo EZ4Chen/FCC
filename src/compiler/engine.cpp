@@ -134,8 +134,9 @@ J optimize(const Problem& p,const Settings& cfg,int limit,WallTimes& elapsed,vec
         bestFit=min(bestFit,fit);
         if(cfg.aspect)r.metrics["shape_band"]=fit.first;
     }
-    stable_sort(done.begin(),done.end(),[](auto& a,auto& b){return a.value<b.value;});
-    J front=J::array(),archive=J::array();int best=INT_MAX;
+    J front=J::array(),archive=J::array();
+    vector<size_t> ids;
+    vector<fcc::economy::Candidate> options;
     set<string> structures;
     map<string,int> partitions;
     for(auto& r:done){
@@ -145,13 +146,24 @@ J optimize(const Problem& p,const Settings& cfg,int limit,WallTimes& elapsed,vec
         string key=row.value("grouping",string("paired"));
         row.erase("grouping");
         row["partition"]=partitions.try_emplace(move(key),int(partitions.size())).first->second;
-        row["placement"]=placement;archive.push_back(row);
-        if(r.value.bill>=best||cfg.preference(row)!=bestFit)continue;
-        best=r.value.bill;
+        if(cfg.preference(row)==bestFit){
+            auto& v=r.value;
+            ids.push_back(archive.size());
+            options.push_back({v.bodyArea,v.effort,v.area,v.beacons});
+        }
+        row["placement"]=placement;
+        archive.push_back(move(row));
+    }
+    if(!options.empty())for(auto index:fcc::economy::select(options).frontier){
+        auto id=ids[index];
+        auto& r=done[id];
+        auto& placement=r.placement;
+        auto row=archive.at(id);
         Timer replayTime(&elapsed.replay);
         auto rebuilt=replay(p,placement);
         require(rebuilt["metrics"]["area"]==r.value.area&&rebuilt["metrics"]["body_area"]==r.value.bodyArea&&
-                rebuilt["metrics"]["bill"]==best,"replay mismatch");
+                rebuilt["metrics"]["bill"]==r.value.bill&&rebuilt["metrics"]["variable_us"]==r.value.effort.us&&
+                rebuilt["metrics"]["unpriced_key"]==r.value.effort.unknown,"replay mismatch");
         row["layout"]=move(rebuilt["layout"]);front.push_back(move(row));
     }
     return {{"trace",move(trace)},{"archive",move(archive)},{"frontier",move(front)},
@@ -192,7 +204,7 @@ J dispatch(J request,SearchObserver observer){
     auto& production=request.at("production");
     bool resize=!production.value("fixed_machines",true);
     require(!resize||!production.contains("reserves"),"fluid reserves require fixed machines");
-    Hardware hardware(request.at("hardware"),production.at("nets"));
+    Hardware hardware(request.at("hardware"),production);
     if(resize)sizeMachines(production,hardware);
     for(auto& row:production.at("modules"))if(row.contains("beacon")){
         auto& b=row.at("beacon");string name=b.at("name");

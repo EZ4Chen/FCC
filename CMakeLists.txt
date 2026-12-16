@@ -22,10 +22,12 @@ target_compile_options(fcc_options INTERFACE
 
 # The physical engine owns the state of each layout search. The service
 # delay-loads the exact DLL whose digest is embedded in its resources.
+add_library(fcc_economy STATIC src/model/economy.cpp)
+target_link_libraries(fcc_economy PUBLIC fcc_options)
 add_library(fcc_engine SHARED src/compiler/engine.cpp src/compiler/routing/channel.cpp)
 set_target_properties(fcc_engine PROPERTIES OUTPUT_NAME factorycc)
 target_include_directories(fcc_engine PRIVATE src/compiler)
-target_link_libraries(fcc_engine PRIVATE fcc_options)
+target_link_libraries(fcc_engine PRIVATE fcc_options fcc_economy)
 
 add_library(fcc_model STATIC src/model/catalog.cpp src/model/contract.cpp src/model/codec.cpp)
 target_link_libraries(fcc_model PUBLIC fcc_options PRIVATE fcc_zlib bcrypt crypt32)
@@ -40,7 +42,7 @@ add_library(fcc_compiler STATIC
   src/compiler/emit/blueprint.cpp
   src/compiler/pipeline.cpp)
 target_include_directories(fcc_compiler PRIVATE src/compiler)
-target_link_libraries(fcc_compiler PUBLIC fcc_model fcc_factorio PRIVATE fcc_engine fcc_bench)
+target_link_libraries(fcc_compiler PUBLIC fcc_model fcc_factorio PRIVATE fcc_engine fcc_bench fcc_economy)
 
 set(web "${CMAKE_CURRENT_SOURCE_DIR}/web")
 set(data "${CMAKE_CURRENT_SOURCE_DIR}/resources/prototypes")

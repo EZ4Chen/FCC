@@ -95,7 +95,7 @@ vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
             int width=distance(t.taps.front().p,t.taps.back().p)+1;
             int keep=10*distance(v.a,v.b)/max(10,p.hw.channels.reach+1);
             v.potential=cost[v.end]-cost[v.begin]-
-                (width+keep)*p.hw.channels.price[1]-p.hw.prices.at(p.hw.belts[c.tier].splitter);
+                (width+keep)*p.hw.prices.at(p.hw.belts[1].name)-p.hw.prices.at(p.hw.belts[c.tier].splitter);
             cuts.push_back(v);
         }
     }

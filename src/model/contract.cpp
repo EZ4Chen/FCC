@@ -3,7 +3,7 @@
 namespace fcc {
 namespace {
 constexpr int machineLimit=4096;
-constexpr initializer_list<string_view> controls={"limit","fixed_machines","delivery","surplus_output","outlet_reserves","regulation","objective",
+constexpr initializer_list<string_view> controls={"limit","fixed_machines","delivery","surplus_output","outlet_reserves","regulation",
     "input_layout","input_tier","input_rules","allowed_devices","adjustable","startup_mode","reserves","optimization"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
@@ -41,7 +41,7 @@ void machine(const J& m,const string& key,bool burner){
     checkModules(m,key);
     if(m.contains("beacon")){
         const auto& b=m.at("beacon");
-        keys(b,{"name","quality","count","size","radius","watts","inventory","module_slots","upgrades"},"插件塔");
+        keys(b,{"name","quality","count","size","radius","watts","inventory","module_slots","upgrades","profile"},"插件塔");
         ensure(!str(b.at("name")).empty()&&!str(b.at("quality")).empty(),"缺少插件塔型号或品质 "+key);
         number(b.at("count"),1,256,"每台覆盖塔数 "+key);
         number(b.at("radius"),1,64,"插件塔范围 "+key);
@@ -50,6 +50,22 @@ void machine(const J& m,const string& key,bool burner){
         ensure(dims.size()==2&&dims.at(0)==dims.at(1),"需要方形插件塔 "+key);
         positive(b.at("watts"),key,true);
         checkModules(b,key+" 插件塔");
+        if(b.contains("profile")){
+            auto& profile=b.at("profile");
+            ensure(m.value("electric",false)&&!m.contains("fuel")&&profile.is_array()&&profile.size()<=257,
+                   "插件塔覆盖测量与供能方式不符 "+key);
+            bool found=false;
+            int previous=-1;
+            for(auto& v:profile){
+                keys(v,{"count","speed","watts"},"插件塔测量");
+                int n=number(v.at("count"),0,256,key);
+                ensure(n>previous,"覆盖测量需按数量严格递增 "+key);
+                previous=n;
+                positive(v.at("speed"),key);positive(v.at("watts"),key,true);
+                if(n==b.at("count"))found=nearly(v.at("speed"),m.at("speed"),1.e-8)&&nearly(v.at("watts"),m.at("watts"),1.e-8);
+            }
+            ensure(found,"插件塔测量缺少与计划一致的速度和功率 "+key);
+        }
     }
 }
 void directions(const J& ir){
@@ -70,6 +86,48 @@ void directions(const J& ir){
     ensure(axis.size()<=1,"贯通带需要沿同一拼接轴");
     for(auto& [item,r]:rules.items())if(!r.value("through",false))
         ensure(!axis.contains(one(str(r.at("edge")),{"top","bottom"})),"拼接会挡住入口 "+item);
+}
+// A side consumer on an unprimed liquid circuit must not run away
+// with the circulating charge. Only guard customers outside the loop.
+// Simultaneous withdrawals by those customers count as one extra wave.
+J liquidGuards(const J& ir){
+    J guards=J::array();
+    if(!ir.contains("startup"))return guards;
+    const auto loops=retention::circulation(ir);
+    set<int> primed;
+    for(auto& start:ir.at("startup"))primed.insert(loops.at(str(start.at("material"))).component);
+    for(auto& [key,loop]:loops){
+        auto& net=ir.at("nets").at(key);
+        if(net.at("kind")!="fluid"||net.at("supply")>0||!primed.contains(loop.component))continue;
+        J users=J::array();
+        double draw=0;
+        for(auto& m:ir.at("modules"))if(!loop.withdrawals.contains(str(m.at("id")))){
+            for(auto& pin:m.at("ports"))if(pin.at("net")==key&&pin.at("side")=="in"){
+                users.push_back(m.at("id"));
+                draw+=m.at("count").get<int>()*pin.at("amount").get<double>();
+            }
+        }
+        if(users.empty())continue;
+        double minimum=loop.working+loop.lot+ceil(draw-1.e-9);
+        ensure(minimum<=INT_MAX,"回路与同时取液量超出库存读数范围 "+key);
+        guards.push_back({{"fluid",key},{"minimum",int(minimum)},{"consumers",move(users)}});
+    }
+    return guards;
+}
+void protectLiquids(J& ir){
+    for(auto& guard:liquidGuards(ir)){
+        auto& rules=ir["reserves"];
+        if(rules.is_null())rules=J::array();
+        ensure(rules.is_array(),"库存规则格式错误");
+        auto it=ranges::find_if(rules,[&](const J& r){return r.at("fluid")==guard.at("fluid");});
+        if(it==rules.end()){rules.push_back(guard);continue;}
+        auto key=str(guard.at("fluid"));
+        auto& users=guard.at("consumers");
+        for(auto& id:it->at("consumers"))
+            ensure(ranges::find(users,id)!=users.end(),"回流工序不能等待自身回流液 "+key+" "+str(id));
+        ensure(it->at("minimum")>=guard.at("minimum"),"液体回路至少保留 "+guard.at("minimum").dump()+" "+key);
+        (*it)["consumers"]=users;
+    }
 }
 void reserves(const J& ir,const map<string,set<string>>& consumers){
     if(!ir.contains("reserves"))return;
@@ -103,9 +161,9 @@ J searchSettings(const J& ir){
     return c;
 }
 void validate(const J& ir){
-    keys(ir,{"schema","space","name","mods","planet","modules","nets","packing","limit","objective","input_tier",
+    keys(ir,{"schema","space","name","mods","planet","modules","nets","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","reserves","fixed_machines",
-             "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode"},"生产 IR");
+             "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation"},"生产 IR");
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto","需要联合编译的生产 IR");
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),"缺少名称或机器约束");
@@ -117,7 +175,6 @@ void validate(const J& ir){
     ensure(!ir.contains("adjustable")||ir.at("adjustable").is_boolean(),"可调机械臂开关无效");
     ensure(one(str(ir.at("delivery")),{"belt","chest"})&&one(ir.value("regulation","off"),{"off","quota"})&&
            (ir.at("delivery")=="belt"||ir.value("regulation","off")=="off"),"限产仅适用于带式交付");
-    ensure(one(ir.value("objective","area"),{"area","economy"}),"未知优化偏好");
     ensure(one(ir.value("input_layout","distributed"),{"distributed","centralized"}),"未知入口排列");
     number(ir.at("limit"),1,32,"机列上限");
     if(ir.contains("input_tier"))number(ir.at("input_tier"),0,4,"输入带速");
@@ -252,11 +309,20 @@ J prepareForm(const J& ir,const Catalog& catalog){
         arm["adjustment"]=range+" 格 · "+to_string(points)+" 个格点";
     }
     form["graph"]=graphSize(ir);
+    if(ir.contains("accumulation"))form["accumulation"]=ir.at("accumulation");
     auto rules=retention::derive(ir);
     bool protectFluid=retention::uses(rules,true);
     for(auto& [key,r]:rules)if(r.exported)
-        form["outlet_rules"][key]={{"kind",r.fluid?"fluid":"item"},{"first",r.first},{"cycle",r.cycle}};
-    if(ir.contains("startup"))form["startup"]=ir.at("startup");
+        form["outlet_rules"][key]={{"kind",r.fluid?"fluid":"item"},{"first",r.first},{"cycle",r.cycle},
+                                   {"automatic",r.automatic()},{"margin",r.margin},{"working",r.working}};
+    if(ir.contains("startup")){
+        form["startup"]=ir.at("startup");
+        auto guards=liquidGuards(ir);
+        if(!guards.empty()){
+            form["liquid_guards"]=move(guards);
+            protectFluid=true;
+        }
+    }
     for(auto name:controls)if(ir.contains(name))settings[name]=ir.at(name);
     if(!settings.contains("adjustable")&&ranges::any_of(form.at("options").at("arms"),[](const J& a){return a.contains("vectors");}))
         settings["adjustable"]=true;
@@ -305,6 +371,7 @@ J apply(const J& ir,const J& settings){
     for(auto k:controls)result.erase(string(k));
     result.update(settings);
     if(!result.contains("packing"))result["packing"]=result.at("regulation")=="quota"?"standard":"topology";
+    protectLiquids(result);
     validate(result);
     return result;
 }

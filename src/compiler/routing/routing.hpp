@@ -271,7 +271,7 @@ void pipes(const Problem& p,FactoryState& s,Board& b){
     }
 }
 struct RouteFeedback {
-    vector<int> exits;
+    ExitConflicts exits;
     Congestion failure;
     vector<pair<int,int>> links;
     vector<Point> hot;
@@ -404,6 +404,13 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
     for(auto& t:s.tracks)if(t.dir>=0&&t.mate<0){
         for(int j=1;j<int(t.taps.size());++j){
             Point a=t.taps[j-1].p,z=t.taps[j].p;
+            if(t.tunnel(a,z)){
+                int len=distance(a,z)-2,grade=t.tier;
+                while(grade<=p.hw.count()&&p.hw.channels.span[grade]<len)++grade;
+                if(grade>p.hw.count())throw Blocked("arm crossing span",t.group,t.key);
+                gaps.push_back({b.index(a+delta[t.dir]),t.dir,len,t.tier,grade,true});
+                continue;
+            }
             if(t.enterOnTap&&j==1)a=a+delta[t.dir];
             if(t.leaveOnTap&&j+1==int(t.taps.size()))z=z-delta[t.dir];
             int len=distance(a,z);

@@ -12,6 +12,13 @@ const edgeMode={left:'从左侧进料',top:'从上侧进料',right:'从右侧进
 const modeName={static:'静态复核',warm:'静态 + FB 热启动',cold:'静态 + FB 冷启动'}
 const guideName={off:'关闭',cpu:'CPU 反向距离',cuda:'CUDA 反向距离'}
 const keys=o=>Object.keys(o||{})
+function startupReason(v){
+  const blocked=new Map((v.blocked_sources||[]).map(b=>[b.stock,b.stop_at]))
+  if(!blocked.size)return ''
+  const stocks=[...blocked].map(([stock,level])=>label(stock)+' 库存达到'+(level?' '+level:'上限')).join('或')
+  return ' '+stocks+' 时会暂停联产，首批原料可能攒不齐。请按标记投料一次。'
+}
+
 function node(tag,text='',cls=''){
   const el=document.createElement(tag)
   if(text!=='')el.textContent=text
@@ -121,12 +128,15 @@ function setShape(shape){
   $('ratioHint').textContent=text;slider.setAttribute('aria-valuetext',text)
 }
 function showInputs(plan,s){
+  $('accumulation').replaceChildren(...Object.entries(plan.accumulation||{}).map(([stock,v])=>
+    node('p','自动积累 '+label(v.material)+' × '+v.batch+'，为 '+label(stock)+' 预留至少 '+v.required+' 件空间。无需额外投料。','note')))
   const charges=plan.startup||[]
   $('startup').hidden=!charges.length
   $('charges').replaceChildren(...charges.map(v=>node('p',label(v.material)+(v.kind==='item'?
     (v.shared?' · '+v.machines+' 台机器共用回收带，每段带头放 '+v.count+' 件。箱数和位置见编译报告。':
     ' · '+v.machines+' 个箱，每箱 '+v.count+' 件，共 '+(v.machines*v.count)+' 件。'):
-    ' · '+fmt(v.temperature)+' °C，接入独立入口，停泵后断开外源。'),'note')))
+    ' · '+fmt(v.temperature)+' °C，回路在制量 '+fmt(v.working)+'，另留 '+fmt(v.margin)+'。请持续供液到自动停泵。标记是罐内读数，实际投料还包括管网与机器存量。')+startupReason(v),'note')))
+  for(const g of plan.liquid_guards||[])$('charges').append(node('p',label(g.fluid)+' 回流优先，罐存高于 '+fmt(g.minimum)+' 后才开启回路外的 '+g.consumers.length+' 道工序。','note'))
   $('boxChoice').hidden=!charges.some(v=>v.kind==='item')
   $('startup_mode').value=s.startup_mode||'manual'
   $('edges').replaceChildren()
@@ -209,11 +219,11 @@ function fill(){
     const row=numeric(label(k),1,1000000000,'reserve-out-'+k),input=row.lastChild
     input.dataset.material=k
     input.value=s.outlet_reserves?.[k]??''
-    input.placeholder='自动 '+fmt(p.outlet_rules[k].first)
+    input.placeholder='自动 '+fmt(p.outlet_rules[k].automatic)
     input.required=false
     $('retentionRows').append(row)
   }
-  for(const k of ['limit','delivery','surplus_output','regulation','objective','input_tier','input_layout'])$(k).value=s[k]??''
+  for(const k of ['limit','delivery','surplus_output','regulation','input_tier','input_layout'])$(k).value=s[k]??''
   for(const k of keys(bounds))$(k).value=s.optimization[k]
   $('max_area').value=s.optimization.max_area??''
   $('feedback').checked=s.optimization.feedback
@@ -241,7 +251,7 @@ function refresh(){
   }
   for(const el of $('deviceRows').children){
     const k=el.dataset.group
-    el.hidden=k==='chests'?!chest:k==='tanks'?!guard&&!state.plan.startup?.some(v=>v.kind==='fluid')&&
+    el.hidden=k==='chests'?!chest:k==='tanks'?!guard&&!state.plan.liquid_guards&&!state.plan.startup?.some(v=>v.kind==='fluid')&&
       !Object.values(state.plan.outlet_rules||{}).some(v=>v.kind==='fluid'):['pipes','buried_pipes'].includes(k)?!state.plan.fluids:false
   }
   $('gap').textContent=$('input_layout').value==='centralized'?'同料入口并排，同种物品按入口均分需求。同侧不同原料组之间至少留两格。':'同种原料可分散到多个入口，靠近各自机列。'
@@ -264,7 +274,6 @@ function settings(){
     f.outlet_reserves[input.dataset.material]=+input.value
   }
   if(!$('armOption').hidden)f.adjustable=$('adjustable').checked
-  if($('objective').value)f.objective=$('objective').value
   for(const key of keys(bounds))f.optimization[key]=+$(key).value
   if($('max_area').value)f.optimization.max_area=+$('max_area').value
   for(const el of $('deviceRows').children)if(!el.hidden){
@@ -302,7 +311,7 @@ function totals(items){
 function figures(){
   const p=state.plan,r=state.result?.summary
   const g=p.graph
-  const metrics=r?{'生产设备':r.machines+' 台','主体尺寸':r.body_span.join(' × '),'主体面积':fmt(r.body_area)+' 格',['完整蓝图 · '+fmt(r.area)+' 格']:r.width+' × '+r.height,'物流计价':fmt(r.bill)}:
+  const metrics=r?{'生产设备':r.machines+' 台','主体尺寸':r.body_span.join(' × '),'主体面积':fmt(r.body_area)+' 格',['完整蓝图 · '+fmt(r.area)+' 格']:r.width+' × '+r.height,["建造工时"+(r.construction.unpriced.length?" · 已估":"")]:labor(r.construction)}:
     {'计划设备':g.machines+' 台','生产工序':g.steps+' 组','外供原料':keys(p.supplies).length+' 种','对外输出':totals(p.targets)}
   $('figures').replaceChildren(...Object.entries(metrics).map(([name,value])=>{
     const el=node('div');el.append(node('small',name),node('strong',value));el.title=value;return el
@@ -443,18 +452,46 @@ function table(heads,rows){
   }
   return t
 }
+const labor=(c,variable=false)=>!c.captured||!Object.keys(c.raw).length?'未估价':
+  fmt((variable?c.variable_us:c.total_us)/1e6)+' 秒'
+const reasons={no_catalog:'快照缺少建造配方',no_placement:'缺少放置物品',quality:'品质未估价',no_supply:'本星球无可用配方或采集路径'}
+function constructionReport(r,nodes){
+  const c=r.construction,b=r.selection,p=r.rated_power
+  nodes.push(node('h3','综合推荐'),
+    node('p','主体 '+fmt(r.body_area)+' 格 · 布局用料 '+labor(c,true)+' · 全厂已估 '+labor(c)))
+  if(b?.cost_loss!=null)nodes.push(node('p','与本次可行方案的单项最低值相比，主体面积多 '+fmt(100*b.area_loss)+'%，布局用料工时多 '+fmt(100*b.cost_loss)+'%。按两项中较大的相对差距择优。','note'))
+  else if(b)nodes.push(node('p',c.captured?'候选用料缺少可比较的工时，只比较主体面积。':'快照缺少建造配方，无法比较工时。请从游戏重新导出。','note'))
+  nodes.push(node('p','电力设备额定合计 '+fmt(p.watts/1e6)+' MW · 机器 '+fmt(p.machines/1e6)+' MW · 插件塔 '+fmt(p.beacons/1e6)+' MW · 物流与控制 '+fmt(p.logistics/1e6)+' MW'),
+    node('p','额定负载单列，未折入工时。'+(p.unrated?'缺少 '+p.unrated+' 个控制器的功率。':''),'note'))
+  if(c.captured)nodes.push(node('p','按 '+label(c.planet)+' 可用配方和标准采集设备计算，单位为设备工作秒。布局用料包含塔内插件、进出料和电网。固定机器与机内插件仅计入全厂清单。','note'))
+  if(c.unpriced.length)nodes.push(node('h3','未估价 · '+c.unpriced.length+' 种'),
+    table(['物品','品质','数量','原因'],c.unpriced.map(v=>[label(v.name),v.quality,v.count,reasons[v.reason]])))
+  for(const [title,head,rows] of [
+    ['基础资源',['原料','预计用量'],Object.entries(c.raw).map(([k,v])=>[label(k.slice(k.indexOf('/')+1)),fmt(v)])],
+    ['标准采集工时',['来源','设备','工作秒'],c.sources.map(v=>[label(v.source.split('/').slice(2).join('/')),label(v.device),fmt(v.seconds)])],
+    ['建造清单',['物品','品质','数量'],c.items.map(v=>[label(v.name),v.quality,v.count])]
+  ]){
+    if(!rows.length)continue
+    const section=node('details')
+    section.append(node('summary',title+' · '+rows.length+' 项'),table(head,rows))
+    nodes.push(section)
+  }
+}
 function report(){
   const r=state.result.summary,profile=state.view.profile,assessment=state.result.assessment
   const last=assessment.attempts.at(-1),stats=last.static
   const nodes=[node('p',(assessment.passed?'通过 · ':'未通过 · ')+modeName[assessment.mode]+' · '+fmt(assessment.elapsed_ms)+' ms'),
     table(['对外输出','目标 / 秒','副产物 / 秒','合计核对 / 秒'],Object.entries(r.targets).map(([name,q])=>{const extra=r.surplus?.[name]||0;return [label(name),fmt(q-extra),fmt(extra),fmt(stats.outputs[name])]})),
     node('p','按装机负载逐台核对配方、燃料、供需与实际供货路径。最大流量残差 '+stats.max_residual.toExponential(2)+'/s。','note')]
+  constructionReport(r,nodes)
   if(r.retention?.length){
     nodes.push(node('h3','厂内优先'),table(['物料','读数位置','保留量','外排条件'],r.retention.map(v=>[
       label(v.material),'第 '+v.row+' 行，第 '+v.column+' 列',v.open_above?fmt(v.minimum):'—',
       v.open_above?'库存 > '+fmt(v.open_above):'回收优先，按需补料'])))
     for(const v of r.retention){
       if(v.belt_reader)nodes.push(node('p',label(v.material)+' 回流带末端的机器先启动，其余 '+v.stages.length+' 台按箱内和带上库存依次取料。','note'))
+      if(v.accumulation)nodes.push(node('p','自动攒够 '+label(v.accumulation.material)+' × '+v.accumulation.batch+
+        ' 后启动。共 '+v.boxes.length+' 个缓冲箱。若停矿时仍未攒够，取走部分 '+label(v.material)+' 即可恢复。','note'))
       if(v.stop_at)nodes.push(node('p',label(v.material)+' 库存达到 '+fmt(v.stop_at)+' 时停止补料，降到该值以下自动恢复。','note'))
     }
   }
@@ -468,7 +505,9 @@ function report(){
     const b=r.beacons
     nodes.push(node('h3','插件塔覆盖'),
       node('p',b.count+' 座插件塔 · '+b.modules+' 个塔内插件 · '+b.tiles+' 格 · '+fmt(b.watts/1e6)+' MW'),
-      node('p',b.machines+' 台设备共受 '+b.connections+' 次影响，每座塔平均服务 '+fmt(b.average)+' 台，最多 '+b.maximum+' 台。点击布局中的插件塔或机器可查看对应关系。','note'))
+      node('p',b.machines+' 台设备共受 '+b.connections+' 次影响，每座塔平均服务 '+fmt(b.average)+' 台，最多 '+b.maximum+' 台。点击布局中的插件塔或机器可查看对应关系。','note'),
+      table(['工序','FP 基准','实测覆盖分布','计划批/分','可用批/分'],b.lines.map(line=>[label(line.recipe),line.reference+' 塔',
+        line.coverage.map(c=>c.hits+' 塔 × '+c.machines+' 台').join('、'),fmt(line.planned*60),fmt(line.capacity*60)])))
   }
   if(stats.expected_products.length)nodes.push(node('p',stats.expected_products.map(label).join('、')+' 产量有波动，静态复核按长期平均值计算。','note'))
   if(assessment.mode==='static')nodes.push(node('p','仅核对稳态生产合同。启动、堵塞与库存波动需要实测。','note'))
@@ -490,7 +529,7 @@ function report(){
     const boxes=new Map()
     for(const v of r.startup){
       if(v.kind==='fluid'){
-        nodes.push(node('p',label(v.material)+' · 顶边左起第 '+v.column+' 格，'+fmt(v.temperature)+' °C。罐内达到 '+v.threshold+' 后停泵，请断开外源。'))
+        nodes.push(node('p',label(v.material)+' · 顶边左起第 '+v.column+' 格，'+fmt(v.temperature)+' °C。罐内达到 '+v.threshold+' 后停泵，含 '+fmt(v.margin)+' 余量。实际投料还包括管网与机器存量。停泵后请断开外源。'))
       }else{
         const key=v.material+'/'+v.count
         if(!boxes.has(key))boxes.set(key,{...v,n:0})
@@ -508,7 +547,7 @@ function report(){
       const action=v.mode==='request'?'集中供货箱共放 '+total+' 件，自动配送到 '+v.n+' 个申请箱。':
         v.n===1?'左上角起算，'+location(v)+'的木箱放 '+total+' 件。':
         v.n+' 个木箱，每箱 '+v.count+' 件，共 '+total+' 件。用「定位启动投料」查看各箱。'
-      nodes.push(node('p',label(v.material)+' · '+action))
+      nodes.push(node('p',label(v.material)+' · '+action+startupReason(v)))
     }
   }
   if(r.reserves.length)nodes.push(node('h3','库存反馈'),...r.reserves.map(v=>node('p',
@@ -519,7 +558,7 @@ function report(){
   if(assessment.mode!=='static'&&last[assessment.mode]){
     nodes.push(node('h3',modeName[assessment.mode]))
     for(const [i,v] of assessment.attempts.entries()){
-      nodes.push(node('p','第 '+(i+1)+' 次 · 主体 '+v.body_area+' 格 · '+v.bill+' 点 · '+(v[assessment.mode]?.passed?'通过':'未通过')))
+      nodes.push(node('p','第 '+(i+1)+' 次 · 主体 '+v.body_area+' 格 · '+(v[assessment.mode]?.passed?'通过':'未通过')))
       for(const text of [...(v[assessment.mode]?.errors||[]),...(v.control?.errors||[])])nodes.push(node('p',text))
     }
     if(last[assessment.mode].windows)nodes.push(table(['窗口','产品','净产 / 秒','交付 / 秒'],last[assessment.mode].windows.flatMap((v,i)=>keys(r.targets).map(k=>[i+1,label(k),fmt(v.net_manufactured?.[k]||0),fmt(v.delivered?.[k]||0)]))))
@@ -530,13 +569,12 @@ function report(){
   const sh=requested?'目标 '+fmt(requested)+' ∶ 1，'+(r.shape.band?'超出首选比例区间':'位于首选比例区间'):'自动紧凑'
   nodes.push(node('h3','实际外形'),node('p','主体 '+r.body_span.join(' × ')+' · '+fmt(r.body_area)+' 格 · 宽高比 '+actual+' ∶ 1'+(r.shape?'　'+sh:'')))
   nodes.push(node('p','完整蓝图 '+r.width+' × '+r.height+' · '+fmt(r.area)+' 格 · '+fmt(r.entities)+' 个实体'))
-  nodes.push(node('p','全部实体外框 '+r.occupied.join(' × ')+'，生产物流区 '+r.material_span.join(' × ')+'。主体不计物品入口专用地下带对及其标识，物流计价和拼接仍含入口。','note'))
-  nodes.push(node('h3',profile?'联合优化':'保存的设计'),node('p','供电设施 '+grid.poles+' 个，共 '+grid.bill+' 点。'))
+  nodes.push(node('p','全部实体外框 '+r.occupied.join(' × ')+'，生产物流区 '+r.material_span.join(' × ')+'。主体不计物品入口专用地下带对及其标识，建造清单和拼接仍含入口。','note'))
+  nodes.push(node('h3',profile?'联合优化':'保存的设计'),node('p','供电设施 '+grid.poles+' 个。'))
   if(profile)nodes.push(node('p',profile.partitions+' 种分组，'+profile.structures+' 种结构，'+profile.valid+' 个可行方案。'))
   if(grid.installed)nodes.push(node('p',Object.entries(grid.installed).map(([k,n])=>label(k)+' × '+n).join('、')))
-  if(r.exchange)nodes.push(node('p','联合改线试探 '+r.exchange.probes+' 次，接受 '+r.exchange.accepted+' 次，实际节省 '+r.exchange.saving+' 点。'))
+  if(r.exchange)nodes.push(node('p','联合改线试探 '+r.exchange.probes+' 次，接受 '+r.exchange.accepted+' 次。'))
   if(profile){
-    nodes.push(table(['编译前沿','主体尺寸','主体面积','完整尺寸','物流计价'],state.view.frontier.map((v,i)=>[i+1,v.body_span.join(' × '),v.body_area,v.width+' × '+v.height,v.bill])))
     const config=profile.config
     nodes.push(node('h3','编译耗时'),node('p',fmt(profile.total_ms)+' ms · 物理搜索 '+fmt(profile.native_ms)+' ms · '+guideName[config.guide]))
     if(profile.guide_jobs)nodes.push(node('p',profile.guide_jobs+' 组反向距离，剪除 '+profile.guide_prunes+' 条不可行连接。'))

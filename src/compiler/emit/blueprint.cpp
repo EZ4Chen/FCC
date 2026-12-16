@@ -3,6 +3,7 @@
 #include <format>
 #include <limits>
 
+#include <fcc/economy.hpp>
 namespace fcc {
 namespace {
 J realized(const J& ir,const J& reply){
@@ -94,6 +95,34 @@ string blueprint(const J& ir,const J& layout){
     text+="}}";
     return "0"+encode(text);
 }
+// layout.watts sizes the FB power fixture and includes headroom. The
+// player's report uses the installed electric loads without that margin.
+J rating(const J& ir,const J& hardware,const J& layout,const J& towers){
+    double machines=0,logistics=0,beacons=towers.is_null()?0.:towers.at("watts").get<double>();
+    for(auto& m:ir.at("modules"))if(m.value("electric",false))
+        machines+=m.at("watts").get<double>()*m.at("count").get<int>();
+    if(!towers.is_null())machines+=towers.at("machine_delta_watts").get<double>();
+    map<string,double> ratings;
+    for(auto group:{"arms","startup"})if(hardware.contains(group))for(auto& e:hardware.at(group))
+        if(e.contains("watts"))ratings[str(e.at("name"))]=e.at("watts");
+    int unknown=0;
+    auto& entities=layout.at("entities");
+    for(size_t i=layout.at("machines").size();i<entities.size();++i){
+        auto name=str(entities[i].at("name"));
+        if(auto it=ratings.find(name);it!=ratings.end())logistics+=it->second;
+        else if(name=="arithmetic-combinator"||name=="decider-combinator"){
+            if(ir.contains("construction")){
+                auto& placing=ir.at("construction").at("placing");
+                if(placing.contains(name)&&placing.at(name).contains("watts")){
+                    logistics+=placing.at(name).at("watts").get<double>();continue;
+                }
+            }
+            ++unknown;
+        }
+    }
+    return {{"machines",machines},{"beacons",beacons},{"logistics",logistics},
+            {"watts",machines+beacons+logistics},{"unrated",unknown}};
+}
 } // namespace
 
 Result materialize(const J& source,const J& hardware,const J& decision,const J& compiled){
@@ -110,6 +139,10 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.design={{"schema","factorycc.synthesis.v1"},{"production",source},{"placement",placement},{"options",J::object()},
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;
+    auto construction=economy::Book(ir).describe(layout.at("entities"),layout.at("machines").size());
+    ensure(construction.at("variable_us")==metrics.at("variable_us"),"蓝图建造工时与搜索结果不一致");
+    result.summary["construction"]=move(construction);
+    result.summary["rated_power"]=rating(ir,hardware,layout,proof.at("beacons"));
     if(!proof.at("beacons").is_null())result.summary["beacons"]=proof.at("beacons");
     for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization"})result.summary[k]=metrics.at(k);
     if(metrics.contains("exchange"))result.summary["exchange"]=metrics.at("exchange");
@@ -159,7 +192,29 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         }
     }
     for(auto& u:result.summary["retention"])location(u,u.at("reader"));
-    for(auto& u:result.summary["startup"])location(u,u.at(u.at("kind")=="fluid"?"port":"box"));
+    if(ir.contains("accumulation"))for(auto& rule:result.summary.at("retention")){
+        auto key=str(rule.at("material"));
+        if(!ir.at("accumulation").contains(key))continue;
+        auto& fill=ir.at("accumulation").at(key);
+        ensure(rule.at("stop_at")>=fill.at("required"),"启动缓冲不足 "+key);
+        rule["accumulation"]=fill;
+    }
+    for(auto& u:result.summary["startup"]){
+        bool fluid=u.at("kind")=="fluid";
+        location(u,u.at(fluid?"port":"box"));
+        for(auto& start:ir.at("startup"))if(start.at("material")==u.at("material")&&start.contains("blocked_sources")&&
+           (fluid||start.at("line")==layout.at("machines").at(u.at("machine").get<int>()-1).at(0))){
+            u["blocked_sources"]=start.at("blocked_sources");
+            for(auto& blocked:u.at("blocked_sources")){
+                if(blocked.value("capacity",false))continue;
+                auto& rules=result.summary.at("retention");
+                auto gate=ranges::find_if(rules,[&](const J& r){return r.at("material")==blocked.at("stock");});
+                ensure(gate!=rules.end()&&gate->contains("stop_at")&&!gate->at("upstream").empty(),
+                       "启动供料与库存控制不一致");
+                blocked["stop_at"]=gate->at("stop_at");
+            }
+        }
+    }
     if(!layout.at("startup_network").is_null()){
         auto& net=result.summary["startup_network"]=layout.at("startup_network");
         location(net,net.at("provider"));

@@ -6,11 +6,11 @@
 
 [下载后端](https://github.com/EZ4Chen/FCC/releases/latest) · [游戏 Mod](https://mods.factorio.com/mod/factorycc) · [从源码构建](#从源码构建) · [工程结构](docs/architecture.md) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
-**0.2.5 更新**　支持插件塔共享布局、当前工厂自动同步、副产物保留与集中输出、Bob 机械臂取放规划和本地错误报告。游戏内编译需要 **同版本的 Mod 和后端**。
+**0.2.5 后端修订版（r2）**　改进回路启动、插件塔混合覆盖和建造工时核算。程序仍显示 0.2.5。游戏内编译请使用支持手动同步 FP 的新版 Mod，旧版自动同步的 Mod 与本次后端协议不匹配。
 
 ## 下载后端
 
-[**FactoryCC 0.2.5 · Windows x64 · CPU 和可选 CUDA**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.5/FactoryCC-Backend-0.2.5-win-x64.zip)
+[**FactoryCC 0.2.5 r2 · Windows x64 · CPU 和可选 CUDA**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.5-r2/FactoryCC-Backend-0.2.5-win-x64.zip)
 
 解压后让 **`FactoryCC.exe` 和 `factorycc.dll` 留在同一个文件夹**，请勿混用不同版本的文件。从旧版升级需要退出旧后端。使用 Steam 联动时，请在新目录重新运行 `.\FactoryCC.exe --install`。
 
@@ -47,7 +47,7 @@
 ### 从计划到蓝图
 
 1. 在单人存档中打开 Factory Planner，选中已经求解的工厂。
-2. 按 **Ctrl + Shift + F** 或输入 `/fcc`。FCC 会读取当前已求解的工厂，展示输入、目标和副产物。切换工厂或更改计划后请等界面同步，再重新编译。
+2. 按 **Ctrl + Shift + F** 或输入 `/fcc`。点击「导入 FP 规划」查看输入、目标和副产物。切换工厂或更改计划后请点击「同步 FP 规划」再编译。
 3. 点击「编译蓝图」。初次建议保留机数、配方和插件，选择自动外形与静态复核。按需要指定原料入口、传送带、机械臂和电杆。
 4. 查看验收报告和一次性启动投料说明。清空光标，点击「拿取蓝图」，用游戏原生预览选择落点。程序不会自动施工。
 
@@ -55,10 +55,10 @@
 
 ## 看懂结果
 
-- **空间和费用**　主体面积用于优选，排除了物品入口专用的首对地下带和标识常量运算器。预留用地与拼接时请看完整尺寸。物流计价用于方案间比较。
-- **插件塔**　在 Factory Planner 中按每台机器需要多少座插件塔设置 Coverage，同时选好塔及其插件。FCC 会尝试让多台机器共享，检查每台实际收到的覆盖数。报告分别列出塔的实体数量、覆盖次数和用电。
+- **空间和费用**　综合主体面积和布局用料的标准采集工时推荐一张蓝图。物品入口专用的首对地下带和标识常量运算器不计入主体。预留用地与拼接请看完整尺寸。未估价项和额定功耗单列。
+- **插件塔**　在 Factory Planner 中设置 Coverage、塔型和插件。FCC 可以在同一道工序内混合不同的覆盖数，按游戏实测值检查每台机器的速度和取放能力，并保持计划流量。报告分别列出塔数、覆盖分布和用电。
 - **副产物**　可选右上角或右下角集中外排，优先保留厂内回用量。厂外必须及时接走剩余物料。
-- **复杂产线**　持续接收成品和副产物，避免反向堵塞。部分闭合配方需要启动料，报告会列出木箱、独立机器人配送或启动液入口。网页的「定位启动投料」可以查看具体位置。
+- **复杂产线**　持续接收成品和副产物，避免反向堵塞。回流按单批进出量单独展示。能自动积累的概率回路会按首批需求、掉率、堆叠和箱容安排缓冲，报告列出停料门限。需要外部投料时，按清单使用木箱、独立机器人配送或启动液入口。网页的「定位启动投料」可以查看具体位置。
 - **模组能力**　可选支持 [Bob’s Adjustable Inserters](https://mods.factorio.com/mod/bobinserters)。取放范围受原型与当前研究限制。其他模组的可用设备以本次采集结果为准。使用自定义取放坐标的蓝图需要相应的游戏环境。
 - **静态复核**　检查计划流量、实体冲突、连接与供电。实际吞吐还受启动库存、输入供应和下游拥堵影响。请按计划提供原料、电力以及足够的成品出口。
 
@@ -96,14 +96,14 @@ cmake --build --preset win-x64 --target package
 
 在 `build/win-x64/` 下分别取得 `FactoryCC-Backend-<版本>-win-x64.zip` 和 `factorycc_<版本>.zip`。两种预设使用同一套 C++20 编译器源码。需要了解从生产计划到可重放设计的流程，请看[工程结构](docs/architecture.md)和[操作手册](docs/guide.md)。
 
-**源码归档**　首次公开源码晚于 `v0.2.5` 的发布。该标签下 GitHub 自动生成的 Source code 归档只有当时的说明文件。请克隆本仓库或下载 [main 源码](https://github.com/EZ4Chen/FCC/archive/refs/heads/main.zip)。
+**源码归档**　[下载 r2 后端源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.5-r2.zip)。本次仅发布后端，标签内的 Mod 源码仍是旧版。游戏内请使用模组站配套的手动同步版。
 
 ## English quick start
 
-FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. Match the backend and Factorio mod versions for in-game compilation.
+FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. For 0.2.5 r2, use the manual-sync Mod Portal build. The older auto-sync mod in this backend tag uses a different protocol.
 
 - **Offline demo** — Extract both files together. Open PowerShell in that directory and run `.\FactoryCC.exe --web`. Click **编译蓝图** to compile the bundled example and **复制蓝图** to copy the result.
-- **In game** — Enable Factory Planner and the matching FactoryCC mod from the Factorio Mod Portal. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single player, select a solved factory and press **Ctrl + Shift + F**.
+- **In game** — Enable Factory Planner and the matching FactoryCC mod from the Factorio Mod Portal. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single player, select a solved factory, press **Ctrl + Shift + F** and click **导入 FP 规划**. Use **同步 FP 规划** to pull later changes.
 - **Help** — Use `.\FactoryCC.exe --readme` for the bundled manual and `.\FactoryCC.exe --licenses` for third-party notices.
 
 - **Build** — Use Visual Studio 2022, Windows SDK and CMake 3.24+. Run `cmake --preset cpu-dev`, `cmake --build --preset cpu-dev` and `ctest --preset cpu-dev`. The `win-x64` preset also requires the CUDA Toolkit.

@@ -48,16 +48,17 @@
           </div>
           <div id="retentionBlock" hidden>
             <h3>厂内优先 · 外排保留量</h3>
-            <p class="note">留空按厂内首批需求合计。留底可以供厂内使用，外排只取余量。</p>
+            <p class="note">留空按首批需求计算。循环料还要考虑在制量，并多留一批。外排只取余量。</p>
             <div id="retentionRows"></div>
           </div>
-          <label>优化偏好<select id="objective"><option value="">保留前沿，优先主体面积</option><option value="area">主体面积最小优先</option><option value="economy">最低物流费用优先</option></select></label>
+          <p class="note">从满足生产计划的方案中，综合比较主体面积与建造采集工时，推荐一张蓝图。</p>
           <label>末端限产<select id="regulation"><option value="off">关闭</option><option value="quota">按完工脉冲限产</option></select></label>
           <label>每组机器上限<input id="limit" type="number" min="1" max="32" required></label>
           <label>主体面积上限（格）<input id="max_area" type="number" min="1" max="300000" placeholder="留空不设上限"></label>
           <p class="note">主体按实体外框计，只排除每个物品入口的两个地下带端点和标识常量运算器。拼接按完整尺寸计算。</p>
         </section>
         <section id="inputs" hidden>
+          <div id="accumulation"></div>
           <div id="startup" hidden>
             <h3>一次性启动投料</h3>
             <div id="charges"></div>

@@ -1,5 +1,5 @@
 #pragma once
-#include <nlohmann/json.hpp>
+#include <fcc/model/circulation.hpp>
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -11,6 +11,9 @@ enum class Port { none, incoming, returned, recycle, internal, dispatch };
 struct Rule {
     bool fluid=false,exported=false,returned=false,deficit=false;
     int first=0,minimum=0,cycle=0,stack=0;
+    int working=0,margin=0,fill=0;
+    int automatic()const{return std::max(first,working)+margin;}
+    int protectedCycle()const{return std::max(cycle,working)+margin;}
     double fresh=0,back=0,feed=0,local=0,delivery=0;
     // Positive ports leave the shared inventory. Fresh supply must not
     // block a net consumer's returned items. A productive loop gives its
@@ -30,10 +33,11 @@ using Rules=std::map<std::string,Rule>;
 // Gross, per-craft withdrawal sizes determine the first batch. In contrast,
 // expected production and planned crafts determine transport demand. Never
 // subtract a return before sizing the two physical arms of a recycling step.
-inline Rules derive(const nlohmann::json& ir){
+inline Rules derive(const nlohmann::json& ir,const Loops& loops){
     Rules rules;
     std::map<std::string,double> first;
     for(auto& m:ir.at("modules")){
+        auto id=m.at("id").get<std::string>();
         std::map<std::string,std::pair<double,double>> rates;
         for(auto& pin:m.at("ports")){
             auto& flow=rates[pin.at("net").get<std::string>()];
@@ -47,6 +51,9 @@ inline Rules derive(const nlohmann::json& ir){
             auto [take,give]=flow;
             auto& r=rules[key];
             double crafts=m.at("crafts");
+            auto loop=loops.find(key);
+            bool draws=loop!=loops.end()&&loop->second.withdrawals.contains(id);
+            bool replenishes=loop!=loops.end()&&loop->second.producers.contains(id);
             if(take>0){
                 // Item hands take whole items per device. Fluids share a
                 // continuous volume and only the combined sensor is integral.
@@ -55,12 +62,14 @@ inline Rules derive(const nlohmann::json& ir){
                 first[key]+=batch;
                 if(!(first[key]>=0&&first[key]<=1.e9))throw std::invalid_argument("首批投料超出可计量范围 "+key);
                 r.first=std::max(1,int(std::ceil(first[key]-1.e-9)));
-                if(give>0){
-                    r.returned=true;r.deficit|=take>give+1.e-8;
+                if(draws){
+                    r.returned=true;
                     r.cycle+=int(batch);
-                    r.back+=give*crafts;r.feed+=take*crafts;
+                    r.feed+=take*crafts;
                 }else r.local+=take*crafts;
-            }else r.fresh+=give*crafts;
+            }
+            if(replenishes)r.back+=give*crafts;
+            else r.fresh+=give*crafts;
         }
     }
     for(auto it=rules.begin();it!=rules.end();){
@@ -70,18 +79,42 @@ inline Rules derive(const nlohmann::json& ir){
         r.fluid=n.at("kind")=="fluid";
         r.exported=n.at("demand")>0&&r.first>0;
         r.fresh+=n.at("supply").get<double>();
+        r.deficit=r.feed>r.back+1.e-8;
         // A closed, exactly returned seed without an outlet remains local.
         if(!r.exported&&(r.fluid||!r.returned||(!r.deficit&&r.local==0&&r.fresh==0))){
             it=rules.erase(it);continue;
         }
         r.stack=n.value("stack_size",0);
         r.delivery=n.at("demand");
-        r.minimum=r.first;
+        // Reserve one additional, indivisible lot past the working
+        // inventory. Pump delay and simultaneous picks are added later.
+        if(auto loop=loops.find(k);loop!=loops.end()){
+            r.working=loop->second.working;
+            r.margin=loop->second.lot;
+        }
+        if(ir.contains("accumulation")&&ir.at("accumulation").contains(k))
+            r.fill=ir.at("accumulation").at(k).at("required");
+        r.minimum=r.automatic();
         if(ir.contains("outlet_reserves")&&ir.at("outlet_reserves").contains(k))
             r.minimum=ir.at("outlet_reserves").at(k).get<int>();
         ++it;
     }
     return rules;
+}
+inline Rules derive(const nlohmann::json& ir){return derive(ir,circulation(ir));}
+// The sensor reads just this tank. No pipe contents or fluid being
+// processed in a machine are credited towards the one-time cutoff.
+inline int cutoff(const std::string& key,const Loop& loop,double volume,double stroke,const Rules& rules){
+    int floor=loop.working+loop.lot;
+    double target=std::max(std::ceil(volume/4),double(loop.working))+loop.lot;
+    if(auto it=rules.find(key);it!=rules.end()){
+        if(it->second.minimum<floor)
+            throw std::invalid_argument("回路外排保留量至少需要 "+std::to_string(floor)+" "+key);
+        target=std::min(target,double(it->second.minimum));
+    }
+    if(!(target<=2.e9&&target+loop.working+std::ceil(4*stroke)<volume))
+        throw std::invalid_argument("启动液和回流余量超过储罐容量 "+key);
+    return int(target);
 }
 inline bool uses(const Rules& rules,bool fluid){
     for(auto& [_,r]:rules)if(r.fluid==fluid)return true;

@@ -1,6 +1,5 @@
 #pragma once
-#include "search/state.hpp"
-#include <bit>
+#include "placement/coverage.hpp"
 
 namespace physical {
 // Origins are the top-left occupied tile, not blueprint centres. Two
@@ -13,7 +12,7 @@ bool illuminates(Point q,const Beacon& b,Point origin,int size){
 // A bank poses and rotates machines, inserters and their effect sources as
 // one unit. Its local solution is not a certificate for a placed factory.
 template<class Bank>
-bool placeBeacons(const Problem& p,Bank& bank,bool align){
+bool placeBeacons(const Problem& p,Bank& bank,bool align,int stripX=-1,bool mixed=false){
     if(p.beacons.empty())return true;
     const int n=int(bank.devices.size());
     vector<int> need;
@@ -43,11 +42,7 @@ bool placeBeacons(const Problem& p,Bank& bank,bool align){
         int length=(z.x-a.x)*d.x+(z.y-a.y)*d.y;
         for(int i=min(0,length)-1;i<=max(0,length)+1;++i)fixed.insert(a+d*i);
     }
-    struct Site {
-        Point q;
-        int type,side,area,phase;
-        uint64_t hit;
-    };
+    using Site=BeaconSite;
     vector<Site> sites;
     for(int type:kinds){
         auto& b=p.beacons[type];
@@ -57,6 +52,10 @@ bool placeBeacons(const Problem& p,Bank& bank,bool align){
             int d=p.module(id).size+b.radius-1;
             lo={min(lo.x,m.origin.x-gap),min(lo.y,m.origin.y-gap)};
             hi={max(hi.x,m.origin.x+d),max(hi.y,m.origin.y+d)};
+        }
+        if(stripX>=0){
+            lo.x=max(lo.x,stripX);hi.x=min(hi.x,stripX);
+            if(!mixed){lo.y=max(lo.y,0);hi.y=min(hi.y,bank.size.y-b.side);}
         }
         for(int x=lo.x;x<=hi.x;++x)for(int y=lo.y;y<=hi.y;++y){
             Point q{x,y};
@@ -93,7 +92,6 @@ bool placeBeacons(const Problem& p,Bank& bank,bool align){
         while(mask){fn(countr_zero(mask));mask&=mask-1;}
     };
     for(int j=0;j<int(sites.size());++j)each(sites[j].hit,[&](int i){choices[i].push_back(j);});
-    for(int i=0;i<n;++i)if(int(choices[i].size())<need[i])return false;
     // A bounded exact multicover. Branch on the first unsatisfied machine,
     // trying the most shared footprints first. Never accept a partial cover.
     vector<int> selected,best;
@@ -111,10 +109,7 @@ bool placeBeacons(const Problem& p,Bank& bank,bool align){
             if(--budget<0)return;
             int j=options[k];const auto& a=sites[j];
             if(a.hit&full)continue;
-            if(ranges::any_of(selected,[&](int z){
-                auto& b=sites[z];
-                return a.q.x<b.q.x+b.side&&b.q.x<a.q.x+a.side&&a.q.y<b.q.y+b.side&&b.q.y<a.q.y+a.side;
-            }))continue;
+            if(ranges::any_of(selected,[&](int z){return a.intersects(sites[z]);}))continue;
             auto previous=full;
             each(a.hit,[&](int i){if(!--need[i])full|=uint64_t(1)<<i;});
             selected.push_back(j);
@@ -126,6 +121,7 @@ bool placeBeacons(const Problem& p,Bank& bank,bool align){
         }
     };
     search(search,0,0,accumulate(need.begin(),need.end(),0));
+    if(mixed)mixCoverage(p,bank,sites,stripX,best);
     if(best.empty())return false;
     Point origin{},hi=bank.size;
     for(int j:best){
@@ -175,13 +171,13 @@ void checkBeacons(const Problem& p,const FactoryState& s){
                 int i=it->second;
                 auto& m=p.module(i);
                 if(!illuminates(q,b,s.machines[i].origin,m.size))continue;
-                if(m.beacon!=a.beacon||++count[i]>m.beaconCount)throw Blocked("beacon interference",-1,m.key);
+                if(m.beacon!=a.beacon||++count[i]>s.machines[i].coverage(m))throw Blocked("beacon interference",-1,m.key);
                 ++hits;
             }
         }
         if(!hits)throw Blocked("unused beacon");
     }
-    for(int i=0;i<int(count.size());++i)if(count[i]!=p.module(i).beaconCount)
+    for(int i=0;i<int(count.size());++i)if(count[i]!=s.machines[i].coverage(p.module(i)))
         throw Blocked("beacon coverage",-1,p.module(i).key);
 }
 }

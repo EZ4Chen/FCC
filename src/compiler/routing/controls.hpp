@@ -25,7 +25,7 @@ pair<int,int> clockRatio(double pulses){
 // between the lower watermark and the external pump's safe opening level.
 // Only a declared surplus consumer sharing an outlet needs two conditions.
 int sharedReserve(const Problem& p,const FactoryState& s,int id){
-    if(s.machines[id].load>=p.module(id).cap-eps)return -1;
+    if(s.machines[id].load>=s.machines[id].capacity(p.module(id))-eps)return -1;
     for(int i=0;i<int(p.reserves.size());++i){
         auto& r=p.reserves[i];
         if(r.release&&ranges::find(r.consumers,id)!=r.consumers.end())return i;
@@ -37,7 +37,7 @@ bool paced(const Problem& p,const FactoryState& s,int id){
     if(sharedReserve(p,s,id)>=0)return true;
     if(!p.quota)return false;
     auto& m=p.module(id);
-    return s.machines[id].load<m.cap-eps&&ranges::any_of(m.pins,[&](auto& pin){
+    return s.machines[id].load<s.machines[id].capacity(m)-eps&&ranges::any_of(m.pins,[&](auto& pin){
         return pin.amount>0&&p.boundary.at(pin.key)<0;
     });
 }

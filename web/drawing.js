@@ -279,7 +279,10 @@ export class Board{
           lines.push('影响 '+picked.links.length+' 台机器 · '+fmt(picked.spec.watts/1000)+' kW · '+e.quality)
           for(const r of e.items||[])lines.push(label(r.id.name)+' × '+r.items.in_inventory.length+' · '+r.id.quality)
         }
-        if(picked.m?.beacon)lines.push('受 '+picked.links.length+' 座插件塔影响 · 制造速度 '+fmt(picked.m.speed))
+        if(picked.m?.beacon){
+          const sample=picked.m.beacon.profile?.find(v=>v.count===picked.links.length)
+          lines.push('受 '+picked.links.length+' 座插件塔影响 · 制造速度 '+fmt(sample?.speed??picked.m.speed))
+        }
         if(picked.kind==='roboport')lines.push('物流覆盖半径 '+picked.spec.radius+' 格')
         if(picked.kind==='pole')lines.push('覆盖半径 '+picked.spec.radius+' · 线长 '+picked.spec.wire)
         if(picked.kind==='tank'){

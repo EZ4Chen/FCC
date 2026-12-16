@@ -379,6 +379,8 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             }
             require(index[q]>previous,"unreachable downstream tap");previous=index[q];
             auto& a=s.assets.at(tap.arm);supply(a.p);
+            if(m.hits>=0)
+                require(peakRate(p,s,tap)<=a.armRate(p.hw,false,c.key)+eps,"mixed coverage arm capacity");
             if(p.hw.at(a.name).full){
                 auto pin=ranges::find(mod.pins,c.key,&Pin::key);
                 require(tap.amount<0&&s.tracks[t].mate<0&&!s.tracks[t].ordered&&c.input>0&&a.stack>1&&
@@ -426,7 +428,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         require(a.key==v.key&&a.from==v.from&&a.to==v.to&&abs(a.rate-v.rate)<=eps,"shipment mismatch");
     }
     Footprint geometry(p,s);
-    return {{geometry.body.area(),installedBill(p,s),s.width*s.height,towerCount(p,s)},move(verified),geometry};
+    return {score(p,s,geometry.body.area()),move(verified),geometry};
 }
 
 J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
@@ -585,7 +587,12 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     for(auto& asset:s.assets)if(auto arm=p.hw.arm(asset.name))armWatts+=arm->watts;
     double towers=0;
     for(auto& a:s.assets)if(a.beacon>=0)towers+=p.beacons.at(a.beacon).watts;
-    double installed=(p.fixtureRating+towers)*1.6+max(s.machines.size()*1100000.,armWatts)+2000000.+5000.*s.quotas.size();
+    double machineWatts=p.fixtureRating;
+    for(int i=0;i<int(s.machines.size());++i)if(s.machines[i].hits>=0){
+        auto& m=p.module(i);
+        machineWatts+=m.atCoverage(s.machines[i].hits).watts-m.watts;
+    }
+    double installed=(machineWatts+towers)*1.6+max(s.machines.size()*1100000.,armWatts)+2000000.+5000.*s.quotas.size();
     installed+=5000.*ranges::count_if(s.quotas,[](auto& q){return q.gate>=0;});
     installed+=s.roboports.size()*p.hw.hubWatts;
     installed+=ranges::count(s.assets,string("pump"),&Asset::name)*p.hw.pumpWatts+5000.*(s.fills.size()+(p.requester?s.charges.size():0));

@@ -79,7 +79,7 @@ struct DirectSites {
         for(auto& f:flows){++outgoing[f.from];++incoming[f.to];}
         for(auto& [id,m]:b.devices){
             origin[id]=m.origin;
-            if(m.load+eps<p.module(id).cap)spare.insert(id);
+            if(m.load+eps<m.capacity(p.module(id)))spare.insert(id);
             int z=p.module(id).size;
             for(int x=0;x<z;++x)for(int y=0;y<z;++y)blocked.insert(m.origin+Point{x,y});
         }

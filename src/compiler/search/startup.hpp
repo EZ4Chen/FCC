@@ -98,7 +98,7 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
         require(wire<=min(vessel.wire,p.hw.controlWire)+eps&&p.hw.pumpWire>=1,"priming circuit wire reach");
         auto it=ranges::find(s.circuits,c.key,&Circuit::key);
         require(port.p.y==0&&pump.p==port.p+Point{0,1}&&pump.dir==2&&tank.p==port.p+Point{-vessel.socketX(0),3}&&
-                c.tap==tank.p+Point{vessel.socketX(8),vessel.size}&&c.threshold>0&&c.threshold<p.hw.tank.volume&&
+                c.tap==tank.p+Point{vessel.socketX(8),vessel.size}&&c.threshold==p.primingCutoff(c.key)&&
                 it!=s.circuits.end()&&it->fluid&&ranges::any_of(it->path,[&](int id){return s.assets[id].p==c.tap;}),
                 "disconnected priming valve");
     }
@@ -165,7 +165,7 @@ J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wi
     }
     for(auto& c:s.fills){
         J fluid={{"type","fluid"},{"name",c.key}};
-        mark(c.marker,fluid,c.threshold,"一次性启动液 "+c.key+"，储罐达到 "+to_string(c.threshold)+" 时锁闭进料泵");
+        mark(c.marker,fluid,c.threshold,"持续供入启动液 "+c.key+"，储罐达到 "+to_string(c.threshold)+" 后停泵并断开外源。标记值仅计罐内库存。");
         // A latches after the tank crosses the threshold. B enables the
         // pump only after the controller is present and before it latches.
         J conditions=J::array({
@@ -178,7 +178,9 @@ J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wi
         pump["filter"]=c.key;
         pump["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{{"first_signal",b},{"comparator",">"},{"constant",0}}}};
         connect(c.tank,1,c.indicator,1);connect(c.indicator,2,c.indicator,4);connect(c.pump,1,c.indicator,3);
+        const auto& loop=p.loops.at(c.key);
         startup.push_back({{"kind","fluid"},{"material",c.key},{"temperature",p.primingFluids.at(c.key)},
+            {"working",loop.working},{"margin",loop.lot},{"steps",loop.steps},{"wave",loop.wave},
             {"port",first+c.port},{"direction",8},{"pump",first+c.pump},{"tank",first+c.tank},
             {"indicator",first+c.indicator},{"marker",first+c.marker},{"threshold",c.threshold}});
     }

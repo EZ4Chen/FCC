@@ -22,7 +22,7 @@ struct Row {
 struct Partition {
     set<int> cuts,released,spaced,gathered;
     string powerPrototype;
-    bool tailQuota=false,balanced=false;
+    bool tailQuota=false,balanced=false,beaconRows=false;
     auto operator<=>(const Partition&) const = default;
 };
 struct Netlist {
@@ -217,6 +217,11 @@ struct Bank {
     vector<Direct> direct;
     vector<Tap> deposits;
     vector<ChargeSite> charges;
+    const Machine& device(int id)const{
+        auto it=ranges::find(devices,id,&pair<int,Machine>::first);
+        require(it!=devices.end(),"machine outside bank");
+        return it->second;
+    }
     // Two independently fed rows can face the same strip of towers.
     // Intersect only identical tower footprints, never move a tap through
     // a beacon. Assignment, routing and power are recomputed for the pair.
@@ -264,7 +269,7 @@ struct Bank {
     }
     Machine placed(const Problem& p,int id,const Machine& m,const Pose& pose)const{
         int z=p.module(id).size;
-        return {position(pose,m.origin)+corner({z,z},pose.turn),(m.turn+pose.turn)%4,m.load};
+        return {position(pose,m.origin)+corner({z,z},pose.turn),(m.turn+pose.turn)%4,m.load,m.hits};
     }
     Track placed(Track t,const Pose& pose,int offset,int first)const{
         if(t.dir>=0){
@@ -340,10 +345,29 @@ struct Mapping {
     vector<Bank> banks;
     int clearance;
     bool balanced;
+    vector<int> pairBeacons(int depth,const Partition& choice);
+    optional<Bank> recycleRow(const Row& row,int first,int n,bool narrow)const;
+    void addCharge(Bank& b,int id,const string& key,int amount,int f,Point hand,Point box,Point marker,Point end)const{
+        const Hardware::Arm* arm=nullptr;
+        for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.filters>0&&(!p.requester||a.wire>=sqrt(1.25))){
+            if(!arm||tuple{a.weight,-a.rate,a.name}<tuple{arm->weight,-arm->rate,arm->name})arm=&a;
+        }
+        require(arm!=nullptr,"startup requires a filtered inserter with enough circuit reach");
+        Asset sign{marker,"constant-combinator",f,0,key};
+        if(p.requester){
+            sign={{min(marker.x,end.x),min(marker.y,end.y)},"decider-combinator",f,0,key};
+        }
+        b.charges.push_back({id,amount,key,{Asset::straight(hand,{arm,1},f,key,1),
+                                          Asset{box,p.hw.starterBox,0,0,key},move(sign)}});
+    }
     Mapping(const Problem& prob,int depth,bool opposed=false,int gap=2,const Partition& choice={},
             DirectSites::Cache* sites=nullptr)
         :p(prob),graph(p,choice),feeds(p,graph.load,graph.stationOrder()),direct{p,sites},clearance(max(1,gap)),balanced(choice.balanced){
+        vector<int> paired;
+        if(choice.beaconRows&&!p.beacons.empty())paired=pairBeacons(min(p.limit,depth),choice);
         for(auto& row:graph.rows)try{
+            int begin=paired.empty()?0:paired[row.devices.front()];
+            if(begin==int(row.devices.size()))continue;
             auto& m=p.module(row.devices.front());
             int liquids=int(count_if(m.pins.begin(),m.pins.end(),[](auto& x){return x.fluid;}));
             // Two sockets on parallel faces can run along the whole row.
@@ -359,6 +383,20 @@ struct Mapping {
                 if(!placeBeacons(p,b,opposed))throw Blocked("beacon coverage",-1,m.key);
                 banks.push_back(move(b));
                 continue;
+            }
+            if(opposed&&m.beacon<0&&!m.draw.empty()&&row.via.empty()&&!liquids){
+                // Only complete, unpartitioned transfers share a row. A
+                // flow cut or an independent charge remains a row boundary.
+                while(begin+1<total){
+                    int n=min(total-begin,length);
+                    for(int j=1;j<n;++j)if(choice.cuts.contains(row.devices[begin+j])){n=j;break;}
+                    optional<Bank> bank;
+                    for(;n>=2;--n)if((bank=recycleRow(row,begin,n,false)))break;
+                    if(!bank)break;
+                    banks.push_back(move(*bank));
+                    begin+=n;
+                }
+                if(begin==total)continue;
             }
             if(!m.draw.empty()||!m.charge.empty())length=1;
             if(!liquids&&(m.pins.size()>5||(m.pins.size()>4&&m.filtered.size()>1)))length=1;
@@ -411,7 +449,7 @@ struct Mapping {
             bool split=ranges::any_of(row.devices,[&](int id){return choice.cuts.contains(id)||(!feeds.shares.empty()&&!feeds.shares[id].empty());});
             if(!split&&m.beacon<0&&opposed&&liquids==0&&row.via.empty()&&m.size==3&&m.pins.size()==4&&
                total>length&&total<=2*length&&buildOpposed(row))continue;
-            for(int i=0,n=int(row.devices.size());i<n;){
+            for(int i=begin,n=int(row.devices.size());i<n;){
                 int parts=(n-i+length-1)/length;
                 int count=(n-i+parts-1)/parts;
                 for(int j=1;j<count;++j)if(choice.cuts.contains(row.devices[i+j])||
@@ -456,11 +494,11 @@ struct Mapping {
                     // A flow cut separates belts, not beacon coverage.
                     // Group independent cells before solving the tower sites.
                     if(opposed&&length==1&&m.beacon>=0&&row.via.empty()&&
-                       m.draw.empty()&&m.charge.empty()&&!choice.spaced.contains(m.first)){
+                       (m.draw.empty()||choice.beaconRows)&&m.charge.empty()&&!choice.spaced.contains(m.first)){
                         int joined=shareCells(b,row,i,min(depth,p.limit),liquids,choice);
                         if(joined>1){count=joined;break;}
                     }
-                    if(placeBeacons(p,b,opposed))break;
+                    if(placeBeacons(p,b,opposed,-1,choice.beaconRows&&!split))break;
                     if(count==1)throw Blocked("beacon coverage",-1,m.key);
                     count=(count+1)/2;
                 }
@@ -480,8 +518,8 @@ struct Mapping {
         for(auto& [key,rule]:p.retention)if(!rule.fluid)addInventory(key,rule);
     }
     // Up to four cells can face a common corner. Each retains its own
-    // input partitions, arm loads and track directions. Solve one exact
-    // multicover over the entire set; an extra hit is never permissible.
+    // input partitions and track directions. Evaluate tower contacts for
+    // the complete bank before exposing it to the factory placer.
     int shareCells(Bank& first,const Row& row,int start,int depth,int liquids,const Partition& choice)const{
         // Keep both long edges accessible for dense, all-belt cells.
         // Two such columns can still meet at an identical tower strip.
@@ -516,11 +554,11 @@ struct Mapping {
             auto cell=build(row,start+n,1,liquids,choice.gathered.contains(m.first),true,nullptr);
             if(cell.size!=pitch||joint.tracks.size()+cell.tracks.size()>=32)break;
             if(p.hw.adjustable)assignTransfers(cell);
-            if(p.hw.fullHands)assignBatches(cell);
+            if(p.hw.fullHands||!m.draw.empty())assignBatches(cell);
             bindInlets(cell);
             joint.append(p,cell,pose(n));
         }
-        if(n<2||!placeBeacons(p,joint,true))return 1;
+        if(n<2||!placeBeacons(p,joint,true,-1,choice.beaconRows))return 1;
         auto towers=ranges::count_if(joint.assets,[](const Asset& a){return a.beacon>=0;});
         if(towers>=n*m.beaconCount)return 1;
         first=move(joint);
@@ -539,11 +577,12 @@ struct Mapping {
             // another inlet is delivering the bulk of this craft.
             auto& arm=b.assets.at(u.arm);
             auto& type=p.hw.at(arm.name);
-            double batch=-u.amount/graph.load[u.machine];
+            auto& machine=b.device(u.machine);
+            double batch=-u.amount/machine.load;
             int hand=max(1,int(round(batch)));
             bool fixed=abs(batch-hand)<eps;
             if(!type.full&&(fixed||batch<1)&&hand<=p.hw.hand(type,t.key)&&
-               arm.stroke.rate(type,hand)>=batch*p.module(u.machine).cap-eps)
+               arm.stroke.rate(type,hand)>=batch*machine.capacity(p.module(u.machine))-eps)
                 arm.stack=hand;
             t.intakeOrder=fixed?2:1;
         }
@@ -563,8 +602,9 @@ struct Mapping {
         int64_t size=int64_t(rule.stack)*p.hw.bufferSlots;
         // Keep space for simultaneous fresh deposits, returns and withdrawals.
         // Each extra parallel box adds both storage and active hands.
-        int64_t needed=int64_t(max(rule.minimum,rule.cycle))+max(1,rule.first);
+        int64_t needed=int64_t(max(rule.minimum,rule.protectedCycle()))+max(rule.working,rule.first);
         while(count<=7&&count*(size-2*arm->hand)<=needed)++count;
+        while(count<=7&&rule.fill&&count*(size-arm->hand)-max(rule.working,rule.cycle)<rule.fill)++count;
         if(count>7)throw Blocked("storage bank capacity",-1,key);
         Bank b;
         b.size={7*count,7};
@@ -873,18 +913,7 @@ struct Mapping {
             occupied[f]=z;
             auto point=[&](int x,int y){return b.position({{},f},{x,y});};
             Point hand=point(3,2),box=point(3,1),marker=point(4,1);
-            const Hardware::Arm* arm=nullptr;
-            for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.filters>0&&(!p.requester||a.wire>=sqrt(1.25))){
-                if(!arm||tuple{a.weight,-a.rate,a.name}<tuple{arm->weight,-arm->rate,arm->name})arm=&a;
-            }
-            require(arm!=nullptr,"startup requires a filtered inserter with enough circuit reach");
-            Asset sign{marker,"constant-combinator",f,0,key};
-            if(p.requester){
-                Point end=point(4,2);
-                sign={{min(marker.x,end.x),min(marker.y,end.y)},"decider-combinator",f,0,key};
-            }
-            b.charges.push_back({id,amount,key,{Asset::straight(hand,{arm,1},f,key,1),
-                                              Asset{box,p.hw.starterBox,0,0,key},move(sign)}});
+            addCharge(b,id,key,amount,f,hand,box,marker,point(4,2));
         }
         return b;
     }
@@ -933,7 +962,7 @@ struct Mapping {
                 auto& spec=p.hw.at(a.name);
                 double lot=p.module(u.machine).draw.at(t.key);
                 if(lot<p.hw.hand(spec,t.key)&&lot>=1&&abs(lot-round(lot))<=eps&&
-                   a.stroke.rate(spec,int(round(lot)))>=lot*p.module(u.machine).cap*1.25)
+                   a.stroke.rate(spec,int(round(lot)))>=lot*b.device(u.machine).capacity(p.module(u.machine))*1.25)
                     a.stack=int(round(lot));
                 continue;
             }
@@ -944,7 +973,8 @@ struct Mapping {
                 double lot=-Netlist::pin(p,u.machine,t.key).amount;
                 if(lot<2||abs(lot-round(lot))>eps)continue;
                 auto& arm=b.assets.at(u.arm);
-                double peak=-u.amount*m.cap/graph.load[u.machine];
+                auto& machine=b.device(u.machine);
+                double peak=-u.amount*machine.capacity(m)/machine.load;
                 if(peak<1.-eps)continue;
                 auto& old=p.hw.at(arm.name);
                 int batch=0;
@@ -967,7 +997,7 @@ struct Mapping {
     optional<Bank> gather(const vector<int>& ids,int first,int n,int top,int gap,
                           const vector<string>& solids)const{
         int z=p.module(ids[first]).size,ports=int(solids.size());
-        if(ports<2||ports>min(3,z))return {};
+        if(ports<1||ports>min(3,z))return {};
         Bank b;
         b.size={z+1+ports,z*n+gap};
         for(auto& k:solids)b.tracks.push_back({k,-1,2,0,{}});
@@ -979,10 +1009,19 @@ struct Mapping {
             for(int k=0;k<ports;++k){
                 double load=graph.rate(p,id,solids[k])*p.module(id).cap/graph.load[id];
                 int d=load<0?3:1;
-                for(int slot=0;slot<z;++slot)for(int at=0;at<z;++at){
+                bool filter=p.module(id).filtered.contains(solids[k]);
+                for(int slot=0;slot<z;++slot){
                     auto& option=candidates[k][slot];
-                    option.face(p.hw,solids[k],{ports,y+slot},d,{ports-k-1,y+at},origin,z,{-1,0},load,
-                                p.module(id).filtered.contains(solids[k]));
+                    if(!p.hw.adjustable){
+                        for(auto& arm:p.hw.arms)if(!arm.full&&arm.reach==k+1&&(!filter||arm.filters>0)){
+                            double rate=p.hw.beltRate(arm,solids[k]);
+                            if(rate+eps<abs(load)*1.25||!option.better(arm.weight,rate))continue;
+                            option.price=arm.weight;option.capacity=rate;
+                            option.arm=Asset::straight({ports,y+slot},{&arm,k+1,rate},d,solids[k]);
+                            option.tap={ports-k-1,y+slot};
+                        }
+                    }else for(int at=0;at<z;++at)
+                        option.face(p.hw,solids[k],{ports,y+slot},d,{ports-k-1,y+at},origin,z,{-1,0},load,filter);
                 }
             }
             int best=INT_MAX;
@@ -1366,3 +1405,6 @@ struct Mapping {
     }
 };
 }
+
+#include "placement/recycle_rows.hpp"
+#include "placement/beacon_rows.hpp"

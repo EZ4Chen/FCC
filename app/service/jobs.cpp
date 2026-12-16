@@ -134,7 +134,7 @@ struct Jobs::State {
                     // provenance only, never port readings from the old run.
                     result->profile=previous->profile;
                     result->frontier=previous->frontier;
-                    for(auto k:{"shape","frontier","profile"})if(previous->summary.contains(k))
+                    for(auto k:{"shape","frontier","selection","profile"})if(previous->summary.contains(k))
                         result->summary[k]=previous->summary.at(k);
                 }
                 if(result->report.at("passed")!=true)

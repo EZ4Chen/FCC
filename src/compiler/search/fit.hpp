@@ -21,11 +21,12 @@ vector<int> affected(const RouteFeedback& fb){
 }
 
 bool flip(Arrangement& plan,const Mapping& m,int id){
+    if(id<0)return false;
     for(int i=0;i<int(m.banks.size());++i){
         auto& b=m.banks[i];
         if(id<int(b.tracks.size())){
             auto& t=b.tracks[id];
-            if(t.mate>=0||t.dir<0||t.ordered)return false;
+            if(t.mate>=0||t.dir<0||t.ordered||id>=32)return false;
             plan.floor.poses[i].reverse^=1u<<id;
             return true;
         }
@@ -235,10 +236,23 @@ struct FitResult {
     J metrics;
     Score score;
     RoutePressure pressure;
-    int unprunedBill;
     vector<ForkSite> forks;
     optional<Point> powerEntry;
 };
+// Rank a closed batch against the same two ideals used for delivery.
+// The minima are taken only within the requested shape and inlet class.
+const FitResult& recommend(const vector<FitResult>& points,const Settings& cfg){
+    auto preference=[&](auto& v){return cfg.preference(v.metrics);};
+    auto best=preference(*ranges::min_element(points,{},preference));
+    vector<const FitResult*> pool;
+    vector<fcc::economy::Candidate> options;
+    for(auto& v:points)if(preference(v)==best){
+        pool.push_back(&v);
+        auto& s=v.score;
+        options.push_back({s.bodyArea,s.effort,s.area,s.beacons});
+    }
+    return *pool[fcc::economy::select(options).winner];
+}
 // The observer is borrowed for one synchronous DLL call. Multiple islands
 // may notify concurrently. A stopped host cancels all islands at a trial boundary.
 struct SearchObserver {
@@ -261,26 +275,17 @@ struct FitWorkspace : SearchWork {
     // Update at batch boundaries only. Nondominated parents on the same
     // island are available before the deterministic whole-job merge.
     vector<FitResult> front;
-    // A candidate with an occupied outlet is not a feasible parent.
-    optional<Arrangement> exitChange;
-    size_t blockedExits=SIZE_MAX;
     void offer(const Settings& cfg,const FitResult& r){
         auto dominates=[&](const FitResult& a,const FitResult& b){
-            // Compare the occupied sites for future packing. The final
-            // archive also measures the span of the actual material routes.
-            auto x=cfg.preference(a.metrics,true),y=cfg.preference(b.metrics,true);
+            auto x=cfg.preference(a.metrics),y=cfg.preference(b.metrics);
             if(x!=y)return x<y;
-            return a.score.bodyArea<=b.score.bodyArea&&a.score.bill<=b.score.bill&&
-                   (a.score.bodyArea!=b.score.bodyArea||a.score.bill!=b.score.bill||a.score<=b.score);
+            return a.score.effort.comparable(b.score.effort)&&a.score.bodyArea<=b.score.bodyArea&&
+                   a.score.effort.us<=b.score.effort.us&&a.score<=b.score;
         };
         for(auto& v:front)if(dominates(v,r))return;
         erase_if(front,[&](auto& v){return dominates(r,v);});
         auto pos=ranges::lower_bound(front,r.score,{},&FitResult::score);
         front.insert(pos,r);
-    }
-    const FitResult* parent(int island)const{
-        if(restart||front.empty())return nullptr;
-        return (island%2!=0)?&front.front():&front.back();
     }
     const Mapping* lastMap=nullptr;
     Arrangement previous;
@@ -501,13 +506,13 @@ bool spreadRows(Arrangement& next,const vector<FitResult>& feasible,FitWorkspace
 // Each neighborhood closes separately. Visits, including a second
 // frontier endpoint, share the same per-generation budget and deduplication.
 void refine(const Problem& p,const Settings& cfg,int limit,int island,int generation,FitWorkspace& cache,
-            const FitResult* parent,int& version,set<string>& seen,Batch& result,bool lastBranch){
+            const FitResult* parent,int& version,set<string>& seen,Batch& result,bool lastBranch,bool varyCover=false){
     const int first=version;
     bool explored=first!=0,repriced=false,repacked=false;
     int clearance=0;
     vector<FitResult> feasible;
-    enum class Reason { Congestion, Power, Fluid };
-    struct Repair {Arrangement plan;int moved=-1;Reason reason=Reason::Congestion;};
+    enum class Reason { Congestion, Power, Fluid, Exit };
+    struct Repair {Arrangement plan;int moved=-1;Reason reason=Reason::Congestion;int origin=-1;};
     vector<Repair> repairs;
     optional<Repair> powerRepair;
     optional<Arrangement> regroup;
@@ -534,7 +539,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     int originBill=0;
     bool pruned=false;
     int bestConflict=INT_MAX;
-    int leaderBill=INT_MAX,leaderArea=INT_MAX;
+    int leaderArea=INT_MAX;
+    fcc::economy::Effort leaderCost;
     RoutePressure pressure;
     auto complete=[&](){
         for(auto& r:feasible){
@@ -554,6 +560,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     enum class Start { None, Fresh, Remap, Dense };
     while(version<cfg.passes){
         Timer placing(&cache.placement);
+        int exitOrigin=-1;
         Arrangement d;
         Start start=Start::None;
         bool shrinking=false,anchor=false,local=false,relocate=false,packed=false,price=false;
@@ -575,7 +582,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             auto repair=move(repairs.back());repairs.pop_back();
             opened=repair.moved;
             d=move(repair.plan);
-            if(repair.reason==Reason::Fluid)pending="rotate fluid row";
+            if(repair.reason==Reason::Exit){pending="reverse blocked exits";exitOrigin=repair.origin;}
+            else if(repair.reason==Reason::Fluid)pending="rotate fluid row";
             else if(repair.reason==Reason::Power)pending=opened>=0?"relieve power gap":
                 d.grid==GridPolicy::Cover?"cover loads":"reserve grid";
             else pending=opened<0?"reverse congested port":"open channel";
@@ -630,15 +638,9 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 }
                 // Reprice a checked layout with identical poses and
                 // topology. Record the whole bill after sizing and power.
-                const Arrangement* focus=&*leader;
-                previousBill=leaderBill;
-                if(cfg.aspect||p.centralized){
-                    auto best=ranges::min_element(feasible,{},[&](auto& v){
-                        return pair{cfg.preference(v.metrics,true),v.score};
-                    });
-                    focus=&best->plan;
-                    previousBill=best->score.bill;
-                }
+                auto& candidate=recommend(feasible,cfg);
+                const Arrangement* focus=&candidate.plan;
+                previousBill=candidate.score.bill;
                 if(cfg.feedback&&!repriced&&!focus->exchange){
                     repriced=price=true;
                     d=*focus;d.exchange=true;
@@ -664,13 +666,6 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                         starts=1;
                         pending="dense packing";
                     }
-                }else if(lastBranch&&generation==cfg.rounds&&cache.exitChange){
-                    // The required samples and any other parent have priority.
-                    // Rebuild even this final optional proposal from its poses.
-                    d=move(*cache.exitChange);
-                    cache.exitChange.reset();
-                    lastBranch=false;
-                    pending="reverse blocked exits";
                 }else if(generation==cfg.rounds&&powerRepair){
                     // Coverage repairs get the first free trial after the
                     // required material neighborhood closes. A cheaper pole
@@ -691,9 +686,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     // Try cover and reservation after the terminal routing
                     // proposals. A leaner grid can also become a parent for
                     // the next round after both primary branches have closed.
-                    auto best=ranges::min_element(feasible,{},[&](auto& v){
-                        return pair{cfg.preference(v.metrics),v.score};
-                    });
+                    auto best=&recommend(feasible,cfg);
                     d=best->plan;
                     previousBill=best->score.bill;
                     // Keep room for the original terminal grid probes.
@@ -776,7 +769,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             pending=first?"measure alternate parent":"measure closed parent";
             anchor=true;
         }else{
-            start=Start::Fresh;pending="map and place";
+            start=Start::Fresh;pending=varyCover?"alternate beacon cover":"map and place";
             source+=stride*unsigned(starts++)*(64*33);
         }
         bool init=start!=Start::None;
@@ -784,6 +777,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         cache.observer.update(false);
         J event=log("screened");
         event["request"]=pending;
+        if(exitOrigin>=0)event["repair_of"]=exitOrigin;
         if(!d.partition.powerPrototype.empty())event["power_prototype"]=d.partition.powerPrototype;
         if(fromPressure)event["placement_pressure"]=move(guided->evidence);
         RouteFeedback fb;
@@ -803,6 +797,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     d.depth=max(1,(p.limit*(4-cut)+3)/4);
                 }
                 d.opposed=starts%4!=0;
+                d.partition.beaconRows=!p.beacons.empty()&&d.opposed&&(((island+generation)%2==0)!=varyCover);
                 d.partition.balanced=p.hw.adjustable?(start==Start::Dense||island%2==1||starts>1):(start==Start::Dense&&island%2==1);
                 if(p.hw.adjustable&&(start==Start::Dense||island%2==1||starts%3==2)){
                     for(auto& row:p.modules)if(row.pins.size()>=2&&row.pins.size()<=min(size_t(3),size_t(row.size))&&
@@ -821,6 +816,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             }
             auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
             event["groups"]=m.banks.size();
+            if(d.partition.beaconRows)event["beacon_rows"]=true;
             if(!d.partition.gathered.empty())event["gathered"]=d.partition.gathered.size();
             if(opened>=0)event["moved"]=opened;
             if(packed||opened>=0)RoutePressure::rebind(d,m,edits);
@@ -868,7 +864,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 d.pruneGrid=false;
                 seen.insert(d.decisions().dump());
                 leader=d;
-                leaderBill=parent->unprunedBill;leaderArea=parent->score.bodyArea;
+                leaderCost=parent->score.effort;leaderArea=parent->score.bodyArea;
                 if(cfg.feedback)pressure=parent->pressure;
                 ++cache.parents;
                 result.events.push_back(move(event));
@@ -906,22 +902,22 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             }
             if(!probing&&!d.pruneGrid&&(!leader||(init&&repacked)||trial.value.bodyArea<leaderArea||
                (trial.value.bodyArea==leaderArea&&(d.floor.area()<leader->floor.area()||
-                  (parent&&d.floor.area()==leader->floor.area()&&trial.value.bill<leaderBill))))){
+                  (d.floor.area()==leader->floor.area()&&trial.value.effort.cheaper(leaderCost)))))){
                 if(!leader||(init&&repacked)||trial.value.bodyArea<leaderArea)compression=0;
                 if(init&&repacked)repriced=false;
                 leader=d;
-                leaderBill=trial.value.bill;leaderArea=trial.value.bodyArea;
+                leaderCost=trial.value.effort;leaderArea=trial.value.bodyArea;
                 if(cfg.feedback)pressure=measured;
                 nextEdge=0;
                 repairs.clear();
             }
-            int unpruned=d.pruneGrid?previousBill:trial.value.bill;
             // An over-limit installation can guide a trim above, but must
             // never count towards the samples needed to close this branch.
             if(trial.value.bodyArea<=limit)
-                feasible.push_back({move(d),move(metrics),trial.value,move(measured),unpruned,move(trial.forks.sites),trial.powerEntry});
+                feasible.push_back({move(d),move(metrics),trial.value,move(measured),move(trial.forks.sites),trial.powerEntry});
         }catch(const Blocked& e){
             event["phase"]="blocked";event["error"]=e.what();event["net"]=e.net;
+            if(!fb.links.empty())event["routed"]=true;
             if(e.requiredRate>0){
                 event["required_rate"]=e.requiredRate;
                 event["available_rate"]=e.availableRate;
@@ -996,16 +992,19 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     regroup=d;
                 }
             }
-            if(cfg.feedback&&!fb.exits.empty()&&(init||shrinking)){
-                event["exits"]=fb.exits;
-                // Prefer fewer reversals, then the more compact floorplan.
-                if(!cache.exitChange||pair{fb.exits.size(),d.floor.area()}<
-                                      pair{cache.blockedExits,cache.exitChange->floor.area()}){
+            if(!fb.exits.ids.empty()){
+                event["exits"]=fb.exits.ids;
+                event["exit_conflict"]=move(fb.exits.example);
+                event["exit_conflict"]["queued"]=false;
+                // A blocked first mapping has no leader. Schedule its repair
+                // immediately, against this mapping only, within the same
+                // trial budget. Rebinding recomputes ports and startup sites.
+                if(cfg.feedback&&fb.exits.reversible&&(init||shrinking)&&version<cfg.passes){
                     auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
-                    for(int id:fb.exits)flip(d,m,id);
-                    if(!seen.contains(d.decisions().dump())){
-                        cache.exitChange=move(d);
-                        cache.blockedExits=fb.exits.size();
+                    if(ranges::all_of(fb.exits.ids,[&](int id){return flip(d,m,id);})&&
+                       !seen.contains(d.decisions().dump())){
+                        event["exit_conflict"]["queued"]=true;
+                        repairs.push_back({move(d),-1,Reason::Exit,version});
                     }
                 }
             }
@@ -1061,11 +1060,16 @@ Batch fitBatch(const Problem& p,const Settings& cfg,int limit,int island,int gen
     Batch result;
     int version=0;
     set<string> seen;
-    auto parent=cache.parent(island);
-    // The first closure may change the frontier. Snapshot only the other
-    // endpoint of the preceding generation, never an unchecked proposal.
+    auto parent=cache.restart||cache.front.empty()?nullptr:&recommend(cache.front,cfg);
+    // The first closure may change the frontier. Diversify with a distinct
+    // endpoint from the preceding generation if the batch still has room.
     optional<FitResult> other;
-    if(parent&&cfg.feedback&&cache.front.size()>1)other=*cache.parent(island+1);
+    if(parent&&cfg.feedback&&cache.front.size()>1){
+        auto* a=&cache.front.front();
+        auto* b=&cache.front.back();
+        if((island+generation)%2)swap(a,b);
+        other=parent==a?*b:*a;
+    }
     refine(p,cfg,limit,island,generation,cache,parent,version,seen,result,!other);
     // A saturated parent should not monopolize all subsequent generations.
     cache.restart=result.closed.empty();
@@ -1073,6 +1077,11 @@ Batch fitBatch(const Problem& p,const Settings& cfg,int limit,int island,int gen
        !seen.contains(other->plan.decisions().dump())&&
        ranges::any_of(cache.front,[&](auto& v){return v.score==other->score;}))
         refine(p,cfg,limit,island,generation,cache,&*other,version,seen,result,true);
+    // Keep coverage independent of the island's arm and input choices.
+    // Use only unspent attempts, with a separate closure and the same
+    // deduplication set as the other starting points.
+    if(!p.beacons.empty()&&cfg.feedback&&!cache.restart&&version+cfg.samples<=cfg.passes)
+        refine(p,cfg,limit,island,generation,cache,nullptr,version,seen,result,true,true);
     return result;
 }
 

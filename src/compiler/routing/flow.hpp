@@ -27,7 +27,7 @@ Balance solve_static(ProductionView v){
         double total=0;
         for(int i=m.first;i<m.first+m.count;++i){
             double q=s.machines.at(i).load;
-            require(q>=0&&q<=m.cap+eps,"machine capacity "+m.key);
+            require(q>=0&&q<=s.machines[i].capacity(m)+eps,"machine capacity "+m.key);
             total+=q;
             for(auto& pin:m.pins)required[i][pin.key]+=pin.amount*q;
             for(auto& [k,amount]:m.draw)returns[i][k]=amount*q;
@@ -113,7 +113,8 @@ Balance solve_static(ProductionView v){
                 if(!c.fluid){
                     auto& arm=s.assets.at(tap.arm);
                     double armRate=arm.armRate(p.hw,false,t.key);
-                    if(abs(tap.amount)>armRate+eps)throw Blocked("inserter capacity",t.group,t.key);
+                    double needed=tap.machine>=0&&s.machines.at(tap.machine).hits>=0?peakRate(p,s,tap):abs(tap.amount);
+                    if(needed>armRate+eps)throw Blocked("inserter capacity",t.group,t.key);
                 }
                 if(tap.chest>=0)boundary.at(t.key)-=tap.amount;
                 else if(tap.buffer<0){
@@ -314,9 +315,9 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 if(t.port!=Port::none)return t.port;
                 auto& u=t.taps.front();
                 if(u.chest>=0)return Port::dispatch;
-                bool loop=p.module(u.machine).draw.contains(k);
-                if(u.amount>0)return loop&&rule.deficit?Port::returned:Port::incoming;
-                return loop&&!rule.deficit?Port::recycle:Port::internal;
+                const auto& line=p.module(u.machine).key;
+                if(u.amount>0)return rule.deficit&&p.loops.at(k).producers.contains(line)?Port::returned:Port::incoming;
+                return rule.returned&&!rule.deficit&&p.loops.at(k).withdrawals.contains(line)?Port::recycle:Port::internal;
             };
             for(int id:src)groups[classify(id)].push_back(id);
             for(int id:dst)groups[classify(id)].push_back(id);

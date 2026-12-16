@@ -1,4 +1,5 @@
 #include <fcc/compiler.hpp>
+#include <fcc/model/retention.hpp>
 #include <charconv>
 #include <format>
 
@@ -319,6 +320,16 @@ struct Reader {
                     {"size",{tower.at("width"),tower.at("height")}},{"radius",measured.at("radius")},
                     {"watts",measured.at("watts")},{"inventory",measured.at("module_inventory")},
                     {"module_slots",measured.at("module_slots")},{"upgrades",modules(plan,measured,recipe+" 插件塔")}};
+                // Only equivalent yields can share a planned work budget.
+                // A different burner cost would also change the material IR.
+                if(measured.contains("profile")&&proto.at("electric")==true&&
+                   (!data.contains("fuel")||data.at("fuel").is_null())){
+                    auto& curve=m["beacon"]["profile"]=J::array();
+                    const auto& readings=measured.at("profile");
+                    ensure(readings.is_array()&&readings.size()<=257,"插件塔测量数据无效 "+key);
+                    for(auto& v:readings)if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==0)
+                        curve.push_back({{"count",v.at("count")},{"speed",v.at("speed")},{"watts",v.at("watts")}});
+                }
             }
             if(data.contains("fuel")&&!data.at("fuel").is_null()){
                 const auto& fuel=data.at("fuel");
@@ -382,94 +393,280 @@ struct Reader {
         if(snap.contains("item_stack_sizes"))for(auto& [key,size]:snap.at("item_stack_sizes").items())
             if(doc.at("nets").contains(key)&&doc.at("nets").at(key).at("kind")=="item")
                 doc["nets"][key]["stack_size"]=size;
-        for(auto k:{"hardware","allowed_devices","adjustable","input_rules","input_layout","input_tier","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
-                    "regulation","reserves","objective","input_limits","optimization"})if(snap.contains(k))doc[k]=snap.at(k);
+        for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_tier","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
+                    "regulation","reserves","input_limits","optimization"})if(snap.contains(k))doc[k]=snap.at(k);
         return doc;
     }
 };
 }
+// Smallest number of independent rolls whose lower binomial tail
+// P(successes < lots) is at most 1 in 100,000. Evaluate from the last
+// included term down to zero so very small p or large n cannot underflow
+// the initial (1-p)^n term and report a false guarantee.
+static int startupRolls(int lots,double p){
+    ensure(lots>0&&p>0&&p<1,"概率启动参数无效");
+    auto enough=[&](int n){
+        int k=lots-1;
+        if(n*p<lots)return false;
+        double term=exp(lgamma(n+1.)-lgamma(k+1.)-lgamma(n-k+1.)+
+                        k*log(p)+(n-k)*log1p(-p));
+        double tail=term;
+        for(;k>0&&tail<=1.e-5;--k){
+            term*=k*(1.-p)/((n-k+1.)*p);
+            tail+=term;
+        }
+        return tail<=1.e-5;
+    };
+    int lo=lots-1,hi=1000000000;
+    ensure(enough(hi),"概率启动所需缓冲超过可计量范围");
+    while(lo+1<hi){
+        int mid=lo+(hi-lo)/2;
+        if(enough(mid))hi=mid;else lo=mid;
+    }
+    return hi;
+}
 // Find a starting cut in each unpowered material cycle. A gross input is
 // needed even when its own process returns more of it than it consumes.
 // A product of an unrelated blocked row is never a valid initial charge.
-static J startingCharges(const J& ir){
-    struct Step {string id; int count; Rates needs,guaranteed; Names makes;};
+static J startingCharges(const J& ir,J& accumulation){
+    struct Step {
+        string id;
+        int count;
+        double crafts;
+        Rates needs,guaranteed,outputs,rolls;
+        Names makes,random;
+    };
     vector<Step> rows;
     Names ready;
     for(auto& [k,v]:ir.at("nets").items())if(v.at("supply")>0)ready.insert(k);
     for(auto& m:ir.at("modules")){
-        Step op{str(m.at("id")),m.at("count")};
+        Step op{str(m.at("id")),m.at("count"),m.at("crafts")};
         for(auto& p:m.at("ports")){
             string k=str(p.at("net"));
             if(p.at("side")=="out"){
                 op.makes.insert(k);
-                if(!p.contains("probability")&&!p.value("variable_amount",false))op.guaranteed[k]=p.at("amount");
+                op.outputs[k]=p.at("amount");
+                if(p.contains("probability")||p.value("variable_amount",false)){
+                    op.random.insert(k);
+                    if(!p.value("variable_amount",false)&&m.value("bonus",0.)==0.)
+                        op.rolls[k]=p.at("probability");
+                }
+                else{
+                    // A productivity cycle can pay later than the first craft.
+                    double base=p.value("exempt",0.);
+                    op.guaranteed[k]=base+(op.outputs[k]-base)/(1.+m.value("bonus",0.));
+                }
             }else op.needs[k]=p.at("amount");
         }
         if(m.contains("fuel"))op.needs[str(m.at("fuel").at("net"))]=m.at("fuel").at("amount");
         rows.push_back(move(op));
     }
-    auto close=[&](Names& materials,vector<bool>& done){
-        bool changed=true;
-        while(changed){
-            changed=false;
-            for(size_t i=0;i<rows.size();++i)if(!done[i]&&ranges::all_of(rows[i].needs,[&](auto& entry){return materials.contains(entry.first);})){
-                done[i]=true;changed=true;
-                materials.insert(rows[i].makes.begin(),rows[i].makes.end());
+    auto loops=retention::circulation(ir);
+    if(loops.empty())return J::array();
+    // Reachability starts with continuous supplies only. An enabled step
+    // contributes all available products once, regardless of their net sign.
+    map<string,vector<size_t>> users,makers;
+    for(size_t i=0;i<rows.size();++i){
+        for(auto& [key,_]:rows[i].needs)users[key].push_back(i);
+        for(auto& key:rows[i].makes)makers[key].push_back(i);
+    }
+    auto upstream=[&](Names keys){
+        vector<string> queue(keys.begin(),keys.end());
+        for(size_t q=0;q<queue.size();++q)for(auto i:makers[queue[q]])
+            for(auto& [k,_]:rows[i].needs)if(!ready.contains(k)&&keys.insert(k).second)queue.push_back(k);
+        return keys;
+    };
+    using Held=vector<map<string,string>>;
+    auto close=[&](Names& materials,const Held& held){
+        vector<int> missing;
+        vector<size_t> queue;
+        for(size_t i=0;i<rows.size();++i){
+            int n=0;
+            for(auto& [key,_]:rows[i].needs)n+=!materials.contains(key);
+            missing.push_back(n);
+            if(!n)queue.push_back(i);
+        }
+        for(size_t q=0;q<queue.size();++q){
+            auto& row=rows[queue[q]];
+            for(auto& k:row.makes)if(!held[queue[q]].contains(k)&&materials.insert(k).second)
+                for(size_t i:users[k])if(!--missing[i])queue.push_back(i);
+        }
+        return missing;
+    };
+    // Before a random drop, a full sibling output can halt the source,
+    // either via a real stock signal or the machine output itself. A sink
+    // which first needs the missing material cannot relieve this pressure.
+    const auto rules=retention::derive(ir,loops);
+    Names keys;
+    for(auto& [key,_]:loops)if(!ready.contains(key))keys.insert(key);
+    auto relevant=upstream(move(keys));
+    struct Gate {size_t row;string product;Names siblings;};
+    vector<Gate> gates;
+    for(size_t i=0;i<rows.size();++i){
+        auto& source=rows[i];
+        for(auto& key:source.random)if(relevant.contains(key)&&!source.needs.contains(key)){
+            Gate gate{i,key,{}};
+            for(auto& stock:source.makes)if(stock!=key&&ir.at("nets").at(stock).at("demand")==0)
+                gate.siblings.insert(stock);
+            if(!gate.siblings.empty())gates.push_back(move(gate));
+        }
+    }
+    // A reachable converter is not a sink if any surplus it makes
+    // will fill up in turn. Work backwards from accessible exits and
+    // disposal, allowing a step only once every net product can drain.
+    auto drainable=[&](vector<int> waiting){
+        map<string,vector<size_t>> producers;
+        vector<size_t> queue;
+        Names drains;
+        auto balance=[](const Step& op,const string& k){
+            return (op.outputs.contains(k)?op.outputs.at(k):0.)-(op.needs.contains(k)?op.needs.at(k):0.);
+        };
+        for(size_t i=0;i<rows.size();++i)if(!waiting[i]){
+            for(auto& k:rows[i].makes)if(balance(rows[i],k)>1.e-8&&ir.at("nets").at(k).at("demand")==0){
+                producers[k].push_back(i);
+                ++waiting[i];
             }
+            if(!waiting[i])queue.push_back(i);
+        }
+        for(size_t q=0;q<queue.size();++q){
+            auto& op=rows[queue[q]];
+            for(auto& [k,_]:op.needs)if(balance(op,k)<-1.e-8&&drains.insert(k).second)
+                for(auto i:producers[k])if(!--waiting[i])queue.push_back(i);
+        }
+        return drains;
+    };
+    // A random output becomes a dependable source only after every
+    // sibling can drain without that drop. Test the same condition again
+    // for a proposed priming set: priming may release a precursor upstream.
+    auto start=[&](Names& fed,Held& held){
+        held.resize(rows.size());
+        for(auto& g:gates)held[g.row][g.product]=*g.siblings.begin();
+        for(;;){
+            auto missing=close(fed,held);
+            if(gates.empty())return missing;
+            auto drains=drainable(missing);
+            Names tested;
+            // A full sibling is itself available to the disposal line.
+            // Give it only to this probe, never to the starting inventory.
+            auto blockedStock=[&](const string& k){
+                if(!fed.contains(k)&&tested.insert(k).second){
+                    auto probe=fed;
+                    probe.insert(k);
+                    if(drainable(close(probe,held)).contains(k))drains.insert(k);
+                }
+                return !drains.contains(k);
+            };
+            bool opened=false;
+            for(auto& g:gates)if(held[g.row].contains(g.product)){
+                auto blocked=ranges::find_if(g.siblings,blockedStock);
+                if(blocked!=g.siblings.end())held[g.row][g.product]=*blocked;
+                else{held[g.row].erase(g.product);opened=true;}
+            }
+            if(!opened)return missing;
         }
     };
-    vector<bool> done(rows.size());
+    Held blocked;
+    auto missing=start(ready,blocked);
     J charges=J::array();
-    for(;;){
-        close(ready,done);
-        if(ranges::find(done,false)==done.end())break;
-        Names pending;
-        for(size_t i=0;i<rows.size();++i)if(!done[i])for(auto& [k,_]:rows[i].needs)if(!ready.contains(k))pending.insert(k);
-        string best;
-        tuple<int,int,string> score{INT_MAX,INT_MAX,""};
-        for(auto& k:pending){
-            auto fed=ready;fed.insert(k);
-            auto trial=done;close(fed,trial);
-            bool returns=false;
-            int released=0,boxes=0;
-            for(size_t i=0;i<rows.size();++i)if(!done[i]&&trial[i]){
-                returns|=rows[i].makes.contains(k);
-                released+=rows[i].count;
-                if(rows[i].needs.contains(k))boxes+=rows[i].count;
-            }
-            if(!returns)continue;
-            auto rank=tuple{-released,ir.at("nets").at(k).at("kind")=="fluid"?1:boxes,k};
-            if(rank<score){score=rank;best=k;}
+    if(ranges::all_of(missing,[](int n){return !n;}))return charges;
+    // A recipe can require several missing catalysts at once. Take a
+    // sufficient set and drop each redundant seed, expensive sites first.
+    auto returns=[&](const Step& op,const retention::Loop& loop){
+        return ranges::any_of(op.makes,[&](auto& product){
+            auto it=loops.find(product);
+            return it!=loops.end()&&it->second.component==loop.component;
+        });
+    };
+    Names seeds;
+    vector<tuple<bool,int,string>> order;
+    for(auto& [key,loop]:loops)if(!ready.contains(key)){
+        int boxes=0;
+        for(size_t i:users[key])if(returns(rows[i],loop))boxes+=rows[i].count;
+        bool solid=ir.at("nets").at(key).at("kind")=="item";
+        order.emplace_back(solid,solid?boxes:1,key);
+        seeds.insert(key);
+    }
+    auto resolve=[&](){
+        auto fed=ready;
+        fed.insert(seeds.begin(),seeds.end());
+        Held pending;
+        return start(fed,pending);
+    };
+    auto full=resolve();
+    for(size_t i=0;i<rows.size();++i)if(full[i])
+        throw invalid_argument("回路缺少能持续供料的上游工序 "+rows[i].id);
+    ranges::sort(order,greater{});
+    for(auto& [_,cost,key]:order){
+        seeds.erase(key);
+        if(ranges::any_of(resolve(),[](int n){return n>0;}))seeds.insert(key);
+    }
+    for(auto& key:seeds){
+        auto& loop=loops.at(key);
+        auto& net=ir.at("nets").at(key);
+        J reasons=J::array();
+        auto related=upstream({key});
+        for(auto& g:gates)if(related.contains(g.product)&&blocked[g.row].contains(g.product)){
+            auto& source=rows[g.row];
+            auto& stock=blocked[g.row].at(g.product);
+            J reason={{"line",source.id},{"stock",stock}};
+            auto r=rules.find(stock);
+            if(!source.random.contains(stock)||r==rules.end()||!r->second.deficit||loops.at(stock).producers.contains(source.id)||
+                !ranges::any_of(source.needs,[&](auto& e){return ir.at("nets").at(e.first).at("kind")=="item";}))
+                reason["capacity"]=true;
+            if(ir.at("nets").at(stock).at("kind")=="fluid")reason["fluid"]=true;
+            reasons.push_back(move(reason));
         }
-        ensure(!best.empty(),"闭环无法由单一回流物料启动，请检查互相依赖的初始原料");
-        auto& net=ir.at("nets").at(best);
+        // Replace an external seed only when the actual cold source can
+        // run on its own and one measured inventory controls the sibling.
+        // A single guaranteed positive return can propagate one first lot.
+        if(reasons.size()==1&&!reasons[0].value("capacity",false)&&net.at("kind")=="item"&&
+           loop.withdrawals.size()==1&&rules.contains(key)&&!rules.at(key).deficit){
+            string stock=reasons[0].at("stock");
+            auto& buffer=rules.at(stock);
+            auto& source=*ranges::find(rows,str(reasons[0].at("line")),&Step::id);
+            auto& [line,lot]=*loop.withdrawals.begin();
+            auto& consumer=*ranges::find(rows,line,&Step::id);
+            auto available=[&](auto& e){return e.first==key||ready.contains(e.first);};
+            if(!buffer.fluid&&!buffer.exported&&source.outputs.size()==2&&source.rolls.contains(key)&&
+               source.rolls.contains(stock)&&!source.needs.contains(key)&&!source.needs.contains(stock)&&
+               ranges::all_of(source.needs,available)&&ranges::all_of(consumer.needs,available)&&
+               consumer.guaranteed[key]>consumer.needs.at(key)+1.e-8&&
+               nearly(buffer.fresh,source.outputs.at(stock)*source.crafts,1.e-8)){
+                double chance=source.rolls.at(key);
+                double amount=source.outputs.at(key)/chance;
+                double perRoll=source.outputs.at(stock)/source.rolls.at(stock);
+                ensure(amount>=1-1.e-9&&perRoll>=1-1.e-9,"概率启动单次产出无效 "+key);
+                int rolls=startupRolls(max(1,int(ceil(lot/amount-1.e-9))),chance);
+                double space=rolls*ceil(perRoll-1.e-9);
+                ensure(space<=1.e9,"概率启动缓冲过大 "+stock);
+                accumulation[stock]={{"material",key},{"batch",lot},{"required",int(space)},{"rolls",rolls}};
+                continue;
+            }
+        }
+        auto record=[&](J charge){
+            charge["material"]=key;
+            if(!reasons.empty())charge["blocked_sources"]=reasons;
+            charges.push_back(move(charge));
+        };
         if(net.at("kind")=="fluid"){
-            charges.push_back({{"material",best},{"kind","fluid"},{"temperature",net.value("temperature",25.)}});
-        }else{
-            auto fed=ready;fed.insert(best);
-            auto trial=done;close(fed,trial);
-            // Downstream customers can wait for ordinary production.
-            // Prime only withdrawals that can feed the return path.
-            Names ancestors{best};
-            for(size_t before=0;before!=ancestors.size();){
-                before=ancestors.size();
-                for(size_t i=0;i<rows.size();++i)if(!done[i]&&trial[i]&&
-                     ranges::any_of(rows[i].makes,[&](auto& k){return ancestors.contains(k);}))
-                    for(auto& [k,_]:rows[i].needs)ancestors.insert(k);
-            }
-            for(size_t i=0;i<rows.size();++i)if(!done[i]&&trial[i]&&rows[i].needs.contains(best)&&
-                  ranges::any_of(rows[i].makes,[&](auto& k){return ancestors.contains(k);})){
-                auto& op=rows[i];
-                int lot=int(ceil(op.needs.at(best)-1.e-9));
-                ensure(lot>=1&&lot<=65535,"初始投料量超出范围 "+best);
-                J charge={{"material",best},{"kind","item"},{"line",op.id},{"count",lot},{"machines",op.count}};
-                // A deterministic positive return can feed the next machine
-                // on the same belt. The actual heads depend on routing order.
-                if(op.count>1&&op.guaranteed[best]>op.needs.at(best)+1.e-8)charge["shared"]=true;
-                charges.push_back(move(charge));
-            }
+            record({{"kind","fluid"},{"temperature",net.value("temperature",25.)},{"wave",loop.wave},
+                    {"working",loop.working},{"margin",loop.lot},{"steps",loop.steps}});
+            continue;
         }
-        ready.insert(best);
+        // Only cyclic consumers receive a charge. Ordinary customers wait
+        // for production. Allow a complete multi-step pipeline to fill
+        // even if a later recipe needs several upstream batches to start.
+        for(size_t i:users[key])if(returns(rows[i],loop)){
+            auto& op=rows[i];
+            double batches=op.makes.contains(key)?1.:ceil(double(loop.working+loop.lot)/loop.wave);
+            double units=ceil(op.needs.at(key)*batches-1.e-9);
+            ensure(units>=1&&units<=65535,"初始投料量超出范围 "+key);
+            J charge={{"kind","item"},{"line",op.id},{"count",int(units)},{"machines",op.count}};
+            if(op.count>1&&op.guaranteed[key]>op.needs.at(key)+1.e-8&&
+               ranges::all_of(op.needs,[&](auto& e){return e.first==key||ready.contains(e.first);}))
+                charge["shared"]=true;
+            record(move(charge));
+        }
     }
     return charges;
 }
@@ -494,7 +691,10 @@ J lower(const J& snapshot){
     if(!ir.contains("input_limits"))ir["input_limits"]=J::object();
     for(auto& [k,v]:ir.at("nets").items())if(v.at("supply")>0&&!ir.at("input_limits").contains(k))
         ir.at("input_limits")[k]=v.at("supply");
-    auto charges=startingCharges(ir);
+    J accumulation=J::object();
+    auto charges=startingCharges(ir,accumulation);
+    if(ir.contains("accumulation"))ensure(ir.at("accumulation")==accumulation,"启动缓冲与生产闭环不符");
+    if(!accumulation.empty())ir["accumulation"]=move(accumulation);
     if(ir.contains("startup"))ensure(ir.at("startup")==charges,"启动投料与生产闭环不符");
     if(!charges.empty()){
         ir["startup"]=charges;

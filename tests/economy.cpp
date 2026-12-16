@@ -1,0 +1,77 @@
+#include <fcc/economy.hpp>
+#include <iostream>
+#include <stdexcept>
+using namespace fcc::economy;
+namespace {
+void expect(bool ok,const char* reason){if(!ok)throw std::runtime_error(reason);}
+
+Json production(){
+    auto doc=Json::parse(R"({
+      "planet":"nauvis",
+      "construction":{
+        "placing":{
+          "drill":{"name":"frame","count":2},
+          "tower":{"name":"frame","count":1},
+          "belt":{"name":"belt","count":1},
+          "locked":{"name":"locked","count":1},
+          "unseeded":{"name":"catalyst","count":1}
+        },
+        "processes":{
+          "mine":{"inputs":{},"outputs":{"item/ore":1},"seconds":2,"device":"drill"},
+          "cheap-elsewhere":{"inputs":{},"outputs":{"item/ore":100},"seconds":1,"worlds":{"other":true}},
+          "oil":{"inputs":{},"outputs":{"fluid/oil":10},"seconds":1},
+          "split":{"inputs":{"fluid/oil":10},"outputs":{"item/frame":1,"item/module":2}},
+          "alternate":{"inputs":{"item/ore":3},"outputs":{"item/frame":1}},
+          "belt":{"inputs":{"item/ore":1},"outputs":{"item/belt":2}},
+          "loop":{"inputs":{"item/catalyst":1},"outputs":{"item/catalyst":2}},
+          "conversion":{"inputs":{"item/frame":1},"outputs":{"fluid/oil":50}},
+          "remote":{"inputs":{"item/ore":1},"outputs":{"item/locked":1},"worlds":{"other":true}}
+        }
+      }
+    })");
+    return doc;
+}
+void quote(){
+    Book book(production());
+    Json entities=Json::parse(R"([
+       {"name":"drill"},
+       {"name":"tower","items":[{"id":{"name":"module","quality":"normal"},
+          "items":{"in_inventory":[{"inventory":4,"stack":0},{"inventory":4,"stack":1}]}}]},
+       {"name":"belt"},
+       {"name":"locked"},{"name":"unseeded"},{"name":"tower","quality":"rare"},{"name":"orphan"}
+    ])");
+    auto q=book.describe(entities,1);
+    expect(q.at("total_us")==4000000,"full BOM, fractional crafts and joint products");
+    expect(q.at("variable_us")==2000000,"fixed equipment must not dilute layout differences");
+    expect(q.at("raw").at("fluid/oil")==30&&q.at("raw").at("item/ore")==0.5,"expansion boundary");
+    expect(q.at("unpriced").size()==4,"unavailable, unreachable, quality and missing items");
+    expect(q.at("sources").size()==2,"unavailable planet must not enter the quote");
+    auto e=book.evaluate({{{"tower","normal",true},1},{{"module","normal"},3}});
+    expect(e.us==1500000&&e.unknown.empty(),"expansion must use the entire load jointly");
+    auto old=Book(Json::object()).describe(entities,1);
+    expect(!old.at("captured").get<bool>()&&old.at("unpriced").size()==old.at("items").size(),
+           "an absent catalog is not evidence of free equipment");
+}
+void balance(){
+    std::vector<Candidate> points;
+    for(auto [area,bill]:std::vector<std::pair<int,int>>{
+        {6314,14013},{6474,13838},{6636,13429},{6720,13092},{7098,12376},{7100,12221},{7200,12051}})
+        points.push_back({area,{bill,{}},area,0});
+    auto choice=select(points);
+    expect(choice.winner==3&&choice.frontier.size()==7,"minimax should retain the middle of the frontier");
+    points.push_back({7300,{12200,"missing part"},7300,0});
+    points.push_back(points[3]);
+    choice=select(points);
+    expect(choice.balance.priced()&&choice.winner==3&&choice.frontier.size()==7,
+           "a dominated partial bill and duplicate cannot change selection");
+    points.push_back({6720,{0,"missing part"},6720,0});
+    choice=select(points);
+    expect(!choice.balance.priced()&&choice.winner==0,"never treat an unknown price as free");
+    expect(improves(100,{20,"x"},100,{45,"x"}),"equal unknown purchases cancel");
+    expect(!improves(100,{20,"x"},100,{45,"y"}),"different unknown purchases cannot be ranked by subtotal");
+}
+}
+int main(){
+    try{quote();balance();}
+    catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+}

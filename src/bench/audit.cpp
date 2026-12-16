@@ -62,15 +62,46 @@ J auditBeacons(const J& layout,const map<string,const J*>& modules,map<string,in
         for(auto& part:e.value("items",J::array()))items+=int(part.at("items").at("in_inventory").size());
         maxShared=max(maxShared,hits);connections+=hits;
     }
+    struct Line {
+        map<int,int> histogram;
+        double load=0,capacity=0,watts=0;
+    };
+    map<string,Line> lines;
+    double deltaWatts=0;
     for(size_t i=0;i<rows.size();++i){
         const auto& m=*receiver[i];
-        int expected=m.contains("beacon")?m.at("beacon").at("count").get<int>():0;
-        ensure(coverage[i]==expected,"每台插件塔覆盖数与计划不符 "+str(m.at("id")));
-        devices+=expected>0;
+        if(!m.contains("beacon"))continue;
+        string key=str(m.at("id"));
+        auto& b=m.at("beacon");
+        auto& line=lines[key];
+        int n=coverage[i];
+        double speed=m.at("speed"),power=m.at("watts");
+        if(n!=b.at("count")){
+            ensure(n>0&&b.contains("profile"),"没有该覆盖数的实测数据 "+key);
+            auto& profile=b.at("profile");
+            auto sample=ranges::find_if(profile,[&](const auto& v){return v.at("count")==n;});
+            ensure(sample!=profile.end(),"没有该覆盖数的实测数据 "+key);
+            speed=sample->at("speed");power=sample->at("watts");
+        }
+        double capacity=speed/m.at("cycle").get<double>(),load=rows[i].at(2);
+        ensure(load<=capacity+1.e-6,"单机实测产能不足 "+key+" #"+to_string(i+1));
+        line.load+=load;line.capacity+=capacity;line.watts+=power;
+        deltaWatts+=power-m.at("watts").get<double>();
+        ++line.histogram[n];++devices;
+    }
+    J coverageLines=J::array();
+    for(auto& [key,line]:lines){
+        auto& m=*modules.at(key);
+        ensure(nearly(line.load,m.at("crafts"))&&line.capacity+1.e-6>=line.load,"插件塔工序产能与计划不符 "+key);
+        J counts=J::array();
+        for(auto [hits,n]:line.histogram)counts.push_back({{"hits",hits},{"machines",n}});
+        coverageLines.push_back({{"line",key},{"recipe",m.at("recipe")},{"reference",m.at("beacon").at("count")},
+             {"coverage",move(counts)},{"planned",line.load},{"capacity",line.capacity},{"watts",line.watts}});
     }
     ensure(count>0,"缺少已计划的插件塔");
     return {{"count",count},{"machines",devices},{"connections",connections},{"average",double(connections)/count},
-            {"maximum",maxShared},{"modules",items},{"watts",watts},{"tiles",tiles}};
+            {"maximum",maxShared},{"modules",items},{"watts",watts},{"tiles",tiles},
+            {"machine_delta_watts",deltaWatts},{"lines",move(coverageLines)}};
 }
 } // namespace
 
@@ -104,7 +135,7 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         const auto& entity=entities.at(index++);
         ensure(entity.at("name")==m.at("machine")&&entity.at("recipe")==m.at("recipe"),"机器与原工序不一致 "+key);
         double load=row.at(2);
-        ensure(load>=0&&load<=m.at("speed").get<double>()/m.at("cycle").get<double>()+1e-6,"单机负载超限 "+key);
+        ensure(load>=0&&(m.contains("beacon")||load<=m.at("speed").get<double>()/m.at("cycle").get<double>()+1e-6),"单机负载超限 "+key);
         work[key]+=load;
         ensure(entity.value("items",J::array())==installedModules(m),"安装插件与清单不符 "+key);
         for(auto& p:m.at("ports")){

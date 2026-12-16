@@ -149,6 +149,7 @@ J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,TransportDemand
     }
     J result={{"occupied",g.occupied.size()},{"material_span",g.material.size()},
             {"body_span",g.body.size()},{"body_origin",g.body.lo},{"body_area",t.value.bodyArea},
+            {"variable_us",t.value.effort.us},{"unpriced_key",t.value.effort.unknown},
             {"area",t.value.area},{"bill",t.value.bill},{"width",t.s.width},{"height",t.s.height},
             {"power",{{"poles",poles},{"relays",t.grid.relays},{"removed",t.grid.removed},{"bill",powerCost}}},
             {"residual",audit.balance.residual},{"utilization",audit.balance.peak},
@@ -197,6 +198,7 @@ struct Arrangement {
         if(alignInlet)row["align_inlet"]=true;
         if(!partition.powerPrototype.empty())row["power_prototype"]=partition.powerPrototype;
         if(partition.balanced)row["balanced"]=true;
+        if(partition.beaconRows)row["beacon_rows"]=true;
         if(partition.tailQuota)row["tail_quota"]=true;
         if(!partition.cuts.empty())row["cuts"]=partition.cuts;
         if(!partition.released.empty())row["released"]=partition.released;
@@ -235,6 +237,7 @@ struct Arrangement {
         int id=0;
         for(int i=0;i<int(map.banks.size());i++){
             auto& pose=floor.poses[i];
+            if(map.banks[i].tracks.size()>32)throw Blocked("reversal mask capacity");
             int j=0;
             for(auto& ref:map.banks[i].tracks){
                 int d=s.tracks[id++].dir;
@@ -252,7 +255,8 @@ struct Arrangement {
         int id=0;
         for(int i=0;i<int(map.banks.size());++i){
             auto& pose=floor.poses[i];
-            require((pose.reverse>>map.banks[i].tracks.size())==0,"invalid reversal mask");
+            auto count=map.banks[i].tracks.size();
+            require(count<=32&&(count==32||!(pose.reverse>>count)),"invalid reversal mask");
             int j=0;
             for(auto& ref:map.banks[i].tracks){
                 auto& t=s.tracks[id++];
@@ -350,7 +354,8 @@ struct Arrangement {
                             finish(p,evaluated);
                             auto metrics=check(p,evaluated);
                             ++report.legal;
-                            if(evaluated.value.bill>=selected.value.bill||(cfg&&cfg->band(metrics)>band))return;
+                            if(!replay&&(!fcc::economy::improves(evaluated.value.bodyArea,evaluated.value.effort,
+                                selected.value.bodyArea,selected.value.effort)||(cfg&&cfg->band(metrics)>band)))return;
                             best=site;
                             report.retained=int(count(window.removed.begin(),window.removed.end(),false));
                             next=move(routed);
@@ -397,7 +402,8 @@ struct Arrangement {
                         finish(p,candidate);
                         auto metrics=check(p,candidate);
                         ++report.legal;
-                        if(cfg&&!alternative&&(candidate.value.bill>=selected.value.bill||cfg->band(metrics)>band))
+                        if(cfg&&!alternative&&(!fcc::economy::improves(candidate.value.bodyArea,candidate.value.effort,
+                            selected.value.bodyArea,selected.value.effort)||cfg->band(metrics)>band))
                             return;
                         if(!joint||candidate.value<joint->value){
                             chosen=move(sites);
@@ -447,9 +453,20 @@ struct Arrangement {
             proposal.grid=trial.grid;
             try{
                 // The enclosing channel timer already includes this work.
+                auto before=proposal.s.assets.size();
                 finish(p,proposal);
                 auto audit=review(p,proposal.s,proposal.wires);
+                for(size_t i=before;i<proposal.s.assets.size();++i){
+                    auto& a=proposal.s.assets[i];
+                    int side=p.hw.side(a.name);
+                    for(int y=0;y<side;++y)for(int x=0;x<side;++x)
+                        quote.sites.push_back(b.index(a.p+Point{x,y}));
+                    if(p.hw.twoTiles(a.name))quote.sites.push_back(b.index(secondCell(a.p,a.dir)));
+                }
                 quote.bill=audit.score.bill;
+                quote.bodyArea=audit.score.bodyArea;
+                quote.work=audit.score.effort.us;
+                quote.unknown=audit.score.effort.unknown;
                 for(auto& leg:routes.legs){
                     int charge=0;
                     for(int id=leg.begin;id<leg.end;++id)
@@ -486,6 +503,7 @@ J replayFit(const Problem& p,const J& placement){
     d.alignInlet=placement.value("align_inlet",false);
     d.chains=placement.at("chains").get<vector<vector<int>>>();
     d.partition.balanced=placement.value("balanced",false);
+    d.partition.beaconRows=placement.value("beacon_rows",false);
     d.partition.tailQuota=placement.value("tail_quota",false);
     d.partition.cuts=placement.value("cuts",set<int>{});
     d.partition.released=placement.value("released",set<int>{});

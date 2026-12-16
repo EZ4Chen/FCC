@@ -1,5 +1,6 @@
 #pragma once
 #include "search/hardware.hpp"
+#include <fcc/economy.hpp>
 #include <fcc/model/retention.hpp>
 #include <ranges>
 #include <random>
@@ -82,7 +83,12 @@ struct Module {
     int beacon=-1,beaconCount=0;
     string key,name,recipe,fuel;
     int count,size,first;
-    double crafts,cap,bonus;
+    double crafts,cap,bonus,watts;
+    struct Reading {double cap,watts;};
+    map<int,Reading> measured;
+    Reading atCoverage(int hits)const{
+        return hits<0||hits==beaconCount?Reading{cap,watts}:measured.at(hits);
+    }
     vector<Pin> pins;
     vector<Socket> sockets;
     bool single=false,electric=false;
@@ -177,6 +183,7 @@ struct Problem {
     vector<Module> modules;
     vector<Beacon> beacons;
     vector<Reserve> reserves;
+    retention::Loops loops;
     retention::Rules retention;
     map<string,double> primingFluids;
     bool requester=false;
@@ -210,7 +217,7 @@ struct Problem {
     set<string> bounded;
     double pace=1;
     double fixtureRating=0;
-    Problem(const J& ir,const Hardware& profile):hw(profile),moves(profile),retention(retention::derive(ir)){
+    Problem(const J& ir,const Hardware& profile):hw(profile),moves(profile),loops(retention::circulation(ir)),retention(retention::derive(ir,loops)){
         auto inletLayout=ir.value("input_layout",string("distributed"));
         require(inletLayout=="distributed"||inletLayout=="centralized","invalid input layout");
         centralized=inletLayout=="centralized";
@@ -279,12 +286,19 @@ struct Problem {
             // The FB test supply is sized by the sum of installed nameplate
             // ratings. This reserve is independent of electrical coverage and
             // actual consumption. Burner fuel is accounted as a material port.
-            fixtureRating+=v.at("watts").get<double>()*m.count;
+            m.watts=v.at("watts");
+            fixtureRating+=m.watts*m.count;
             m.requests=upgradeRequests(v);
             if(v.contains("beacon")){
                 auto& b=v.at("beacon");
                 Beacon spec{b.at("name"),b.at("quality"),b.at("size").at(0),b.at("radius"),b.at("watts"),upgradeRequests(b)};
                 m.beaconCount=b.at("count");
+                if(b.contains("profile"))for(auto& r:b.at("profile")){
+                    double cap=r.at("speed").get<double>()/v.at("cycle").get<double>(),watts=r.at("watts");
+                    int hits=r.at("count");
+                    require(hits>=0&&hits<=256&&cap>0&&watts>=0&&m.electric&&!v.contains("fuel")&&
+                            m.measured.emplace(hits,Module::Reading{cap,watts}).second,"invalid effect profile");
+                }
                 require(m.beaconCount>0&&m.beaconCount<=256&&spec.side>=1&&spec.side<=32&&spec.radius>=1&&spec.radius<=64,
                         "invalid beacon footprint or effect count");
                 auto it=ranges::find(beacons,spec);
@@ -445,13 +459,28 @@ struct Problem {
             require(r->release<hw.tank.volume&&outgoing(key)<=60*hw.pumpPerTick+eps,"outlet reserve or pump capacity");
         }
     }
+    int primingCutoff(const string& key)const{
+        int level=retention::cutoff(key,loops.at(key),hw.tank.volume,hw.pumpPerTick,retention);
+        for(auto& r:reserves)if(r.fluid==key&&r.minimum>0)
+            level=min(level,r.minimum);
+        const auto& loop=loops.at(key);
+        require(level>=loop.working+loop.lot,"insufficient liquid reserve "+key);
+        return level;
+    }
     const Module& module(int i)const{return modules.at(owner.at(i));}
 };
 int portPitch(int height,int count){
     if(count<=1)return 3;
     return clamp((height-2)/count,1,3);
 }
-struct Machine { Point origin; int turn; double load; };
+struct Machine {
+    Point origin;
+    int turn;
+    double load;
+    int hits=-1;
+    int coverage(const Module& m)const{return hits<0?m.beaconCount:hits;}
+    double capacity(const Module& m)const{return m.atCoverage(hits).cap;}
+};
 struct Asset {
     Point p; string name; int dir,kind; string net; int stack=0;
     // A splitter is anchored at the trunk tile. Its second tile and
@@ -507,6 +536,11 @@ struct Tap {
     int machine; Point p; double amount; int arm; int chest=-1;
     int buffer=-1;
 };
+struct ExitConflicts {
+    vector<int> ids;
+    J example;
+    bool reversible=true;
+};
 struct Track {
     string key;
     int group,dir,tier=0;
@@ -526,6 +560,10 @@ struct Track {
     // Feed dedicated machines, then fractional supplements, then the
     // common tail which takes one integer batch from each feeder.
     int intakeOrder=0;
+    // In a three-belt face the long arm stands on the near lane.
+    // The two tiles next to the pickups are its underground mouths.
+    bool underArms=false;
+    bool tunnel(Point a,Point z)const{return underArms&&distance(a,z)>=4;}
     double rate()const{double v=0;for(auto& t:taps)v+=t.amount;return v;}
     Point start()const{return mate>=0?feed:enterOnTap?taps.front().p:taps.front().p-delta[dir];}
     int heading()const{return mate<0?dir:entry;}
@@ -623,7 +661,9 @@ struct FactoryState {
     }
 };
 double peakRate(const Problem& p,const FactoryState& s,const Tap& u){
-    return u.machine<0?abs(u.amount):abs(u.amount)*p.module(u.machine).cap/s.machines[u.machine].load;
+    if(u.machine<0)return abs(u.amount);
+    auto& device=s.machines.at(u.machine);
+    return abs(u.amount)*device.capacity(p.module(u.machine))/device.load;
 }
 struct Group {int first,n; Point pos{}; int turn=0,variant=0;};
 struct Draft {
@@ -633,9 +673,13 @@ struct Draft {
 };
 // The tile pitch of a repeated blueprint and the footprint of its working
 // plant are different quantities. Keep the pitch as a final tie breaker.
-// Retain the existing area and logistics priorities. Between otherwise
-// identical layouts prefer the one requiring fewer installed towers.
-struct Score {int bodyArea,bill,area,beacons=0; auto operator<=>(const Score&)const=default;};
+// The integer bill is retained as a routing diagnostic. It is not a price.
+struct Score {
+    int bodyArea;
+    fcc::economy::Effort effort;
+    int area,beacons,bill;
+    auto operator<=>(const Score&)const=default;
+};
 int towerCount(const Problem& p,const FactoryState& s){
     return p.beacons.empty()?0:int(ranges::count_if(s.assets,[](auto& a){return a.beacon>=0;}));
 }
@@ -680,7 +724,18 @@ int installedBill(const Problem& p,const FactoryState& s){
     int bill=0;for(auto& a:s.assets)bill+=p.hw.prices.at(a.name);
     return bill;
 }
+Score score(const Problem& p,const FactoryState& s,int bodyArea){
+    fcc::economy::Bill variable;
+    // Machine prototypes and their installed modules are fixed before any
+    // placement trial. Beacons and their contents remain design variables.
+    for(auto& a:s.assets){
+        auto* tower=a.beacon>=0?&p.beacons.at(a.beacon):nullptr;
+        ++variable[{a.name,tower?tower->quality:"normal",true}];
+        if(tower)fcc::economy::addModules(variable,tower->requests);
+    }
+    return {bodyArea,p.hw.construction.evaluate(variable),s.width*s.height,towerCount(p,s),installedBill(p,s)};
+}
 Score score(const Problem& p,const FactoryState& s){
-    return {Footprint(p,s).body.area(),installedBill(p,s),s.width*s.height,towerCount(p,s)};
+    return score(p,s,Footprint(p,s).body.area());
 }
 }

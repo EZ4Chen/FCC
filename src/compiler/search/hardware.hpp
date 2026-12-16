@@ -1,5 +1,6 @@
 #pragma once
 #include "routing/channel.hpp"
+#include <fcc/economy.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -122,14 +123,42 @@ struct Hardware {
         return false;
     }
     ChannelRules channels;
-    Hardware(const J& data,const J& nets){
+    fcc::economy::Book construction;
+    // Unit quotes guide individual A* steps. Only a whole installed bill
+    // can price shared ingredients and coproducts for actual selection.
+    void quoteChannels(){
+        using fcc::economy::Micros;
+        array<Micros,33> belt{},mouth{};
+        auto price=[&](const string& name)->Micros{
+            auto q=construction.evaluate({{{name,"normal",true},1}});
+            return q.unknown.empty()?q.us:0;
+        };
+        Micros peak=0;
+        for(int i=1;i<=channels.layers;++i){
+            belt[i]=price(belts[i].name);
+            mouth[i]=price(belts[i].tunnel);
+            peak=max({peak,belt[i],mouth[i]});
+        }
+        if(!peak)return;
+        channels.quoted=true;
+        auto scale=[&](Micros v){return v?max(1,int(llround(4096.*v/peak))):0;};
+        for(int i=channels.layers;i>0;--i){
+            channels.belt[i]=scale(belt[i]);
+            channels.mouth[i]=scale(mouth[i]);
+            int bound=channels.belt[i];
+            for(int j=i;j<=channels.layers;++j)if(channels.mouth[j])
+                bound=min(bound,2*channels.mouth[j]/(channels.span[j]+1));
+            channels.bound[i]=bound;
+        }
+    }
+    Hardware(const J& data,const J& production):construction(production){
+        auto& nets=production.at("nets");
         auto unit=[&](const J& v){
             string name=v.at("name");
             int weight=v.at("weight");
             require(weight>0&&weight<1000&&prices.emplace(name,weight).second,"invalid/duplicate device "+name);
             return name;
         };
-        channels.objective=ChannelRules::Objective::Equipment;
         channels.reach=0;
         channels.layers=int(data.at("belts").size());
         require(channels.layers>0&&channels.layers<=32,"invalid belt layer count");
@@ -151,10 +180,10 @@ struct Hardware {
                              prices.at(a.splitter)==8*prices.at(a.name),"ambiguous splitter "+a.splitter);
             }
             channels.span[i]=a.span;
-            channels.price[i]=prices.at(a.name);
             channels.reach=max(channels.reach,a.span);
             belts.push_back(move(a));
         }
+        quoteChannels();
         for(auto& v:data.at("arms")){
             double spin=v.at("rotation"),extend=v.at("extension");
             Arm a{unit(v),v.at("reach"),v.at("weight"),v.at("filters"),0,v.at("watts"),

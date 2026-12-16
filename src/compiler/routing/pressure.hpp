@@ -61,9 +61,13 @@ struct PlacementPressure {
                 if(machine.electric)loads.push_back(pos+Point{z/2,z/2});
             }
             for(auto& a:b.assets){
-                auto q=b.position(pose,a.p);
-                --board[index(q)].free;
-                if(m.p.hw.arm(a.name))loads.push_back(q);
+                auto placed=b.placed(m.p,a,pose);
+                auto q=placed.p;
+                int z=m.p.hw.side(a.name);
+                auto end=q+Point{z-1,z-1};
+                if(m.p.hw.twoTiles(a.name))end=q+(placed.dir%2?Point{1,0}:Point{0,1});
+                tiles(q,end,[](Cell& c,int n){c.free-=n;});
+                if(m.p.hw.poweredPort(a.name))loads.push_back(q+Point{z/2,z/2});
             }
             for(auto& t:b.tracks){
                 auto& box=nets.try_emplace(t.key,Area{site,{}}).first->second;

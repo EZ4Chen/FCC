@@ -1,6 +1,7 @@
 #pragma once
 #include <vector>
 #include <functional>
+#include <string>
 // A grade is a real surface/underground prototype pair. Geometry and
 // tariffs are independent of its rank in the permitted speed order.
 struct ChannelRules {
@@ -8,17 +9,16 @@ struct ChannelRules {
     // compiler builds its own rules from the allowed prototype pairs.
     int layers=4,reach=11,padding=14;
     int span[33]={0,5,7,9,11};
-    // The standalone solver optimizes route length. Only a compilation
-    // with installed-equipment prices can request bill-based polishing.
-    enum class Objective { Length, Equipment };
-    Objective objective=Objective::Length;
-    int price[33]={};
+    // Integer edge estimates are for proposing paths only. A zero entry
+    // denotes an unavailable quote and is never a free transition.
+    bool quoted=false;
+    int belt[33]={},mouth[33]={},bound[33]={};
 };
 struct Request { int a,h,b,end,minLevel,maxLevel,axis,line,band; };
 struct Step { int cell,dir,kind,level; };
 // A row owns both pickup tiles. It may give up the surface between them by
 // taking a complete tunnel on one available layer. A zero level stays above.
-struct Crossing { int first,dir,length,minLevel,level=0; };
+struct Crossing { int first,dir,length,minLevel,level=0; bool fixed=false; };
 // The first negotiation sweep depends on the static board, then on the
 // solutions of earlier requests in order. A changed resource invalidates all
 // states whose straight jump or surface step could have inspected that cell.
@@ -39,7 +39,14 @@ struct ChannelMemo {
 struct ChannelPath {std::vector<Step> tiles;std::vector<int> use;};
 // All costs here are installed costs, including resized underground pairs,
 // power and controls. A negative bill means the layout could not close.
-struct ChannelQuote {int bill=-1;std::vector<int> legs;};
+struct ChannelQuote {
+    int bill=-1,bodyArea=0;
+    long long work=0;
+    std::string unknown;
+    std::vector<int> legs;
+    // Surface positions occupied only when finishing the installation.
+    std::vector<int> sites;
+};
 using QuoteRoutes=std::function<ChannelQuote(const std::vector<ChannelPath>&,
                                              const std::vector<Crossing>&)>;
 struct RouteExchange {

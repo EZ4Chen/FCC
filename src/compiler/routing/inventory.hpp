@@ -46,7 +46,7 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
             auto& m=p.module(u.machine);
             for(auto& key:m.stochastic){
                 auto r=p.retention.find(key);
-                if(r!=p.retention.end()&&!r->second.fluid&&r->second.deficit&&!m.draw.contains(key))
+                if(r!=p.retention.end()&&r->second.deficit&&!p.loops.at(key).producers.contains(m.key))
                     result[key].upstream.insert(first+u.arm);
             }
         }
@@ -60,15 +60,24 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
     })){
         auto& v=result.at(c.key);
         int reserved=0;
+        vector<int> order;
+        map<int,vector<int>> pickups;
         for(int id:c.tracks|views::reverse)for(auto& u:s.tracks.at(id).taps|views::reverse){
             if(u.machine<0||u.amount>=0)continue;
-            auto& arm=s.assets.at(u.arm);
-            if(!reserved)v.tail=u.machine+1;
+            if(!pickups.contains(u.machine))order.push_back(u.machine);
+            pickups[u.machine].push_back(u.arm);
+        }
+        for(int id:order){
+            if(!reserved)v.tail=id+1;
             else{
-                int hand=arm.stack?arm.stack:p.hw.hand(p.hw.at(arm.name),c.key);
-                v.stages.emplace(first+u.arm,reserved+hand-1);
+                int simultaneous=0;
+                for(int k:pickups.at(id)){
+                    auto& arm=s.assets.at(k);
+                    simultaneous+=arm.stack?arm.stack:p.hw.hand(p.hw.at(arm.name),c.key);
+                }
+                for(int k:pickups.at(id))v.stages.emplace(first+k,reserved+simultaneous-1);
             }
-            reserved+=int(ceil(p.module(u.machine).draw.at(c.key)-1.e-9));
+            reserved+=p.loops.at(c.key).withdrawals.at(p.module(id).key);
         }
         require(reserved==p.retention.at(c.key).cycle,"missing recycle pickup "+c.key);
         if(!v.stages.empty()){
@@ -98,20 +107,21 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
         if(!v.external.empty()){
             // When ordinary consumers are also admitted, a simultaneous
             // pick by those hands must still leave the protected seed.
-            int floor=r.returned&&!r.deficit?max(r.minimum,r.cycle+hands(v.local)):r.minimum;
+            int floor=r.returned&&!r.deficit?max(r.minimum,r.protectedCycle()+hands(v.local)):r.minimum;
             v.release=floor+hands(v.external)-1;
             require(v.release<capacity,"insufficient output reserve space "+key);
         }
         if(!v.local.empty()){
-            v.threshold=r.cycle+hands(v.local)-1;
+            v.threshold=r.protectedCycle()+hands(v.local)-1;
             require(v.threshold<capacity,"insufficient catalyst reserve space "+key);
         }
         if(r.deficit){
             // Returning material always has a path. Close only new supply,
             // including the input arms of stochastic co-producers.
             require(!v.returns.empty()&&(!v.intake.empty()||r.fresh<=eps),"missing return route "+key);
-            int64_t high=capacity-max(1,r.cycle)-hands(v.intake);
+            int64_t high=capacity-max(r.working,r.cycle)-hands(v.intake);
             require(high>v.release&&high<=INT_MAX,"insufficient return space "+key);
+            require(high>=r.fill&&(!r.fill||!v.upstream.empty()),"insufficient probability buffer "+key);
             v.high=int(high);
         }
     }
@@ -135,7 +145,7 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
         gate(v.local,">",v.threshold);
         gate(v.external,">",v.release);
         J rule={{"material",key},{"kind","item"},{"first",r.first},{"minimum",r.minimum},
-                {"cycle",r.cycle},{"reader",*v.boxes.begin()},{"boxes",v.boxes}};
+                {"cycle",r.cycle},{"working",r.working},{"margin",r.margin},{"reader",*v.boxes.begin()},{"boxes",v.boxes}};
         if(!v.external.empty())rule.update(J{{"open_above",v.release},{"outlets",v.external}});
         if(!v.local.empty())rule.update(J{{"consume_above",v.threshold},{"consumers",v.local}});
         if(!v.recycle.empty())rule["recycle"]=v.recycle;

@@ -215,6 +215,13 @@ J Catalog::resolve(const J& ir,const J& groups)const{
             };
             ensure(connects(pump.at("inputs"),pipe.at("categories"))&&connects(pump.at("outputs"),pipe.at("categories"))&&
                    (!water||connects(pump.at("outputs"),tank.at("categories"))),"泵与管道或储罐的接口类别不符");
+            if(water){
+                const auto loops=retention::circulation(ir);
+                for(auto& start:ir.at("startup"))if(start.at("kind")=="fluid"){
+                    auto key=str(start.at("material"));
+                    retention::cutoff(key,loops.at(key),tank.at("volume"),pump.value("per_tick",0.),rules);
+                }
+            }
             if(valve){
                 ensure(pump.contains("per_tick")&&positive(pump.at("per_tick")),"快照缺少泵速，请在当前游戏中重新导出计划");
                 for(auto& [key,r]:rules)if(r.fluid){

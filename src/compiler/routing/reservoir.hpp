@@ -198,7 +198,8 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
                 {"first_signal",{{"type","fluid"},{"name",r.fluid}}},{"constant",r.release},{"comparator",">"}}}};
             auto& rule=p.retention.at(r.fluid);
             controls.push_back({{"material",r.fluid},{"kind","fluid"},{"first",rule.first},
-                {"minimum",max(r.minimum,rule.minimum)},{"open_above",r.release},{"reader",first+s.tanks[i]},
+                {"minimum",max(r.minimum,rule.minimum)},{"working",rule.working},{"margin",rule.margin},
+                {"open_above",r.release},{"reader",first+s.tanks[i]},
                 {"pump",first+c.outletPump},{"outlet",first+c.path.front()}});
         }
     }
