@@ -4,6 +4,30 @@
 
 namespace physical {
 
+// The last product can take the residual flow without a gate. Prefer
+// leaving the larger bank there: stopping many arms at once amplifies
+// each pulse and can starve a small consumer between two full swings.
+map<int,int> freePickups(const Problem& p,const FactoryState& s,const Circuit& c){
+    auto it=p.feeds.find(c.key);
+    if(it==p.feeds.end()||c.through||c.output||p.retention.contains(c.key))return {};
+    struct Bank {int arms=0;double planned=0,peak=0;set<int> tracks;};
+    map<fcc::sharing::Delivery,Bank> groups;
+    for(int id:c.tracks)for(auto& tap:s.tracks[id].taps)if(tap.amount<0&&tap.machine>=0){
+        auto product=it->second.find(p.owner[tap.machine]);
+        if(product==it->second.end())continue;
+        auto& group=groups[product->second];
+        group.tracks.insert(id);
+        ++group.arms;
+        group.planned-=tap.amount;
+        group.peak+=peakRate(p,s,tap);
+    }
+    map<int,int> savings;
+    if(groups.size()>1)for(auto& [_,group]:groups)
+        if(!fcc::rates::atMost(group.peak,group.planned))
+            for(int id:group.tracks)savings[id]=group.arms;
+    return savings;
+}
+
 // Choose a traversal over oriented row ports. The stations on a belt share
 // a single upstream inventory, so the source prefix precedes withdrawals.
 void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
@@ -11,15 +35,19 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
         int n=int(c.tracks.size());
         // The supply DP already chose the required interleaving when the
         // total would overflow a lane. Keep it, including on long chains.
-        if(c.input==0){
-            double q=0;
+        if(c.input==0||sharedInlet(s,c)){
+            double q=c.input;
             for(int id:c.tracks)if(s.tracks[id].rate()>0)q+=s.tracks[id].rate();
-            if(q>p.hw.capacity(c.tier)+eps)continue;
+            double capacity=p.hw.capacity(c.tier)*(c.laneSupply?2.:1.);
+            if(q>(c.through?c.input:capacity)+eps)continue;
         }
+        auto savings=freePickups(p,s,c);
+        auto saved=[&](int id){auto it=savings.find(id);return it==savings.end()?0:it->second;};
         // Allocation already found a capacity-feasible order. Bound exact
         // optimization on long chains by optimizing orientation in that order.
-        if(n>14){
+        if(n>exactStops){
             vector<int> order=c.tracks;
+            if(!savings.empty())ranges::stable_sort(order,{},saved);
             stable_partition(order.begin(),order.end(),[&](int id){return s.tracks[id].mate<0;});
             ranges::stable_sort(order,{},[&](int id){return s.tracks[id].intakeOrder;});
             Point last=c.input?s.edge(c.inward,s.lanes(c.inward)/2):Point{0,s.height/2};
@@ -77,12 +105,13 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
                 }
             }
         }
-        int best=INT_MAX,last=-1;
+        int best=INT_MAX,last=-1,free=-1;
         for(int u=0;u<2*n;u++)if(at(mask,u).cost<INT_MAX){
             int cost=at(mask,u).cost;
             if(c.output&&p.surplus.contains(c.key))cost+=distance(exit(u),c.boundary);
             else if(c.output||c.through)cost+=edgeDistance(exit(u),(c.inward+2)%4,s.width,s.height);
-            if(cost<best){best=cost;last=u;}
+            int count=saved(c.tracks[u/2]);
+            if(count>free||(count==free&&cost<best)){free=count;best=cost;last=u;}
         }
         if(last<0)throw Blocked("unreachable terminal",-1,c.key);
         vector<int> order;
@@ -97,8 +126,33 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
         ranges::reverse(order);c.tracks=move(order);
     }
 }
+// Reversing a whole producing row exchanges its two lanes without moving
+// a machine or a hand. Keep the shorter traversal on equal loads.
+void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
+    vector<int> deposits;
+    for(int id:c.tracks)if(s.tracks[id].rate()>0)deposits.push_back(id);
+    ranges::stable_sort(deposits,greater{},[&](int id){return s.tracks[id].rate();});
+    double filled[2]{};
+    for(int id:deposits){
+        auto& t=s.tracks[id];
+        double side[2]{};
+        for(auto& u:t.taps)side[depositSide(s,u,t.dir)]+=u.amount;
+        if(!t.ordered&&max(filled[0]+side[1],filled[1]+side[0])+eps<max(filled[0]+side[0],filled[1]+side[1])){
+            swap(side[0],side[1]);ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
+        }
+        for(int i:{0,1})filled[i]+=side[i];
+    }
+    if(max(filled[0],filled[1])>p.hw.lane()+eps)throw Blocked("deposit lane capacity",-1,c.key);
+}
 void assignPorts(const Problem& p,FactoryState& s){
     for(auto& c:s.circuits)if(!c.fluid){
+        if(c.laneSupply){
+            LaneSupply load;
+            for(int id:c.tracks)for(auto& u:s.tracks[id].taps)load.pass(s,u,s.tracks[id].dir);
+            c.tier=p.hw.tier(load.peak);
+            if(c.tier>p.hw.count())throw Blocked("deposit lane capacity",-1,c.key);
+            for(int id:c.tracks)s.tracks[id].tier=c.tier;
+        }
         for(int i=0;i<int(c.tracks.size());i++){
             auto& segment=s.tracks[c.tracks[i]];
             if(segment.mate>=0)continue;
@@ -123,6 +177,7 @@ void assignPorts(const Problem& p,FactoryState& s){
 }
 void schedule(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
     orderStops(p,s,rng,jitter);
+    for(auto& c:s.circuits)if(c.laneSupply)balanceDeposits(p,s,c);
     assignPorts(p,s);
 }
 }

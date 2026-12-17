@@ -1,7 +1,9 @@
 #pragma once
 #include "search/hardware.hpp"
 #include <fcc/economy.hpp>
+#include <fcc/model/beacons.hpp>
 #include <fcc/model/retention.hpp>
+#include <fcc/model/sharing.hpp>
 #include <ranges>
 #include <random>
 #include <set>
@@ -83,9 +85,30 @@ struct Module {
     int beacon=-1,beaconCount=0;
     string key,name,recipe,fuel;
     int count,size,first;
+    Point dimensions{};
+    bool thermal=false;
+    Point extent(int turn)const{return turn%2?Point{dimensions.y,dimensions.x}:dimensions;}
+    Point face(int slot,int turn)const{
+        int k=slot%size;
+        Point faces[4]={{k,-1},{k,dimensions.y},{-1,k},{dimensions.x,k}};
+        return rotateBy(faces[slot/size],turn)-corner(dimensions,turn);
+    }
     double crafts,cap,bonus,watts;
-    struct Reading {double cap,watts;};
+    struct Reading {double cap,watts;bool operator==(const Reading&)const=default;};
     map<int,Reading> measured;
+    using Field=vector<int>;
+    map<Field,Reading> exposure;
+    optional<Reading> effect(const Field& field)const{
+        if(field.empty())return beacon<0?optional<Reading>{{cap,watts}}:nullopt;
+        if(field.front()==beacon&&field.back()==beacon){
+            int n=int(field.size());
+            if(n==beaconCount||measured.contains(n))return atCoverage(n);
+        }else if(beacon<0||ranges::find(field,beacon)!=field.end()){
+            auto it=exposure.find(field);
+            if(it!=exposure.end())return it->second;
+        }
+        return nullopt;
+    }
     Reading atCoverage(int hits)const{
         return hits<0||hits==beaconCount?Reading{cap,watts}:measured.at(hits);
     }
@@ -182,19 +205,24 @@ struct Problem {
     bool compareGuides=false;
     vector<Module> modules;
     vector<Beacon> beacons;
+    bool optimizeBeacons;
+    fcc::economy::Bill machinePurchases;
     vector<Reserve> reserves;
     retention::Loops loops;
     retention::Rules retention;
+    fcc::sharing::Feeds feeds;
     map<string,double> primingFluids;
     bool requester=false;
     vector<int> owner;
     map<string,double> boundary;
+    set<string> limitedInputs;
     // Boundary balance includes both requested and incidental production.
     // Only the latter bypasses storage when a corner has been selected.
     map<string,double> surplus;
     bool topSurplus=false;
     int limit, maxTier;
     bool lightning,inventory,quota,centralized;
+    string signalMode;
     struct Entry {int dir;bool through;};
     map<string,Entry> entries;
     int repeatAxis=-1;
@@ -214,16 +242,18 @@ struct Problem {
         auto it=entries.find(key);
         return it==entries.end()?Entry{productDir(),false}:it->second;
     }
-    set<string> bounded;
     double pace=1;
     double fixtureRating=0;
-    Problem(const J& ir,const Hardware& profile):hw(profile),moves(profile),loops(retention::circulation(ir)),retention(retention::derive(ir,loops)){
+    Problem(const J& ir,const Hardware& profile,double scale):hw(profile),moves(profile),loops(retention::circulation(ir)),retention(retention::derive(ir,loops)),feeds(fcc::sharing::feeds(ir)){
+        optimizeBeacons=fcc::beacons::optimize(ir);
+        bool joint=optimizeBeacons&&!ir.value("fixed_machines",true);
         auto inletLayout=ir.value("input_layout",string("distributed"));
         require(inletLayout=="distributed"||inletLayout=="centralized","invalid input layout");
         centralized=inletLayout=="centralized";
         lightning=ir.at("planet")=="fulgora";
         inventory=ir.at("delivery")=="chest";
         quota=ir.value("regulation","off")=="quota";
+        signalMode=ir.value("signals","auto");
         require(!quota||!inventory,"delivery pacing requires external outlets");
         limit=ir.at("limit");
         maxTier=hw.count();
@@ -236,8 +266,8 @@ struct Problem {
         require(corner.empty()||topSurplus||corner=="bottom-right","invalid surplus corner");
         for(auto& [k,n]:ir.at("nets").items()){
             require(n.at("kind")!="fluid"||hw.pipeReach>0,"missing fluid devices");
-            if(ir.contains("input_limits")&&ir.at("input_limits").contains(k))bounded.insert(k);
             boundary[k]=n.at("supply").get<double>()-n.at("demand").get<double>();
+            if(ir.contains("input_limits")&&ir.at("input_limits").contains(k))limitedInputs.insert(k);
             if(!corner.empty()&&n.contains("surplus")){
                 double q=n.at("surplus");
                 require(q>0&&q<=-boundary[k],"invalid surplus quantity "+k);
@@ -265,21 +295,18 @@ struct Problem {
             for(auto& [_,rule]:entries)
                 require(rule.through||rule.dir%2!=repeatAxis,"ordinary supply blocked by adjacent copy");
         }
-        // If productivity has freed raw input, use half of the common
-        // headroom against discretization, never more than nameplate speed.
-        double scale=numeric_limits<double>::infinity();
-        if(quota)for(auto& [k,q]:boundary)if(q>0){
-            double budget=ir.contains("input_limits")?ir.at("input_limits").value(k,q):q;
-            scale=min(scale,budget/q);
-        }
         for(auto& v:ir.at("modules")){
             Module m{};
             m.bonus=v.at("bonus");
             m.key=v.at("id");m.name=v.at("machine");m.recipe=v.at("recipe");
-            m.count=v.at("count");m.size=v.at("size").at(0);m.first=int(owner.size());
+            m.count=v.at("count");m.first=int(owner.size());
+            m.dimensions={v.at("size").at(0),v.at("size").at(1)};
+            m.size=max(m.dimensions.x,m.dimensions.y);
+            auto kind=v.value("machine_type","");
+            m.thermal=kind=="boiler"||kind=="generator";
             m.crafts=v.at("crafts");m.cap=v.at("speed").get<double>()/v.at("cycle").get<double>();
             require(m.count>0&&m.count<=4096-int(owner.size()),"machine budget exceeded");
-            require(m.size>=2&&m.size<=7&&m.size==v.at("size").at(1),
+            require(min(m.dimensions.x,m.dimensions.y)>=2&&m.size<=7&&(m.thermal||m.dimensions.x==m.dimensions.y),
                     "unsupported footprint "+m.name+" "+m.key);
             require(!v.contains("loads")&&!v.contains("locked_loads"),"unsupported load lock "+m.key);
             m.electric=v.value("electric",m.size>=3);
@@ -289,6 +316,10 @@ struct Problem {
             m.watts=v.at("watts");
             fixtureRating+=m.watts*m.count;
             m.requests=upgradeRequests(v);
+            if(joint){
+                machinePurchases[{m.name,"normal",true}]+=m.count;
+                for(int i=0;i<m.count;++i)fcc::economy::addModules(machinePurchases,m.requests);
+            }
             if(v.contains("beacon")){
                 auto& b=v.at("beacon");
                 Beacon spec{b.at("name"),b.at("quality"),b.at("size").at(0),b.at("radius"),b.at("watts"),upgradeRequests(b)};
@@ -315,8 +346,8 @@ struct Problem {
                 if(f.at("direction")!=0||!hw.acceptsPipe(f))return -1;
                 int x=int(floor(f.at("x").get<double>())), y=int(floor(f.at("y").get<double>()));
                 int z=m.size;
-                if(x>=0&&x<z&&(y==-1||y==z))return y<0?x:z+x;
-                if(y>=0&&y<z&&(x==-1||x==z))return (x<0?2:3)*z+y;
+                if(x>=0&&x<m.dimensions.x&&(y==-1||y==m.dimensions.y))return y<0?x:z+x;
+                if(y>=0&&y<m.dimensions.y&&(x==-1||x==m.dimensions.x))return (x<0?2:3)*z+y;
                 return -1;
             };
             set<int> occupied;
@@ -338,7 +369,8 @@ struct Problem {
                         if(box>=0)boxes[box]=k;
                         m.pins.push_back({k,qty,true,slot});found=true;break;
                     }
-                    require(found,"unmapped fluid port "+m.key+" "+k);m.single=true;
+                    if(!found)throw Blocked("unmapped fluid port "+m.key+" "+k,-1,k);
+                    m.single=true;
                 }else{
                     auto& side=out?outputs:inputs;
                     auto same=ranges::find(side,k,&Pin::key);
@@ -355,7 +387,7 @@ struct Problem {
                 bool emits=ranges::any_of(m.pins,[&](auto& pin){
                     return pin.fluid&&pin.key==key&&pin.amount>0;
                 });
-                if(emits||(!key.empty()&&f.value("role","")=="input-output"))
+                if(emits||(!key.empty()&&(m.thermal||f.value("role","")=="input-output")))
                     m.sockets.push_back({slot,move(key)});
             }
             // Send the net surplus downstream. Keep the gross withdrawal as
@@ -374,14 +406,33 @@ struct Problem {
                 if(outputs.size()>1||inventory||m.draw.contains(pin.key))m.filtered.insert(pin.key);
             int faces=m.single?4:m.size>=3?7:2;
             int exports=int(ranges::count_if(outputs,[](auto& pin){return pin.amount>0;}));
-            require((exports<=1||inputs.size()+outputs.size()<=6)&&int(inputs.size())<=faces,
-                    "unsupported solid faces "+m.key);
+            if((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces)
+                throw Blocked("unsupported solid faces "+m.key);
             stable_sort(inputs.begin(),inputs.end(),[](auto& a,auto& b){return a.amount<b.amount;});
             if(inputs.size()>=4)m.single=true;
             for(int i=0;i<int(inputs.size());++i){inputs[i].slot=i;m.pins.push_back(inputs[i]);}
             for(auto pin:outputs){pin.slot=4;m.pins.push_back(pin);}
             if(quota)scale=min(scale,m.cap*m.count/m.crafts);
             owner.insert(owner.end(),m.count,int(modules.size()));modules.push_back(move(m));
+        }
+        if(optimizeBeacons){
+            map<string,int> sources;
+            for(auto& m:modules)if(m.beacon>=0)sources.emplace(m.key,m.beacon);
+            for(size_t i=0;i<modules.size();++i){
+                auto& v=ir.at("modules").at(i);
+                if(!v.contains("exposure"))continue;
+                for(auto& sample:v.at("exposure")){
+                    Module::Field field;
+                    for(auto& [key,n]:sample.at("sources").items()){
+                        int k=n.get<int>();
+                        require(k>0&&k<=256&&field.size()+k<=256,"invalid beacon mix");
+                        field.insert(field.end(),k,sources.at(key));
+                    }
+                    ranges::sort(field);
+                    Module::Reading value{sample.at("speed").get<double>()/v.at("cycle").get<double>(),sample.at("watts")};
+                    require(value.cap>0&&value.watts>=0&&modules[i].exposure.emplace(move(field),value).second,"invalid field reading");
+                }
+            }
         }
         if(ir.contains("startup")){
             requester=ir.value("startup_mode","manual")=="request";
@@ -478,8 +529,10 @@ struct Machine {
     int turn;
     double load;
     int hits=-1;
+    optional<Module::Reading> actual;
     int coverage(const Module& m)const{return hits<0?m.beaconCount:hits;}
-    double capacity(const Module& m)const{return m.atCoverage(hits).cap;}
+    Module::Reading rating(const Module& m)const{return actual?*actual:m.atCoverage(hits);}
+    double capacity(const Module& m)const{return rating(m).cap;}
 };
 struct Asset {
     Point p; string name; int dir,kind; string net; int stack=0;
@@ -535,6 +588,12 @@ struct Asset {
 struct Tap {
     int machine; Point p; double amount; int arm; int chest=-1;
     int buffer=-1;
+    // This pickup and its partner are the two mouths under a shared field.
+    // Machine identity survives rotating a bank and reversing its track.
+    int across=-1;
+    bool bridges(const Tap& z)const{
+        return machine>=0&&z.machine>=0&&(across==z.machine||z.across==machine);
+    }
 };
 struct ExitConflicts {
     vector<int> ids;
@@ -586,6 +645,7 @@ struct Circuit {
     // occupied edge tracks before resurfacing within the chosen tier's reach.
     int span=0;
     bool opposedOutput=false;
+    bool laneSupply=false; // upstream deposits with independently known drop sides
     int inward=1; // direction of travel at the boundary
     bool through=false; // carry unused capacity to the next copy, not a product
     // Each priority outlet serves one consumer row. The main path
@@ -604,6 +664,15 @@ struct Quota {
     int id,credit,debit,constant;
     int increment,cost,phase;
     int reserve=-1,gate=-1;
+};
+struct FeedShare {
+    int arrivals,stock,part,total,watermark;
+    vector<int> pickups;
+    bool operator==(const FeedShare&)const=default;
+};
+struct FeedMeter {
+    FeedShare share;
+    int credit,debit,gate;
 };
 
 // Survives bank renumbering on the next placement. Peak is the busiest
@@ -640,6 +709,9 @@ struct FactoryState {
     Point anchor{};
     string powerPrototype;
     vector<Quota> quotas;
+    map<string,array<int,2>> growth; // completion counter and outlet gate
+    vector<FeedMeter> meters;
+    vector<array<int,4>> meterWires; // asset, connector, asset, connector
     vector<Charge> charges;
     int provider=-1,providerMark=-1;
     vector<int> roboports;
@@ -698,7 +770,11 @@ struct Footprint {
     // Inlet identity comes from the routed circuit. A buried crossing,
     // a fluid port or a constant controlling a clock must never disappear.
     Footprint(const Problem& p,const FactoryState& s,int omit=-1){
-        for(int i=0;i<int(s.machines.size());++i)body.include(s.machines[i].origin,p.module(i).size);
+        for(int i=0;i<int(s.machines.size());++i){
+            auto& m=s.machines[i];
+            body.include(m.origin,1);
+            body.include(m.origin+p.module(i).extent(m.turn)-Point{1,1},1);
+        }
         occupied=material=body;
         vector<unsigned char> input(s.assets.size());
         for(auto& c:s.circuits)if(c.input&&!c.fluid){
@@ -725,9 +801,7 @@ int installedBill(const Problem& p,const FactoryState& s){
     return bill;
 }
 Score score(const Problem& p,const FactoryState& s,int bodyArea){
-    fcc::economy::Bill variable;
-    // Machine prototypes and their installed modules are fixed before any
-    // placement trial. Beacons and their contents remain design variables.
+    auto variable=p.machinePurchases;
     for(auto& a:s.assets){
         auto* tower=a.beacon>=0?&p.beacons.at(a.beacon):nullptr;
         ++variable[{a.name,tower?tower->quality:"normal",true}];

@@ -1,6 +1,8 @@
 #include <fcc/compiler.hpp>
+#include <fcc/bench.hpp>
 #include <fcc/economy.hpp>
 #include "emit/blueprint.hpp"
+#include "physical.hpp"
 #include <format>
 
 extern "C" __declspec(dllimport) int fcc_compile_v3(const char*,size_t,char**,size_t*,
@@ -26,7 +28,8 @@ int notify(const void* context,int finishedBatch,int batches) noexcept {
     p.search(finishedBatch!=0,batches);
     return 1;
 }
-J invoke(const J& ir,const J& devices,const J& opt,bool placement,const Progress* progress=nullptr){
+}
+J invokePhysical(const J& ir,const J& devices,const J& opt,bool placement,const Progress* progress){
     J request={{"production",ir},{"hardware",devices}};
     if(placement)request["placement"]=opt;
     else{request["config"]=opt;request["profile"]=true;}
@@ -38,6 +41,7 @@ J invoke(const J& ir,const J& devices,const J& opt,bool placement,const Progress
     if(rc)throw invalid_argument(string(out,size));
     return J::parse(out,out+size);
 }
+namespace {
 void measuredInputs(J& summary,const J& windows){
     if(windows.empty())return;
     map<pair<string,string>,vector<double>> groups;
@@ -69,6 +73,7 @@ void measure(Result& r,const Evaluation& fb,const Progress& progress,Clock::time
     const string mode=r.layout.at("startup").empty()?"warm":"cold";
     ensure(observation.at("sig")==attempt.at("sig")&&observation.at(mode).at("mode")==mode,"FB 验收对象或启动方式不符");
     attempt[mode]=observation.at(mode);
+    auditRates(r.layout.at("ir"),attempt.at(mode));
     if(attempt.at(mode).contains("windows"))measuredInputs(r.summary,attempt.at(mode).at("windows"));
     if(observation.contains("control"))attempt["control"]=observation.at("control");
     bool passed=attempt.at(mode).at("passed")==true&&(!attempt.contains("control")||attempt.at("control").at("passed")==true);
@@ -80,6 +85,7 @@ void validateMode(const J& ir,const string& mode,const Evaluation& fb){
     if(mode!="static"){
         ensure((mode=="cold")==ir.contains("startup"),"初始投料必须使用冷启动，其余计划使用热启动");
         ensure(ir.at("delivery")=="belt","入箱交付仅支持静态复核");
+        ensure(!ir.contains("objectives"),"设备直接交付按实装产能静态复核。FB 物流计量无法验证设备交付。");
         ensure(fb.available(),"未连接独立 FactoryBench 环境");
     }
 }
@@ -104,7 +110,7 @@ Result Compiler::verify(const J& design,const string& mode,const Progress& progr
     progress.stage("重放物理决策");
     auto hw=catalog.resolve(ir,catalog.describe(ir).at("options"));
     const J& placement=decision.at("physical");
-    auto result=materialize(ir,hw,placement,invoke(ir,hw,placement,true));
+    auto result=materialize(ir,hw,placement,invokePhysical(ir,hw,placement,true));
     ensure(result.design==design,"独立重放的设计与原结果不一致");
     if(mode!="static")measure(result,external,progress,Clock::now()+external.timeout);
     result.report["elapsed_ms"]=elapsed(start);
@@ -117,28 +123,33 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     auto config=searchSettings(ir);
     progress.stage("联合布局、布线与供电");
     auto start=Clock::now();
-    auto search=invoke(ir,profile,config,false,&progress);
+    auto search=invokePhysical(ir,profile,config,false,&progress);
     double nativeMs=elapsed(start);
     auto& frontier=search.at("frontier");
     if(frontier.empty()){
         map<string,int> failures;
         map<string,int> affected;
         map<string,map<string,int>> byReason;
-        J lane,exit;
+        J lane,exit,closest;
         int reversed=0,routed=0;
         for(auto& e:search.at("trace")){
             if(e.value("reason","")=="machine footprint")throw Issue("AREA_LIMIT","仅生产机器的占地已超过面积上限",
                 {{"machine_area",e.at("machine_area")},{"limit",e.at("limit")}});
             if(e.contains("error"))++failures[str(e.at("error"))];
+            if(e.at("phase")=="incomplete"&&e.value("feasible_seen",0)>0&&
+               (closest.is_null()||e.at("feasible_seen")>closest.at("feasible_seen")))closest=e;
             if(e.contains("exit_conflict")&&(exit.is_null()||(!exit.at("queued").get<bool>()&&
                e.at("exit_conflict").at("queued").get<bool>()))){
                 exit=e.at("exit_conflict");
                 for(auto k:{"island","generation","version"})exit[k]=e.at(k);
+                for(auto k:{"equipment","line_counts"})if(e.contains(k))exit[k]=e.at(k);
             }
             if(e.contains("repair_of")){
                 ++reversed;
                 if(!exit.is_null()&&exit.at("version")==e.at("repair_of")&&exit.at("island")==e.at("island")&&
-                   exit.at("generation")==e.at("generation"))exit["outcome"]=e.value("error",e.value("phase",""));
+                   exit.at("generation")==e.at("generation")&&exit.value("equipment",J{})==e.value("equipment",J{})&&
+                   exit.value("line_counts",J{})==e.value("line_counts",J{}))
+                    exit["outcome"]=e.value("error",e.value("phase",""));
             }
             if(e.contains("request")&&(e.contains("routed")||e.contains("routing_rounds")))++routed;
             if(!e.value("net","").empty()){
@@ -159,44 +170,72 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                 location=str(row.at("recipe"));break;
             }
         }
-        if(!lane.is_null())
-            throw Issue("CATALYST_LANE_CAPACITY",format("催化剂 {} 回流需要 {:.9g} 件/秒，超过所选传送带的单侧容量 {:.9g} 件/秒。请允许更快的传送带。",
-                str(lane.at("material")),lane.at("required_rate").get<double>(),lane.at("available_rate").get<double>()),
-                lane);
+        J details={{"failures",failures},{"affected",affected},{"by_reason",byReason},{"search",config}};
+        for(auto k:{"attempts","feasible_seen","unique_layouts","equipment_limited"})details[k]=search.at(k);
+        string remaining=search.at("equipment_limited").get<bool>()?"搜索预算内还有未试排的设备或机数组合。":"";
+        if(!closest.is_null()){
+            details["closest_branch"]=closest;
+            throw Issue("INSUFFICIENT_SAMPLES",format(
+                "已找到可行布局。单个搜索分支最多有 {} 次通过静态复核，其中 {} 个布局不同，未达到所需的 {} 次。",
+                closest.at("feasible_seen").get<int>(),closest.at("unique_layouts").get<int>(),config.at("samples").get<int>())+remaining,
+                move(details));
+        }
+        if(!lane.is_null()){
+            details.update(lane);
+            throw Issue("CATALYST_LANE_CAPACITY",format("已试排的方案中，催化剂 {} 回流需要 {:.9g} 件/秒，超过所选传送带的单侧容量 {:.9g} 件/秒。",
+                str(lane.at("material")),lane.at("required_rate").get<double>(),lane.at("available_rate").get<double>())+remaining,
+                move(details));
+        }
         if(cause=="storage bank capacity")cause="按当前箱容量和堆叠上限，缓冲区无法容纳所需库存";
         if(cause=="occupied exit")cause="预留的传送带出口被占用";
         if(cause=="face capacity")cause="机器周围没有足够的机械臂安装位置来满足取放需求";
+        if(cause=="shared feed requires signals")cause="无信号模式下未找到可以消除抢料的物理分配";
+        if(cause=="input limit")cause="所试设备组合的原料用量超过指定上限";
         if(cause=="no feasible terminal pair")cause="同一条混合带无法在这排机器上同时供应两种原料";
+        if(cause=="no capacity-feasible supply order")cause="未找到同时满足供料顺序与各段运力的排布";
+        if(cause=="shared inlet capacity")cause="当前进料带无法同时承载厂外供给与厂内补料";
+        if(cause=="through belt capacity")cause="本厂补料后没有留下足够的贯通运力";
+        if(cause=="inventory belt capacity")cause="库存回路的总流量超过所选带组的可用容量";
+        if(cause=="deposit lane capacity")cause="回路机械臂向同一侧放料过多，无法在该侧完成输送";
         if(cause=="inserter capacity")cause="当前排布下机械臂的取放速率不足";
         if(cause=="reserve signal reach")cause="库存控制信号超出了电路线的连接距离";
+        if(cause=="missing pickup control")cause="分料需要判断运算器，请重新导出含该设备和电路距离的快照";
+        if(cause=="missing circuit reach")cause="设备快照缺少电路连接距离";
+        if(cause=="pickup signal out of reach")cause="共用传送带的分料信号超出接线距离";
+        if(cause=="no powered pickup counter site")cause="没有足够的供电空位放置分料运算器";
+        if(cause=="no shared belt measurement span")cause="共用传送带缺少能分别读取进料和末端库存的带段";
+        if(cause=="pickup also serves another material")cause="分料机械臂还需为另一种物料取货";
+        if(cause=="unrepresentable pickup share")cause="分料比例超出电路的整数范围";
         if(cause=="pipe access")cause="管道无法连接所有流体接口";
         if(cause=="no filtered inserter")cause="分拣需要支持筛选且臂长合适的机械臂";
         if(cause=="insufficient surplus space")cause="指定角落没有足够的空间放置副产物出口";
         if(cause=="beacon coverage")cause="无法在保留取放口和物流通道的同时满足每台机器的插件塔数量";
         if(cause=="beacon interference")cause="相邻机列或拼接副本的插件塔会额外影响机器";
+        if(cause=="body area")cause="工厂主体超过面积上限";
         if(!location.empty())cause+="（"+location+"）";
-        if(failures.contains("body area"))cause="工厂主体超过面积上限";
-        J details={{"failures",failures},{"affected",affected},{"by_reason",byReason},{"search",config}};
         if(!exit.is_null()){
             if(!exit.contains("outcome"))exit["outcome"]=exit.at("queued").get<bool>()?"not tried":"not queued";
             details["exit_conflict"]=move(exit);
             details["reversal_attempts"]=reversed;
             details["routing_attempts"]=routed;
         }
-        throw Issue("NO_LAYOUT","本次预算内没有完整可行的布局"+(cause.empty()?string{}:"。常见原因是"+cause),move(details));
+        throw Issue("NO_LAYOUT","本次预算内没有完整可行的布局"+(cause.empty()?string{}:"。常见原因是"+cause)+"。"+remaining,move(details));
     }
     for(size_t i=1;i<frontier.size();++i)ensure(frontier.at(i-1).at("body_area")<frontier.at(i).at("body_area")&&
         frontier.at(i-1).at("variable_us")>frontier.at(i).at("variable_us"),"主体面积与采集工时前沿无效");
     auto phase=Clock::now();
     J attempts=J::array(),points=J::array();
-    for(auto& row:frontier)points.push_back({{"width",row.at("width")},{"height",row.at("height")},
-                                           {"area",row.at("area")},{"bill",row.at("bill")},
-                                           {"variable_us",row.at("variable_us")},{"towers",row.value("tower_count",0)},
-                                           {"body_area",row.at("body_area")},{"body_span",row.at("body_span")}});
+    for(auto& row:frontier){
+        points.push_back({{"width",row.at("width")},{"height",row.at("height")},
+                          {"area",row.at("area")},{"bill",row.at("bill")},
+                          {"variable_us",row.at("variable_us")},{"towers",row.value("tower_count",0)},
+                          {"body_area",row.at("body_area")},{"body_span",row.at("body_span")}});
+        if(row.contains("machine_count"))points.back()["machines"]=row.at("machine_count");
+    }
     progress.stage("整厂静态复核");
     auto rebuild=[&](const J& row){
         const auto& placement=row.at("placement");
-        auto replay=invoke(ir,profile,placement,true);
+        auto replay=invokePhysical(ir,profile,placement,true);
         for(auto k:{"area","bill","variable_us","unpriced_key","width","height","body_area","body_span","body_origin","occupied","material_span"})
             ensure(replay.at("metrics").at(k)==row.at(k),"重放与入选方案不一致");
         if(row.contains("layout"))ensure(row.at("layout")==replay.at("layout"),"重放实体或物流分配不符");
@@ -208,7 +247,8 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     const auto& first=frontier.front();
     for(auto& row:search.at("archive"))
         if(row.value("shape_band",-1)==first.value("shape_band",-1)&&
-           row.value("input_ports",-1)==first.value("input_ports",-1))candidates.push_back(&row);
+           row.value("input_ports",-1)==first.value("input_ports",-1)&&
+           row.value("signal_links",0)==first.value("signal_links",0))candidates.push_back(&row);
     auto effort=[](const J& row)->economy::Effort{return {row.at("variable_us"),str(row.at("unpriced_key"))};};
     Result result;
     auto deadline=Clock::time_point::max();
@@ -217,7 +257,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     while(!candidates.empty()){
         vector<economy::Candidate> options;
         for(auto row:candidates)options.push_back({row->at("body_area"),effort(*row),
-                                                   row->at("area"),row->value("tower_count",0)});
+                                                   row->at("area"),row->value("tower_count",0),row->value("machine_count",0)});
         auto choice=economy::select(options);
         auto it=candidates.begin()+choice.winner;
         const auto& winner=**it;
@@ -243,8 +283,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                             {"config",config},{"shape",search.at("shape")}});
     result.summary["shape"]=search.at("shape");
     result.summary["frontier"]=result.frontier;
-    result.summary["profile"]={{"total_ms",result.profile.at("total_ms")},{"valid",result.profile.at("valid")},
-                               {"partitions",result.profile.at("partitions")},{"structures",result.profile.at("structures")}};
+    for(auto key:{"total_ms","valid","partitions","structures","attempts","feasible_seen","unique_layouts",
+                  "paired_attempts","paired_valid","local_variants","branches","equipment_limited"})
+        result.summary["profile"][key]=result.profile.at(key);
     return result;
 }
 }

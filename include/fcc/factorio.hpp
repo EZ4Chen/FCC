@@ -2,6 +2,7 @@
 #include <fcc/model.hpp>
 
 namespace fcc {
+J measurementLayout(const Result& result);
 struct Evaluation {
     fs::path root;
     chrono::seconds timeout{chrono::minutes(30)};

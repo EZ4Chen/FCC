@@ -58,7 +58,8 @@ function P.parse(factory)
     local n=name(v)
     local kind=v.proto and v.proto.category
     -- Planner models power, pollution etc. as synthetic entity products.
-    if kind~="item" and kind~="fluid" then g.other=g.other+1 return end
+    local service=kind=="entity" and n and (n=="custom-electric-power" or n:match("^custom%-research%-%d+$"))
+    if not service and kind~="item" and kind~="fluid" then g.other=g.other+1 return end
     if not n or not valid(v.amount) then error("物料流量无效，请在 Factory Planner 中重新求解。",0) end
     -- Planner qualifies exported fluid names by temperature. Recipe
     -- ingredients keep the base name and specify it on the recipe instead.
@@ -227,6 +228,7 @@ local Snapshot=require("scripts.snapshot")
 function P.context(player,g)
   local force=player.force
   local signature={force.index,force.inserter_stack_size_bonus,force.bulk_inserter_capacity_bonus,
+    force.laboratory_speed_modifier,force.laboratory_productivity_bonus,
     storage.research_epoch and storage.research_epoch[force.index] or 0}
   if script.active_mods.bobinserters then
     for _,id in ipairs({"bob-long-inserters-1","bob-long-inserters-2","bob-more-inserters-1","bob-more-inserters-2","bob-near-inserters"}) do
@@ -249,7 +251,7 @@ function P.capture(player,s)
   for _,l in ipairs(s.g.lines) do
     local evaluated=snap.evaluated[l.path]
     local p=evaluated and evaluated.prototype
-    if not p or p.name~=l.machine or not snap.recipes[l.recipe] or #p.blueprint_modules~=#l.modules then
+    if not p or p.name~=l.machine or not (evaluated.operation or snap.recipes[l.recipe]) or #p.blueprint_modules~=#l.modules then
       error(mismatch,0)
     end
     for i,m in ipairs(l.modules) do

@@ -8,7 +8,7 @@ optional<Bank> Mapping::recycleRow(const Row& row,int first,int n,bool narrow)co
     const auto& m=p.module(row.devices[first]);
     const int z=m.size;
     if(n<2||z<3||m.draw.empty()||!row.via.empty()||!row.suppliers.empty())return {};
-    if(!m.charge.empty()&&(narrow||m.charge.size()!=1||m.sharedCharge.empty()))return {};
+    if(!m.charge.empty()&&(m.charge.size()!=1||m.sharedCharge.empty()))return {};
     struct Port {string key;double amount;};
     vector<Port> ports;
     for(auto& pin:m.pins){

@@ -28,7 +28,8 @@ Trial evaluate(const Problem& p,Draft& d,int variant,int version,SearchWork* wor
     Timer wiring(work?&work->power:nullptr);
     trial.wires=power(p,s,b,trial.grid,GridPolicy::Local,false);
     wiring.stop();
-    trial.routed=route(p,s,b,variant,nullptr,52,0,work);
+    RouteFeedback feedback;
+    trial.routed=route(p,s,b,variant,feedback,52,0,work);
     trial.value=score(p,s);
     return trial;
 }
@@ -54,28 +55,62 @@ J replay(const Problem& p,const J& placement){
     return {{"metrics",check(p,trial)},{"layout",materialize(p,trial.s,trial.wires)}};
 }
 struct WallTimes { Duration search{},paired{},replay{}; };
-J optimize(const Problem& p,const Settings& cfg,int limit,WallTimes& elapsed,vector<FitWorkspace>& cache){
+struct Plant {
+    J selection;
+    Problem problem;
+};
+J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& elapsed,
+           vector<FitWorkspace>& cache,J trace,J& selected){
     Timer parallel(&elapsed.search);
     vector<Solution> done;
-    J trace=J::array();
-    require(cfg.islands>0&&cfg.islands<=64&&cfg.rounds>=0&&cfg.rounds<=32&&cfg.workers>0,
-            "invalid search dimensions");
-    // This bound applies to every mapping, including paired furnaces.
-    // Use the machines actually selected by capacity sizing.
-    long long footprint=0;
-    for(auto& m:p.modules)footprint+=1LL*m.count*m.size*m.size;
-    if(footprint>limit){
-        trace.push_back({{"phase","infeasible"},{"reason","machine footprint"},
-                         {"machine_area",footprint},{"limit",limit}});
-        return {{"trace",move(trace)},{"archive",J::array()},{"frontier",J::array()},
-                {"partitions",0},{"valid",0},{"structures",0}};
-    }
-    // Only consecutive generations on the same island have a dependency.
-    // Queue each successor as soon as its own parent closes. Each job has
-    // at most one successor, so an empty queue lets idle workers retire.
-    vector<Batch> batch((cfg.rounds+1)*cfg.islands);
+    int jobs=int(cache.size()),count=int(plants.size());
+    // Split an island's finite passes among the plants assigned to it.
+    // A separate workspace keeps every mapping bound to its own machines.
+    // The first generation examines every allocation. Later generations
+    // can only use evidence from completed jobs on this island.
+    vector<Batch> batch((cfg.rounds+1)*jobs);
     deque<int> ready;
-    for(int i=0;i<cfg.islands;++i)ready.push_back(i);
+    vector<int> remaining(cfg.islands),passes(jobs);
+    auto scheduleIsland=[&](int island,int gen){
+        vector<int> order;
+        for(int i=island;i<jobs;i+=cfg.islands)order.push_back(i);
+        int active=int(order.size());
+        // A closed parent needs one visit, independent samples and a
+        // proposal beyond the minimum. Avoid fragmenting the same budget
+        // into branches that cannot possibly complete their sample set.
+        if(gen&&cfg.feedback&&active>1&&active*(cfg.samples+2)>cfg.passes){
+            vector<int> rank(jobs,4),owners;
+            vector<fcc::economy::Candidate> candidates;
+            array<int,3> best{INT_MAX,INT_MAX,INT_MAX};
+            for(int i:order){
+                if(cache[i].unfinished)rank[i]=3;
+                if(cache[i].front.empty())continue;
+                rank[i]=2;
+                auto& r=recommend(cache[i].front,cfg);
+                auto fit=cfg.preference(r.metrics);
+                if(fit>best)continue;
+                if(fit<best){best=fit;owners.clear();candidates.clear();}
+                auto& score=r.score;
+                owners.push_back(i);
+                candidates.push_back({score.bodyArea,score.effort,score.area,score.beacons,r.metrics.value("machine_count",0)});
+            }
+            if(!owners.empty()){
+                auto choice=fcc::economy::select(candidates);
+                for(auto k:choice.frontier)rank[owners[k]]=1;
+                rank[owners[choice.winner]]=0;
+                rotate(order.begin(),order.begin()+(gen-1)%active,order.end());
+                ranges::stable_sort(order,{},[&](int i){return rank[i];});
+                active=min(active,max(1,cfg.passes/(cfg.samples+2)));
+            }
+        }
+        remaining[island]=int(order.size());
+        for(int k=0;k<int(order.size());++k){
+            int i=order[k];
+            passes[i]=k<active?cfg.passes/active+int(k<cfg.passes%active):0;
+            ready.push_back(gen*jobs+i);
+        }
+    };
+    if(jobs)for(int i=0;i<cfg.islands;++i)scheduleIsland(i,0);
     mutex lock;
     auto work=[&](){
 #ifdef FCC_CUDA
@@ -89,14 +124,19 @@ J optimize(const Problem& p,const Settings& cfg,int limit,WallTimes& elapsed,vec
                 if(ready.empty())break;
                 id=ready.front();ready.pop_front();
             }
-            int i=id%cfg.islands,gen=id/cfg.islands;
+            int i=id%jobs,gen=id/jobs,island=i%cfg.islands;
+            Settings budget=cfg;
+            // The first island of EACH machine allocation tries shared
+            // rows. A global island parity would starve alternate counts.
+            budget.shareBeacons=(i/count+gen)%2==0;
+            budget.passes=passes[i];
             auto& b=batch[id];
             Timer total(&cache[i].worker);
 #ifdef FCC_CUDA
             // An island can switch workers only after this batch closes.
             cache[i].cuda=&gpu;
 #endif
-            b=fitBatch(p,cfg,limit,i,gen,cache[i]);
+            if(budget.passes)b=fitBatch(plants[i%count].problem,budget,limit,island,gen,cache[i]);
 #ifdef FCC_CUDA
             cache[i].cuda=nullptr;
 #endif
@@ -104,7 +144,7 @@ J optimize(const Problem& p,const Settings& cfg,int limit,WallTimes& elapsed,vec
             total.stop();
             if(gen<cfg.rounds){
                 lock_guard guard(lock);
-                ready.push_back(id+cfg.islands);
+                if(!--remaining[island])scheduleIsland(island,gen+1);
             }
         }
 #ifdef FCC_CUDA
@@ -112,27 +152,56 @@ J optimize(const Problem& p,const Settings& cfg,int limit,WallTimes& elapsed,vec
 #endif
     };
     vector<future<void>> threads;
-    for(int k=1;k<min(cfg.islands,cfg.workers);k++)threads.push_back(async(launch::async,work));
+    for(int k=1;k<min(jobs,cfg.workers);k++)threads.push_back(async(launch::async,work));
     work();
     for(auto& worker:threads)worker.get();
     parallel.stop();
     // Deterministic archive order is independent of worker completion time.
-    for(int gen=0;gen<=cfg.rounds;gen++){
-        for(int i=0;i<cfg.islands;i++){
-            auto& b=batch[gen*cfg.islands+i];
-            for(auto& e:b.events)trace.push_back(move(e));
-            for(auto& r:b.closed)done.push_back(move(r));
+    vector<int> owners;
+    set<size_t> layouts;
+    int attempts=0,reviewed=0,pairedAttempts=0,pairedValid=0,variants=0;
+    int sampled=0,incomplete=0,scanned=0,limited=0;
+    auto collect=[&](Batch& b,int plant){
+        const auto& selection=plants[plant].selection;
+        layouts.insert(b.reviewed.begin(),b.reviewed.end());
+        reviewed+=int(b.reviewed.size());
+        for(auto& e:b.events){
+            if(e.contains("request")&&e.at("phase")!="validated")++attempts;
+            if(e.contains("samples_met")){
+                if(e.at("samples_met"))++sampled;else ++incomplete;
+                if(e.at("neighborhood_complete"))++scanned;
+                if(e.at("budget_exhausted"))++limited;
+            }
+            e.update(selection);
+            trace.push_back(move(e));
         }
-    }
+        for(auto& r:b.closed){
+            variants+=r.metrics.contains("local_variant");
+            r.placement.update(selection);
+            owners.push_back(plant);
+            done.push_back(move(r));
+        }
+    };
+    for(int gen=0;gen<=cfg.rounds;gen++)
+        for(int i=0;i<jobs;i++)collect(batch[gen*jobs+i],i%count);
     {
         Timer paired(&elapsed.paired);
-        pairedCandidates(p,cfg,limit,done,trace);
+        for(int i=0;i<count;++i){
+            Batch b;
+            Settings budget=cfg;
+            budget.passes=cfg.passes/count+int(i<cfg.passes%count);
+            if(budget.passes)pairedCandidates(plants[i].problem,budget,limit,b);
+            int before=attempts;
+            pairedValid+=int(b.reviewed.size());
+            collect(b,i);
+            pairedAttempts+=attempts-before;
+        }
     }
-    pair<int,int> bestFit{INT_MAX,INT_MAX};
+    array<int,3> bestFit{INT_MAX,INT_MAX,INT_MAX};
     for(auto& r:done){
         auto fit=cfg.preference(r.metrics);
         bestFit=min(bestFit,fit);
-        if(cfg.aspect)r.metrics["shape_band"]=fit.first;
+        if(cfg.aspect)r.metrics["shape_band"]=fit[0];
     }
     J front=J::array(),archive=J::array();
     vector<size_t> ids;
@@ -141,48 +210,139 @@ J optimize(const Problem& p,const Settings& cfg,int limit,WallTimes& elapsed,vec
     map<string,int> partitions;
     for(auto& r:done){
         const auto& placement=r.placement;
-        structures.insert(placement["poses"].dump());
+        auto prefix=plants[owners[archive.size()]].selection.dump();
+        structures.insert(prefix+placement["poses"].dump());
         auto row=move(r.metrics);
-        string key=row.value("grouping",string("paired"));
+        string key=prefix+row.value("grouping",string("paired"));
         row.erase("grouping");
         row["partition"]=partitions.try_emplace(move(key),int(partitions.size())).first->second;
         if(cfg.preference(row)==bestFit){
             auto& v=r.value;
             ids.push_back(archive.size());
-            options.push_back({v.bodyArea,v.effort,v.area,v.beacons});
+            options.push_back({v.bodyArea,v.effort,v.area,v.beacons,row.value("machine_count",0)});
         }
         row["placement"]=placement;
         archive.push_back(move(row));
     }
-    if(!options.empty())for(auto index:fcc::economy::select(options).frontier){
-        auto id=ids[index];
-        auto& r=done[id];
-        auto& placement=r.placement;
-        auto row=archive.at(id);
-        Timer replayTime(&elapsed.replay);
-        auto rebuilt=replay(p,placement);
-        require(rebuilt["metrics"]["area"]==r.value.area&&rebuilt["metrics"]["body_area"]==r.value.bodyArea&&
-                rebuilt["metrics"]["bill"]==r.value.bill&&rebuilt["metrics"]["variable_us"]==r.value.effort.us&&
-                rebuilt["metrics"]["unpriced_key"]==r.value.effort.unknown,"replay mismatch");
-        row["layout"]=move(rebuilt["layout"]);front.push_back(move(row));
+    if(!options.empty()){
+        auto choice=fcc::economy::select(options);
+        selected=plants[owners[ids[choice.winner]]].selection;
+        for(auto index:choice.frontier){
+            auto id=ids[index];
+            auto& r=done[id];
+            auto& placement=r.placement;
+            auto row=archive.at(id);
+            Timer replayTime(&elapsed.replay);
+            auto decisions=placement;
+            decisions.erase("equipment");
+            decisions.erase("line_counts");
+            auto rebuilt=replay(plants[owners[id]].problem,decisions);
+            require(rebuilt["metrics"]["area"]==r.value.area&&rebuilt["metrics"]["body_area"]==r.value.bodyArea&&
+                    rebuilt["metrics"]["bill"]==r.value.bill&&rebuilt["metrics"]["variable_us"]==r.value.effort.us&&
+                    rebuilt["metrics"]["unpriced_key"]==r.value.effort.unknown,"replay mismatch");
+            row["layout"]=move(rebuilt["layout"]);front.push_back(move(row));
+        }
     }
     return {{"trace",move(trace)},{"archive",move(archive)},{"frontier",move(front)},
-            {"partitions",partitions.size()},{"valid",done.size()},{"structures",structures.size()}};
+            {"attempts",attempts},{"feasible_seen",reviewed},{"unique_layouts",layouts.size()},
+            {"paired_attempts",pairedAttempts},{"paired_valid",pairedValid},
+            {"branches",{{"sampled",sampled},{"incomplete",incomplete},{"scanned",scanned},{"budget_limited",limited}}},
+            {"partitions",partitions.size()},{"valid",done.size()-variants},{"local_variants",variants},{"structures",structures.size()}};
 }
-J search(const Problem& p,const J& config,bool profile,SearchObserver observer){
+J search(const J& production,const Hardware& hardware,Guidance guide,bool compare,
+         const J& config,bool profile,SearchObserver observer){
     Settings cfg{config.at("seed"),config.at("islands"),config.at("rounds"),config.at("samples"),
                  config.at("workers"),config.at("passes"),config.at("feedback")};
     auto shape=config.value("shape",string("auto"));
     cfg.aspect=targetAspect(shape);
     int limit=config.value("max_area",300000);
     require(limit>0&&limit<=300000,"invalid site limit");
-    require(cfg.islands>0&&cfg.islands<=64,"invalid island count");
+    require(cfg.islands>0&&cfg.islands<=64&&cfg.rounds>=0&&cfg.rounds<=32&&cfg.workers>0,
+            "invalid search dimensions");
     require(cfg.passes>0&&cfg.passes<=512&&cfg.samples>=2&&cfg.samples<=32,"invalid sample budget");
-    vector<FitWorkspace> cache(cfg.islands);
-    observer.batches=cfg.islands*(1+cfg.rounds);
+    vector<Plant> plants;
+    J trace=J::array();
+    int least=INT_MAX,examined=0;
+    int slots=cfg.islands*max(1,cfg.passes/cfg.samples);
+    auto available=[&](){return int(plants.size())<slots&&examined<cfg.passes*cfg.islands;};
+    auto reject=[&](const J& selection,const Blocked& e){
+        J rejected={{"phase","equipment rejected"},{"error",e.what()}};
+        if(!e.net.empty())rejected["net"]=e.net;
+        rejected.update(selection);
+        trace.push_back(move(rejected));
+    };
+    auto offer=[&](const J& ir,const J& selection,double scale){
+        ++examined;
+        int footprint=0;
+        for(auto& m:ir.at("modules")){
+            int side=m.at("size").at(0);
+            footprint+=m.at("count").get<int>()*side*m.at("size").at(1).get<int>();
+        }
+        least=min(least,footprint);
+        if(footprint>limit){
+            J rejected={{"phase","equipment rejected"},{"reason","plant footprint"},
+                        {"machine_area",footprint},{"limit",limit}};
+            rejected.update(selection);
+            trace.push_back(move(rejected));
+            return false;
+        }
+        try{
+            auto& plant=plants.emplace_back(Plant{selection,Problem(ir,hardware,scale)});
+            plant.problem.guidance=guide;
+            plant.problem.compareGuides=compare;
+        }catch(const Blocked& e){
+            if(ir.value("fixed_machines",true))throw;
+            reject(selection,e);
+        }
+        return true;
+    };
+    bool exhaustive=equipmentChoices(production,[&](const Equipment& choice){
+        if(!available())return false;
+        J selection=J::object();
+        if(production.value("fixed_machines",true)){offer(production,selection,inputScale(production));return true;}
+        if(!choice.empty())selection["equipment"]=choice;
+        auto sized=production;
+        MachineCounts counts;
+        if(!sizeMachines(sized,hardware,choice,counts)){
+            ++examined;
+            trace.push_back({{"phase","equipment rejected"},{"equipment",choice},{"reason","production constraints"}});
+            return true;
+        }
+        double scale;
+        try{scale=inputScale(sized);}
+        catch(const Blocked& e){
+            ++examined;
+            reject(selection,e);
+            return true;
+        }
+        if(MachineCounts::fits(counts.nominal)&&!offer(sized,selection,scale)&&counts.minimum==counts.nominal)
+            return true;
+        return counts.alternatives([&](const Counts& chosen){
+            if(!available())return false;
+            auto candidate=sized;
+            installCounts(candidate,chosen);
+            selection["line_counts"]=chosen;
+            offer(candidate,selection,scale);
+            return true;
+        });
+    });
+    if(plants.empty()&&exhaustive&&least!=INT_MAX&&least>limit)
+        trace.push_back({{"phase","infeasible"},{"reason","machine footprint"},{"machine_area",least},{"limit",limit}});
+    if(!exhaustive)trace.push_back({{"phase","incomplete"},{"reason","equipment budget"}});
+    int jobs=plants.empty()?0:max(cfg.islands,int(plants.size()));
+    vector<FitWorkspace> cache(jobs);
+    observer.batches=jobs*(1+cfg.rounds);
     for(auto& w:cache)w.observer=observer;
     WallTimes elapsed;
-    J report=optimize(p,cfg,limit,elapsed,cache);
+    J selected;
+    J report=optimize(plants,cfg,limit,elapsed,cache,move(trace),selected);
+    report["equipment_limited"]=!exhaustive;
+    if(!production.value("fixed_machines",true)&&!report.at("frontier").empty()){
+        J sized=production;
+        restoreMachines(sized,hardware,selected);
+        report["machines"]=move(sized.at("modules"));
+        report["nets"]=move(sized.at("nets"));
+    }
     report["shape"]={{"preference",shape},{"target",cfg.aspect}};
     if(!report["frontier"].empty()&&cfg.aspect)
         report["shape"]["band"]=report["frontier"][0]["shape_band"];
@@ -195,6 +355,8 @@ J search(const Problem& p,const J& config,bool profile,SearchObserver observer){
         total["search_wall_us"]=micros(elapsed.search);
         total["paired_wall_us"]=micros(elapsed.paired);
         total["replay_wall_us"]=micros(elapsed.replay);
+        for(auto key:{"attempts","feasible_seen","unique_layouts","branches","paired_attempts","paired_valid","local_variants","equipment_limited"})
+            total[key]=report.at(key);
         report["profile"]=move(total);
     }
     return report;
@@ -205,7 +367,6 @@ J dispatch(J request,SearchObserver observer){
     bool resize=!production.value("fixed_machines",true);
     require(!resize||!production.contains("reserves"),"fluid reserves require fixed machines");
     Hardware hardware(request.at("hardware"),production);
-    if(resize)sizeMachines(production,hardware);
     for(auto& row:production.at("modules"))if(row.contains("beacon")){
         auto& b=row.at("beacon");string name=b.at("name");
         int side=b.at("size").at(0);
@@ -214,23 +375,33 @@ J dispatch(J request,SearchObserver observer){
         // not count towards the transport bill.
         require(it->second==side&&(!first||hardware.prices.emplace(name,0).second),"inconsistent beacon prototype");
     }
-    Problem p(production,hardware);
     auto options=production.value("optimization",J::object());
     auto backend=options.value("guide",string("off"));
     if(request.contains("config"))
         require(backend==request.at("config").value("guide",string("off")),"guide setting differs from IR");
     require(backend=="cpu"||backend=="off"||backend=="cuda","unknown coarse router");
     // Independently reconstruct even a GPU-produced layout with CPU labels.
-    if(backend!="off")p.guidance=Guidance::CPU;
+    Guidance guide=backend=="off"?Guidance::Off:Guidance::CPU;
     if(backend=="cuda"&&request.contains("config")){
 #ifdef FCC_CUDA
-        p.guidance=Guidance::CUDA;
-        p.compareGuides=request.value("compare_guides",false);
+        guide=Guidance::CUDA;
 #else
         throw runtime_error("CUDA requested in a CPU-only build");
 #endif
     }
-    auto response=request.contains("placement")?replay(p,request.at("placement")):search(p,request.at("config"),request.value("profile",false),observer);
+    if(!request.contains("placement"))
+        return search(production,hardware,guide,request.value("compare_guides",false),
+                      request.at("config"),request.value("profile",false),observer);
+    auto& placement=request.at("placement");
+    require(hasEquipment(production)==placement.contains("equipment"),"missing or unexpected equipment selection");
+    if(resize){
+        restoreMachines(production,hardware,placement);
+        placement.erase("equipment");
+        placement.erase("line_counts");
+    }
+    Problem p(production,hardware,inputScale(production));
+    p.guidance=guide;
+    auto response=replay(p,placement);
     if(resize){
         response["machines"]=move(production.at("modules"));
         response["nets"]=move(production.at("nets"));

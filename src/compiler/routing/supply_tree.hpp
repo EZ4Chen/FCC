@@ -94,7 +94,7 @@ struct TrunkWindow:FrozenWindow {
     }
 
     void apply(span<const ForkSite> sites,FactoryState& next,Routing& routing)const{
-        require(sites.size()==rows.size(),"incomplete trunk decision");
+        if(sites.size()!=rows.size())throw Blocked("incomplete trunk decision");
         auto wall=fixed.wall;
         vector<Request> jobs;
         vector<int> feeds,takeoffs;
@@ -109,12 +109,12 @@ struct TrunkWindow:FrozenWindow {
         int previous=-2;
         for(int i=0;i<int(rows.size());++i){
             auto& v=sites[i];auto& row=rows[i];
-            require(v.trunk.x>=0&&v.trunk.y>=0&&v.trunk.x<s.width&&v.trunk.y<s.height,
-                    "trunk outside site");
+            if(v.trunk.x<0||v.trunk.y<0||v.trunk.x>=s.width||v.trunk.y>=s.height)
+                throw Blocked("trunk outside site");
             int k=distance(cut.a,v.trunk);
-            require(v.track==row.track&&v.dir==cut.heading&&v.reverse==row.reverse&&
-                    v.together==(i?1:int(rows.size()))&&v.release==-1&&k>=previous+2&&
-                    k<length&&cut.a+delta[cut.heading]*k==v.trunk,"invalid trunk decision");
+            if(v.track!=row.track||v.dir!=cut.heading||v.reverse!=row.reverse||
+               v.together!=(i?1:int(rows.size()))||v.release!=-1||k<previous+2||
+               k>=length||cut.a+delta[cut.heading]*k!=v.trunk)throw Blocked("invalid trunk decision");
             if(!fits(row,v))throw Blocked("unavailable splitter site");
             wall[fixed.index(v.trunk)]=wall[fixed.index(v.leaf())]=1;
             feeds.push_back(v.trunk==start?-1:connect(start,v.input(),v.dir));
@@ -167,8 +167,8 @@ struct TrunkWindow:FrozenWindow {
         append(spine,exit,last,cut.next,true);
         c.path.insert(c.path.begin()+cut.begin,spine.begin(),spine.end());
         next.shipments=solve_static({p,next}).shipments;
-        routing.rounds+=stats[0];routing.conflicts+=stats[2];
-        if(stats[2])routing.contention[c.key]+=stats[2];
+        routing.record(stats,feedback);
+        if(feedback.hits)routing.contention[c.key]+=feedback.hits;
     }
 };
 

@@ -67,11 +67,39 @@ void balance(){
     points.push_back({6720,{0,"missing part"},6720,0});
     choice=select(points);
     expect(!choice.balance.priced()&&choice.winner==0,"never treat an unknown price as free");
-    expect(improves(100,{20,"x"},100,{45,"x"}),"equal unknown purchases cancel");
-    expect(!improves(100,{20,"x"},100,{45,"y"}),"different unknown purchases cannot be ranked by subtotal");
+    expect(dominates(100,{20,"x"},100,{45,"x"}),"equal unknown purchases cancel");
+    expect(!dominates(100,{20,"x"},100,{45,"y"}),"different unknown purchases cannot be ranked by subtotal");
+    points={{100,{10,{}},110,6,9},{150,{15,{}},200,5,8},{145,{15,{}},180,5,8},
+            {100,{10,{}},110,6,8},{100,{10,{}},110,5,9}};
+    choice=select(points);
+    expect(choice.winner==4&&choice.frontier.size()==1,"equipment counts hid a smaller, cheaper installation");
+    points.push_back({160,{6,{}},200,3,9});
+    choice=select(points);
+    expect(choice.winner==5&&choice.frontier.size()==2,"price the tradeoff between towers and machines");
+    points={{145,{15,{}},180,5,8},{100,{10,{}},110,6,8}};
+    expect(select(points).winner==1,"an extra shared tower can save both space and construction work");
+    for(auto& v:points)v.effort={};
+    expect(select(points).winner==0,"do not assume extra hardware costs nothing without a price book");
+}
+void tradeoffs(){
+    // The C/D pair alone favors D. The complete four-point frontier
+    // from the priced inserter plant always favors C.
+    std::vector<Candidate> points{{270,{1647147863,{}},270,0},{280,{1555147863,{}},280,0},
+                                  {286,{1452147863,{}},286,0},{300,{1373147863,{}},300,0}};
+    expect(select({points[2],points[3]}).winner==1,"changed the final balance objective");
+    int orders=0;
+    do{
+        std::vector<Candidate> kept;
+        auto costs=[](const Candidate& v){return std::tie(v.body,v.effort);};
+        for(auto& v:points)if(admit(kept,v,costs))kept.push_back(v);
+        auto chosen=select(kept);
+        expect(chosen.frontier.size()==4&&kept.at(chosen.winner).body==286,"local ordering discarded a tradeoff");
+        ++orders;
+    }while(std::ranges::next_permutation(points,{},&Candidate::body).found);
+    expect(orders==24,"incomplete candidate order check");
 }
 }
 int main(){
-    try{quote();balance();}
+    try{quote();balance();tradeoffs();}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

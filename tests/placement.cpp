@@ -37,10 +37,75 @@ void exercise(const J& hw){
     check(startup.empty(),"automatic accumulation must start without a box of seed");
     auto& rules=result.summary.at("retention");
     for(auto& r:rules)if(r.at("material")=="seed"){
-        check(r.at("minimum")==42&&r.at("open_above")>=42,"export can spend the catalyst");
+        check(r.at("minimum")==6&&r.at("open_above")>=6&&r.at("growth").at("period")>=2&&
+              r.at("growth").at("machines").size()==6,"completion-funded growth outlet");
         check(r.at("first_machine")>0&&r.at("stages").size()==5,"pickup order");
     }else check(r.at("accumulation").at("required")==217&&r.at("stop_at")>=217,"insufficient storage");
+    auto passive=ir;
+    passive["signals"]="none";
+    passive["nets"]={{"feed",item(1.)},{"seed",item()},{"product",item(0,1.)}};
+    passive["modules"]=J::array({op("closed",1,1.,1.,{pin("feed",-1),pin("seed",-1),pin("seed",1),pin("product",1)})});
+    auto closed=run(passive);
+    check(closed.summary.at("signals").at("links")==0&&closed.summary.at("startup").size()==1,
+          "a locally returned catalyst should only require its initial seed");
+    {
+        auto electric=ir;
+        J water={{"kind","fluid"},{"supply",100./3},{"demand",0},{"temperature",15}};
+        J steam={{"kind","fluid"},{"supply",0},{"demand",0},{"temperature",165}};
+        electric["nets"]={{"water",water},{"steam",steam},{"coal",item(2.5)}};
+        electric["objectives"]={{"custom-electric-power",1.e7}};
+        auto boiler=op("boil",6,100./3,1.,{pin("water",-1),pin("steam",10)});
+        auto generator=op("power",12,1000./3,1.,J::array({pin("steam",-1)}));
+        auto pipe=[](int index,double x,double y,const char* name,const char* role){
+            return J{{"index",index},{"direction",0},{"filter",name},{"role",role},{"x",x},{"y",y},{"categories",{"default"}}};
+        };
+        boiler.update(J{{"machine","boiler"},{"machine_type","boiler"},{"size",{3,2}},{"speed",6.},{"watts",1800000},
+            {"electric",false},{"fuel",{{"net","coal"},{"amount",.075}}},
+            {"fluid_ports",{pipe(1,-.5,1.5,"water","input"),pipe(1,3.5,1.5,"water","input"),pipe(2,1.5,-.5,"steam","output")}}});
+        generator.update(J{{"machine","steam-engine"},{"machine_type","generator"},{"recipe","impostor-electricity"},
+            {"size",{3,5}},{"speed",30.},{"watts",0},{"service",{{"key","custom-electric-power"},{"amount",30000.}}},
+            {"fluid_ports",{pipe(1,1.5,5.5,"steam","input"),pipe(1,1.5,-.5,"steam","input")}}});
+        electric["modules"]={boiler,generator};
+        auto power=run(electric);
+        auto& watts=power.summary.at("services").at("custom-electric-power");
+        check(watts.at("planned")==10000000&&watts.at("installed")==10800000&&power.layout.at("ports").size()==2&&
+              power.summary.at("targets").empty(),"power should be delivered directly from connected generators");
+        electric["objectives"]["custom-electric-power"]=11000000;
+        bool unmet=false;
+        try{compiler.prepare(electric);}catch(const std::invalid_argument&){unmet=true;}
+        check(unmet,"accepted an unmet power target");
+    }
+    {
+        auto study=ir;
+        study["nets"]={{"automation-science-pack",item(.7)}};
+        study["objectives"]={{"custom-research-300",.77}};
+        auto lab=op("study",1,.7,5.,J::array({pin("automation-science-pack",-1)}));
+        lab.update(J{{"machine","lab"},{"machine_type","lab"},{"recipe","impostor-research-automation-science-pack-300"},
+                    {"speed",3.5},{"bonus",.1},{"watts",60000},{"inventory",3},
+                    {"service",{{"key","custom-research-300"},{"amount",1.1}}}});
+        study["modules"]=J::array({lab});
+        auto research=run(study);
+        auto& points=research.summary.at("services").at("custom-research-300");
+        check(fcc::nearly(points.at("planned"),.77)&&fcc::nearly(points.at("installed"),.77)&&
+              research.layout.at("ports").size()==1&&research.summary.at("targets").empty(),
+              "research productivity must be applied once, without a physical research output");
+        study["modules"][0]["cycle"]=4.;
+        bool wrong=false;
+        try{compiler.prepare(study);}catch(const std::invalid_argument&){wrong=true;}
+        check(wrong,"accepted a mismatched research duration");
+    }
     auto small=ir;
+    // Two returned streams above 15/s, plus a fractional fresh source.
+    // A red belt can carry these only with deposits on both sides.
+    auto dense=ir;
+    dense["allowed_devices"]={{"belts",{"transport-belt","fast-transport-belt"}},
+        {"arms",{"bulk-inserter","fast-inserter","inserter","long-handed-inserter"}},{"poles",{"medium-electric-pole"}}};
+    dense["modules"]={op("split",4,1.,4.,{pin("feed",-1),pin("seed",.1,.1),pin("salt",.9,.9)}),
+        op("convert",8,.4,20.,{pin("seed",-40),pin("seed",41),pin("salt",-3.25),pin("salt",1)})};
+    dense["nets"]["seed"]["demand"]=.5;
+    auto twin=run(dense);
+    for(auto& e:twin.layout.at("entities"))check(!e.at("name").get<std::string>().starts_with("express-"),"disallowed belt grade");
+    check(twin.layout.at("startup").empty(),"unexpected start lot on the two-lane case");
     small["hardware"]["items"]["wooden-chest"]["slots"]=1;
     auto smaller=run(small);
     for(auto& r:smaller.summary.at("retention"))if(r.at("material")=="salt")
@@ -108,6 +173,198 @@ void exercise(const J& hw){
     auto& actual=towers.at("lines")[0];
     check(actual.at("coverage").size()>1&&actual.at("capacity")>=actual.at("planned"),"mixed coverage");
     check(towers.at("count")<exact.summary.at("beacons").at("count"),"no tower sharing gain");
+    auto strict=ir;
+    strict["optimize_beacons"]=false;
+    auto uniform=run(strict);
+    check(uniform.summary.at("beacons").at("connections")==72&&uniform.summary.at("beacons").at("count")<72,
+          "exact coverage must still allow sharing");
+    auto joint=ir;
+    auto& row=joint["modules"][0];
+    row["count"]=9;row["crafts"]=1.33;row["speed"]=1.9391;row["beacon"]["count"]=3;
+    joint["nets"]={{"feed",item(1.33)},{"product",item(0,1.33)}};
+    auto keep=run(joint);
+    check(keep.summary.at("machines")==9&&keep.summary.at("beacons").at("count")<6,"fixed count with mixed coverage");
+    joint["fixed_machines"]=false;
+    joint["optimize_beacons"]=false;
+    auto rated=run(joint);
+    check(rated.summary.at("machines")==9&&rated.summary.at("beacons").at("connections")==27,"use reference speed when disabled");
+    joint["optimize_beacons"]=true;
+    auto optimized=run(joint);
+    auto& report=optimized.summary.at("beacons");
+    auto& change=report.at("lines")[0];
+    check(report.at("joint")==true&&report.at("machines")==8&&report.at("count")<rated.summary.at("beacons").at("count"),
+          "joint optimization must try a smaller measured bank");
+    check(change.at("reference")==3&&change.at("planned_machines")==9&&change.at("coverage").size()==2&&
+          change.at("capacity")>=1.33&&std::abs(change.at("planned").get<double>()-1.33)<1.e-8,"measured capacity vs original plan");
+    check(optimized.design.at("placement").at("physical").at("line_counts")==J::array({8})&&
+          optimized.design.at("production").at("modules")[0].at("beacon").at("count")==3,"plan or replay lost reference coverage");
+    auto measured=fcc::measurementLayout(optimized);
+    auto& groups=measured.at("ir").at("modules");
+    check(groups.size()==2&&groups[0].at("count")==4&&groups[1].at("count")==4&&
+          groups[0].at("speed")==1.9391&&groups[1].at("speed")==2.1,"FB needs individual measured ratings");
+    check(measured.at("entities")==optimized.layout.at("entities")&&
+          measured.at("shipments")==optimized.layout.at("shipments"),"measurement changed the installation");
+    for(auto& dist:change.at("coverage"))for(auto& id:dist.at("entities")){
+        auto i=id.get<size_t>()-1;
+        auto& tuple=measured.at("machines")[i];
+        check(tuple[0]==groups[dist.at("hits").get<int>()-3].at("id")&&tuple[2]==optimized.layout.at("machines")[i][2],
+              "measurement changed the receiver or assigned load");
+    }
+    auto solo=ir;
+    solo["modules"][0]["count"]=1;solo["modules"][0]["crafts"]=.13;
+    solo["nets"]={{"feed",item(.13)},{"product",item(0,.13)}};
+    auto one=run(solo);
+    check(one.summary.at("beacons").at("count")==2,"one machine needs only the lowest measured sufficient cover");
+    // Four solid ports occupy both long faces. The neighbouring belt
+    // sections share a tower across their ends. The spare contact changes
+    // the rating of one receiver, not the requested consumptions.
+    auto science=ir;
+    science["limit"]=12;
+    science["nets"]={{"sulfur",item(.25)},{"engine-unit",item(.5)},{"advanced-circuit",item(.75)},
+                     {"chemical-science-pack",item(0,.5)}};
+    auto& pack=science["modules"][0];
+    pack.update(J{{"count",5},{"crafts",.25},{"cycle",24.},{"speed",1.386375},{"watts",473195},
+                  {"recipe","chemical-science-pack"},{"ports",{pin("sulfur",-1),pin("engine-unit",-2),
+                  pin("advanced-circuit",-3),pin("chemical-science-pack",2)}}});
+    auto& effect=pack["beacon"];
+    effect["count"]=2;
+    effect["upgrades"]=J::array({{{"name","speed-module"},{"quality","normal"},{"count",2}}});
+    effect["profile"]=J::array();
+    for(auto [speed,power]:std::vector<std::pair<double,int>>{{.75,155000},{1.2,380000},{1.386375,473195}})
+        effect["profile"].push_back({{"count",effect["profile"].size()},{"speed",speed},{"watts",power}});
+    auto compact=run(science);
+    auto& actualTowers=compact.summary.at("beacons");
+    auto& flow=actualTowers.at("lines")[0];
+    check(actualTowers.at("count")==2&&actualTowers.at("maximum")==4&&actualTowers.at("connections")==6&&
+          actualTowers.at("machines")==5,"adjacent belt sections must share their end towers");
+    check(fcc::nearly(flow.at("planned"),.25)&&fcc::nearly(flow.at("capacity"),(4*1.2+1.386375)/24.)&&
+          fcc::nearly(compact.summary.at("targets").at("chemical-science-pack"),.5)&&
+          compact.summary.at("rated_power").at("machines")==4*380000+473195,
+          "spare coverage must use measured throughput and power without scaling demand");
+    auto face=science;
+    auto& receiver=face["modules"][0];
+    receiver["count"]=4;
+    receiver["speed"]=1.7046;receiver["watts"]=536840;
+    auto& fast=receiver["beacon"];
+    fast["upgrades"][0]["name"]="speed-module-2";
+    fast["profile"][1].update(J{{"speed",1.425},{"watts",425000}});
+    fast["profile"][2].update(J{{"speed",1.7046},{"watts",536840}});
+    auto covered=run(face);
+    const auto& field=covered.summary.at("beacons");
+    check(field.at("count")==2&&field.at("maximum")==4&&field.at("connections")==6,
+          "a buried pickup span must make the four-machine tower site available");
+
+    auto sharing=science;
+    sharing["construction"]=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON")).at("construction");
+    auto pipe=op("pipe",2,3.,.5,{pin("iron-plate",-1),pin("pipe",1)});
+    auto green=op("electronic-circuit",2,3.,.5,{pin("iron-plate",-1),pin("copper-cable",-3),pin("electronic-circuit",1)});
+    for(auto* r:{&pipe,&green})r->update(J{{"beacon",effect},{"speed",1.386375},{"watts",473195}});
+    sharing["nets"]={{"iron-plate",item(6.)},{"pipe",item(0,3.)},{"copper-cable",item(9.)},{"electronic-circuit",item(0,3.)}};
+    sharing["modules"]={pipe,green};
+    auto cross=run(sharing);
+    check(cross.summary.at("beacons").at("count")==1&&cross.summary.at("beacons").at("maximum")==4,
+          "the shared strip must use the actual peak of both recipes");
+    pipe.update(J{{"count",1},{"crafts",1.5}});
+    green.update(J{{"count",1},{"crafts",1.5},{"speed",.75},{"watts",155000}});
+    green.erase("beacon");
+    for(auto& v:sharing["nets"]){
+        for(auto attr:{"supply","demand"})v[attr]=v.at(attr).get<double>()*.5;
+    }
+    sharing["modules"]={pipe,green};
+    auto isolated=run(sharing);
+    check(isolated.summary.at("beacons").at("connections")==1,"unmeasured contact accepted");
+    green["exposure"]=J::array({{{"sources",{{"pipe",1}}},{"speed",1.2},{"watts",380000}}});
+    sharing["modules"]={pipe,green};
+    auto incident=run(sharing);
+    check(incident.summary.at("beacons").at("connections")==2&&
+          incident.summary.at("rated_power").at("machines")==760000,"passive receiver power missing");
+    check(fcc::measurementLayout(incident).at("ir").at("modules")[1].at("speed")==1.2,
+          "passive speed missing from measurement");
+    sharing["optimize_beacons"]=false;
+    auto fixedField=run(sharing);
+    check(fixedField.summary.at("beacons").at("connections")==2&&fixedField.summary.at("beacons").at("maximum")==1,
+          "disabled optimization changed an unplanned receiver");
+    auto wheel=op("iron-gear-wheel",1,1.5,.5,{pin("iron-plate",-2),pin("iron-gear-wheel",1)});
+    wheel.update(J{{"beacon",fast},{"speed",1.7046},{"watts",536840}});
+    for(auto* r:{&pipe,&wheel})(*r)["exposure"]=J::array({{{"sources",{{"pipe",1},{"iron-gear-wheel",1}}},
+                                                         {"speed",1.545525},{"watts",505010}}});
+    sharing["optimize_beacons"]=true;
+    sharing["nets"]={{"iron-plate",item(4.5)},{"pipe",item(0,1.5)},{"iron-gear-wheel",item(0,1.5)}};
+    sharing["modules"]={pipe,wheel};
+    auto combination=run(sharing);
+    auto production=fcc::measurementLayout(combination).at("ir");
+    int shared=0,mixturePower=0;
+    for(auto& mixtureLine:production.at("modules")){
+        if(mixtureLine.contains("beacon_effects")){
+            check(mixtureLine.at("beacon_effects").size()==2&&mixtureLine.at("speed")==1.545525&&mixtureLine.at("watts")==505010,
+                  "wrong measured mixture");
+            ++shared;mixturePower+=505010;
+        }else mixturePower+=mixtureLine.at("recipe")=="pipe"?380000:425000;
+    }
+    check(shared>0&&combination.summary.at("rated_power").at("machines")==mixturePower&&
+          combination.summary.at("beacons").at("connections")==2+shared,"different modules cannot use a uniform rating");
+    science["optimize_beacons"]=false;
+    auto requested=run(science);
+    check(requested.summary.at("beacons").at("connections")==10,"disabled cover must keep two effects per receiver");
+    // Factorio 2.1.25. Two productivity modules per furnace and two
+    // speed modules per beacon. Each reading is from the game snapshot.
+    auto steel=joint;
+    auto& furnace=steel["modules"][0];
+    double rate=8.18*6.5958/16.;
+    steel["limit"]=12;
+    steel["construction"]=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON")).at("construction");
+    steel["nets"]={{"iron-plate",item(5*rate)},{"steel-plate",item(0,1.2*rate)}};
+    furnace.update(J{{"machine","electric-furnace"},{"machine_type","furnace"},{"recipe","steel-plate"},
+                    {"cycle",16.},{"crafts",rate},{"speed",6.5958},{"watts",1128660},{"bonus",.2},{"module_slots",2},
+                    {"ports",{pin("iron-plate",-5),pin("steel-plate",1.2)}}});
+    auto modules=[](const char* name){return J::array({{{"name",name},{"quality","normal"},{"count",2}}});};
+    furnace["upgrades"]=modules("productivity-module-3");
+    furnace["beacon"]["upgrades"]=modules("speed-module-3");
+    auto& curve=furnace["beacon"]["profile"];
+    curve=J::array();
+    for(auto [speed,power]:std::vector<std::pair<double,int>>{{1.4,474000},{4.4,852000},{5.6426,1008564},
+            {6.5958,1128660},{7.4,1230000},{8.108,1319208},{8.7476,1399794},{9.336,1473918},{9.884,1542984},
+            {10.3992,1607892},{10.886,1669236},{11.3496,1727646},{11.7896,1783086}})
+        curve.push_back({{"count",curve.size()},{"speed",speed},{"watts",power}});
+    auto priced=run(steel);
+    auto& cost=priced.summary.at("construction");
+    auto& plant=priced.summary.at("beacons");
+    check(plant.at("machines")==8&&plant.at("count")==5&&plant.at("modules")==10&&
+          cost.at("total_us")>0&&cost.at("total_us")==cost.at("variable_us")&&cost.at("variable_unpriced").empty(),
+          "machine and beacon purchases must include both module inventories");
+    check(priced.summary.at("rated_power").at("machines")==4*(1128660+1230000)&&
+          fcc::nearly(priced.summary.at("targets").at("steel-plate"),rate*1.2),"wrong coverage power or productivity");
+    auto tight=steel;
+    tight["optimization"].update(J{{"max_area",304},{"rounds",0},{"workers",2},{"guide","off"}});
+    auto first=run(tight);
+    check(first.summary.at("body_area")<=304&&first.profile.at("unique_layouts")>=2&&
+          first.profile.at("valid")>=2&&first.profile.at("attempts")<=64,
+          "a measured field must not unnecessarily expand the furnace footprint");
+    auto partial=tight;
+    partial["optimization"]["seed"]=3;
+    bool incomplete=false;
+    try{run(partial);}catch(const fcc::Issue& e){
+        incomplete=e.code=="INSUFFICIENT_SAMPLES"&&e.details.at("closest_branch").at("feasible_seen")==1;
+    }
+    check(incomplete,"one legal furnace layout cannot be delivered as two samples");
+    tight["optimization"]["rounds"]=1;
+    for(int cap:{304,305,306}){
+        tight["optimization"]["max_area"]=cap;
+        auto resumed=run(tight);
+        check(resumed.summary.at("body_area")<=304&&resumed.profile.at("valid")>=2&&
+              resumed.profile.at("attempts")<=128,"could not continue the unfinished furnace mapping");
+    }
+    for(int mode=0;mode<3;++mode){
+        auto forged=optimized.design;
+        auto& source=forged["production"];
+        if(mode==0)source["optimize_beacons"]=false;
+        if(mode==1)source["modules"][0]["beacon"]["profile"].erase(4);
+        if(mode==2)forged["placement"]["physical"]["line_counts"]={7};
+        forged["verification"]["design"]=fcc::digest(J::array({source,forged.at("placement")}));
+        bool invalid=false;
+        try{compiler.verify(forged,"static",progress);}catch(const std::exception&){invalid=true;}
+        check(invalid,"unmeasured or forbidden downsizing accepted on replay");
+    }
     auto bad=ir;
     bad["modules"][0]["beacon"]["profile"][4]["speed"]=2.5;
     bool rejected=false;

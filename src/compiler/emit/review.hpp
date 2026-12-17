@@ -5,6 +5,7 @@
 #include "placement/equipment.hpp"
 #include "routing/controls.hpp"
 #include "routing/reservoir.hpp"
+#include "routing/sharing.hpp"
 #include "search/startup.hpp"
 namespace physical {
 using Wires=vector<array<int,2>>;
@@ -42,7 +43,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     for(int i=0;i<int(s.machines.size());++i){
         auto& mod=p.module(i);auto& m=s.machines[i];
         for(auto& socket:mod.sockets){
-            int id=at(m.origin+fluidFace(socket.slot,m.turn,mod.size));
+            int id=at(m.origin+mod.face(socket.slot,m.turn));
             if(id<0)continue;
             auto& a=s.assets[id];
             if(a.name==p.hw.pipe||(a.name==p.hw.buried&&a.dir==socket.towardMachine(mod.size,m.turn)))
@@ -65,15 +66,31 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         }
         throw runtime_error("unpowered device");
     };
-    for(int i=0;i<int(s.machines.size());++i)if(int z=p.module(i).size;p.module(i).electric)
-        supply(s.machines[i].origin,z);
+    for(int i=0;i<int(s.machines.size());++i)if(p.module(i).electric){
+        auto& m=s.machines[i];
+        auto d=p.module(i).extent(m.turn);
+        require(ranges::any_of(powered,[&](int id){
+            auto& a=s.assets[id];
+            return covers(m.origin,a.p,*p.hw.pole(a.name),d);
+        }),"unpowered machine");
+    }
     checkBeacons(p,s);
     set<int> used=powered;
     for(int i=0;i<int(s.assets.size());++i)if(auto& a=s.assets[i];a.beacon>=0){
         supply(a.p,p.beacons.at(a.beacon).side);used.insert(i);
     }
     reviewClocks(p,s,used);
+    for(auto& [key,slots]:s.growth)for(int i:slots){
+        auto& a=s.assets.at(i);
+        require(a.name=="decider-combinator"&&used.insert(i).second,"invalid growth control");
+        auto end=secondCell(a.p,a.dir);
+        require(ranges::any_of(powered,[&](int j){
+            auto& e=s.assets.at(j);auto& pole=*p.hw.pole(e.name);
+            return covers(a.p,e.p,pole)||covers(end,e.p,pole);
+        }),"unpowered growth control");
+    }
     reviewReserves(p,s,b,used);
+    reviewFeedMeters(p,s,used);
     if(p.lightning){
         vector<Point> rods;
         for(int i=0;i<int(s.assets.size());i++)if(s.assets[i].name=="lightning-rod"){
@@ -85,7 +102,8 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     }
     auto inside=[&](Point q,int id){
         auto r=q-s.machines.at(id).origin;
-        return min(r.x,r.y)>=0&&max(r.x,r.y)<p.module(id).size;
+        auto d=p.module(id).extent(s.machines[id].turn);
+        return min(r.x,r.y)>=0&&r.x<d.x&&r.y<d.y;
     };
     reviewStartup(p,s,used,supply,inside);
     set<tuple<string,int,int>> directEdges;
@@ -301,6 +319,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                         first.dir!=(a.dir+2)%4&&(!first.kind||first.dir==a.dir),"broken priority outlet");
                 transfers[branch.splitter]=s.tracks.at(branch.track).rate();
             }
+            auto laneLoads=c.laneSupply?installedLaneLoads(p,s,c):map<Point,double>{};
             auto directed=[&](const vector<int>& path,double flow,double output,bool through){
                 // Local shipments exclude spare capacity sent to the next copy.
                 double transit=through?max(0.,p.hw.capacity(c.tier,true)-c.input):0.;
@@ -316,6 +335,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     if(auto j=transfers.find(path[i]);j!=transfers.end())nextFlow+=j->second;
                     double capacity=p.hw.capacity(tier,(c.input>0&&!mixed)||c.opposedOutput);
                     double used=max(flow,nextFlow)+transit;
+                    if(c.laneSupply)used=laneLoads.at(a.p);
                     require(min(flow,nextFlow)>=-eps&&used<=capacity+eps,"insufficient belt capacity");
                     if(load)load->peak=max(load->peak,used/capacity);
                     if((c.input||c.output)&&a.p==c.boundary)require(tier==c.tier,"loader grade mismatch");
@@ -372,7 +392,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             if(c.fluid){
                 bool ok=false;
                 for(auto& pin:mod.pins)if(pin.fluid&&pin.key==c.key){
-                    Point local=fluidFace(pin.slot,m.turn,mod.size);
+                    Point local=mod.face(pin.slot,m.turn);
                     if(m.origin+local==tap.p&&abs(pin.amount*m.load-tap.amount)<=eps)ok=true;
                 }
                 require(ok,"fluid face mismatch");continue;
@@ -441,7 +461,9 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     };
     for(int i=0;i<int(s.machines.size());i++){
         auto& m=s.machines[i];auto& v=p.module(i);
-        auto& e=add(m.origin,v.name,m.turn,v.size/2.);
+        auto extent=v.extent(m.turn);
+        auto& e=add(m.origin,v.name,m.turn,extent.x/2.);
+        e["position"]["y"]=m.origin.y+extent.y/2.-s.height/2;
         e["recipe"]=v.recipe;e["quality"]="normal";
         if(!v.requests.empty())e["items"]=v.requests;
         loads.push_back({v.key,i-v.first,m.load});
@@ -576,13 +598,13 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             ports.push_back(port);
         }
     }
-    auto controls=emitClocks(p,s,entities,first);
     J startWires=J::array();
     auto startup=emitStartup(p,s,entities,first,startWires);
     auto network=emitNetwork(s,entities,first);
     J signalWires=J::array();
     J retention=J::array();
     auto reserves=emitReserves(p,s,entities,signalWires,retention);
+    auto controls=emitClocks(p,s,entities,first);
     double armWatts=0;
     for(auto& asset:s.assets)if(auto arm=p.hw.arm(asset.name))armWatts+=arm->watts;
     double towers=0;
@@ -590,15 +612,19 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     double machineWatts=p.fixtureRating;
     for(int i=0;i<int(s.machines.size());++i)if(s.machines[i].hits>=0){
         auto& m=p.module(i);
-        machineWatts+=m.atCoverage(s.machines[i].hits).watts-m.watts;
+        machineWatts+=s.machines[i].rating(m).watts-m.watts;
     }
     double installed=(machineWatts+towers)*1.6+max(s.machines.size()*1100000.,armWatts)+2000000.+5000.*s.quotas.size();
     installed+=5000.*ranges::count_if(s.quotas,[](auto& q){return q.gate>=0;});
+    installed+=3*5000.*s.meters.size();
+    installed+=10000.*s.growth.size();
     installed+=s.roboports.size()*p.hw.hubWatts;
     installed+=ranges::count(s.assets,string("pump"),&Asset::name)*p.hw.pumpWatts+5000.*(s.fills.size()+(p.requester?s.charges.size():0));
-    return {{"retention",move(retention)},{"startup_network",move(network)},{"startup",move(startup)},{"startup_wires",move(startWires)},{"reserves",move(reserves)},{"reserve_wires",move(signalWires)},
+    J layout={{"retention",move(retention)},{"startup_network",move(network)},{"startup",move(startup)},{"startup_wires",move(startWires)},{"reserves",move(reserves)},{"reserve_wires",move(signalWires)},
             {"quota_wires",move(controls)},{"entities",move(entities)},{"machines",move(loads)},{"ports",move(ports)},{"copper",move(links)},
             {"stock",move(stock)},{"shipments",move(flows)},{"paths",move(paths)},{"width",s.width},{"height",s.height},
             {"anchor",s.anchor},{"watts",int64_t(ceil(installed))}};
+    emitFeedMeters(p,s,first,layout);
+    return layout;
 }
 }

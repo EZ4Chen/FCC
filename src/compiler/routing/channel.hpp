@@ -37,6 +37,12 @@ struct ChannelMemo {
     long long routed=0,reused=0,epochs=0,polished=0,skipped=0;
 };
 struct ChannelPath {std::vector<Step> tiles;std::vector<int> use;};
+// These cells become available only in a priced exchange. Their pipe
+// mouths and any displaced equipment are charged by the installation.
+struct RouteAccess {
+    std::vector<int> passages;
+    std::vector<unsigned char> reversible;
+};
 // All costs here are installed costs, including resized underground pairs,
 // power and controls. A negative bill means the layout could not close.
 struct ChannelQuote {
@@ -47,23 +53,28 @@ struct ChannelQuote {
     // Surface positions occupied only when finishing the installation.
     std::vector<int> sites;
 };
+// A nonnegative key identifies the leg which opened a reroute. The
+// unmodified and tariff-polished installations each occur at most once.
+inline constexpr int originalRoute=-2,tariffRoute=-1;
 using QuoteRoutes=std::function<ChannelQuote(const std::vector<ChannelPath>&,
-                                             const std::vector<Crossing>&)>;
+                                             const std::vector<Crossing>&,int)>;
 struct RouteExchange {
     int probes=0,quoted=0,blocked=0,accepted=0,concessions=0,saving=0;
     int before=-1,after=-1,rescued=0,rejectedCheaper=0;
 };
 struct Congestion {
-    int job=-1,excess=-1;
+    // Best epoch, with one entry per overloaded physical resource.
+    int job=-1,excess=-1,peak=0;
     std::vector<int> jobs,resources;
-    // The best epoch has zero conflicts on success. Keep the resources
-    // contested along the way, indexed by the caller's original job ids.
+    // History across epochs. Path hits identify the jobs involved and
+    // deliberately do not stand in for the amount of excess occupation.
+    int hits=0,overloaded=0,worst=0;
     std::vector<int> contention;
 };
 int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
         Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats,
         Congestion* feedback,std::vector<Crossing>* crossings=nullptr,ChannelMemo* memo=nullptr,const int* guides=nullptr,
         const ChannelRules& rules=ChannelRules{},RouteExchange* exchange=nullptr,
-        const QuoteRoutes& quote={});
+        const QuoteRoutes& quote={},const RouteAccess* access=nullptr);
 extern "C" __declspec(dllexport) int solve(int w,int n,const unsigned char *wall,int *locks,int m,
         Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats);

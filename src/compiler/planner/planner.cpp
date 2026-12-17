@@ -1,4 +1,5 @@
 #include <fcc/compiler.hpp>
+#include <fcc/model/rates.hpp>
 #include <fcc/model/retention.hpp>
 #include <charconv>
 #include <format>
@@ -79,6 +80,7 @@ struct Reader {
     const J& snap;
     map<string,string> kinds;
     J nets=J::object();
+    Rates objectives;
     vector<Operation> operations;
     Names planets;
     bool restricted=false;
@@ -120,7 +122,10 @@ struct Reader {
         for(auto& v:list(node.at(field))){
             auto& proto=v.at("proto");
             string key=str(proto.at("name")),kind=proto.value("category","item");
-            if(key=="custom-electric-power"&&kind=="entity")continue;
+            if(kind=="entity"&&serviceKey(key)){
+                if(field!="ingredients")r[key]+=amount(v.at("amount"),key,boundary);
+                continue;
+            }
             ensure(quality(v)=="normal","物料品质不支持 "+key);
             double value=amount(v.at("amount"),key,boundary);
             if(!value)continue;
@@ -148,7 +153,7 @@ struct Reader {
             }
             auto& proto=row.at("proto");
             auto key=str(proto.at("name")),kind=proto.value("category","item");
-            if(!one(kind,{"item","fluid"})){virtualGoal=key;continue;}
+            if(!one(kind,{"item","fluid"})&&!(kind=="entity"&&serviceKey(key))){virtualGoal=key;continue;}
             if(kind=="fluid")key=fluidName(key);
             if(row.contains("amount")&&row.at("amount")!=0){
                 double solved=amount(row.at("amount"),key);
@@ -165,7 +170,7 @@ struct Reader {
             zero=key;
         }
         if(!virtualGoal.empty())
-            throw Issue("FP_VIRTUAL_TARGET","目标 "+virtualGoal+" 不能通过传送带或管道交付。请在 FP 中选择物品或流体作为成品。",{{"material",virtualGoal}});
+            throw Issue("FP_VIRTUAL_TARGET","缺少目标 "+virtualGoal+" 对应的可实测生产设备。",{{"material",virtualGoal}});
         if(directed){
             for(auto& v:list(floor.at("products"))){
                 auto& proto=v.at("proto");
@@ -182,12 +187,17 @@ struct Reader {
         }
         for(auto& [k,q]:outputs){
             double target=goals.contains(k)?goals.at(k):0.;
+            if(!nets.contains(k)&&serviceKey(k)){
+                if(q>0)objectives[k]=q;
+                continue;
+            }
             if(q-target>1.e-7)nets.at(k)["surplus"]=q-target;
         }
         if(outputs.empty()){
             if(!zero.empty())throw Issue("FP_ZERO_TARGET","目标 "+zero+" 的产量为零。请在 FP 中填写大于零的目标产量并求解。",{{"material",zero}});
             throw Issue("FP_NO_TARGET","FP 未导出成品或可交付的副产物。请检查当前工厂顶部的产品列表并重新求解。");
         }
+        for(auto& [k,_]:objectives)outputs.erase(k);
         return outputs;
     }
     Rates pins(J& ports,const J& raw,bool output,double bonus){
@@ -241,9 +251,9 @@ struct Reader {
             auto& machine=row.at("machine");
             if(machine.value("amount",0.)==0)continue;
             string recipe=str(row.at("recipe").at("proto").at("name"));
-            const auto& raw=snap.at("recipes").at(recipe);
             const auto& data=snap.at("evaluated").at(key);
             const auto& proto=data.at("prototype");
+            const auto& raw=data.contains("operation")?data.at("operation"):snap.at("recipes").at(recipe);
             bool towers=row.contains("beacon")&&!row.at("beacon").is_null()&&row.at("beacon").value("amount",0.)!=0;
             if(towers!=data.contains("beacon"))
                 throw Issue("BEACON_CAPTURE",recipe+" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。",{{"line",key}});
@@ -252,7 +262,8 @@ struct Reader {
                    recipe+" 机器或品质与采集结果不符");
             if(raw.contains("special_mechanics"))for(auto& s:list(raw.at("special_mechanics")))
                 ensure(s=="probability",recipe+" 含特殊生产机制");
-            ensure(!data.contains("perishable")||data.at("perishable").empty(),recipe+" 暂不支持易腐物料");
+            if(data.contains("perishable")&&!data.at("perishable").empty())
+                throw Issue("FP_PERISHABLE","暂不支持易腐物料 "+data.at("perishable").begin().key()+"，无法保证过期后的连续供料。");
             if(data.contains("planets")){
                 Names allowed;
                 for(auto& s:list(data.at("planets")))if(!restricted||planets.contains(str(s)))allowed.insert(str(s));
@@ -264,6 +275,10 @@ struct Reader {
             J ports=J::array();
             auto grossIn=pins(ports,raw.at("ingredients"),false,0.);
             auto grossOut=pins(ports,raw.at("products"),true,bonus);
+            if(raw.contains("input_temperature")){
+                ensure(grossIn.size()==1&&kinds.at(grossIn.begin()->first)=="fluid","热力设备进液口不符 "+recipe);
+                temperature(grossIn.begin()->first,raw.at("input_temperature"));
+            }
             if(row.at("recipe").contains("temperatures")){
                 for(auto& [k,t]:row.at("recipe").at("temperatures").items()){
                     ensure(grossIn.contains(k)&&kinds.at(k)=="fluid"&&t.is_number(),recipe+" 输入温度与配方不符 "+k);
@@ -285,8 +300,22 @@ struct Reader {
             auto products=rates(row,"products");
             for(auto& [k,q]:rates(row,"byproducts"))products[k]+=q;
             auto ingredients=rates(row,"ingredients");
+            if(proto.value("type","")=="generator"){
+                auto& fuel=machine.at("fuel");
+                auto k=str(fuel.at("proto").at("name"));
+                ensure(grossIn.contains(k)&&nearly(fuel.at("temperature"),raw.at("input_temperature")),
+                       recipe+" 发电介质或温度与实测不符");
+                ingredients[k]+=amount(fuel.at("amount"),k);
+            }
             double crafts;
-            if(grossOut.empty()){
+            if(raw.contains("service")){
+                auto& goal=raw.at("service");
+                auto k=str(goal.at("key"));
+                ensure(grossOut.empty()&&serviceKey(k)&&objectives.contains(k)&&products.contains(k),
+                       recipe+" 缺少对应的交付目标 "+k);
+                out[k]=amount(goal.at("amount"),k)*(1+bonus);
+                crafts=products.at(k)/out.at(k);
+            }else if(grossOut.empty()){
                 // A disposal recipe has no product to set its throughput.
                 // Use the solved intake, then check every port as usual.
                 ensure(!in.empty()&&ingredients.contains(in.begin()->first),recipe+" 缺少处理量");
@@ -302,13 +331,17 @@ struct Reader {
             double cycle=amount(raw.at("energy"),recipe),speed=amount(data.at("crafting_speed"),recipe);
             double requested=amount(machine.at("amount"),key);
             ensure(requested<=4096,"机器数量超出物理编译器上限 "+key);
-            J m={{"id",key},{"machine",proto.at("name")},{"recipe",recipe},{"count",int(ceil(requested-1.e-9))},
+            J m={{"id",key},{"machine",proto.at("name")},{"recipe",recipe},{"count",fcc::rates::required(requested,1.)},
                  {"crafts",crafts},{"cycle",cycle},{"speed",speed},{"bonus",bonus},
                  {"watts",data.value("peak_power_watts",300000.)+proto.value("idle_power_watts",0.)},
                  {"size",{proto.at("width"),proto.at("height")}},{"upgrades",modules(machine,data,recipe)},
                  {"inventory",data.value("module_inventory",J(nullptr))},{"fluid_ports",proto.value("fluid_ports",J::array())},
                  {"machine_type",proto.value("type","assembling-machine")},{"electric",proto.at("electric")},{"ports",move(ports)}};
             if(data.contains("module_slots"))m["module_slots"]=data.at("module_slots");
+            if(raw.contains("service")){
+                m["service"]=raw.at("service");
+                m["service"]["amount"]=amount(raw.at("service").at("amount"),recipe)*(1+bonus);
+            }
             if(towers){
                 auto& plan=row.at("beacon");
                 auto& measured=data.at("beacon");
@@ -330,6 +363,13 @@ struct Reader {
                     for(auto& v:readings)if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==0)
                         curve.push_back({{"count",v.at("count")},{"speed",v.at("speed")},{"watts",v.at("watts")}});
                 }
+            }
+            if(data.contains("exposure")&&proto.at("electric")==true&&
+               (!data.contains("fuel")||data.at("fuel").is_null())&&
+               (towers||!row.contains("beacon")||row.at("beacon").is_null())){
+                // Do not change the material balance for incidental effects.
+                for(auto& v:data.at("exposure"))if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==0)
+                    m["exposure"].push_back({{"sources",v.at("sources")},{"speed",v.at("speed")},{"watts",v.at("watts")}});
             }
             if(data.contains("fuel")&&!data.at("fuel").is_null()){
                 const auto& fuel=data.at("fuel");
@@ -390,11 +430,12 @@ struct Reader {
         ensure((!restricted||planets.contains(planet))&&(planet=="nauvis"||snap.at("mods").contains("space-age")),"星球不满足工序要求");
         J doc={{"schema","factorycc.production.v1"},{"name",plan.value("name","")},{"planet",planet},
                {"mods",snap.at("mods")},{"nets",move(nets)},{"modules",move(rows)}};
+        if(!objectives.empty())doc["objectives"]=objectives;
         if(snap.contains("item_stack_sizes"))for(auto& [key,size]:snap.at("item_stack_sizes").items())
             if(doc.at("nets").contains(key)&&doc.at("nets").at(key).at("kind")=="item")
                 doc["nets"][key]["stack_size"]=size;
         for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_tier","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
-                    "regulation","reserves","input_limits","optimization"})if(snap.contains(k))doc[k]=snap.at(k);
+                    "regulation","signals","reserves","input_limits","optimize_beacons","optimization"})if(snap.contains(k))doc[k]=snap.at(k);
         return doc;
     }
 };
@@ -433,7 +474,7 @@ static J startingCharges(const J& ir,J& accumulation){
         string id;
         int count;
         double crafts;
-        Rates needs,guaranteed,outputs,rolls;
+        Rates needs,guaranteed,outputs,rolls,units;
         Names makes,random;
     };
     vector<Step> rows;
@@ -448,8 +489,13 @@ static J startingCharges(const J& ir,J& accumulation){
                 op.outputs[k]=p.at("amount");
                 if(p.contains("probability")||p.value("variable_amount",false)){
                     op.random.insert(k);
-                    if(!p.value("variable_amount",false)&&m.value("bonus",0.)==0.)
+                    // A productivity completion rolls the recipe again. Only
+                    // combine trials if both completions pay the same lot.
+                    double bonus=m.value("bonus",0.);
+                    if(!p.value("variable_amount",false)&&(!bonus||!p.value("exempt",0.))){
                         op.rolls[k]=p.at("probability");
+                        op.units[k]=op.outputs[k]/(op.rolls[k]*(1.+bonus));
+                    }
                 }
                 else{
                     // A productivity cycle can pay later than the first craft.
@@ -633,8 +679,8 @@ static J startingCharges(const J& ir,J& accumulation){
                consumer.guaranteed[key]>consumer.needs.at(key)+1.e-8&&
                nearly(buffer.fresh,source.outputs.at(stock)*source.crafts,1.e-8)){
                 double chance=source.rolls.at(key);
-                double amount=source.outputs.at(key)/chance;
-                double perRoll=source.outputs.at(stock)/source.rolls.at(stock);
+                double amount=source.units.at(key);
+                double perRoll=source.units.at(stock);
                 ensure(amount>=1-1.e-9&&perRoll>=1-1.e-9,"概率启动单次产出无效 "+key);
                 int rolls=startupRolls(max(1,int(ceil(lot/amount-1.e-9))),chance);
                 double space=rolls*ceil(perRoll-1.e-9);
@@ -685,12 +731,9 @@ J lower(const J& snapshot){
     if(!ir.contains("space"))ir["space"]="free";
     if(!ir.contains("search"))ir["search"]="joint";
     if(!ir.contains("logistics"))ir["logistics"]="auto";
-    const J initial={{"limit",12},{"delivery","belt"},{"regulation","off"},{"input_layout","distributed"},
+    const J initial={{"limit",12},{"delivery","belt"},{"regulation","off"},{"signals","auto"},{"input_layout","distributed"},
                      {"input_tier",0},{"fixed_machines",true}};
     for(auto& [key,value]:initial.items())if(!ir.contains(key))ir[key]=value;
-    if(!ir.contains("input_limits"))ir["input_limits"]=J::object();
-    for(auto& [k,v]:ir.at("nets").items())if(v.at("supply")>0&&!ir.at("input_limits").contains(k))
-        ir.at("input_limits")[k]=v.at("supply");
     J accumulation=J::object();
     auto charges=startingCharges(ir,accumulation);
     if(ir.contains("accumulation"))ensure(ir.at("accumulation")==accumulation,"启动缓冲与生产闭环不符");

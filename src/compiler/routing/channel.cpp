@@ -3,13 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <queue>
+#include <tuple>
+#include <limits>
 #include <vector>
 #include <cstdint>
 #include <cmath>
 using namespace std;
 
 #include "routing/channel.hpp"
-#include <fcc/economy.hpp>
 using Route=ChannelPath;
 struct Entry {
     int cost,actual,state;
@@ -146,8 +147,9 @@ struct Maze {
             for(int a:{h,(h+1)%4,(h+3)%4}){
                 int q=p+offset[a];
                 if(q==t.a || (wall[q] && q!=t.b))continue;
-                if(refine && fee(q)>=10000000)continue;
-                relax(q,a,1,t.minLevel,e.actual+unit+arrival(q)+(a==h?0:tariff?1:6)+fee(q)+bias(q));
+                int surface=fee(q);
+                if(refine&&surface>=10000000)continue;
+                relax(q,a,1,t.minLevel,e.actual+unit+arrival(q)+(a==h?0:tariff?1:6)+surface+bias(q));
             }
             int inc=offset[h];
             // Test the geometry once per outlet, independent of grade. Only a
@@ -161,7 +163,13 @@ struct Maze {
                 if(len<2)continue;
                 bool sink=u==t.b;
                 if(sink?h!=t.end:(wall[u]||(q!=t.b&&wall[q])||q==t.a))continue;
-                if(refine&&(fee(u)>=10000000||(!sink&&fee(q)>=10000000)))continue;
+                int mouth=fee(u),after=sink?0:fee(q);
+                if(refine&&(mouth>=10000000||after>=10000000))continue;
+                // Every buried surcharge is nonnegative. If the two surface
+                // cells alone cannot improve this heading, leave every layer's
+                // lazy prefix untouched until the next competitive outlet.
+                int base=e.actual+mouth+after+(tariff?(sink?0:arrival(q)):10*(len+!sink)+portals-disc*len);
+                if(sink?base>=bestCost:serial+base>=dist[q*4+h])continue;
                 int best=100000000,choice=0;
                 for(int layer=t.minLevel;layer<=t.maxLevel;++layer){
                     if(rules.span[layer]<len)continue;
@@ -178,14 +186,12 @@ struct Maze {
                     charged[layer]=len+1;
                     if(extra<10000000&&extra+premium<best){best=extra+premium;choice=layer;}
                 }
+                if(!choice)continue;
                 if(sink){
                     // A correctly oriented final outlet is itself the socket.
-                    int v=e.actual+(tariff?0:10*len+portals-disc*len)+best+fee(u);
+                    int v=base+best;
                     if(v<bestCost){bestCost=v;landing=s;landingLength=len;landingGrade=choice;}
-                }else if(best<10000000){
-                    int v=e.actual+(tariff?arrival(q):10*(len+1)+portals-disc*len)+best+fee(q)+fee(u);
-                    relax(q,h,len+1,choice,v);
-                }
+                }else if(best<10000000)relax(q,h,len+1,choice,base+best);
             }
         }
         if(dest==-1 && landing==-1)return false;
@@ -292,15 +298,34 @@ struct Changes {
 // occupied resource. Reroute the displaced connections as one transaction:
 // fixed walls, crossings and all untouched routes stay locked throughout.
 bool betterInstallation(const ChannelQuote& next,const ChannelQuote& current){
-    return next.bill>=0&&(current.bill<0||fcc::economy::improves(
-        next.bodyArea,{next.work,next.unknown},current.bodyArea,{current.work,current.unknown}));
+    if(next.bill<0)return false;
+    if(current.bill<0)return true;
+    // Follow savings when proposing the next exchange. The caller keeps
+    // the complete installations on both sides of an area/work tradeoff.
+    if(next.unknown==current.unknown&&next.work!=current.work)return next.work<current.work;
+    return next.bodyArea<current.bodyArea;
 }
 template<class Cost,class Assess>
 void exchangeRoutes(Maze& grid,Request* jobs,vector<Route>& paths,vector<int>& prices,
-                    const int* guides,Cost cost,Assess assess,ChannelQuote current,RouteExchange& report){
+                    const int* guides,Cost cost,Assess assess,ChannelQuote current,RouteExchange& report,
+                    const RouteAccess* access){
     const int n=grid.n,count=int(paths.size());
-    if(count<2)return;
+    if(count<2&&!access)return;
+    const auto* rigid=grid.wall;
+    vector<unsigned char> open;
+    if(access&&!access->passages.empty()){
+        open.assign(rigid,rigid+n);
+        for(int cell:access->passages)open[cell]=0;
+    }
     vector<int> owner(grid.busy.size(),-1),order;
+    vector<int> detour(count);
+    auto reverseExit=[&](int j){
+        if(!access||!access->reversible.at(j))return false;
+        auto& t=jobs[j];
+        int shift=grid.offset[t.h];
+        return abs((t.a+shift)/grid.w-t.b/grid.w)+abs((t.a+shift)%grid.w-t.b%grid.w)>
+               abs(t.a/grid.w-t.b/grid.w)+abs(t.a%grid.w-t.b%grid.w);
+    };
     auto update=[&](int j,const Route& r,int change){
         bool legal=true;
         for(int k:r.use){
@@ -317,11 +342,34 @@ void exchangeRoutes(Maze& grid,Request* jobs,vector<Route>& paths,vector<int>& p
     };
     for(int j=0;j<count;++j){
         for(int k:paths[j].use)owner[k]=j;
+        if(reverseExit(j)||!open.empty()){
+            auto& t=jobs[j];
+            int prev=t.a;
+            for(auto& v:paths[j].tiles){
+                detour[j]+=abs(v.cell/grid.w-prev/grid.w)+abs(v.cell%grid.w-prev%grid.w);
+                prev=v.cell;
+            }
+            detour[j]-=abs(t.a/grid.w-t.b/grid.w)+abs(t.a%grid.w-t.b%grid.w);
+        }
         if(saving(j)>0)order.push_back(j);
     }
-    stable_sort(order.begin(),order.end(),[&](int a,int b){return saving(a)>saving(b);});
+    // Count the surface a replacement can free as well as the possible
+    // construction savings. A long underground jump ties up only two cells.
+    auto pressure=[&](int j){
+        return saving(j)+1LL*grid.rules.bound[jobs[j].minLevel]*paths[j].tiles.size();
+    };
+    stable_sort(order.begin(),order.end(),[&](int a,int b){return pressure(a)>pressure(b);});
+    // Negotiate shared belts first. Use one of the same probes to close
+    // the largest detour against the resulting fixed neighboring routes.
+    int joint=-1;
+    if(!order.empty()){
+        auto at=max_element(order.begin(),order.end(),[&](int a,int b){return detour[a]<detour[b];});
+        if(detour[*at]>0){joint=*at;order.erase(at);}
+    }
     // Bound extra path searches, even on a large congested floorplan.
-    if(order.size()>size_t(ceil(sqrt(count))))order.resize(size_t(ceil(sqrt(count))));
+    size_t budget=size_t(ceil(sqrt(count)))-size_t(joint>=0);
+    if(order.size()>budget)order.resize(budget);
+    if(joint>=0)order.push_back(joint);
     auto reroute=[&](int j,Route& r,int penalty){
         grid.hint=guides?guides+size_t(j)*4*n:nullptr;
         return grid.route(jobs[j],r,penalty);
@@ -330,7 +378,13 @@ void exchangeRoutes(Maze& grid,Request* jobs,vector<Route>& paths,vector<int>& p
         ++report.probes;
         Route probe;
         update(j,paths[j],-1);
-        bool found=reroute(j,probe,max(1,grid.rules.belt[jobs[j].minLevel]/2));
+        bool local=j==joint;
+        auto request=jobs[j];
+        if(local&&reverseExit(j))request.h=(request.h+2)%4;
+        if(local&&!open.empty())grid.wall=open.data();
+        bool found=local?grid.route(request,probe,10000000):
+                         reroute(j,probe,max(1,grid.rules.belt[jobs[j].minLevel]/2));
+        grid.wall=rigid;
         update(j,paths[j],1);
         if(!found||cost(probe)>=prices[j])continue;
         vector<int> group{j};
@@ -341,7 +395,7 @@ void exchangeRoutes(Maze& grid,Request* jobs,vector<Route>& paths,vector<int>& p
             if(find(group.begin(),group.end(),id)==group.end())group.push_back(id);
             if(group.size()>3){legal=false;break;}
         }
-        if(!legal||group.size()<2)continue;
+        if(!legal||(group.size()<2&&!local))continue;
         for(int id:group)update(id,paths[id],-1);
         vector<Route> next(group.size());
         next[0]=move(probe);
@@ -363,7 +417,7 @@ void exchangeRoutes(Maze& grid,Request* jobs,vector<Route>& paths,vector<int>& p
             };
             swapGroup();
             ++report.quoted;
-            ChannelQuote candidate=assess();
+            ChannelQuote candidate=assess(j);
             bool accept=betterInstallation(candidate,current);
             if(accept){
                 if(current.bill<0)++report.rescued;
@@ -389,10 +443,13 @@ void exchangeRoutes(Maze& grid,Request* jobs,vector<Route>& paths,vector<int>& p
 
 int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
         Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats,
-        Congestion* feedback,vector<Crossing>* crossings,ChannelMemo* memo,const int* guides,const ChannelRules& rules,RouteExchange* exchange,const QuoteRoutes& quote){
+        Congestion* feedback,vector<Crossing>* crossings,ChannelMemo* memo,const int* guides,const ChannelRules& rules,RouteExchange* exchange,const QuoteRoutes& quote,const RouteAccess* access){
     try{
         Maze grid(w,n,discount,wall,rules);
-        for(int i=0;i<m;i++)grid.price[locks[i]]=10000000;
+        for(int i=0;i<m;i++){
+            grid.price[locks[i]]=10000000;
+            ++grid.busy[locks[i]];
+        }
         if(crossings)for(auto& c:*crossings)grid.occupy(c,1);
         // A far-away wall can change a reverse potential without changing
         // any locally inspected cell. Reuse only across identical terrain.
@@ -400,14 +457,16 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
             memo->prefix.clear();
         Changes changes(memo,grid,locks,m,crossings);
         vector<Route> paths(count);
-        if(feedback)feedback->contention.assign(count,0);
+        if(feedback){*feedback={};feedback->contention.assign(count,0);}
         vector<int> order(count);
         for(int j=0;j<count;j++)order[j]=j;
         auto length=[&](int i){
             Request &t=jobs[i];return abs(t.a/w-t.b/w)+abs(t.a%w-t.b%w);
         };
         stable_sort(order.begin(),order.end(),[&](int a,int b){return length(a)<length(b);});
-        int best=1000000,stall=0;
+        tuple<int,int,int> best{numeric_limits<int>::max(),0,0};
+        int stall=0;
+        vector<int> over;
         const bool deep=grid.refine>=5;
         if(deep)rounds*=2;
         for(int epoch=0;epoch<rounds;epoch++){
@@ -429,33 +488,56 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
             }
             if(crossings)for(auto& c:*crossings)grid.choose(c,penalty);
             order.clear();
-            int err=0;
+            over.clear();
             for(int j=0;j<count;j++){
                 bool bad=false;
                 for(int k:paths[j].use)if(grid.busy[k]>1){
-                    if(!err)stats[3]=k%n;
-                    if(feedback)++feedback->contention[j];
-                    err++;bad=true;grid.price[k]+=deep?38:grid.refine>=4?32:22;
+                    if(feedback){++feedback->contention[j];++feedback->hits;}
+                    over.push_back(k);bad=true;
                 }
                 if(bad)order.push_back(j);
             }
-            stats[2]+=err;
-            if(feedback&&err<best){
-                feedback->excess=err;
-                feedback->jobs=order;
-                feedback->resources.clear();
-                for(int j:order)for(int k:paths[j].use)
-                    if(grid.busy[k]>1)feedback->resources.push_back(k);
+            // Short crossings and fixed tunnels consume the same layers as
+            // negotiated paths, including conflicts with no movable owner.
+            if(crossings)for(auto& c:*crossings)grid.resources(c,c.level,[&](int k){
+                if(grid.busy[k]>1)over.push_back(k);
+            });
+            for(int i=0;i<m;++i)if(grid.busy[locks[i]]>1)over.push_back(locks[i]);
+            sort(over.begin(),over.end());
+            over.erase(unique(over.begin(),over.end()),over.end());
+            int excess=0,peak=0;
+            for(int k:over){
+                int extra=grid.busy[k]-1;
+                excess+=extra;peak=max(peak,extra);
+                grid.price[k]+=extra*(deep?38:grid.refine>=4?32:22);
             }
-            if(!err){
+            stats[2]+=excess;
+            auto load=tuple{excess,peak,int(over.size())};
+            if(feedback){
+                feedback->overloaded+=int(over.size());
+                feedback->worst=max(feedback->worst,peak);
+                if(load<best){
+                    feedback->excess=excess;feedback->peak=peak;
+                    feedback->jobs=order;feedback->resources=over;
+                }
+            }
+            if(!excess){
                 // A crossing may return to the surface after its last
                 // user leaves. Quotes and final output use identical gaps.
                 auto releaseUnused=[&](vector<Crossing>& gaps){
+                    vector<const Crossing*> surfaced;
                     for(auto& c:gaps)if(c.level&&!c.fixed){
                         bool used=false;
                         grid.resources(c,0,[&](int r){used|=grid.busy[r]!=0;});
-                        if(!used)c.level=0;
+                        if(!used){
+                            c.level=0;
+                            grid.occupy(c,1);
+                            surfaced.push_back(&c);
+                        }
                     }
+                    // Later crossings see earlier decisions in this quote,
+                    // but the next quote starts from the negotiated board.
+                    for(auto* c:surfaced)grid.occupy(*c,-1);
                 };
                 // Recover excess detours left by negotiated congestion. Each accepted
                 // reroute must avoid all other tracks, including occupied tunnels.
@@ -519,15 +601,15 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
                     };
                     polish();
                     if(exchange&&rules.quoted){
-                        auto assess=[&](){
+                        auto assess=[&](int leg){
                             auto gaps=crossings?*crossings:vector<Crossing>{};
                             releaseUnused(gaps);
-                            return quote(paths,gaps);
+                            return quote(paths,gaps,leg);
                         };
                         // Establish a closed reference on the same floorplan.
                         // Price-guided surface detours must leave room for
                         // its poles and controls, including multi-tile sites.
-                        auto current=assess();
+                        auto current=assess(originalRoute);
                         exchange->before=exchange->after=current.bill;
                         if(!grid.tariff){
                             grid.tariff=true;
@@ -537,7 +619,7 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
                             for(int k:current.sites)--grid.busy[k];
                             if(changed){
                                 ++exchange->quoted;
-                                auto candidate=assess();
+                                auto candidate=assess(tariffRoute);
                                 if(betterInstallation(candidate,current)){
                                     ++exchange->accepted;
                                     if(current.bill<0)++exchange->rescued;
@@ -555,7 +637,7 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
                                 }
                             }
                         }
-                        exchangeRoutes(grid,jobs,paths,prices,guides,cost,assess,move(current),*exchange);
+                        exchangeRoutes(grid,jobs,paths,prices,guides,cost,assess,move(current),*exchange,access);
                     }
                 }
                 if(crossings)releaseUnused(*crossings);
@@ -569,7 +651,8 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
                 }
                 return i;
             }
-            if(err<best){stall=0;best=err;}else if(++stall>=(deep?66:grid.refine>=4?30:grid.compact?18:10))break;
+            if(load<best){stall=0;best=load;stats[3]=over.front()%n;}
+            else if(++stall>=(deep?66:grid.refine>=4?30:grid.compact?18:10))break;
             if(epoch%4==3){
                 for(int j=0;j<count;j++){
                     bool near=false;

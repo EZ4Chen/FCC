@@ -25,6 +25,8 @@ local function labor(cost,variable)
 end
 local function quote(parent,m,w)
   local cost,b,p=m.construction,m.selection,m.rated_power
+  local modes={none="无信号",minimal="最少信号",auto="自动",strong="强控制"}
+  label(parent,"信号网络    "..modes[m.signals.mode].."    红绿线 "..m.signals.links.." 条",BLUE,w)
   label(parent,"布局用料 "..labor(cost,true).."    全厂已估 "..labor(cost),BLUE,w)
   if b and b.cost_loss then
     label(parent,"与本次可行方案的单项最低值相比，面积多 "..number(b.area_loss*100).."% ，布局用料工时多 "..number(b.cost_loss*100).."%。取两项中较大的差距最小的方案。",DIM,w)
@@ -34,7 +36,8 @@ local function quote(parent,m,w)
   label(parent,"额定负载 "..number(p.watts/1e6).." MW    机器 "..number(p.machines/1e6).." MW    插件塔 "..number(p.beacons/1e6).." MW    物流与控制 "..number(p.logistics/1e6).." MW",BLUE,w)
   if p.unrated>0 then label(parent,"缺少 "..p.unrated.." 个控制器的功率。",GOLD,w) end
   if cost.captured then
-    label(parent,"工时为标准采集设备的工作秒数。布局用料包括塔内插件、进出料和电网。固定机器及机内插件仅计入全厂清单。功耗单列。",DIM,w)
+    label(parent,"工时为标准采集设备的工作秒数。布局用料包括插件塔、塔内插件、进出料和电网。"
+      ..(m.beacons and m.beacons.joint and "联合优化还计入机器和机内插件。" or "机器及机内插件仅计入全厂清单。"),DIM,w)
   end
   if #cost.unpriced>0 then
     label(parent,"未估价    "..#cost.unpriced.." 种",GOLD,w)
@@ -64,7 +67,7 @@ local function report(parent,c,w)
     for _,line in ipairs(b.lines) do
       local counts={}
       for _,v in ipairs(line.coverage) do counts[#counts+1]=v.hits.." 塔 × "..v.machines.." 台" end
-      label(parent,{"",title("recipe",line.recipe),"    ",table.concat(counts,"、"),"    计划 ",number(60*line.planned),
+      label(parent,{"",title("recipe",line.recipe),"    规划 ",line.planned_machines," 台 × ",line.reference," 塔    实际 ",table.concat(counts,"、"),"    计划 ",number(60*line.planned),
         " / 产能 ",number(60*line.capacity)," 批/分"},BLUE,w)
     end
   end
@@ -155,6 +158,14 @@ local function report(parent,c,w)
     end
   end
   label(parent,"对外输出",GOLD)
+  for k,v in pairs(m.services or {}) do
+    label(parent,{"",title("entity",k),"    计划 ",W.service_rate(k,v.planned),"    实装额定 ",W.service_rate(k,v.installed)},GREEN,w)
+    if k=="custom-electric-power" then
+      label(parent,"这里显示发电机额定总功率。电动机械臂需要启动供电，实际发电量取决于燃料、蒸汽和电网负载。",DIM,w)
+    elseif k:match("^custom%-research%-") then
+      label(parent,"请选择相应研究周期和科技包的科技。研究点随研究进度交付，实际耗包取决于当前科技。",DIM,w)
+    end
+  end
   for k,q in pairs(m.targets) do
     local checked=entry.static and entry.static.outputs and entry.static.outputs[k]
     local extra=m.surplus and m.surplus[k] or 0
@@ -174,6 +185,9 @@ local function report(parent,c,w)
     for _,v in ipairs(m.retention) do
       local where="第 "..v.row.." 行，第 "..v.column.." 列"
       local policy=v.open_above and ("留底 "..number(v.minimum).."，库存高于 "..number(v.open_above).." 时允许外排") or "优先回收后补料"
+      if v.growth then
+        policy="每累计 "..v.growth.period.." 次完工可提前供应一手，库存高于 "..number(v.open_above or v.consume_above).." 后放开供应"
+      end
       label(parent,{"",title(v.kind,v.material),"    ",where,"    ",policy},BLUE,w)
       if v.belt_reader then
         label(parent,"回流带末端的机器先启动，其余 "..#v.stages.." 台按箱内和带上库存依次取料。",DIM,w)
@@ -199,6 +213,9 @@ local function report(parent,c,w)
     label(parent,"请按出口流量持续接收，避免副产物堵塞生产线。",DIM,w)
   end
   label(parent,"原料入口",GOLD)
+  for k,q in pairs(m.input_limits or {}) do
+    label(parent,{"",title(c.form.supplies[k].kind,k),"    本厂进料上限 ",number(q)," /s"},BLUE,w)
+  end
   for _,v in ipairs(m.input_balance or {}) do
     local measured=v.measured_deviation and "，实测最大偏差 "..number(v.measured_deviation).." /s" or ""
     label(parent,{"",title("item",v.material),"    ",v.count," 口均分，每口计划 ",number(v.per_port)," /s，计划最大偏差 ",number(v.max_deviation)," /s",measured},BLUE,w)

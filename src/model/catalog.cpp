@@ -1,4 +1,5 @@
 #include <fcc/model.hpp>
+#include <fcc/model/sharing.hpp>
 
 namespace fcc {
 namespace {
@@ -175,7 +176,12 @@ J Catalog::resolve(const J& ir,const J& groups)const{
                    "管道接口类别不匹配 "+str(pipe.at("name"))+" / "+str(part.at("name")));
         }
     }
-    if(ir.contains("startup")||valve||buffer){
+    // Different deliveries can have separate belts or run at full load.
+    // Advertise the measured devices here. Only a routed, oversubscribed
+    // pickup actually requires a counter.
+    const auto& catalog=source(ir);
+    const bool sharing=ir.value("signals","auto")!="none"&&!fcc::sharing::feeds(ir).empty()&&catalog.at("items").contains("decider-combinator");
+    if(ir.contains("startup")||valve||buffer||sharing){
         auto& items=source(ir).at("items");
         auto put=[&](string name,const string& kind,int height,int weight){
             ensure(items.contains(name),"请重新导出含库存控制设备的快照，缺少 "+name);
@@ -204,7 +210,8 @@ J Catalog::resolve(const J& ir,const J& groups)const{
         bool shared=ir.contains("reserves")&&ranges::any_of(ir.at("reserves"),[&](const J& r){
             return rules.contains(str(r.at("fluid")));
         });
-        if(water||request||shared)put("decider-combinator","startup-control",2,2);
+        bool growth=ranges::any_of(rules,[](auto& q){return !q.second.grower.empty();});
+        if(water||request||shared||sharing||growth)put("decider-combinator","startup-control",2,2);
         if(water||valve){
             put("pump","startup-pump",2,3);
             auto& pump=items.at("pump");
@@ -232,16 +239,20 @@ J Catalog::resolve(const J& ir,const J& groups)const{
             }
         }
     }
-    if(!result.at("tanks").empty()||buffer){
+    if(!result.at("tanks").empty()||buffer||(sharing&&catalog.contains("circuit_reach"))){
         const auto& reach=source(ir).at("circuit_reach");
         set<string> controlled;
+        for(auto& [_,r]:rules)if(!r.grower.empty())controlled.insert(r.grower);
         if(ir.contains("reserves"))for(auto& r:ir.at("reserves"))for(auto& k:r.at("consumers"))controlled.insert(str(k));
         auto add=[&](const string& name){
             ensure(reach.contains(name)&&positive(reach.at(name)),"缺少电路连接距离 "+name);
             result["circuit_reach"][name]=reach.at(name);
         };
         for(auto& m:ir.at("modules"))if(controlled.contains(str(m.at("id"))))add(str(m.at("machine")));
-        for(auto& v:result.at("poles"))add(str(v.at("name")));
+        for(auto& v:result.at("poles")){
+            auto name=str(v.at("name"));
+            if(!result.at("tanks").empty()||buffer||reach.contains(name))add(name);
+        }
     }
     set<string> tubes;
     for(auto& v:result.at("belts"))tubes.insert(str(v.at("tunnel")));

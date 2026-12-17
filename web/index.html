@@ -41,6 +41,10 @@
           <p class="note" id="ratioHint"></p>
           <hr>
           <label>生产设备<select id="fixed"><option value="fixed">固定机数、配方和插件</option><option value="resize">按供需重新分配设备</option></select></label>
+          <div id="beaconOption" hidden>
+            <label class="check"><input type="checkbox" id="optimizeBeacons">自动优化插件塔覆盖</label>
+            <p class="note">按实测速度分配每台机器的负载。允许重算设备时同时优化机数。关闭后每台保持规划覆盖数，仍可共用塔。</p>
+          </div>
           <label>交付方式<select id="delivery"><option value="belt">传送带与管道</option><option value="chest">成品入箱</option></select></label>
           <div id="surplusBlock" hidden>
             <label>副产物出口<select id="surplus_output"><option value="">随成品交付</option><option value="top-right">右上角集中外排</option><option value="bottom-right">右下角集中外排</option></select></label>
@@ -48,10 +52,12 @@
           </div>
           <div id="retentionBlock" hidden>
             <h3>厂内优先 · 外排保留量</h3>
-            <p class="note">留空按首批需求计算。循环料还要考虑在制量，并多留一批。外排只取余量。</p>
+            <p class="note">留空自动计算。能稳定净增的回路从完工增量中分出少量成品，剩余用于扩产。手填时仍保留指定库存。</p>
             <div id="retentionRows"></div>
           </div>
           <p class="note">从满足生产计划的方案中，综合比较主体面积与建造采集工时，推荐一张蓝图。</p>
+          <label>信号网络<select id="signals"><option value="none">无信号</option><option value="minimal">最少信号</option><option value="auto">自动</option><option value="strong">强控制</option></select></label>
+          <p class="note">无信号要求纯物理分配。最少信号优先减少红绿线。自动平衡抢料，强控制还会检查上游分支。原料充足时放开抓取。</p>
           <label>末端限产<select id="regulation"><option value="off">关闭</option><option value="quota">按完工脉冲限产</option></select></label>
           <label>每组机器上限<input id="limit" type="number" min="1" max="32" required></label>
           <label>主体面积上限（格）<input id="max_area" type="number" min="1" max="300000" placeholder="留空不设上限"></label>
@@ -68,7 +74,8 @@
           <label>原料入口<select id="input_layout"><option value="distributed">分散输入 · 就近供货</option><option value="centralized">集中输入 · 同料并排</option></select></label>
           <p id="gap" class="note"></p>
           <label>单条入口带速上限<select id="input_tier"><option value="0">由允许的设备决定</option><option value="1">15 / 秒</option><option value="2">30 / 秒</option><option value="3">45 / 秒</option><option value="4">60 / 秒</option></select></label>
-          <hr><h3>进料方向与贯通带</h3>
+          <hr><h3>进料方向与供料上限</h3>
+          <p class="note">规划用量仅供参考。同种原料的所有入口共用每秒上限，留空不限。贯通带只计本厂取用量。</p>
           <div id="edges"></div>
           <p id="edgeHint" class="note"></p>
           <div id="reservePanel" hidden><hr><label class="check"><input id="reserve" type="checkbox">库存反馈</label>

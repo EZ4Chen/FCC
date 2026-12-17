@@ -62,6 +62,7 @@ struct Candidate {
     int body;
     Effort effort;
     int occupied,towers;
+    int machines=0;
 };
 struct Selection {
     Balance balance;
@@ -69,11 +70,25 @@ struct Selection {
     std::vector<size_t> frontier;
 };
 Selection select(const std::vector<Candidate>&);
-// Local rewrites are a comparison of two complete installations. Neither
-// proposal is priced on just the edited leg or an isolated group of towers.
-inline bool improves(int a,const Effort& work,int prior,const Effort& previous){
-    Balance b;
-    b.include(a,work);b.include(prior,previous);
-    return b.rank(a,work)<b.rank(prior,previous);
+// A local rewrite has no knowledge of the two global minima. Only a
+// dominating installation can replace the reference without keeping both.
+inline bool dominates(int a,const Effort& work,int prior,const Effort& previous){
+    return work.comparable(previous)&&a<=prior&&work.us<=previous.us&&
+           (a<prior||work.us<previous.us);
+}
+// Called within one feasible shape, inlet and machine allocation. The
+// projection lets the solver retain the actual replayable installations.
+template<class T,class Project>
+bool admit(std::vector<T>& points,const T& next,Project costs,bool preferTie=false){
+    auto [area,work]=costs(next);
+    for(auto& v:points){
+        auto [a,w]=costs(v);
+        if(dominates(a,w,area,work)||(!preferTie&&a==area&&w==work))return false;
+    }
+    std::erase_if(points,[&](const T& v){
+        auto [a,w]=costs(v);
+        return dominates(area,work,a,w)||(area==a&&w==work);
+    });
+    return true;
 }
 } // namespace fcc::economy

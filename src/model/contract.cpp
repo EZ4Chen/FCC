@@ -1,10 +1,11 @@
 #include <fcc/model.hpp>
+#include <fcc/model/beacons.hpp>
 
 namespace fcc {
 namespace {
 constexpr int machineLimit=4096;
-constexpr initializer_list<string_view> controls={"limit","fixed_machines","delivery","surplus_output","outlet_reserves","regulation",
-    "input_layout","input_tier","input_rules","allowed_devices","adjustable","startup_mode","reserves","optimization"};
+constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
+    "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
     {"samples",2,2,32},{"workers",2,1,16},{"passes",32,1,512}};
@@ -25,13 +26,19 @@ void checkModules(const J& m,const string& key){
     ensure(sum<=65535&&(!m.contains("module_slots")||sum<=number(m.at("module_slots"),0,INT_MAX,key)),"插件超出槽位 "+key);
 }
 void machine(const J& m,const string& key,bool burner){
-    ensure(!str(m.at("machine")).empty()&&one(m.value("machine_type","assembling-machine"),{"assembling-machine","furnace"}),
+    auto type=m.value("machine_type","assembling-machine");
+    ensure(!str(m.at("machine")).empty()&&one(type,{"assembling-machine","furnace","generator","boiler","lab"}),
            "无效的机器类型 "+key);
     if(m.contains("electric"))ensure(m.at("electric").is_boolean()&&m.at("electric")!=burner,"能源与燃料不符 "+key);
     ensure(burner||!one(str(m.at("machine")),{"steel-furnace","stone-furnace"}),"燃烧炉缺少燃料 "+key);
     auto& size=m.at("size");
+    ensure(size.is_array()&&size.size()==2,"设备尺寸无效 "+key);
     number(size.at(0),2,7,key);
-    ensure(size.size()==2&&size.at(0)==size.at(1),"需要 2 至 7 格正方形机器 "+key);
+    number(size.at(1),2,7,key);
+    bool thermal=one(type,{"boiler","generator"});
+    ensure(thermal||size.at(0)==size.at(1),"设备尺寸无效 "+key);
+    if(thermal)ensure((type=="boiler")==burner&&!m.contains("beacon")&&m.at("upgrades").empty()&&m.at("bonus")==0,
+                      "热力设备的燃料或插件与实测不符 "+key);
     positive(m.at("speed"),key);positive(m.at("watts"),key,true);positive(m.at("bonus"),key,true);
     ensure(m.at("fluid_ports").is_array()||(m.at("fluid_ports").is_object()&&m.at("fluid_ports").empty()),"流体接口格式不符 "+key);
     for(auto& socket:m.at("fluid_ports")){
@@ -161,12 +168,13 @@ J searchSettings(const J& ir){
     return c;
 }
 void validate(const J& ir){
-    keys(ir,{"schema","space","name","mods","planet","modules","nets","packing","limit","construction","input_tier",
-             "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","reserves","fixed_machines",
+    keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
+             "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation"},"生产 IR");
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto","需要联合编译的生产 IR");
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),"缺少名称或机器约束");
+    ensure(!ir.contains("optimize_beacons")||ir.at("optimize_beacons").is_boolean(),"插件塔自动优化开关无效");
     ensure(!one(str(ir.at("planet")),{"aquilo","platform"}),"该场地尚不支持");
     if(ir.contains("startup")){
         ensure(ir.at("fixed_machines")==true,"闭环初始投料需要固定 Planner 机数");
@@ -184,6 +192,14 @@ void validate(const J& ir){
     map<string,set<string>> consumers;
     set<string> ids,used;
     bool outputs=false,hasSurplus=false;
+    map<string,double> objectives;
+    if(ir.contains("objectives")){
+        ensure(ir.at("objectives").is_object()&&!ir.at("objectives").empty(),"设备交付目标无效");
+        for(auto& [k,q]:ir.at("objectives").items()){
+            ensure(serviceKey(k)&&!nets.contains(k),"未知或重复的设备交付目标 "+k);
+            objectives[k]=positive(q,k);
+        }
+    }
     const bool grouped=ir.contains("surplus_output");
     if(grouped)ensure(one(str(ir.at("surplus_output")),{"top-right","bottom-right"}),"副产物出口位置无效");
     for(auto& [k,v]:nets.items()){
@@ -205,12 +221,20 @@ void validate(const J& ir){
         delta[k]=supply;outputs|=demand>0;
     }
     ensure(!grouped||hasSurplus,"计划没有需要集中外排的副产物");
-    if(!outputs)throw Issue("IR_NO_DEMAND","生产 IR 中没有对外输出。请为至少一种成品设置大于零的每秒需求量（nets 中的 demand）。");
+    if(!outputs&&objectives.empty())throw Issue("IR_NO_DEMAND","生产 IR 中没有对外输出。请为至少一种成品设置大于零的每秒需求量（nets 中的 demand）。");
+    if(!outputs)ensure(ir.at("delivery")=="belt"&&ir.value("regulation","off")=="off","设备直接交付目标不适用入箱与末端限产");
     if(ir.contains("input_limits")){
         ensure(ir.at("input_limits").is_object(),"原料限额必须按物料声明");
-        for(auto& [k,v]:ir.at("input_limits").items())
-            ensure(delta.contains(k)&&delta.at(k)>0&&delta.at(k)<=positive(v,k)+1.e-6,"原料限额低于计划 "+k);
+        for(auto& [k,v]:ir.at("input_limits").items()){
+            ensure(delta.contains(k)&&delta.at(k)>0,"只能为外部原料设置限额 "+k);
+            double limit=positive(v,k+" 的每秒进料上限");
+            // A different measured productivity can reduce this draw. Check
+            // every installed choice against the limit after rebalancing.
+            ensure(ir.at("fixed_machines")==false||rates::atMost(delta.at(k),limit),"原料限额低于固定计划用量 "+k);
+        }
     }
+    set<string> emitters;
+    for(auto& line:ir.at("modules"))if(line.contains("beacon"))emitters.insert(str(line.at("id")));
     int total=0;
     for(auto& m:ir.at("modules")){
         string id=str(m.at("id"));
@@ -220,7 +244,46 @@ void validate(const J& ir){
         ensure(total<=machineLimit,"生产清单超过 "+to_string(machineLimit)+" 台设备");
         double crafts=positive(m.at("crafts"),id),cycle=positive(m.at("cycle"),id);
         machine(m,id,m.contains("fuel"));
-        ensure(crafts<=count*m.at("speed").get<double>()/cycle+1e-6,"设备产能低于计划 "+id);
+        auto type=m.value("machine_type","assembling-machine");
+        ensure(m.contains("service")==one(type,{"generator","lab"}),"设备与交付方式不匹配 "+id);
+        if(m.contains("service")){
+            auto& v=m.at("service");
+            auto key=str(v.at("key"));
+            ensure(objectives.contains(key),"缺少设备交付目标 "+key);
+            if(type=="generator")ensure(key=="custom-electric-power"&&m.at("recipe")=="impostor-electricity"&&
+                   m.at("ports").is_array()&&m.at("ports").size()==1&&m.at("ports")[0].at("side")=="in"&&
+                   nets.at(str(m.at("ports")[0].at("net"))).at("kind")=="fluid","无效的蒸汽发电工序 "+id);
+            else{
+                int ticks=researchTicks(key);
+                ensure(ticks&&nearly(cycle*60,ticks)&&nearly(v.at("amount"),1.+m.at("bonus").get<double>())&&
+                       m.value("electric",false)&&str(m.at("recipe")).starts_with("impostor-research-")&&
+                       ranges::all_of(m.at("ports"),[&](auto& pin){
+                           return pin.at("side")=="in"&&nets.at(str(pin.at("net"))).at("kind")=="item";
+                       }),"研究周期、科技包或研究生产力与目标不符 "+id);
+            }
+            objectives.at(key)-=positive(v.at("amount"),key)*crafts;
+        }
+        if(m.contains("exposure")){
+            auto& records=m.at("exposure");
+            ensure(records.is_array()&&m.value("electric",false)&&!m.contains("fuel"),"被动覆盖需要电力设备实测值 "+id);
+            set<string> seen;
+            for(auto& v:records){
+                keys(v,{"sources","speed","watts"},"混合覆盖");
+                auto& sources=v.at("sources");
+                ensure(sources.is_object()&&!sources.empty()&&seen.insert(sources.dump()).second,"重复或空的插件塔组合 "+id);
+                int hits=0;
+                for(auto& [source,n]:sources.items()){
+                    ensure(emitters.contains(source),"未声明的插件塔来源 "+source);
+                    hits+=number(n,1,256,id);
+                    ensure(hits<=256,"插件塔覆盖超出范围 "+id);
+                }
+                positive(v.at("speed"),id);positive(v.at("watts"),id,true);
+            }
+        }
+        // A resizable request supplies a starting count. The installed IR
+        // is always validated as fixed, including on independent replay.
+        ensure(ir.at("fixed_machines")==false||rates::atMost(crafts,count*(m.at("speed").get<double>()/cycle)),
+               "设备产能低于计划 "+id);
         if(m.contains("equipment")){
             ensure(m.at("equipment").is_array(),"备选设备格式错误 "+id);
             for(auto& v:m.at("equipment")){
@@ -248,6 +311,7 @@ void validate(const J& ir){
         }
     }
     for(auto& [k,v]:nets.items())ensure(used.contains(k)&&nearly(delta.at(k),v.at("demand"),1.e-5),"生产 IR 物料不守恒 "+k);
+    for(auto& [k,q]:objectives)ensure(nearly(q,0.,1.e-5),"设备交付量与目标不一致 "+k);
     if(ir.contains("outlet_reserves")){
         auto& thresholds=ir.at("outlet_reserves");
         ensure(thresholds.is_object(),"外排保留量必须按物料填写");
@@ -255,6 +319,18 @@ void validate(const J& ir){
         auto rules=retention::derive(ir);
         for(auto& [key,q]:thresholds.items())
             ensure(rules.contains(key)&&rules.at(key).exported,"该物料没有共用的厂内消耗和对外输出 "+key);
+    }
+    auto mode=ir.value("signals","auto");
+    ensure(one(mode,{"none","minimal","auto","strong"}),"信号网络强度无效");
+    if(mode=="none"){
+        ensure(ir.value("regulation","off")=="off","无信号模式不能启用末端限产");
+        ensure(!ir.contains("reserves"),"无信号模式不能控制库存保留量");
+        if(ir.contains("startup"))for(auto& charge:ir.at("startup")){
+            ensure(charge.at("kind")!="fluid","启动液需要信号控制停泵 "+str(charge.at("material")));
+            ensure(ir.value("startup_mode","manual")!="request","启动申请箱需要信号控制一次性投料");
+        }
+        auto stock=retention::derive(ir);
+        if(!stock.empty())throw invalid_argument("无信号模式无法保证回流与外排的库存优先级 "+stock.begin()->first);
     }
     directions(ir);reserves(ir,consumers);searchSettings(ir);
 }
@@ -270,7 +346,7 @@ static J graphSize(const J& ir){
         const auto& row=rows[i];
         int n=row.at("count"),side=row.at("size").at(0);
         machines+=n;
-        area+=n*side*side;
+        area+=n*side*row.at("size").at(1).get<int>();
         ports+=int64_t(n)*(row.at("ports").size()+row.contains("fuel"));
         for(auto& pin:row.at("ports"))if(pin.at("side")=="out")
             producers[str(pin.at("net"))].push_back(i);
@@ -309,6 +385,7 @@ J prepareForm(const J& ir,const Catalog& catalog){
         arm["adjustment"]=range+" 格 · "+to_string(points)+" 个格点";
     }
     form["graph"]=graphSize(ir);
+    if(ir.contains("objectives"))form["objectives"]=ir.at("objectives");
     if(ir.contains("accumulation"))form["accumulation"]=ir.at("accumulation");
     auto rules=retention::derive(ir);
     bool protectFluid=retention::uses(rules,true);
@@ -324,6 +401,8 @@ J prepareForm(const J& ir,const Catalog& catalog){
         }
     }
     for(auto name:controls)if(ir.contains(name))settings[name]=ir.at(name);
+    if(beacons::available(ir))settings["optimize_beacons"]=ir.value("optimize_beacons",true);
+    else settings.erase("optimize_beacons");
     if(!settings.contains("adjustable")&&ranges::any_of(form.at("options").at("arms"),[](const J& a){return a.contains("vectors");}))
         settings["adjustable"]=true;
     J cfg=searchSettings(ir);
@@ -355,6 +434,7 @@ J prepareForm(const J& ir,const Catalog& catalog){
         }
         step["machine"]=m.at("machine");step["crafts"]=m.at("crafts");step["upgrades"]=m.at("upgrades");
         step["ports"]=m.at("ports");
+        if(m.contains("service"))step["service"]=m.at("service");
         if(m.contains("fuel"))step["fuel"]=m.at("fuel");
         if(m.contains("beacon"))step["beacon"]=m.at("beacon");
         steps.push_back(move(step));
@@ -368,8 +448,9 @@ J apply(const J& ir,const J& settings){
     for(auto required:{"limit","fixed_machines","delivery","regulation","input_layout","input_tier","allowed_devices","optimization"})
         ensure(settings.contains(required),string("未确认编译设置 ")+required);
     J result=ir;
-    for(auto k:controls)result.erase(string(k));
+    for(auto k:controls)if(k!="input_limits"&&k!="optimize_beacons")result.erase(string(k));
     result.update(settings);
+    if(result.contains("input_limits")&&result.at("input_limits")==J::object())result.erase("input_limits");
     if(!result.contains("packing"))result["packing"]=result.at("regulation")=="quota"?"standard":"topology";
     protectLiquids(result);
     validate(result);

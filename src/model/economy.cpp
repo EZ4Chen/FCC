@@ -285,8 +285,28 @@ Selection select(const vector<Candidate>& options){
     Selection result;
     vector<size_t> order(options.size());
     iota(order.begin(),order.end(),0);
+    // A complete bill already includes the machines, towers and both sets
+    // of modules. A cheaper, smaller plant must survive even if it moved a
+    // purchase from belts to a tower. Where no common price exists, compare
+    // physical counts before using space to break the remaining ties.
+    const auto& base=options.front().effort;
+    if(options.front().machines&&ranges::any_of(options,[&](const auto& v){
+        return !v.effort.comparable(base)||!v.effort.us;
+    })){
+        map<int,int> fewest;
+        for(auto& v:options){
+            auto [it,inserted]=fewest.emplace(v.machines,v.towers);
+            if(!inserted)it->second=min(it->second,v.towers);
+        }
+        int best=numeric_limits<int>::max();
+        for(auto& [machines,towers]:fewest){
+            if(towers>=best)towers=-1;
+            else best=towers;
+        }
+        erase_if(order,[&](size_t id){auto& v=options[id];return v.towers!=fewest.at(v.machines);});
+    }
     stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
-        auto key=[](auto& v){return tuple{v.body,v.effort.us,!v.effort.unknown.empty(),v.occupied,v.towers};};
+        auto key=[](auto& v){return tuple{v.body,v.effort.us,!v.effort.unknown.empty(),v.towers,v.machines,v.occupied};};
         return key(options[a])<key(options[b]);
     });
     // The known subtotal of an incomplete bill is a lower bound. When a

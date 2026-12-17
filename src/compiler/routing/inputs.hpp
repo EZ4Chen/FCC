@@ -56,13 +56,28 @@ struct InletPlan {
             for(int i=0;i<m.count;++i)load[m.first+i]=i%width==width/2?tail:m.cap;
         }
     }
-    InletPlan(const Problem& p,const vector<double>& load,const vector<int>& order){
+    InletPlan(const Problem& p,const vector<double>& load,const vector<int>& order,
+              const string& material={},const vector<int>& priority={}){
+        require(material.empty()==priority.empty()&&(p.centralized||priority.empty()),"invalid inlet grouping");
         if(!p.centralized)return;
         double cap=p.hw.capacity(p.maxTier,true);
         map<string,vector<pair<int,double>>> jobs;
         for(int id:order)for(auto& x:p.module(id).pins){
             if(x.fluid||x.amount>=0||p.boundary.at(x.key)<=cap+eps||p.retention.contains(x.key))continue;
             jobs[x.key].emplace_back(id,-x.amount*load[id]);
+        }
+        if(!priority.empty()){
+            auto it=jobs.find(material);
+            require(it!=jobs.end()&&it->second.size()==priority.size(),"unknown inlet grouping");
+            vector<int> rank(load.size(),-1);
+            for(int i=0;i<int(priority.size());++i){
+                int id=priority[i];
+                require(id>=0&&id<int(load.size())&&rank[id]<0,"invalid inlet priority");
+                rank[id]=i;
+            }
+            auto& items=it->second;
+            for(auto [id,rate]:items)require(rank[id]>=0,"machine outside inlet grouping");
+            ranges::sort(items,{},[&](auto& v){return rank[v.first];});
         }
         if(jobs.empty())return;
         shares.resize(load.size());

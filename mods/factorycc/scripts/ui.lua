@@ -6,10 +6,14 @@ local W=require("scripts.widgets")
 local GOLD,BLUE,GREEN,DIM=W.GOLD,W.BLUE,W.GREEN,W.DIM
 local row,col,fill,label,button=W.row,W.col,W.fill,W.label,W.button
 local number,proto,icon,title,box=W.number,W.proto,W.icon,W.title,W.box
-local function rate(s,n) return number(n*(s.minute and 60 or 1))..(s.minute and " /min" or " /s") end
+local function rate(s,n,id)
+  local net=s.g.nets[id]
+  if net and net.kind=="entity" then return W.service_rate(net.name,n) end
+  return number(n*(s.minute and 60 or 1))..(s.minute and " /min" or " /s")
+end
 local function net_hint(s,p)
   local n=s.g.nets[p.net]
-  return {"",title(n.kind,n.name,n.temperature),"\n",p.role,"   ",rate(s,p.amount),"\n供应工序 ",#n.sources,"   消耗工序 ",#n.sinks,"\n点击查看物料网络"}
+  return {"",title(n.kind,n.name,n.temperature),"\n",p.role,"   ",rate(s,p.amount,p.net),"\n供应工序 ",#n.sources,"   消耗工序 ",#n.sinks,"\n点击查看物料网络"}
 end
 local function line_button(parent,l,width)
   local text={"",("#%02d    "):format(l.id),title("recipe",l.recipe)}
@@ -21,13 +25,13 @@ end
 local Graph=require("scripts.graph")
 local roles={input="外部输入",goal="目标输出",surplus="副产物",shared="共享物料"}
 local function port_rate(s,b)
-  return rate(s,b.target or b.amount)
+  return rate(s,b.target or b.amount,b.net)
 end
 local function difference(s,b)
   if b.target==nil then return b.role=="goal" and "计划产量" or nil end
   local delta=b.target-b.amount
   if math.abs(delta)<1e-8 then return "计划满足" end
-  return (delta>0 and "缺 " or "超 ")..rate(s,math.abs(delta))
+  return (delta>0 and "缺 " or "超 ")..rate(s,math.abs(delta),b.net)
 end
 -- At small scales reduce the content, not the game's global font or UI scale.
 local function reduced(parent,s,n,cell)
@@ -74,7 +78,7 @@ local function reduced(parent,s,n,cell)
     local p=l.outputs[1]
     if p then
       local product=s.g.nets[p.net]
-      compact_button(icon(product.kind,product.name).." "..rate(s,p.amount),"net",p.net)
+      compact_button(icon(product.kind,product.name).." "..rate(s,p.amount,p.net),"net",p.net)
     end
   end
 end
@@ -93,7 +97,7 @@ local function boundary_node(parent,s,n,cell)
   tag.style.height=cell+3
   local text=title(net.kind,net.name,net.temperature)
   local hint={"",text,"\n",roles[b.role],"    ",port_rate(s,b)}
-  if b.target then hint[#hint+1]="\n计划产量    "..rate(s,b.amount) end
+  if b.target then hint[#hint+1]="\n计划产量    "..rate(s,b.amount,b.net) end
   local btn=button(c,text,"net",net.id,hint,"fcc_recipe")
   btn.style.width=w
   btn.style.horizontal_align="left"
@@ -146,7 +150,7 @@ local function node(parent,s,n,model,cell)
   if #l.outputs>0 then
     local p=l.outputs[1]
     local net=s.g.nets[p.net]
-    local caption=icon(net.kind,net.name).."  "..rate(s,p.amount)
+    local caption=icon(net.kind,net.name).."  "..rate(s,p.amount,p.net)
     if #l.outputs>1 then caption=caption.."   +"..(#l.outputs-1) end
     local out=button(foot,caption,"net",net.id,net_hint(s,p))
     out.style.width=w-40
@@ -287,7 +291,7 @@ local function port_list(parent,s,ports,w,heading,color)
     local b=button(panel,title(n.kind,n.name,n.temperature),"net",n.id,net_hint(s,p))
     b.style.width=w-26
     b.style.horizontal_align="left"
-    label(panel,p.role.."   "..rate(s,p.amount),color)
+    label(panel,p.role.."   "..rate(s,p.amount,p.net),color)
   end
 end
 local function modules(parent,ms,w)
@@ -354,7 +358,7 @@ local function endpoints(parent,s,list,w,heading,color)
   if #list==0 then label(c,"无对应工序",DIM) end
   for _,p in ipairs(list) do
     line_button(c,s.g.lines[p.line],w-26)
-    label(c,p.role.."   "..rate(s,p.amount),color)
+    label(c,p.role.."   "..rate(s,p.amount,p.net),color)
   end
 end
 local function network(parent,s,w)
@@ -373,19 +377,19 @@ local function network(parent,s,w)
   label(r,"→",GREEN)
   local c=box(r,mid)
   label(c,title(n.kind,n.name,n.temperature),GOLD,mid-26)
-  label(c,"供给  "..rate(s,n.supply),GREEN,mid-26)
-  label(c,"需求  "..rate(s,n.demand),BLUE,mid-26)
+  label(c,"供给  "..rate(s,n.supply,n.id),GREEN,mid-26)
+  label(c,"需求  "..rate(s,n.demand,n.id),BLUE,mid-26)
   c.add{type="line"}
   for _,role in ipairs{"input","goal","surplus"} do
     local b=n[role]
     if b then
       label(c,roles[role].."  "..port_rate(s,b),GOLD,mid-26)
-      if b.target then label(c,"计划产量  "..rate(s,b.amount),GREEN,mid-26) end
+      if b.target then label(c,"计划产量  "..rate(s,b.amount,b.net),GREEN,mid-26) end
     end
   end
   local delta=n.supply-n.demand
   if not (n.input or n.goal or n.surplus) then
-    label(c,math.abs(delta)<1e-8 and "内部平衡" or (delta>0 and "净产出  " or "需外供  ")..rate(s,math.abs(delta)),GOLD,mid-26)
+    label(c,math.abs(delta)<1e-8 and "内部平衡" or (delta>0 and "净产出  " or "需外供  ")..rate(s,math.abs(delta),n.id),GOLD,mid-26)
   end
   label(r,"→",BLUE)
   endpoints(r,s,n.sinks,side,"消耗工序",BLUE)

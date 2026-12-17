@@ -4,22 +4,6 @@
 
 namespace physical {
 
-// A site is an explicit decision on one already allocated track. Paths
-// outside the two incident connections are frozen, including tunnel layers.
-struct ForkSite {
-    int track;
-    Point trunk;
-    int dir,side;
-    bool reverse;
-    int release=-1;
-    int together=1;
-    bool closeEdge=false;
-    Point leaf()const{return trunk+delta[(dir+side+4)%4];}
-    Point input()const{return trunk-delta[dir];}
-    Point onward()const{return trunk+delta[dir];}
-    Point takeoff()const{return leaf()+delta[dir];}
-    auto operator<=>(const ForkSite&)const=default;
-};
 void to_json(J& j,const ForkSite& v){
     j={{"track",v.track},{"x",v.trunk.x},{"y",v.trunk.y},
        {"dir",v.dir},{"side",v.side},{"reverse",v.reverse}};
@@ -89,6 +73,13 @@ vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
                 }
             }else{
                 v.exit=c.inward;v.b=s.outlet(c)-delta[v.exit];
+            }
+            if(c.path.empty()){
+                // No serial routing is required to propose a fork. Favor the
+                // detour eliminated by ending this consumer on a leaf.
+                v.potential=distance(v.a,t.start())+distance(t.end(),v.b)-distance(v.a,v.b);
+                cuts.push_back(v);
+                continue;
             }
             v.begin=index.at(v.a);v.end=index.at(v.b)+1;
             require(v.begin>=2&&v.begin<v.end,"supply cut is not on the trunk");
@@ -243,19 +234,17 @@ struct FrozenWindow {
     }
 };
 
-struct BranchWindow:FrozenWindow {
-    bool backward;
-    Point head,tail;
+// Both initial tree routing and later rewrites have the same three
+// directed interfaces. The occupied board differs between the two.
+struct ForkGeometry {
+    const Problem& p;
+    const FactoryState& s;
+    const Board& fixed;
+    const SupplyCut& cut;
+    Point head;
     int direction;
-    BranchWindow(const Problem& problem,const FactoryState& source,const SupplyCut& window,
-                 const MovableLeg& movable,bool reverse)
-        :FrozenWindow(problem,source,window,movable),backward(reverse){
-        const auto& t=s.tracks[cut.track];
-        head=t.taps.front().p;tail=t.taps.back().p;direction=t.dir;
-        if(reverse){swap(head,tail);direction=(direction+2)%4;}
-        terminal(head,tail,direction);
-        fixed.claim(cut.a);fixed.claim(cut.b);
-    }
+    bool backward=false;
+    int release=-1;
     bool fits(const ForkSite& site)const{
         auto clear=[&](Point q){return !fixed.wall[fixed.index(q)];};
         return site.trunk.x>=0&&site.trunk.x<s.width&&site.trunk.y>=0&&site.trunk.y<s.height&&
@@ -278,7 +267,7 @@ struct BranchWindow:FrozenWindow {
         for(int y=0;y<s.height;y++)for(int x=0;x<s.width;x++){
             if(fixed.wall[fixed.index({x,y})])continue;
             for(int d=0;d<4;d++)for(int side:{-1,1}){
-                ForkSite v{cut.track,{x,y},d,side,backward,release.job};
+                ForkSite v{cut.track,{x,y},d,side,backward,release};
                 if(!fits(v))continue;
                 int u=cost(0,v.input(),(d+2)%4),a=cost(1,v.onward(),d),b=cost(2,v.takeoff(),d);
                 if(max({u,a,b})>=guide::unreachable)continue;
@@ -289,10 +278,57 @@ struct BranchWindow:FrozenWindow {
         partial_sort(best.begin(),best.begin()+k,best.end());best.resize(k);
         return best;
     }
+};
+
+// Plan from the assigned terminals, before any serial connection, equipment
+// sizing or power cover. Reserving an inlet can move either end of the cut.
+SupplyCut reserveLeaf(const Problem& p,FactoryState& s,Board& board,int id,ExitConflicts& conflicts){
+    auto options=supplyCuts(p,s);
+    auto it=ranges::find(options,id,&SupplyCut::track);
+    if(it==options.end())throw Blocked("invalid supply leaf");
+    auto& t=s.tracks.at(id);
+    t.leaveOnTap=false;
+    board.reserve(p,s,&conflicts,id);
+    auto& c=s.circuits.at(it->circuit);
+    if(it->previous<0)it->a=c.inlet();
+    if(it->next<0)it->b=s.outlet(c)-delta[c.inward];
+    return *it;
+}
+optional<ForkSite> proposeFork(const Problem& p,const FactoryState& prepared,int offset){
+    auto options=supplyCuts(p,prepared);
+    if(options.empty())return {};
+    auto& chosen=options[offset%options.size()];
+    auto s=prepared;
+    Board board(p,s);
+    ExitConflicts conflicts;
+    try{
+        auto cut=reserveLeaf(p,s,board,chosen.track,conflicts);
+        auto& t=s.tracks[cut.track];
+        auto sites=ForkGeometry{p,s,board,cut,t.start(),t.heading()}.proposals();
+        if(!sites.empty())return sites.front().second;
+    }catch(const Blocked&){}
+    return {};
+}
+
+struct BranchWindow:FrozenWindow {
+    bool backward;
+    Point head,tail;
+    int direction;
+    BranchWindow(const Problem& problem,const FactoryState& source,const SupplyCut& window,
+                 const MovableLeg& movable,bool reverse)
+        :FrozenWindow(problem,source,window,movable),backward(reverse){
+        const auto& t=s.tracks[cut.track];
+        head=t.taps.front().p;tail=t.taps.back().p;direction=t.dir;
+        if(reverse){swap(head,tail);direction=(direction+2)%4;}
+        terminal(head,tail,direction);
+        fixed.claim(cut.a);fixed.claim(cut.b);
+    }
+    ForkGeometry geometry()const{return {p,s,fixed,cut,head,direction,backward,release.job};}
+    vector<pair<int,ForkSite>> proposals()const{return geometry().proposals();}
     // Negotiate three new connections and at most one displaced leg.
     // Unchanged belts, pipes, labels and underground resources stay locked.
     void apply(const ForkSite& v,FactoryState& next,Routing& routing)const{
-        if(!fits(v))throw Blocked("splitter footprint");
+        if(!geometry().fits(v))throw Blocked("splitter footprint");
         auto wall=fixed.wall;
         for(auto q:{v.trunk,v.leaf(),v.input(),v.onward(),v.takeoff()})wall[fixed.index(q)]=1;
         int grade=s.circuits[cut.circuit].tier;
@@ -354,7 +390,7 @@ struct BranchWindow:FrozenWindow {
             path.insert(path.begin()+release.begin,row.begin(),row.end());
         }
         next.shipments=solve_static({p,next}).shipments;
-        routing.rounds+=stats[0];routing.conflicts+=stats[2];
+        routing.record(stats,feedback);
     }
 };
 }

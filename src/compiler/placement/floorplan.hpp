@@ -119,12 +119,12 @@ public:
         xy(count),wh(count),latest(count),front(count),target(0),ratio(1.){
         vector<int> coefficient(count);
         centers.resize(count);
-        // A bank already has exact local coverage, including shared towers.
-        // Exclude other banks from the part of its field that protrudes
-        // beyond each edge. This is routing space, not a physical obstacle.
+        // A measured field can overlap another row. Pack the actual
+        // footprint and validate the receivers at their final positions.
+        // Exact coverage still needs the original separation.
         for(auto& bank:m.banks){
             array<Point,4> pad{};
-            for(auto& a:bank.assets)if(a.beacon>=0){
+            for(auto& a:bank.assets)if(a.beacon>=0&&!m.p.optimizeBeacons){
                 const auto& spec=m.p.beacons.at(a.beacon);
                 for(int r=0;r<4;++r){
                     Point q=bank.placed(m.p,a,{{},r}).p;

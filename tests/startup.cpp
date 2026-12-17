@@ -41,6 +41,12 @@ void run(){
     ore["modules"][0]["ports"]={pin("ore",-1),pin("A",.007,.007),pin("B",.993,.993)};
     ore["modules"][1]["ports"]={pin("A",-40),pin("A",41),pin("B",-5),pin("B",2)};
     check(fcc::lower(ore).at("accumulation").at("B").at("required")==10395,"rare 40-unit lot");
+    auto boosted=ore;
+    boosted["modules"][0]["bonus"]=.2;
+    boosted["modules"][0]["ports"]={pin("ore",-1),pin("A",.0084,.007),pin("B",1.1916,.993)};
+    auto cold=fcc::lower(boosted);
+    check(!cold.contains("startup")&&cold.at("accumulation").at("B").at("required")==10395,
+          "productivity gives more trials, not bigger individual drops");
     ore["modules"][0]["ports"][2]=pin("B",1.986,.993);
     check(fcc::lower(ore).at("accumulation").at("B").at("required")==20790,"two units per common roll");
     auto manual=s;

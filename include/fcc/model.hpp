@@ -3,6 +3,7 @@
 #include <fcc/model/retention.hpp>
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <string_view>
 #include <utility>
@@ -45,6 +46,15 @@ inline bool one(const string& s,initializer_list<string_view> values){
     return ranges::find(values,string_view(s))!=values.end();
 }
 inline string str(const J& v){return v.get<string>();}
+inline int researchTicks(string_view name){
+    constexpr string_view prefix="custom-research-";
+    if(!name.starts_with(prefix))return 0;
+    int ticks=0;
+    auto end=name.data()+name.size();
+    auto [p,ec]=from_chars(name.data()+prefix.size(),end,ticks);
+    return p==end&&ec==errc()&&ticks>0?ticks:0;
+}
+inline bool serviceKey(string_view key){return key=="custom-electric-power"||researchTicks(key)>0;}
 inline bool nearly(double x,double y,double rel=1e-7){
     return abs(x-y)<=max(1.e-6,rel*max(abs(x),abs(y)));
 }

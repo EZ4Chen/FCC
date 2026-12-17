@@ -12,13 +12,36 @@ struct BeaconSite {
     }
 };
 
+// Every substitution preserves the occupied tile and the two hand endpoints.
+vector<pair<double,Asset>> receiverArms(const Problem& p,const Module& m,const Asset& a,const string& key){
+    auto& old=p.hw.at(a.name);
+    vector<pair<double,Asset>> choices{{a.armRate(p.hw,false,key),a}};
+    for(auto& spec:p.hw.arms){
+        if(spec.full||spec.name==a.name||spec.hand<a.stack||(m.filtered.contains(key)&&!spec.filters))continue;
+        Asset alt=a;
+        if(a.stroke.active()){
+            if(!a.stroke.legal(spec,a.dir))continue;
+            alt.name=spec.name;
+        }else{
+            if(!spec.covers(old.reach))continue;
+            alt=Asset::straight(a.p,{&spec,old.reach},a.dir,key,a.stack);
+        }
+        double rate=alt.armRate(p.hw,false,key);
+        if(rate>choices.front().first+eps)choices.emplace_back(rate,move(alt));
+    }
+    stable_sort(choices.begin()+1,choices.end(),[&](const auto& x,const auto& y){
+        return p.hw.at(x.second.name).weight<p.hw.at(y.second.name).weight;
+    });
+    return choices;
+}
+
 // A bank can redistribute work only between receivers belonging to the
 // SAME Planner line. Its aggregate input and output contracts stay fixed.
 // Dedicated transfers and partitioned inlets have their own flow contracts.
 template<class Bank>
 void mixCoverage(const Problem& p,Bank& bank,const vector<BeaconSite>& sites,int stripX,vector<int>& best){
     const int n=int(bank.devices.size());
-    if(n<2||!bank.direct.empty()||!bank.deposits.empty())return;
+    if(!bank.direct.empty()||!bank.deposits.empty())return;
     struct GroupBudget {double work=0,capacity=0;};
     map<int,int> local,groups;
     vector<int> group;
@@ -46,27 +69,9 @@ void mixCoverage(const Problem& p,Bank& bank,const vector<BeaconSite>& sites,int
             if(u.arm<0)continue; // The strip matcher will place this arm.
             int i=local.at(u.machine);
             auto& a=bank.assets.at(u.arm);
-            auto& old=p.hw.at(a.name);
             auto& hand=pickups[i].emplace_back();
             hand.arm=u.arm;hand.units=abs(u.amount)/bank.devices[i].second.load;
-            hand.choices.emplace_back(a.armRate(p.hw),a);
-            for(auto& spec:p.hw.arms){
-                if(spec.full||spec.name==a.name||spec.hand<a.stack||
-                   (line[i]->filtered.contains(t.key)&&!spec.filters))continue;
-                Asset alt=a;
-                if(a.stroke.active()){
-                    if(!a.stroke.legal(spec,a.dir))continue;
-                    alt.name=spec.name;
-                }else{
-                    if(!spec.covers(old.reach))continue;
-                    alt=Asset::straight(a.p,{&spec,old.reach},a.dir,t.key,a.stack);
-                }
-                double rate=alt.armRate(p.hw);
-                if(rate>hand.choices.front().first+eps)hand.choices.emplace_back(rate,move(alt));
-            }
-            stable_sort(hand.choices.begin()+1,hand.choices.end(),[&](const auto& a,const auto& b){
-                return p.hw.at(a.second.name).weight<p.hw.at(b.second.name).weight;
-            });
+            hand.choices=receiverArms(p,*line[i],a,t.key);
         }
     }
     vector<double> limit(n,numeric_limits<double>::infinity());
@@ -84,7 +89,7 @@ void mixCoverage(const Problem& p,Bank& bank,const vector<BeaconSite>& sites,int
             if(!hits[i]||it==line[i]->measured.end()||it->second.cap>limit[i])return false;
             budget[group[i]].capacity+=it->second.cap;
         }
-        return ranges::all_of(budget,[](auto& g){return g.work<=g.capacity+1.e-9;});
+        return ranges::all_of(budget,[](auto& g){return fcc::rates::atMost(g.work,g.capacity);});
     };
     auto rank=[&](const vector<int>& plan){
         Point lo{},hi=bank.size;
@@ -119,18 +124,20 @@ void mixCoverage(const Problem& p,Bank& bank,const vector<BeaconSite>& sites,int
             consider();
         }
     }else{
-        // Independent cells can also share corners. Grow layers, taking
-        // sites with many contacts first, until every line meets its load.
+        // A layer is a target for the next uncovered receiver, not an
+        // upper bound on its neighbours. A shared corner may accelerate
+        // one of them again. The complete measured cover decides feasibility.
         int layers=0;
         for(auto* m:line)layers=max(layers,m->measured.rbegin()->first);
         for(int k=1;k<=layers;++k){
             for(int j=0;j<int(sites.size());++j){
                 auto& site=sites[j];
-                bool valid=true;
+                bool valid=true,useful=false;
                 visit(site.hit,[&](int i){
-                    if(hits[i]>=k||hits[i]>=line[i]->measured.rbegin()->first)valid=false;
+                    useful|=hits[i]<k;
+                    if(hits[i]>=line[i]->measured.rbegin()->first)valid=false;
                 });
-                if(!valid||ranges::any_of(chosen,[&](int z){return site.intersects(sites[z]);}))continue;
+                if(!valid||!useful||ranges::any_of(chosen,[&](int z){return site.intersects(sites[z]);}))continue;
                 chosen.push_back(j);cover(j,1);
                 if(feasible())break;
             }

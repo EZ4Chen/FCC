@@ -12,7 +12,11 @@ struct Rule {
     bool fluid=false,exported=false,returned=false,deficit=false;
     int first=0,minimum=0,cycle=0,stack=0;
     int working=0,margin=0,fill=0;
-    int automatic()const{return std::max(first,working)+margin;}
+    // A deterministic self-return can fund an early withdrawal from
+    // completed crafts. A multi-step cycle still needs its whole pipeline.
+    std::string grower;
+    int requested=0;
+    int automatic()const{return grower.empty()?std::max(first,working)+margin:margin;}
     int protectedCycle()const{return std::max(cycle,working)+margin;}
     double fresh=0,back=0,feed=0,local=0,delivery=0;
     // Positive ports leave the shared inventory. Fresh supply must not
@@ -91,12 +95,23 @@ inline Rules derive(const nlohmann::json& ir,const Loops& loops){
         if(auto loop=loops.find(k);loop!=loops.end()){
             r.working=loop->second.working;
             r.margin=loop->second.lot;
+            if(!r.fluid&&!r.deficit&&loop->second.steps==1&&loop->second.withdrawals.size()==1&&
+               (r.exported||r.local>0)){
+                const auto& [id,lot]=*loop->second.withdrawals.begin();
+                for(auto& row:ir.at("modules"))if(row.at("id")==id)
+                    for(auto& pin:row.at("ports"))if(pin.at("side")=="out"&&pin.at("net")==k&&
+                        !pin.contains("probability")&&!pin.value("variable_amount",false)){
+                        double base=pin.value("exempt",0.);
+                        double payout=base+(pin.at("amount").get<double>()-base)/(1.+row.value("bonus",0.));
+                        if(payout+1.e-9>=lot+1)r.grower=id;
+                    }
+            }
         }
         if(ir.contains("accumulation")&&ir.at("accumulation").contains(k))
             r.fill=ir.at("accumulation").at(k).at("required");
         r.minimum=r.automatic();
         if(ir.contains("outlet_reserves")&&ir.at("outlet_reserves").contains(k))
-            r.minimum=ir.at("outlet_reserves").at(k).get<int>();
+            r.minimum=r.requested=ir.at("outlet_reserves").at(k).get<int>();
         ++it;
     }
     return rules;

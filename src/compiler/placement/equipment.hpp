@@ -13,7 +13,7 @@ int beltGrade(const Problem& p,const Asset& a){
 struct EquipmentChange {
     int belts=0,pairs=0,arms=0,saving=0,stacks=0;
 };
-// A dedicated bounded intake sees discrete swings. Align the hand with
+// A dedicated intake sees discrete swings. Align the hand with
 // whole crafts or equal subdivisions, near one second of peak intake.
 // This limits bursts without reducing the rated throughput of the tap.
 int intakeStack(const Problem& p,const FactoryState& s,const Track& t,const Tap& u){
@@ -37,6 +37,33 @@ int intakeStack(const Problem& p,const FactoryState& s,const Track& t,const Tap&
     }
     return limit<hand?limit:0;
 }
+// Parallel arms share the same output inventory. A large grab by one arm
+// leaves its peers idle and releases the output in bursts. Use the smallest
+// hand that clears each peak share, including belt advance between drops.
+int exportStack(const Problem& p,const FactoryState& s,const Track& t,const Tap& u){
+    auto& arm=s.assets.at(u.arm);
+    auto& a=p.hw.at(arm.name);
+    if(arm.stack||a.full||t.ordered||t.mate>=0||u.machine<0||u.buffer>=0)return arm.stack;
+    auto& m=p.module(u.machine);
+    if(m.stochastic.contains(t.key)||m.draw.contains(t.key)||paced(p,s,u.machine))return 0;
+    double peak=peakRate(p,s,u);
+    double period=1./arm.stroke.swings(a);
+    // Taps are sized in belt order. At the start of unloading we can meet
+    // a whole grab from an independent upstream producer on the same lane.
+    // Sibling arms draw from the same inventory and already share its peak.
+    int burst=0;
+    for(auto& before:t.taps){
+        if(&before==&u)break;
+        if(before.machine==u.machine)continue;
+        auto& prior=s.assets.at(before.arm);
+        burst=max(burst,prior.stack?prior.stack:p.hw.hand(p.hw.at(prior.name),t.key));
+    }
+    int hand=p.hw.hand(a,t.key);
+    for(int n=1;n<hand&&n<=255;++n){
+        if(arm.stroke.rate(a,n)+eps>=peak&&n+eps>=peak*(period+(burst+n-1)/p.hw.capacity(t.tier)))return n;
+    }
+    return 0;
+}
 EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=false){
     EquipmentChange changes;
     vector<int> demand(s.assets.size());
@@ -46,11 +73,19 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
         map<Point,double> taps;
         double downstream=c.output;
         int sources=0;
-        bool dedicated=batchInputs&&c.input>0&&c.output==0&&p.bounded.contains(c.key)&&c.tracks.size()==1;
+        bool exporting=c.output>0&&!c.input&&!p.retention.contains(c.key)&&
+            ranges::all_of(c.tracks,[&](int id){
+                return ranges::all_of(s.tracks[id].taps,[](const Tap& u){return u.amount>0;});
+            });
+        map<int,int> drops,intakes;
+        // Only a player-specified ceiling makes the boundary's burst
+        // size relevant. A planned supply alone is not a ceiling.
+        bool dedicated=batchInputs&&p.limitedInputs.contains(c.key)&&c.input>0&&c.output==0&&
+                       p.boundary.at(c.key)>0&&c.tracks.size()==1;
         if(dedicated){
             const auto& t=s.tracks.at(c.tracks.front());
             dedicated=t.mate<0&&!t.ordered&&ranges::all_of(t.taps,[&](auto& u){
-                return u.amount<0&&u.machine>=0&&u.machine==t.taps.front().machine;
+                return u.amount<0&&u.machine>=0&&p.owner.at(u.machine)==p.owner.at(t.taps.front().machine);
             });
         }
         for(int id:c.tracks){
@@ -58,7 +93,9 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
             map<int,int> pickups;
             for(int i=int(row.taps.size())-1;i>=0;--i){
                 auto& u=row.taps[i];
+                if(exporting)++drops[u.machine];
                 if(u.amount>=0||u.machine<0)continue;
+                if(dedicated)++intakes[u.machine];
                 // Parallel arms do not split an exact fraction in game.
                 // Keep the whole machine load to the last reachable arm.
                 auto [position,first]=pickups.emplace(u.machine,i);
@@ -88,22 +125,42 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
                     ++changes.arms;changes.saving+=saving;
                 }
             }
-            if(dedicated&&!s.tracks[id].intakeOrder&&!p.hw.at(arm.name).full){
+            int before=arm.stack;
+            // On a shared feed, competing pickups of one machine must still
+            // take recipe-aligned lots. Leave independent single arms free.
+            if(dedicated&&(intakes.size()==1||intakes.at(u.machine)>1)&&
+               !s.tracks[id].intakeOrder&&!p.hw.at(arm.name).full)
                 arm.stack=intakeStack(p,s,s.tracks[id],u);
-                if(arm.stack)++changes.stacks;
-            }
+            if(exporting&&drops.at(u.machine)>1)arm.stack=exportStack(p,s,s.tracks[id],u);
+            if(before!=arm.stack)++changes.stacks;
         }
+        // Keep headroom at every drop. A separate final belt can release
+        // batches at a constant rate when its lane exactly matches the
+        // deterministic row at full speed. Never narrow the merge itself.
+        int portTier=c.tier;
+        if(exporting&&!c.opposedOutput&&c.tracks.size()==1&&!c.path.empty()){
+            auto& last=s.assets.at(c.path.back());
+            int grade=p.hw.tier(c.output);
+            if(grade<c.tier&&abs(p.hw.capacity(grade)-c.output)<=eps&&
+               last.p==c.boundary&&!last.kind&&!last.branchSide&&!taps.contains(last.p)&&
+               ranges::all_of(s.tracks.at(c.tracks.front()).taps,[&](const Tap& u){
+                   return u.machine>=0&&u.buffer<0&&!p.module(u.machine).stochastic.contains(c.key)&&
+                          peakRate(p,s,u)<=u.amount+eps;
+               }))portTier=grade;
+        }
+        auto laneLoads=c.laneSupply?installedLaneLoads(p,s,c):map<Point,double>{};
         auto sizePath=[&](const vector<int>& path,double load,bool through){
             for(int i=0;i<int(path.size());i++){
                 int id=path[i];auto& a=s.assets[id];
                 if(a.branchSide){load-=taps.at(a.p);continue;}
                 int grade=sources?c.tier:clamp(p.hw.tier(load*1.07),1,beltGrade(p,a));
+                if(c.laneSupply)grade=p.hw.tier(laneLoads.at(a.p));
                 if(auto it=taps.find(a.p);it!=taps.end()){
                     if(it->second<0)--sources;
                     else load-=it->second;
                 }
                 // Reserve the installed inlet speed all the way to the next site.
-                if(through||((c.input||c.output)&&a.p==c.boundary))grade=c.tier;
+                if(through||((c.input||c.output)&&a.p==c.boundary))grade=portTier;
                 demand[id]=max(demand[id],grade);
                 if(a.kind==1){
                     int out=path.at(i+1);
@@ -118,6 +175,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
             sizePath(branch.path,load,false);
         }
         sizePath(c.path,downstream,c.through);
+        c.tier=portTier;
     }
     for(int i=0;i<int(demand.size());i++)if(demand[i]&&s.assets[i].kind==0){
         auto& a=s.assets[i];int tier=beltGrade(p,a);

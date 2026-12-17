@@ -12,9 +12,12 @@ Point center2(Point q,const Hardware::Pole& pole){
 }
 // A pole supplies a multi-tile load when its supply square includes
 // any occupied tile of the load. Both even and odd side lengths occur.
+bool covers(Point pt,Point origin,const Hardware::Pole& pole,Point extent){
+    Point d=pt*2+extent-center2(origin,pole);
+    return max(abs(d.x)-extent.x,abs(d.y)-extent.y)<=2*pole.radius-1+eps;
+}
 bool covers(Point pt,Point origin,const Hardware::Pole& pole,int side=1){
-    Point d=pt*2+Point{side,side}-center2(origin,pole);
-    return max(abs(d.x),abs(d.y))<=2*pole.radius+side-1+eps;
+    return covers(pt,origin,pole,Point{side,side});
 }
 enum class GridPolicy { Local, Cover, Reserve };
 struct GridReport {
@@ -78,8 +81,8 @@ struct PowerGrid {
     void supply(){
         vector<Point> loads;
         for(int i=0;i<int(s.machines.size());i++)if(p.module(i).electric){
-            int z=p.module(i).size;
-            loads.push_back(s.machines[i].origin+Point{z/2,z/2});
+            auto d=p.module(i).extent(s.machines[i].turn);
+            loads.push_back(s.machines[i].origin+Point{d.x/2,d.y/2});
         }
         for(auto& a:s.assets)if(p.hw.poweredPort(a.name))loads.push_back(a.p);
         // Integral image of electrical loads. Evaluate a supply square in O(1).
@@ -128,16 +131,31 @@ struct PowerGrid {
     // Solve the weighted cover on the current board. A load contributes
     // exactly once to each admissible site, even for a 7 x 7 machine.
     // Remove its entire contribution on the first successful connection.
+    struct Load {
+        Point pos;
+        int side;
+        Point tail{};
+        bool served(Point post,const Pole& pole)const{
+            return covers(pos,post,pole,Point{side,side}+tail);
+        }
+    };
+    template<class F> void demand(F visit)const{
+        for(int i=0;i<int(s.machines.size());i++)if(p.module(i).electric){
+            auto d=p.module(i).extent(s.machines[i].turn);
+            visit(Load{s.machines[i].origin,1,d-Point{1,1}});
+        }
+        for(auto& a:s.assets){
+            if(a.name=="arithmetic-combinator"||(a.name=="decider-combinator"&&a.net.empty()))
+                visit(Load{a.p,1,secondCell(a.p,a.dir)-a.p});
+            else if(p.hw.poweredPort(a.name))visit(Load{a.p,p.hw.side(a.name)});
+        }
+    }
     void cover(){
-        struct Load {Point pos;int side;};
         vector<Load> loads;
-        auto need=[&](Point pos,int side){
+        demand([&](Load load){
             int id=pending.front();
-            if(!covers(pos,s.assets[id].p,type(id),side))loads.push_back({pos,side});
-        };
-        for(int i=0;i<int(s.machines.size());i++)if(p.module(i).electric)
-            need(s.machines[i].origin,p.module(i).size);
-        for(auto& a:s.assets)if(p.hw.poweredPort(a.name))need(a.p,p.hw.side(a.name));
+            if(!load.served(s.assets[id].p,type(id)))loads.push_back(load);
+        });
         if(loads.empty())return;
 
         struct Site {Point pos;const Pole* pole;int gain=0;};
@@ -148,8 +166,8 @@ struct PowerGrid {
             for(auto& pole:options){
                 int lo=int(ceil((pole.size-1)*.5-pole.radius-eps));
                 int hi=int(floor((pole.size-1)*.5+pole.radius+eps));
-                int x0=max(0,load.pos.x-hi),x1=min(s.width-pole.size,load.pos.x+load.side-1-lo);
-                int y0=max(0,load.pos.y-hi),y1=min(s.height-pole.size,load.pos.y+load.side-1-lo);
+                int x0=max(0,load.pos.x-hi),x1=min(s.width-pole.size,load.pos.x+load.side-1+load.tail.x-lo);
+                int y0=max(0,load.pos.y-hi),y1=min(s.height-pole.size,load.pos.y+load.side-1+load.tail.y-lo);
                 for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
                     int& id=index[offset+y*s.width+x];
                     if(id<0){
@@ -178,7 +196,7 @@ struct PowerGrid {
             if(!best)fail("power coverage",loads.front().pos);
             add(best->pos,*best->pole);
             erase_if(loads,[&](Load load){
-                if(!covers(load.pos,best->pos,*best->pole,load.side))return false;
+                if(!load.served(best->pos,*best->pole))return false;
                 update(load,-1);
                 return true;
             });
@@ -190,11 +208,14 @@ struct PowerGrid {
     // A large substation can power a control outside the reach of its
     // red/green wire. Include these loads before building the copper tree.
     void signalLoads(){
-        if(p.reserves.empty()&&p.retention.empty())return;
-        int first=int(s.machines.size())+1;
-        for(auto& [id,pin]:reservePins(p,s,inventories(p,s))){
-            if(id>=first&&p.hw.pole(s.assets[id-first].name))continue;
-            controls.push_back(pin);
+        if(!p.reserves.empty()||!p.retention.empty()){
+            int first=int(s.machines.size())+1;
+            for(auto& [id,pin]:reservePins(p,s,inventories(p,s))){
+                if(id>=first&&p.hw.pole(s.assets[id-first].name))continue;
+                controls.push_back(pin);
+            }
+        }
+        for(auto& pin:controls){
             if(ranges::any_of(pending,[&](int i){return pin.reaches(relay(s.assets[i].p,type(i)));}))continue;
             Point mid{pin.center2.x/2,pin.center2.y/2},best{};
             const Pole* selected=nullptr;
@@ -222,16 +243,13 @@ struct PowerGrid {
         require(base+n==int(s.assets.size()),"non-contiguous power sites");
         vector<vector<int>> serves(n);
         vector<int> count;
-        auto load=[&](Point q,int side){
+        demand([&](Load load){
             int id=int(count.size());
             count.push_back(0);
-            for(int i=0;i<n;++i)if(covers(q,s.assets[base+i].p,type(base+i),side)){
+            for(int i=0;i<n;++i)if(load.served(s.assets[base+i].p,type(base+i))){
                 serves[i].push_back(id);++count.back();
             }
-        };
-        for(int i=0;i<int(s.machines.size());++i)if(p.module(i).electric)
-            load(s.machines[i].origin,p.module(i).size);
-        for(auto& a:s.assets)if(p.hw.poweredPort(a.name))load(a.p,p.hw.side(a.name));
+        });
         for(auto& pin:controls){
             int id=int(count.size());
             count.push_back(0);
@@ -282,8 +300,8 @@ struct PowerGrid {
             removed[drop]=true;
         }
 
-        // Compact the pole block before any clock, lightning, green network
-        // or reserved-first material route can acquire an entity number.
+        // Earlier control footprints keep their ids. Compact the pole
+        // block before any signal or reserved-first route references it.
         if(wires.size()+1==tree.size())return;
         const int relayStart=n-report.relays;
         vector<int> remap(n);
@@ -373,8 +391,10 @@ struct PowerGrid {
         return wires;
     }
 };
-vector<array<int,2>> power(const Problem& p,FactoryState& s,Board& b,GridReport& report,GridPolicy policy,bool reduce){
+vector<array<int,2>> power(const Problem& p,FactoryState& s,Board& b,GridReport& report,GridPolicy policy,bool reduce,
+                           vector<ReservePin> controls={}){
     PowerGrid grid{p,s,b,{},report};
+    grid.controls=move(controls);
     if(policy==GridPolicy::Reserve){
         // Board::reserve already owns every tile of the inlet.
         grid.pending.push_back(s.add(s.anchor,grid.options.front().name));

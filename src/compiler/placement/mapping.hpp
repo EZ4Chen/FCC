@@ -21,6 +21,9 @@ struct Row {
 // row at a device. A released sink is served by a belt instead of direct arms.
 struct Partition {
     set<int> cuts,released,spaced,gathered;
+    int directSink=-1;
+    string directKey,feedKey;
+    vector<int> feedOrder;
     string powerPrototype;
     bool tailQuota=false,balanced=false,beaconRows=false;
     auto operator<=>(const Partition&) const = default;
@@ -98,9 +101,18 @@ struct Netlist {
         // Pair a wide, internal stream before committing to a belt count.
         // Each supplier row has a lower bound from the capacity of its remaining
         // devices and an upper bound from both machines in each pair.
-        for(auto& sink:p.modules){
+        vector<const Module*> priority;
+        for(auto& mod:p.modules)priority.push_back(&mod);
+        if(choice.directSink>=0){
+            auto first=ranges::find_if(priority,[&](auto m){return m->first==choice.directSink;});
+            require(first!=priority.end(),"unknown direct receiver");
+            rotate(priority.begin(),first,first+1);
+        }
+        for(auto* receiver:priority){
+            auto& sink=*receiver;
             if(sink.single||sink.beaconCount>4||sink.pins.size()>3||mapped[sink.first]||choice.released.contains(sink.first))continue;
             for(auto& x:sink.pins){
+                if(sink.first==choice.directSink&&x.key!=choice.directKey)continue;
                 double need=-x.amount*sink.crafts;
                 if(need<=eps||p.boundary.at(x.key)!=0||x.fluid||p.retention.contains(x.key))continue;
                 struct Source {const Module* m; double unit; int n; double lo,hi;};
@@ -168,6 +180,8 @@ struct Netlist {
                 rows.push_back(move(r));break;
             }
         }
+        if(choice.directSink>=0&&(rows.empty()||rows.front().via!=choice.directKey||
+           rows.front().devices.front()!=choice.directSink))throw Blocked("direct transfer unavailable",-1,choice.directKey);
         // If only the last machine needs a fractional load, one meter can
         // enforce the whole delivery rate. Direct pairs already have per-arm
         // assignments. Keep their allocation and all Planner totals intact.
@@ -268,8 +282,8 @@ struct Bank {
         return a;
     }
     Machine placed(const Problem& p,int id,const Machine& m,const Pose& pose)const{
-        int z=p.module(id).size;
-        return {position(pose,m.origin)+corner({z,z},pose.turn),(m.turn+pose.turn)%4,m.load,m.hits};
+        auto extent=p.module(id).extent(m.turn);
+        return {position(pose,m.origin)+corner(extent,pose.turn),(m.turn+pose.turn)%4,m.load,m.hits};
     }
     Track placed(Track t,const Pose& pose,int offset,int first)const{
         if(t.dir>=0){
@@ -289,7 +303,7 @@ struct Bank {
         return t;
     }
     void append(const Problem& p,const Bank& next,Pose pose,bool sharedEdge=false){
-        require(next.charges.empty()&&next.deposits.empty(),"cannot join a bank with external storage");
+        require(next.deposits.empty(),"cannot join a bank with external storage");
         int offset=int(assets.size()),first=int(tracks.size());
         for(auto& [id,m]:next.devices)devices.emplace_back(id,next.placed(p,id,m,pose));
         // Towers follow all indexed arms, so removing an identical edge
@@ -297,6 +311,10 @@ struct Bank {
         for(auto& a:next.assets)if(!(sharedEdge&&a.beacon>=0&&a.p.x==0))
             assets.push_back(next.placed(p,a,pose));
         for(auto d:next.direct){d.arm+=offset;direct.push_back(move(d));}
+        for(auto site:next.charges){
+            for(auto& a:site.equipment)a=next.placed(p,move(a),pose);
+            charges.push_back(move(site));
+        }
         for(auto& t:next.tracks)tracks.push_back(next.placed(t,pose,offset,first));
         auto end=pose.pos+next.box(pose.turn);
         size={max(size.x,end.x),max(size.y,end.y)};
@@ -360,15 +378,69 @@ struct Mapping {
         b.charges.push_back({id,amount,key,{Asset::straight(hand,{arm,1},f,key,1),
                                           Asset{box,p.hw.starterBox,0,0,key},move(sign)}});
     }
+    // A thermal row has a continuous steam side. The perpendicular
+    // water taps sit between boilers, with fuel delivered from behind.
+    // Coordinates always refer to the actual, unrotated fluid boxes.
+    Bank thermalRow(const Row& row,int first,int count)const{
+        auto& m=p.module(row.devices[first]);
+        bool burner=!m.fuel.empty();
+        auto dim=m.dimensions;
+        int pitch=dim.x+int(burner);
+        Bank b;
+        b.size={pitch*count+int(burner),dim.y+(burner?3:1)};
+        int top=0;
+        for(auto& pin:m.pins)if(pin.fluid){
+            auto q=m.face(pin.slot,0);
+            if(q.y<0)top=1;
+            if(burner?(pin.amount>0?q.y!=-1:q.x!=-1&&q.x!=dim.x):(q.y!=-1&&q.y!=dim.y))
+                throw Blocked("unsupported thermal port arrangement",-1,pin.key);
+        }
+        for(int j=0;j<count;++j){
+            int id=row.devices[first+j];
+            b.devices.push_back({id,{{pitch*j+int(burner),top},0,graph.load[id]}});
+        }
+        for(auto& pin:m.pins){
+            auto& t=b.tracks.emplace_back(Track{pin.key,-1,pin.fluid?-1:1,0,{}});
+            for(auto& [id,d]:b.devices){
+                if(pin.fluid){
+                    auto q=d.origin+m.face(pin.slot,0);
+                    t.taps.push_back({id,q,graph.fluidRate(p,id,pin),-1});
+                }else{
+                    require(pin.key==m.fuel&&pin.amount<0,"unexpected thermal solid product");
+                    auto arm=d.origin+Point{dim.x/2,dim.y};
+                    double q=graph.rate(p,id,pin.key);
+                    t.taps.push_back({id,arm+delta[2],q,int(b.assets.size())});
+                    b.assets.push_back(Asset::straight(arm,p.hw.pick(pin.key,q,1),2,pin.key));
+                }
+            }
+        }
+        return b;
+    }
     Mapping(const Problem& prob,int depth,bool opposed=false,int gap=2,const Partition& choice={},
             DirectSites::Cache* sites=nullptr)
-        :p(prob),graph(p,choice),feeds(p,graph.load,graph.stationOrder()),direct{p,sites},clearance(max(1,gap)),balanced(choice.balanced){
+        :p(prob),graph(p,choice),feeds(p,graph.load,graph.stationOrder(),choice.feedKey,choice.feedOrder),
+         direct{p,sites},clearance(max(1,gap)),balanced(choice.balanced){
         vector<int> paired;
         if(choice.beaconRows&&!p.beacons.empty())paired=pairBeacons(min(p.limit,depth),choice);
         for(auto& row:graph.rows)try{
             int begin=paired.empty()?0:paired[row.devices.front()];
             if(begin==int(row.devices.size()))continue;
             auto& m=p.module(row.devices.front());
+            if(m.thermal){
+                while(begin<int(row.devices.size())){
+                    int n=min({depth,p.limit,int(row.devices.size())-begin});
+                    for(int j=1;j<n;++j)if(choice.cuts.contains(row.devices[begin+j]))n=j;
+                    for(auto& pin:m.pins){
+                        double cap=pin.fluid?fluidPortRate:p.hw.capacity(p.maxTier,true);
+                        double rate=abs(graph.rate(p,row.devices[begin],pin.key));
+                        if(rate*n>cap+eps)n=max(1,int((cap+eps)/rate));
+                    }
+                    auto b=thermalRow(row,begin,n);
+                    bindInlets(b);
+                    banks.push_back(move(b));begin+=n;
+                }
+                continue;
+            }
             int liquids=int(count_if(m.pins.begin(),m.pins.end(),[](auto& x){return x.fluid;}));
             // Two sockets on parallel faces can run along the whole row.
             bool parallel=liquids==2&&(m.pins[0].slot/(m.size*2)==m.pins[1].slot/(m.size*2))
@@ -458,16 +530,12 @@ struct Mapping {
                     count=j;
                     break;
                 }
-                // The row and all of its effect sources move together. If the
-                // row is too long for exact coverage, repartition its machines
-                // before committing a footprint to the global placer.
-                Bank b;
-                for(;;){
-                    bool spaced=count>1&&choice.spaced.contains(m.first);
+                auto section=[&](int first,int size){
+                    bool spaced=size>1&&choice.spaced.contains(m.first);
                     optional<SupplySpacing> space;
-                    if(spaced)space.emplace(p.hw,m.size,count,choice.powerPrototype);
-                    b=build(row,i,count,liquids,choice.gathered.contains(m.first),opposed,
-                            spaced&&!row.via.empty()?&*space:nullptr);
+                    if(spaced)space.emplace(p.hw,m.size,size,choice.powerPrototype);
+                    auto b=build(row,first,size,liquids,choice.gathered.contains(m.first),opposed,
+                                 spaced&&!row.via.empty()?&*space:nullptr);
                     if(p.hw.adjustable)assignTransfers(b);
                     if(p.hw.fullHands||!m.draw.empty())assignBatches(b);
                     bindInlets(b);
@@ -476,7 +544,7 @@ struct Mapping {
                         // pipe header and translate each arm with its own machine.
                         int start=b.devices.front().second.origin.y;
                         auto shift=[&](Point& q){
-                            q.y+=space->offset(clamp((q.y-start)/m.size,0,count-1));
+                            q.y+=space->offset(clamp((q.y-start)/m.size,0,size-1));
                         };
                         for(auto& [_,v]:b.devices)shift(v.origin);
                         for(auto& a:b.assets)shift(a.p);
@@ -489,8 +557,13 @@ struct Mapping {
                             t.manifold.clear();
                             for(;q.y<=end.y;++q.y)t.manifold.push_back(q);
                         }
-                        b.size.y+=space->offset(count-1);
+                        b.size.y+=space->offset(size-1);
                     }
+                    return b;
+                };
+                Bank b;
+                for(;;){
+                    b=section(i,count);
                     // A flow cut separates belts, not beacon coverage.
                     // Group independent cells before solving the tower sites.
                     if(opposed&&length==1&&m.beacon>=0&&row.via.empty()&&
@@ -500,7 +573,22 @@ struct Mapping {
                     }
                     if(placeBeacons(p,b,opposed,-1,choice.beaconRows&&!split))break;
                     if(count==1)throw Blocked("beacon coverage",-1,m.key);
-                    count=(count+1)/2;
+                    // A continuous pickup face can leave no tower site for
+                    // the middle machines. Keep the two belt sections aligned
+                    // and solve their common end before separating the banks.
+                    int left=(count+1)/2;
+                    if(choice.beaconRows&&p.optimizeBeacons&&!split&&m.beacon>=0&&
+                       m.measured.size()>1&&row.via.empty()&&!liquids&&m.draw.empty()&&m.charge.empty()){
+                        auto head=section(i,left),tail=section(i+left,count-left);
+                        if(head.tracks.size()+tail.tracks.size()<=32){
+                            head.append(p,tail,{{0,head.size.y}});
+                            if(placeBeacons(p,head,opposed,-1,true)){
+                                b=move(head);
+                                break;
+                            }
+                        }
+                    }
+                    count=left;
                 }
                 bool join=opposed&&!banks.empty()&&!choice.cuts.contains(row.devices[i])&&
                           banks.back().devices.size()+b.devices.size()<=size_t(min(p.limit,depth));
@@ -607,14 +695,19 @@ struct Mapping {
         while(count<=7&&rule.fill&&count*(size-arm->hand)-max(rule.working,rule.cycle)<rule.fill)++count;
         if(count>7)throw Blocked("storage bank capacity",-1,key);
         Bank b;
-        b.size={7*count,7};
+        // Adjacent stations share the longitudinal belt corridors. Only
+        // the short faces need a transverse tap and a turn on either side.
+        int pitch=ports.size()==4?6:ports.size()==3?4:3;
+        b.size={7+pitch*(count-1),7};
+        bool singleLane=ranges::all_of(ports,[&](auto& entry){return abs(entry.second)<=p.hw.lane()+eps;});
+        map<retention::Port,int> rails;
         for(int i=0;i<count;++i){
-            Point center{3+7*i,3};
+            Point center{3+pitch*i,3};
             int box=int(b.assets.size());
             b.assets.push_back({center,"wooden-chest",0,0,key});
             int face=0;
             for(auto [role,flow]:ports){
-                int d=face++;
+                int d=ports.size()==2?2*face++:face++;
                 Point axis=delta[d];
                 int id=int(b.assets.size());
                 double q=flow/count;
@@ -623,7 +716,14 @@ struct Mapping {
                 // Small overflow rates need only a single item per hand.
                 int hand=release?min(arm->hand,max(1,int(ceil(q*1.25/arm->swings)))):0;
                 b.assets.push_back(Asset::straight(center+axis,{arm,1},q<0?d:(d+2)%4,key,hand));
-                auto& t=b.tracks.emplace_back(Track{key,-1,(d+1)%4,0,{{-1,center+axis*2,q,id,-1,box}}});
+                // A single-lane bank can use two continuous rails. On a
+                // two-lane bank leave both approaches reversible by station.
+                Tap tap{-1,center+axis*2,q,id,-1,box};
+                if(singleLane&&d%2==0&&flow<=p.hw.capacity(1)+eps){
+                    auto [it,added]=rails.emplace(role,int(b.tracks.size()));
+                    if(!added){b.tracks[it->second].taps.push_back(tap);continue;}
+                }
+                auto& t=b.tracks.emplace_back(Track{key,-1,d%2?(d+1)%4:1,0,{tap}});
                 t.port=role;
             }
         }
@@ -1007,7 +1107,15 @@ struct Mapping {
             b.devices.push_back({id,{origin,0,graph.load[id]}});
             vector<vector<Transfer>> candidates(ports,vector<Transfer>(z));
             for(int k=0;k<ports;++k){
-                double load=graph.rate(p,id,solids[k])*p.module(id).cap/graph.load[id];
+                auto& receiver=p.module(id);
+                double cap=receiver.cap;
+                // A shared strip may select a lower measured rating. Keep
+                // the arm face open until the actual coverage and peak
+                // transfer are known. mixCoverage checks every final hand.
+                bool adjustableField=p.optimizeBeacons&&receiver.beacon>=0&&receiver.measured.size()>1;
+                if(adjustableField)for(auto& [hits,v]:receiver.measured)
+                    if(hits&&fcc::rates::atMost(graph.load[id],v.cap))cap=min(cap,v.cap);
+                double load=graph.rate(p,id,solids[k])*cap/graph.load[id];
                 int d=load<0?3:1;
                 bool filter=p.module(id).filtered.contains(solids[k]);
                 for(int slot=0;slot<z;++slot){
@@ -1015,7 +1123,7 @@ struct Mapping {
                     if(!p.hw.adjustable){
                         for(auto& arm:p.hw.arms)if(!arm.full&&arm.reach==k+1&&(!filter||arm.filters>0)){
                             double rate=p.hw.beltRate(arm,solids[k]);
-                            if(rate+eps<abs(load)*1.25||!option.better(arm.weight,rate))continue;
+                            if(rate+eps<abs(load)*(adjustableField?1.:1.25)||!option.better(arm.weight,rate))continue;
                             option.price=arm.weight;option.capacity=rate;
                             option.arm=Asset::straight({ports,y+slot},{&arm,k+1,rate},d,solids[k]);
                             option.tap={ports-k-1,y+slot};
@@ -1380,6 +1488,27 @@ struct Mapping {
             commonBelt(mixed,left,-1,1);
         }else{
             require((liquids||!solids.empty())&&solids.size()<=4,"unsupported device");
+            // A dedicated external feed can take recipe-sized batches.
+            // A shared feed must keep its place in the pickup order.
+            // At equal rates favour a final drop that can clear every craft.
+            for(int i=2;i<int(solids.size());++i){
+                auto& out=solids[i];
+                double rate=graph.rate(p,ids[first],out);
+                if(rate<=0||p.outgoing(out)<=0||m.stochastic.contains(out)||graph.consumers.contains(out))continue;
+                auto handles=[&](const string& key,int reach,double swings){
+                    return ranges::any_of(p.hw.arms,[&](const auto& a){
+                        return !a.full&&a.covers(reach)&&a.swings+eps>=swings&&
+                               p.hw.beltRate(a,key)+eps>=rate&&(!m.filtered.contains(key)||a.filters>0);
+                    });
+                };
+                if(handles(out,2,m.cap)||!handles(out,1,m.cap))continue;
+                for(int j=1;j>=0;--j){
+                    auto& in=solids[j];
+                    if(abs(graph.rate(p,ids[first],in)+rate)>eps||p.boundary.at(in)<=0||
+                       graph.consumers.at(in)!=1||!handles(in,2,0))continue;
+                    swap(in,out);break;
+                }
+            }
             vector<string> a,c;
             for(int i=0;i<int(solids.size());i++)((i%2!=0)?c:a).push_back(solids[i]);
             int turn=0;

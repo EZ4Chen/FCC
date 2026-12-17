@@ -114,8 +114,8 @@ struct Board {
     }
     void machines(const Problem& p,const FactoryState& s){
         for(int i=0;i<int(s.machines.size());++i){
-            int z=p.module(i).size;
-            for(int y=0;y<z;++y)for(int x=0;x<z;++x)claim(s.machines[i].origin+Point{x,y});
+            auto dim=p.module(i).extent(s.machines[i].turn);
+            for(int y=0;y<dim.y;++y)for(int x=0;x<dim.x;++x)claim(s.machines[i].origin+Point{x,y});
         }
     }
     // Keep the spacer between two pipe mouths free even if a supply
@@ -317,8 +317,10 @@ struct Board {
             return q.x>=a.x&&q.y>=a.y&&q.x<a.x+size&&q.y<a.y+size;
         };
         if(q.x<0||q.y<0||q.x>=s.width||q.y>=s.height)return "boundary";
-        for(int j=0;j<int(s.machines.size());++j)if(inside(s.machines[j].origin,p.module(j).size))
-            return {{"machine",j+1},{"line",p.module(j).key}};
+        for(int j=0;j<int(s.machines.size());++j){
+            auto d=p.module(j).extent(s.machines[j].turn),r=q-s.machines[j].origin;
+            if(r.x>=0&&r.y>=0&&r.x<d.x&&r.y<d.y)return {{"machine",j+1},{"line",p.module(j).key}};
+        }
         for(auto& a:s.assets)if(inside(a.p,p.hw.side(a.name))||
            (p.hw.twoTiles(a.name)&&q==secondCell(a.p,a.dir)))return {{"device",a.name},{"material",a.net}};
         for(int j=0;j<int(s.tracks.size());++j){
@@ -340,7 +342,7 @@ struct Board {
         }
         return inside({0,0},p.hw.supply(s.powerPrototype).front().size)?"supply":"port";
     }
-    void reserve(const Problem& p,FactoryState& s,ExitConflicts* conflicts=nullptr){
+    void reserve(const Problem& p,FactoryState& s,ExitConflicts* conflicts=nullptr,int leaf=-1){
         machines(p,s);
         for(auto& a:s.assets){
             if(p.hw.twoTiles(a.name))claim(secondCell(a.p,a.dir));
@@ -370,9 +372,11 @@ struct Board {
             // of which track happened to be visited first.
             Point last=conflicts&&t.mate<0&&!t.ordered?t.taps.back().p:t.end();
             set<Point> below;
-            if(t.underArms)for(int j=1;j<int(t.taps.size());++j){
+            for(int j=1;j<int(t.taps.size());++j){
                 Point a=t.taps[j-1].p,z=t.taps[j].p;
                 if(t.tunnel(a,z))for(int k=2;k<distance(a,z)-1;++k)below.insert(a+delta[t.dir]*k);
+                if(t.taps[j-1].bridges(t.taps[j]))
+                    for(int k=1;k<distance(a,z);++k)below.insert(a+delta[t.dir]*k);
             }
             for(Point q=head;;q=q+delta[t.dir]){
                 if(!below.contains(q))claim(q);
@@ -399,6 +403,9 @@ struct Board {
                 auto& t=s.tracks[i];
                 if(t.dir<0||t.ordered||t.mate>=0||t.leaveOnTap)continue;
                 if(!wall.at(index(t.end()))){claim(t.end());continue;}
+                // A priority outlet terminates at its last pickup. It needs
+                // no outgoing connection. Review still rejects side feeds.
+                if(i==leaf)continue;
                 Point opposite=t.taps.front().p-delta[t.dir];
                 bool free=!wall.at(index(opposite));
                 // With two fixed ends a reversal still requires both cells.

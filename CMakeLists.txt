@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FactoryCC VERSION 0.2.5 LANGUAGES C CXX RC)
+project(FactoryCC VERSION 0.2.6 LANGUAGES C CXX RC)
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "FactoryCC requires the Windows x64 MSVC toolchain.")
 endif()

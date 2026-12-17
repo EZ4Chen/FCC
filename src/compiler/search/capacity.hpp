@@ -3,11 +3,32 @@
 
 namespace physical {
 
-// A catalogue entry describes one recipe in the actual game environment.
-// Keep nominal crafts in the IR. Among equal-sized implementations, first
-// cover the running demand of downstream machines, then minimize excess.
-double chooseEquipment(const Hardware& hw,J& row,const J& nets,double bonus,double running,bool matchSpeed){
-    double crafts=row.at("crafts"),cycle=row.at("cycle");
+// Zero selects the requested machine. Positive entries refer to measured
+// catalogue positions in the original IR, before pooling or resizing.
+using Equipment=vector<int>;
+const J& device(const J& row,int index){
+    return index?row.at("equipment").at(index-1):row;
+}
+bool hasEquipment(const J& ir){
+    return !ir.value("fixed_machines",true)&&ranges::any_of(ir.at("modules"),[](const J& m){
+        return m.contains("equipment")&&!m.at("equipment").empty();
+    });
+}
+// Return the speed minimum separately. The rate estimate in row["count"]
+// models one way to place arms, not a lower bound on every installation.
+int sizeRow(const Hardware& hw,J& row,const J& nets,int index){
+    if(index){
+        const auto& chosen=device(row,index);
+        row.erase("exposure");
+        for(auto k:{"machine","speed","watts","size","upgrades","inventory","fluid_ports","bonus"})
+            row[k]=chosen.at(k);
+        for(auto k:{"module_slots","electric","machine_type"}){
+            if(chosen.contains(k))row[k]=chosen.at(k);
+            else row.erase(k);
+        }
+    }
+    row.erase("equipment");
+    double crafts=row.at("crafts");
     vector<pair<double,string>> rates;
     int liquids=0;
     for(auto& port:row.at("ports")){
@@ -30,36 +51,13 @@ double chooseEquipment(const Hardware& hw,J& row,const J& nets,double bonus,doub
             limit=min(hw.lane(),min(4.8,hw.limit(1,key))*(width-1));
         if(limit>0)floorCount=max(floorCount,int(ceil(rate/limit-1e-9)));
     }
-    auto rank=[&](const J& device){
-        double speed=device.at("speed"),watts=device.at("watts");
-        require(isfinite(speed)&&speed>0&&isfinite(watts)&&watts>=0,"invalid equipment rating");
-        int n=int(ceil(crafts*cycle/speed-1e-9));
-        // A standalone machine may use all four sides, or all slots on the
-        // open face of a large casting machine.
-        bool isolated=n==1&&row.at("size").at(0).get<int>()>=3&&
-            (!liquids||(liquids==1&&(rates.size()==1||(width>=4&&rates.size()>=4))));
-        if(!isolated)n=max(n,floorCount);
-        bool excess=matchSpeed&&speed*n>crafts*cycle+eps;
-        return tuple{excess,n,max(0.,running*cycle-speed*n-eps),speed*n,watts*n};
-    };
-    const J* choice=!row.contains("sources")&&abs(row.at("bonus").get<double>()-bonus)<eps?&row:nullptr;
-    if(row.contains("equipment"))for(auto& device:row.at("equipment")){
-        if(abs(device.at("bonus").get<double>()-bonus)>eps)continue;
-        if(!choice||rank(device)<rank(*choice))choice=&device;
-    }
-    if(!choice)throw runtime_error("no measured equipment");
-    int count=get<1>(rank(*choice));
-    row["count"]=count;
-    if(choice!=&row){
-        for(auto k:{"machine","speed","watts","size","upgrades","inventory","fluid_ports","bonus"})
-            row[k]=choice->at(k);
-        for(auto k:{"module_slots","electric","machine_type"}){
-            if(choice->contains(k))row[k]=choice->at(k);
-            else row.erase(k);
-        }
-    }
-    row.erase("equipment");
-    return count*row.at("speed").get<double>()/cycle;
+    double speed=row.at("speed");
+    require(isfinite(speed)&&speed>0,"invalid equipment rating");
+    int minimum=fcc::beacons::required(row,speed);
+    bool isolated=minimum==1&&width>=3&&
+        (!liquids||(liquids==1&&(rates.size()==1||(width>=4&&rates.size()>=4))));
+    row["count"]=max(minimum,isolated?1:floorCount);
+    return minimum;
 }
 
 // Fixed-machine rows encode distinct installed machines. When that
@@ -69,7 +67,8 @@ bool poolable(const J& a,const J& b){
     return a.contains("equipment")&&!a.at("equipment").empty()&&b.contains("equipment")&&
            a.at("recipe")==b.at("recipe")&&a.at("cycle")==b.at("cycle")&&
            a.at("ports")==b.at("ports")&&a.at("equipment")==b.at("equipment")&&
-           !a.contains("fuel")&&!b.contains("fuel");
+           !a.contains("fuel")&&!b.contains("fuel")&&!a.contains("beacon")&&!b.contains("beacon")&&
+           !a.contains("exposure")&&!b.contains("exposure");
 }
 
 // A producer that can cover a whole row of consumers by direct insertion
@@ -98,21 +97,78 @@ void reserveDirect(J& row,DirectLoad load,double maxTransfer){
     row["count"]=max(n,row.at("count").get<int>());
 }
 
-// Backpropagate two rates through the single-product DAG. Nominal demand
-// preserves each source's share of an intermediate. Running demand accounts
-// for continuous extraction at the final machines' actual combined speed.
-// Propagating nameplate speed at *every* step would compound spare capacity.
-void sizeMachines(J& production,const Hardware& hw){
+using Counts=vector<int>;
+struct MachineCounts {
+    Counts nominal,minimum;
+    vector<Counts> other;
+    static bool fits(const Counts& v){return accumulate(v.begin(),v.end(),0LL)<=4096;}
+    bool covers(const Counts& v)const{
+        if(v.size()!=nominal.size()||!fits(v))return false;
+        for(size_t i=0;i<v.size();++i)if(v[i]<minimum[i])return false;
+        return true;
+    }
+    bool listed(const Counts& v)const{
+        for(size_t i=0;i<v.size();++i)if(v[i]>nominal[i])return ranges::find(other,v)!=other.end();
+        return true;
+    }
+    void add(const Counts& v){
+        if(covers(v)&&!listed(v))other.push_back(v);
+    }
+    // Probe both the nearest reduction and the fastest measured combination.
+    // Visit the remaining integer allocations lazily under the same budget.
+    template<class Visit>
+    bool alternatives(Visit visit)const{
+        Counts near=nominal;
+        for(size_t i=0;i<near.size();++i)if(near[i]>minimum[i])--near[i];
+        if(near!=nominal&&fits(near)&&!visit(near))return false;
+        if(minimum!=near&&!visit(minimum))return false;
+        for(auto& v:other)if(!visit(v))return false;
+        if(minimum==nominal)return true;
+        Counts v=minimum;
+        int total=accumulate(v.begin(),v.end(),0);
+        while(true){
+            size_t i=0;
+            while(i<v.size()&&(v[i]==nominal[i]||total==4096)){
+                total-=v[i]-minimum[i];v[i]=minimum[i];++i;
+            }
+            if(i==v.size())return true;
+            ++v[i];++total;
+            if(v!=nominal&&v!=near&&!visit(v))return false;
+        }
+    }
+};
+void installCounts(J& production,const Counts& counts){
+    auto& rows=production.at("modules");
+    for(size_t i=0;i<rows.size();++i){
+        auto& row=rows[i];
+        if(counts.at(i)<row.at("count")){
+            auto* sample=fcc::beacons::reading(row,counts[i]);
+            require(sample&&production.value("optimize_beacons",true),"missing coverage for machine count");
+            row["beacon"]["count"]=sample->at("count");
+            row["speed"]=sample->at("speed");
+            row["watts"]=sample->at("watts");
+        }
+        row["count"]=counts[i];
+    }
+}
+// Fix the gross recipe of joint outputs and recirculation. Their material
+// balances are boundary conditions for the remaining single-output DAG.
+bool sizeMachines(J& production,const Hardware& hw,const Equipment& choice,MachineCounts& counts){
+    auto loops=retention::circulation(production);
     double maxTransfer=DirectMoves(hw).upper;
     auto& rows=production.at("modules");
     auto& nets=production.at("nets");
     map<string,int> pending;
-    map<string,double> need,running;
+    map<string,double> need;
     map<string,vector<int>> makers;
     map<string,DirectLoad> direct;
-    vector<double> yields;
+    require(choice.empty()||choice.size()==rows.size(),"incomplete equipment selection");
+    auto selected=[&](int i){return choice.empty()?0:choice.at(i);};
     vector<bool> absorbed(rows.size());
-    bool replan=false,coupled=false;
+    Counts minimum(rows.size()),requested;
+    if(ranges::all_of(choice,[](int i){return !i;}))
+        for(auto& row:rows)requested.push_back(row.at("count"));
+    bool replan=false;
     for(auto& [k,n]:nets.items()){
         pending[k]=0;
         need[k]=n.at("demand");
@@ -120,41 +176,36 @@ void sizeMachines(J& production,const Hardware& hw){
     for(int i=0;i<int(rows.size());++i){
         auto& row=rows[i];
         require(!row.contains("sources"),"expected independent equipment requests");
-        double bonus=row.at("bonus");
-        if(row.contains("equipment")){
-            require(row.at("equipment").is_array(),"invalid equipment catalogue");
-            for(auto& device:row.at("equipment")){
-                require(device.at("size")==row.at("size")&&device.at("upgrades").is_array()&&
-                        !row.contains("fuel"),"equipment changes recipe contract");
-                bonus=max(bonus,device.at("bonus").get<double>());
-            }
-        }
-        replan|=bonus>row.at("bonus").get<double>()+eps;
-        yields.push_back(bonus);
+        auto& hardware=device(row,selected(i));
+        if(selected(i)&&row.contains("fuel"))return false;
+        if(selected(i))require(hardware.at("upgrades").is_array()&&
+            hardware.value("beacon",J(nullptr))==row.value("beacon",J(nullptr)),"equipment changes recipe contract");
+        double ratio=(1.+hardware.at("bonus").get<double>())/(1.+row.at("bonus").get<double>());
         int outputs=0;
+        bool cycle=false,changed=false;
+        for(auto& pin:row.at("ports"))if(pin.at("side")=="out"){
+            ++outputs;
+            cycle|=loops.contains(pin.at("net").get<string>());
+            changed|=ratio!=1.&&pin.at("amount").get<double>()!=pin.value("exempt",0.);
+        }
+        require(outputs>0||row.contains("service"),"production stage without output");
+        if(outputs>1||cycle||row.contains("service")){
+            if(changed)return false;
+            for(auto& pin:row.at("ports"))
+                need.at(pin.at("net").get<string>())+=(pin.at("side")=="out"?-1.:1.)*
+                    pin.at("amount").get<double>()*row.at("crafts").get<double>();
+            if(row.contains("fuel"))need.at(row.at("fuel").at("net").get<string>())+=
+                row.at("fuel").at("amount").get<double>()*row.at("crafts").get<double>();
+            minimum[i]=sizeRow(hw,row,nets,selected(i));
+            continue;
+        }
+        replan|=changed;
         for(auto& port:row.at("ports")){
             string key=port.at("net");
-            if(port.at("side")=="out"){makers[key].push_back(i);++outputs;}
+            if(port.at("side")=="out")makers[key].push_back(i);
             else ++pending.at(key);
         }
-        require(outputs>0,"production stage without output");
-        coupled|=outputs>1;
-        for(auto& port:row.at("ports"))if(port.at("side")=="in"){
-            auto& suppliers=makers[port.at("net").get<string>()];
-            coupled|=!suppliers.empty()&&suppliers.back()==i;
-        }
         if(row.contains("fuel"))++pending.at(row.at("fuel").at("net").get<string>());
-    }
-    // Co-products and recirculation couple multiple material balances. One
-    // row has exactly one load, even if it has several outgoing nets. Keep
-    // its gross recipe and planned crafts, and size only the hardware.
-    if(coupled){
-        require(!replan,"yield changes need a new coupled production plan");
-        for(int i=0;i<int(rows.size());++i){
-            auto& row=rows[i];
-            chooseEquipment(hw,row,nets,yields[i],row.at("crafts"),false);
-        }
-        return;
     }
     vector<string> ready;
     for(auto& [k,n]:pending)if(n==0)ready.push_back(k);
@@ -163,23 +214,34 @@ void sizeMachines(J& production,const Hardware& hw){
         double amount=need.at(key);
         auto& net=nets.at(key);
         if(makers[key].empty()){
-            require(amount>0&&net.at("supply").get<double>()+eps>=amount,
-                    "production exceeds original input "+key);
-            if(replan)net["supply"]=amount;
+            double supply=net.at("supply");
+            if(replan){
+                if(supply==0){if(abs(amount)>1e-7)return false;}
+                else{
+                    if(amount<=0)return false;
+                    net["supply"]=amount;
+                }
+            }
             continue;
         }
-        double gross=0;
+        // A material can be both imported and made here. Preserve the
+        // requested share of every source when downstream demand changes.
+        double external=net.at("supply"),gross=external;
         for(int i:makers[key])for(auto& x:rows[i].at("ports"))if(x.at("side")=="out")
             gross+=rows[i].at("crafts").get<double>()*x.at("amount").get<double>();
-        require(gross>0&&amount>0,"unconsumed production "+key);
+        if(replan&&amount<=0)return false;
+        if(replan&&external>0){
+            net["supply"]=external*amount/gross;
+        }
         vector<int> groups;
         for(int i:makers[key]){
             auto& row=rows[i];
             double crafts=row.at("crafts");
             if(replan){
+                double bonus=device(row,selected(i)).at("bonus");
                 for(auto& x:row.at("ports"))if(x.at("side")=="out"){
                     double old=x.at("amount"),exempt=x.value("exempt",0.);
-                    double ratio=(1+yields[i])/(1+row.at("bonus").get<double>());
+                    double ratio=(1+bonus)/(1+row.at("bonus").get<double>());
                     double fraction=exempt/old;
                     double factor=fraction+(1-fraction)*ratio;
                     crafts*=amount/(gross*factor);
@@ -188,7 +250,7 @@ void sizeMachines(J& production,const Hardware& hw){
                 row["crafts"]=crafts;
             }
             auto prior=ranges::find_if(groups,[&](int id){
-                return abs(yields[id]-yields[i])<eps&&poolable(rows[id],row);
+                return selected(i)>0&&selected(id)==selected(i)&&poolable(rows[id],row);
             });
             if(prior==groups.end())groups.push_back(i);
             else{
@@ -204,21 +266,16 @@ void sizeMachines(J& production,const Hardware& hw){
             double crafts=row.at("crafts");
             int count=row.contains("sources")?int(row.at("sources").size()):1;
             bool terminal=net.at("demand").get<double>()>0;
-            double load=terminal?crafts:crafts*running[key]/amount;
-            bool strict=terminal&&!replan&&production.at("delivery")=="belt"&&
-                        (rows.size()==1||production.contains("input_limits"));
-            double capacity=chooseEquipment(hw,row,nets,yields[i],load,strict);
+            minimum[i]=sizeRow(hw,row,nets,selected(i));
             bool dry=pairInterface(row,nets);
             if(!terminal&&groups.size()==1&&dry&&direct.contains(key))
                 reserveDirect(row,direct.at(key),maxTransfer);
-            load=terminal?capacity:min(capacity,load);
             auto debit=[&](const J& pin){
                 string input=pin.at("net");
                 double q=pin.at("amount");
                 if(dry&&q*crafts>hw.lane()+eps&&q*crafts>direct[input].rate)
                     direct[input]={q*crafts,row.at("count"),row.at("size").at(0)};
                 need.at(input)+=q*crafts;
-                running[input]+=q*load;
                 pending.at(input)-=count;
                 if(!pending.at(input))ready.push_back(input);
             };
@@ -227,9 +284,91 @@ void sizeMachines(J& production,const Hardware& hw){
         }
     }
     require(ready.size()==nets.size(),"cyclic equipment dependencies");
-    J selected=J::array();
-    for(int i=0;i<int(rows.size());i++)if(!absorbed[i])selected.push_back(move(rows[i]));
-    rows=move(selected);
+    // Keep the original loads and the estimated transfer capacity as
+    // distinct count choices. They compete with the speed minimum under
+    // one budget. No count estimate can reject another allocation.
+    J installed=J::array();
+    Counts transport;
+    bool optimize=production.value("optimize_beacons",true);
+    for(int i=0;i<int(rows.size());i++)if(!absorbed[i]){
+        auto& row=rows[i];
+        int best=minimum[i];
+        if(optimize&&fcc::beacons::measured(row))for(auto& v:row.at("beacon").at("profile"))
+            if(v.at("count")>0)best=min(best,fcc::beacons::required(row,v.at("speed")));
+        counts.minimum.push_back(best);
+        counts.nominal.push_back(minimum[i]);
+        transport.push_back(row.at("count"));
+        row["count"]=minimum[i];
+        installed.push_back(move(row));
+    }
+    if(!MachineCounts::fits(counts.minimum))return false;
+    counts.add(requested);
+    counts.add(transport);
+    rows=move(installed);
+    return true;
+}
+// All count allocations of a rebalanced equipment choice draw the same
+// external rates. Only explicit limits can give a quota clock headroom.
+double inputScale(const J& ir){
+    if(!ir.contains("input_limits")||ir.at("input_limits").empty())return 1.;
+    double scale=numeric_limits<double>::infinity();
+    for(auto& [key,value]:ir.at("input_limits").items()){
+        double supply=ir.at("nets").at(key).at("supply"),ceiling=value;
+        if(supply<=0||!fcc::rates::atMost(supply,ceiling))throw Blocked("input limit",-1,key);
+        scale=min(scale,ceiling/supply);
+    }
+    return scale;
+}
+void restoreMachines(J& production,const Hardware& hw,const J& selection){
+    auto choice=selection.value("equipment",Equipment{});
+    if(hasEquipment(production)){
+        require(choice.size()==production.at("modules").size()&&selection.at("equipment")==J(choice)&&
+                ranges::all_of(selection.at("equipment"),[](const J& v){return v.is_number_integer()&&v>=0;}),
+                "invalid equipment selection");
+    }
+    MachineCounts counts;
+    require(sizeMachines(production,hw,choice,counts),"infeasible equipment selection");
+    if(!selection.contains("line_counts")){
+        require(MachineCounts::fits(counts.nominal),"machine budget exceeded");
+        return;
+    }
+    const auto& supplied=selection.at("line_counts");
+    require(supplied.is_array()&&supplied.size()==counts.nominal.size()&&
+            ranges::all_of(supplied,[](const J& v){return v.is_number_integer()&&v>0&&v<=4096;}),
+            "invalid machine counts");
+    auto chosen=supplied.get<Counts>();
+    require(chosen!=counts.nominal&&counts.covers(chosen)&&counts.listed(chosen),"unavailable machine counts");
+    installCounts(production,chosen);
+}
+
+// Visit the original assignment, the catalogue extremes, then mixed choices.
+// Bound enumeration by the trial budget without building a Cartesian product.
+template<class Visit>
+bool equipmentChoices(const J& ir,Visit visit){
+    if(!hasEquipment(ir))return visit(Equipment{});
+    const auto& rows=ir.at("modules");
+    Equipment original(rows.size()),fast=original,productive=original,last=original;
+    for(int i=0;i<int(rows.size());++i){
+        const auto& row=rows.at(i);
+        if(!row.contains("equipment")||row.contains("fuel"))continue;
+        last[i]=int(row.at("equipment").size());
+        for(int j=1;j<=last[i];++j){
+            auto& d=device(row,j);
+            if(d.at("speed")>device(row,fast[i]).at("speed"))fast[i]=j;
+            auto rating=[](const J& v){return pair{v.at("bonus").get<double>(),v.at("speed").get<double>()};};
+            if(rating(d)>rating(device(row,productive[i])))productive[i]=j;
+        }
+    }
+    set<Equipment> seeds={original,productive,fast,last};
+    for(auto* c:{&original,&productive,&fast,&last})if(seeds.erase(*c)&&!visit(*c))return false;
+    auto choice=original;
+    while(true){
+        size_t i=0;
+        while(i<choice.size()&&choice[i]==last[i])choice[i++]=0;
+        if(i==choice.size())return true;
+        ++choice[i];
+        if(choice!=productive&&choice!=fast&&choice!=last&&!visit(choice))return false;
+    }
 }
 
 }

@@ -27,6 +27,11 @@ map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const map
         pins[id]={a.p*2+Point{1,1},v.boxes.contains(id)?p.hw.bufferWire:p.hw.at(a.name).wire};
     }
     for(auto& [_,v]:stores)for(int id:v.loopPins())if(!v.boxes.contains(id)){
+        if(id<first){
+            auto& m=p.module(id-1);
+            pins[id]={s.machines[id-1].origin*2+Point{m.size,m.size},p.hw.circuitReach.at(m.name)};
+            continue;
+        }
         auto& a=s.assets.at(id-first);
         pins[id]={a.p*2+Point{1,1},id==v.belt?p.hw.circuitReach.at(a.name):p.hw.at(a.name).wire};
     }
@@ -109,7 +114,7 @@ void connectReserves(const Problem& p,FactoryState& s){
     }
     for(auto& [key,v]:stores){
         connect(*v.boxes.begin(),v.readersAndControls(),key);
-        if(v.belt)connect(v.belt,v.loopPins(),key,1);
+        if(v.belt||v.pilot)connect(*v.boxes.begin(),v.loopPins(),key,1);
     }
 }
 
@@ -129,8 +134,8 @@ void reviewReserves(const Problem& p,const FactoryState& s,const Board& b,set<in
     for(auto& [key,v]:stores){
         auto joined=connectedPins(graph,*v.boxes.begin());
         for(int id:v.readersAndControls())require(joined.contains(id),"disconnected inventory signal "+key);
-        if(v.belt){
-            auto loop=connectedPins(networks[0],v.belt);
+        if(v.belt||v.pilot){
+            auto loop=connectedPins(networks[0],*v.boxes.begin());
             for(int id:v.loopPins())require(loop.contains(id),"disconnected return belt signal "+key);
         }
     }
@@ -203,7 +208,7 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
                 {"pump",first+c.outletPump},{"outlet",first+c.path.front()}});
         }
     }
-    emitInventories(p,s,entities,controls);
+    emitInventories(p,s,entities,controls,wires);
     return rules;
 }
 }

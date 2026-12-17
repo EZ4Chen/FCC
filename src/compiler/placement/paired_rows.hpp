@@ -66,7 +66,7 @@ struct PairedRows {
     }
 
     void build(int tier,int phase,int version,bool spaced,bool prune,Trial& trial,
-               const Settings* explore=nullptr,optional<Trial>* alternative=nullptr)const{
+               LocalFrontier* local=nullptr,LocalFrontier* alternative=nullptr)const{
         require(pairs>0&&inletTier<=tier&&tier<=p.hw.count()&&phase>=0&&phase<2,
                 "invalid opposed row contract");
         // Two phases may build at the same time. DirectSites populates its
@@ -78,7 +78,7 @@ struct PairedRows {
         auto offset=[&](int j){return spaced?spacing.offset(j):0;};
         bool assigned=routed();
         require(!assigned||tier==inletTier,"invalid inlet tier");
-        require(assigned||trial.forks.sites.empty(),"cannot split a mixed belt");
+        require(assigned||(trial.forks.sites.empty()&&!trial.routeLeg),"invalid mixed belt decision");
         int left=assigned?6:3;
         int right=left+2*pairs+offset(pairs-1);
         int pad=assigned&&(p.entry(shared).dir%2==0||p.entry(primary).dir%2==0)?1:0;
@@ -210,8 +210,9 @@ struct PairedRows {
             layout.grid=spaced?GridPolicy::Cover:GridPolicy::Local;
             layout.pruneGrid=prune;
             layout.exchange=true;
+            layout.routeLeg=trial.routeLeg;
             RouteFeedback feedback;
-            layout.realize(p,trial,feedback,nullptr,explore,alternative);
+            layout.realize(p,trial,feedback,nullptr,local!=nullptr,local,alternative);
             for(int i:s.circuits.back().path)if(s.assets[i].dir!=1||s.assets[i].kind!=0)
                 throw Blocked("bent opposed output");
             return;
@@ -244,6 +245,11 @@ J replayPaired(const Problem& p,const J& placement){
     t.forks.sites=placement.value("forks",vector<ForkSite>{});
     t.s.powerPrototype=placement.value("power_prototype",string{});
     auto exact=rows.decisions(tier,phase,spaced,prune,t.forks.sites,t.s.powerPrototype);
+    if(placement.contains("route_leg")){
+        require(placement.at("route_leg").is_number_integer(),"invalid route leg");
+        t.routeLeg=placement.at("route_leg").get<int>();
+        exact["route_leg"]=*t.routeLeg;
+    }
     if(placement.contains("power_entry"))exact["power_entry"]=placement.at("power_entry");
     require(exact==placement,"incomplete paired rows");
     rows.build(tier,phase,0,spaced,prune,t);
@@ -253,12 +259,14 @@ J replayPaired(const Problem& p,const J& placement){
 
 // Enumerate the entire finite family, including both offsets of the arm
 // pattern. An exhausted budget cannot publish a partially checked set.
-void pairedCandidates(const Problem& p,const Settings& cfg,int limit,vector<Solution>& done,J& trace){
+void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& result){
+    auto& trace=result.events;
     // The local mixed-belt pattern has fixed mouths on three sides.
     if(!p.beacons.empty()||!p.reserves.empty()||!p.retention.empty()||(cfg.aspect&&!p.centralized&&p.entries.empty())||p.modules.size()>2||p.modules.front().size!=2)return;
     PairedRows rows(p);
     if(!rows.pairs)return;
-    vector<Solution> local,trees;
+    struct Group {Solution main;vector<Solution> variants;};
+    vector<Group> local,trees;
     int version=0;
     int maxTier=rows.routed()?rows.inletTier:p.hw.count();
     int batch=2*(maxTier-rows.inletTier+1);
@@ -270,7 +278,7 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,vector<Solu
             if(local.empty())trace.push_back({{"phase","incomplete"},{"pending","paired rows"},{"feasible_seen",0}});
             return;
         }
-        struct Attempt {J event;optional<Solution> feasible,tree;};
+        struct Attempt {J event;optional<Group> feasible,tree;};
         auto evaluate=[&](int tier,int phase){
             int id=version+phase+1;
             J e={{"phase","screened"},{"request",spaced?"space paired rows":"paired rows"},{"version",id}};
@@ -280,23 +288,29 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,vector<Solu
                 e["power_prototype"]=prototype;
             }
             try{
-                optional<Trial> tree;
-                rows.build(tier,phase,id,spaced,cfg.feedback,trial,cfg.feedback?&cfg:nullptr,&tree);
-                auto candidate=[&](Trial& t)->optional<Solution>{
-                    if(cfg.feedback)compactEntry(p,t);
+                LocalFrontier splits{cfg,limit},options{cfg,limit};
+                rows.build(tier,phase,id,spaced,cfg.feedback,trial,cfg.feedback?&options:nullptr,cfg.feedback?&splits:nullptr);
+                if(cfg.feedback&&!trial.powerEntry)compactEntry(p,trial);
+                options.resolve(p,trial);
+                auto candidate=[&](const Trial& t,const LocalFrontier& choices)->optional<Group>{
                     if(t.value.bodyArea>limit)return {};
                     J metrics=check(p,t);
-                    metrics["version"]=id;metrics["island"]=0;metrics["generation"]=0;
+                    J origin={{"version",id},{"island",0},{"generation",0}};
+                    metrics.update(origin);
                     metrics["sizing"]={{"saving",t.sizing.saving}};
                     if(spaced)metrics["power"]["policy"]="spaced";
-                    auto plan=rows.decisions(tier,phase,spaced,cfg.feedback,t.forks.sites,prototype);
+                    auto plan=rows.decisions(tier,phase,spaced,cfg.feedback,{},prototype);
+                    vector<Solution> variants;
+                    choices.collect(p,plan,origin,variants);
+                    if(t.routeLeg)plan["route_leg"]=*t.routeLeg;
+                    if(!t.forks.sites.empty())plan["forks"]=t.forks.sites;
                     if(t.powerEntry)plan["power_entry"]=*t.powerEntry;
-                    return Solution{t.value,move(metrics),move(plan)};
+                    return Group{{t.value,move(metrics),move(plan),layoutIdentity(p,t)},move(variants)};
                 };
-                auto standard=candidate(trial),joint=tree?candidate(*tree):nullopt;
+                auto standard=candidate(trial,options),joint=splits.points.empty()?nullopt:candidate(splits.take(),splits);
                 if(!standard)standard=exchange(joint,nullopt);
                 if(!standard)throw Blocked("body area");
-                e.update(standard->metrics);
+                e.update(standard->main.metrics);
                 return Attempt{move(e),move(standard),move(joint)};
             }catch(const Blocked& b){
                 e["phase"]="blocked";e["error"]=b.what();
@@ -329,8 +343,8 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,vector<Solu
         for(auto& name:p.hw.powerOptions()){
             if(version+batch>cfg.passes)break;
             if(int(local.size())>=batch&&all_of(local.begin(),local.begin()+batch,[&](auto& solution){
-                auto& supply=solution.metrics.at("power").at("installed");
-                return supply.size()==1&&supply.contains(name)&&!solution.placement.contains("service_strips");
+                auto& supply=solution.main.metrics.at("power").at("installed");
+                return supply.size()==1&&supply.contains(name)&&!solution.main.placement.contains("service_strips");
             }))continue;
             auto before=local.size();
             family(name,false);
@@ -341,16 +355,21 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,vector<Solu
     // ordinary arrangement available when a straighter trunk costs more.
     for(auto& t:trees){
         if(version==cfg.passes)break;
-        t.metrics["version"]=++version;
-        auto e=t.metrics;e["phase"]="screened";e["request"]="joint takeoffs";
+        t.main.metrics["version"]=++version;
+        auto e=t.main.metrics;e["phase"]="screened";e["request"]="joint takeoffs";
         trace.push_back(move(e));
         local.push_back(move(t));
     }
-    for(auto& candidate:local){
+    for(auto& [candidate,variants]:local){
+        for(auto& v:variants){
+            v.metrics["version"]=candidate.metrics.at("version");
+            result.closed.push_back(move(v));
+        }
         auto e=candidate.metrics;
         e["phase"]="validated";e["samples"]=local.size();e["request"]="paired rows";
         trace.push_back(move(e));
-        done.push_back(move(candidate));
+        result.reviewed.push_back(candidate.identity);
+        result.closed.push_back(move(candidate));
     }
 }
 

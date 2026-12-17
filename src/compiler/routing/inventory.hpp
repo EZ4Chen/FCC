@@ -7,17 +7,21 @@ namespace physical {
 struct Inventory {
     set<int> boxes,intake,upstream,external,local,recycle,returns;
     int belt=0,tail=0;
+    int pilot=0,source=0,period=0;
+    set<int> finish;
     map<int,int> stages;
     int threshold=0,release=0,high=0;
     set<int> readersAndControls()const{
         auto ids=boxes;
         for(auto* v:{&intake,&upstream,&external,&local})ids.insert(v->begin(),v->end());
+        ids.erase(pilot);
         return ids;
     }
     set<int> loopPins()const{
-        if(!belt)return {};
+        if(!belt&&finish.empty())return {};
         auto ids=boxes;
-        ids.insert(belt);
+        if(belt)ids.insert(belt);
+        ids.insert(finish.begin(),finish.end());
         for(auto [arm,_]:stages)ids.insert(arm);
         return ids;
     }
@@ -102,17 +106,32 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
         auto& v=result.at(key);
         require(!v.boxes.empty()&&r.exported==!v.external.empty(),"missing stock reader or outlet "+key);
         int64_t capacity=int64_t(v.boxes.size())*p.hw.bufferSlots*r.stack;
+        int protectedStock=r.grower.empty()?r.protectedCycle():r.margin;
+        if(!r.grower.empty()){
+            for(int i=0;i<int(s.machines.size());++i)if(p.module(i).key==r.grower)v.finish.insert(i+1);
+            // The first deposit receives the initial trickle even when all
+            // other boxes are empty. Debit a full hand, even for partial picks.
+            for(auto& c:s.circuits)if(c.key==key)for(int id:c.tracks){
+                auto& t=s.tracks[id];
+                if(t.port==Port::incoming&&!v.source)v.source=first+t.taps.front().buffer;
+            }
+            auto& pilots=v.external.empty()?v.local:v.external;
+            for(int id:pilots)if(s.assets[id-first].pickup(p.hw)==s.assets.at(v.source-first).p){
+                v.pilot=id;v.period=2*hands({id});break;
+            }
+            require(v.pilot&&!v.finish.empty(),"missing growth tap");
+        }
         // All enabled hands can pick on the same tick, before the circuit
         // sees the lower count. A strict > comparison adds one item.
         if(!v.external.empty()){
             // When ordinary consumers are also admitted, a simultaneous
             // pick by those hands must still leave the protected seed.
-            int floor=r.returned&&!r.deficit?max(r.minimum,r.protectedCycle()+hands(v.local)):r.minimum;
+            int floor=r.returned&&!r.deficit?max(r.minimum,protectedStock+hands(v.local)):r.minimum;
             v.release=floor+hands(v.external)-1;
             require(v.release<capacity,"insufficient output reserve space "+key);
         }
         if(!v.local.empty()){
-            v.threshold=r.protectedCycle()+hands(v.local)-1;
+            v.threshold=protectedStock+hands(v.local)-1;
             require(v.threshold<capacity,"insufficient catalyst reserve space "+key);
         }
         if(r.deficit){
@@ -128,11 +147,42 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
     return result;
 }
 
-void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& controls){
+// The pulse counter and release gate sit next to the first deposit box.
+// Reserve their footprints before placing the grid, not after checking power.
+void placeGrowth(const Problem& p,FactoryState& s,Board& board,const set<Point>& powered){
+    int first=int(s.machines.size())+1;
+    for(auto& [key,v]:inventories(p,s))if(v.pilot){
+        Point origin=s.assets[v.source-first].p;
+        Point hand=s.assets[v.pilot-first].p;
+        double reach=min({p.hw.boxWire,p.hw.controlWire,p.hw.at(s.assets[v.pilot-first].name).wire,6.});
+        auto free=[&](Point x){return x.x>=0&&x.y>=0&&x.x<s.width&&x.y<s.height&&
+            !board.wall.at(board.index(x))&&distance(x,s.anchor)>1;};
+        for(int& id:s.growth[key]){
+            int score=INT_MAX,direction=0;
+            Point chosen{};
+            for(int dy=-6;dy<=6;++dy)for(int dx=-6;dx<=6;++dx)for(int dir:{0,1}){
+                Point q=origin+Point{dx,dy},end=secondCell(q,dir);
+                if(!free(q)||!free(end))continue;
+                if(!powered.empty()&&!powered.contains(q)&&!powered.contains(end))continue;
+                Point a=q+end-origin*2,b=q+end-hand*2;
+                int cost=max(a.x*a.x+a.y*a.y,b.x*b.x+b.y*b.y);
+                if(cost<score&&cost<=4*reach*reach){score=cost;direction=dir;chosen=q;}
+            }
+            if(score==INT_MAX)throw Blocked("growth control reach",-1,key);
+            id=s.add(chosen,"decider-combinator",direction);
+            board.claim(chosen,id);board.claim(secondCell(chosen,direction),id);
+        }
+    }
+}
+
+void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& controls,J& wires){
+    int first=int(s.machines.size())+1;
+    map<set<int>,J> events;
     for(auto& [key,v]:inventories(p,s)){
         auto& r=p.retention.at(key);
         auto gate=[&](const set<int>& ids,const char* cmp,int value){
             for(int id:ids){
+                if(id==v.pilot)continue;
                 auto& arm=entities.at(id-1);
                 require(!arm.contains("control_behavior"),"competing stock controls "+key);
                 arm["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
@@ -149,6 +199,46 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
         if(!v.external.empty())rule.update(J{{"open_above",v.release},{"outlets",v.external}});
         if(!v.local.empty())rule.update(J{{"consume_above",v.threshold},{"consumers",v.local}});
         if(!v.recycle.empty())rule["recycle"]=v.recycle;
+        if(v.pilot){
+            auto [a,b]=s.growth.at(key);
+            a+=first;b+=first;
+            // Each finished self-return contributes at least one extra item.
+            // Allocate at most one hand per two hands' worth of completions.
+            // The first pickup clears the credit, even if it was a partial hand.
+            auto& event=events[v.finish];
+            if(event.is_null()){
+                const string names="0123456789ABDEGHIJKLMNOPQRSUVWYZ";
+                require(events.size()<=names.size(),"too many independent growth signals");
+                event={{"type","virtual"},{"name","signal-"+names.substr(events.size()-1,1)}};
+                for(int id:v.finish){
+                    auto& cb=entities.at(id-1)["control_behavior"];
+                    require(!cb.contains("read_recipe_finished"),"duplicate finish signal");
+                    cb["read_recipe_finished"]=true;cb["recipe_finished_signal"]=event;
+                }
+            }
+            J green={{"red",false},{"green",true}}, item={{"type","item"},{"name",key}};
+            J enable={{"type","virtual"},{"name","signal-check"}};
+            auto stock=[&](int q){
+                return J{{"first_signal",item},{"first_signal_networks",green},{"comparator",">"},{"constant",q}};
+            };
+            J empty=stock(0);empty["comparator"]="=";
+            entities.at(a-1)["control_behavior"]["decider_conditions"]={
+                {"conditions",J::array({empty})},
+                {"outputs",J::array({J{{"signal",event},{"copy_count_from_input",true}}})}};
+            J conditions=J::array({J{{"first_signal",event},{"comparator",">"},{"constant",v.period-1}}});
+            if(r.requested){
+                J above=stock(r.requested+v.period/2-1);above["compare_type"]="and";conditions.push_back(above);
+            }
+            J full=stock(v.external.empty()?v.threshold:v.release);
+            full["compare_type"]="or";conditions.push_back(full);
+            entities.at(b-1)["control_behavior"]["decider_conditions"]={
+                {"conditions",conditions},{"outputs",J::array({J{{"signal",enable},{"copy_count_from_input",false},{"constant",1}}})}};
+            entities.at(v.pilot-1)["control_behavior"]={{"circuit_enabled",true},{"circuit_read_hand_contents",true},
+                {"circuit_hand_read_mode",1},{"circuit_condition",{{"first_signal",enable},{"comparator",">"},{"constant",0}}}};
+            for(auto wire:vector<array<int,4>>{{v.source,1,b,1},{v.source,2,b,2},{a,1,v.source,1},
+                {a,3,a,1},{a,2,v.pilot,2},{b,4,v.pilot,2}})wires.push_back(wire);
+            rule["growth"]={{"arm",v.pilot},{"period",v.period},{"machines",v.finish},{"counter",a},{"gate",b}};
+        }
         if(v.belt){
             auto& reader=entities.at(v.belt-1);
             require(!reader.contains("control_behavior"),"competing belt controls "+key);

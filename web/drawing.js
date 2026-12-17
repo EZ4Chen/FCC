@@ -1,4 +1,6 @@
 const names={
+  'lab':'研究中心','biolab':'生物研究中心',
+  'impostor-electricity':'蒸汽发电','custom-electric-power':'发电功率','steam-engine':'蒸汽机','boiler':'锅炉',
   'iron-plate':'铁板','iron-ore':'铁矿石','steel-plate':'钢材','copper-plate':'铜板','copper-ore':'铜矿石','iron-gear-wheel':'铁齿轮',
   'iron-stick':'铁棒','copper-cable':'铜线','coal':'煤','stone':'石矿','stone-brick':'石砖','transport-belt':'传送带',
   'fast-transport-belt':'高速传送带','express-transport-belt':'极速传送带','turbo-transport-belt':'超速传送带',
@@ -26,13 +28,19 @@ const names={
   nauvis:'新地星',vulcanus:'火神星',fulgora:'雷神星',gleba:'句芒星'
 }
 export const sides={left:'左',right:'右',top:'上',bottom:'下'}
-export const label=name=>Object.hasOwn(names,name)?names[name]:String(name)
+export function label(name){
+  if(Object.hasOwn(names,name))return names[name]
+  if(String(name).startsWith('impostor-boil-'))return '锅炉产汽'
+  if(String(name).startsWith('impostor-research-'))return '科技研究'
+  const match=/^custom-research-(\d+)$/.exec(name)
+  return match?'研究点（基础周期 '+fmt(+match[1]/60)+' 秒）':String(name)
+}
 export const fmt=n=>new Intl.NumberFormat('zh-CN',{maximumFractionDigits:4}).format(n)
 const palette={machine:'#56cdb7',beacon:'#d9a2ff',belt:'#ecc265',splitter:'#ff87a5',tunnel:'#b39df5',arm:'#f59e64',
   pipe:'#74bef8','pipe-to-ground':'#a4d6ff',tank:'#64b1da',pump:'#73bafd',pole:'#dbebf3',roboport:'#ffd575',chest:'#fc8181',signal:'#bfa5ff'}
 const angle=d=>d*Math.PI/8
 const cap=(x,lo,hi)=>Math.min(hi,Math.max(lo,x))
-const rate=q=>fmt(q)+'/s'
+export const rate=(q,k)=>k==='custom-electric-power'?fmt(q/1e6)+' MW':fmt(q)+(k?.startsWith('custom-research-')?' 点/s':'/s')
 const textStyle='"Segoe UI","Microsoft YaHei UI",sans-serif'
 const noKey=()=>new Set()
 function nodesOf(p){
@@ -45,7 +53,7 @@ function nodesOf(p){
   // This is a dependency view. A shared source represents possible supply,
   // never a claim about a shipment selected by the physical optimizer.
   const rows=Math.max(1,Math.ceil(Math.sqrt(steps.length*1.35))),cols=Math.ceil(steps.length/rows)
-  const feeds=Object.entries(p.supplies),targets=Object.entries(p.targets)
+  const feeds=Object.entries(p.supplies),targets=Object.entries({...p.targets,...p.objectives})
   const sceneW=322*(cols+1)+222
   const stepsH=(Math.min(steps.length,rows)-1)*204+116
   const sceneH=Math.max(stepsH,(Math.max(feeds.length,targets.length)-1)*146+116)
@@ -55,7 +63,7 @@ function nodesOf(p){
     const pitch=Math.min(204,(sceneH-116)/Math.max(1,list.length-1))
     const top=(sceneH-116-(list.length-1)*pitch)/2
     for(const [i,[key,v]] of list.entries()){
-      const flow=rate(src?v.supply:v)
+      const flow=rate(src?v.supply:v,key)
       const extra=p.surplus?.[key]||0
       const role=src?'外部原料':extra===0?'目标输出':extra===v?'副产物':'目标与副产物'
       card(src?'input':'output',role,label(key),flow,
@@ -67,9 +75,10 @@ function nodesOf(p){
     const x=Math.floor(i/rows),y=i%rows
     const feed=m.ports.filter(v=>v.side==='in'),products=m.ports.filter(v=>v.side==='out')
     if(m.fuel)feed.push(m.fuel)
+    if(m.service)products.push({net:m.service.key,amount:m.service.amount})
     const notes=[label(m.machine)+' × '+m.count+' · '+fmt(m.crafts)+' 次/s']
     for(const v of feed)notes.push('取用 '+label(v.net)+'  '+rate(v.amount*m.crafts))
-    for(const v of products)notes.push('产出 '+label(v.net)+'  '+rate(v.amount*m.crafts))
+    for(const v of products)notes.push('产出 '+label(v.net)+'  '+rate(v.amount*m.crafts,v.net))
     for(const v of m.upgrades)notes.push(label(v.name)+' × '+v.count+' · '+v.quality)
     card('step','工序 '+String(m.ordinal).padStart(2,'0'),label(m.recipe),label(m.machine)+'  × '+m.count,
       (x+1)*322,(sceneH-stepsH)/2+y*204,feed.map(v=>v.net),products.map(v=>v.net),notes.join('\n'))
@@ -542,6 +551,7 @@ export class Board{
     wire(layout.reserve_wires)
     wire(layout.quota_wires)
     wire(layout.startup_wires)
+    if(layout.feed_wires)wire(layout.feed_wires)
     if(net){
       const {x,y}=entities[net.provider-1]
       this.circle(x,y,Math.max(.67,4/this.s),null,'#ffdf73',1.8/this.s)

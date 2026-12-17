@@ -41,6 +41,13 @@ local function icon(kind,n)
   return ""
 end
 local function title(kind,n,temp)
+  if kind=="entity" and n=="custom-electric-power" then return "发电功率" end
+  if kind=="entity" and n:match("^custom%-research%-%d+$") then
+    return "研究点（基础周期 "..number(tonumber(n:match("%d+$"))/60).." 秒）"
+  end
+  if kind=="recipe" and n:match("^impostor%-research%-") then return "科技研究" end
+  if kind=="recipe" and n=="impostor-electricity" then return "蒸汽发电" end
+  if kind=="recipe" and n:match("^impostor%-boil%-") then return "锅炉产汽" end
   local p=proto(kind,n)
   return {"",icon(kind,n).."  ",p and p.localised_name or n,temp and "  "..temp.." °C" or ""}
 end
@@ -51,5 +58,10 @@ local function box(parent,width)
 
   return f
 end
-return {row=row,col=col,fill=fill,label=label,button=button,number=number,proto=proto,icon=icon,title=title,
+local function service_rate(k,q)
+  if k=="custom-electric-power" then return number(q/1e6).." MW" end
+  if k:match("^custom%-research%-") then return number(q).." 点/s" end
+  return number(q).." /s"
+end
+return {row=row,col=col,fill=fill,label=label,button=button,number=number,proto=proto,icon=icon,title=title,service_rate=service_rate,
   box=box,GOLD=GOLD,BLUE=BLUE,GREEN=GREEN,DIM=DIM}

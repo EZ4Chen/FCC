@@ -4,6 +4,7 @@
 #include <limits>
 
 #include <fcc/economy.hpp>
+#include <fcc/model/beacons.hpp>
 namespace fcc {
 namespace {
 J realized(const J& ir,const J& reply){
@@ -16,8 +17,7 @@ J realized(const J& ir,const J& reply){
     ensure(installed.at("nets").size()==ir.at("nets").size(),"设备选择改变了物料集合");
     for(auto& [k,n]:ir.at("nets").items()){
         auto curr=installed.at("nets").at(k);
-        ensure(curr.at("supply").get<double>()<=n.at("supply").get<double>()+1e-7&&
-               (curr.at("supply")==0)==(n.at("supply")==0),"设备选择超出原料限额 "+k);
+        ensure((curr.at("supply")==0)==(n.at("supply")==0),"设备选择改变原料来源 "+k);
         curr["supply"]=n.at("supply");
         ensure(curr==n,"设备选择改变交付目标 "+k);
     }
@@ -29,13 +29,23 @@ J realized(const J& ir,const J& reply){
         for(auto& k:keys){
             const auto& src=*original.at(str(k));
             auto matches=[&](const J& candidate){
-                for(auto field:{"machine","speed","watts","size","upgrades","inventory","fluid_ports","bonus","electric","machine_type","module_slots","beacon"})
+                for(auto field:{"machine","size","upgrades","inventory","fluid_ports","bonus","electric","machine_type","module_slots","exposure"})
                     if(m.value(field,J(nullptr))!=candidate.value(field,J(nullptr)))return false;
-                return true;
+                int count=m.at("count");
+                if(count>=beacons::required(m,candidate.at("speed")))
+                    return m.at("speed")==candidate.at("speed")&&m.at("watts")==candidate.at("watts")&&
+                           m.value("beacon",J(nullptr))==candidate.value("beacon",J(nullptr));
+                if(!ir.value("optimize_beacons",true)||!beacons::measured(candidate))return false;
+                auto requested=candidate.at("beacon");
+                auto* sample=beacons::reading(m,count);
+                if(!sample)return false;
+                requested["count"]=sample->at("count");
+                return requested==m.at("beacon")&&m.at("speed")==sample->at("speed")&&m.at("watts")==sample->at("watts");
             };
             bool permitted=keys.size()==1&&matches(src);
             if(src.contains("equipment"))for(auto& v:src.at("equipment"))permitted|=matches(v);
             ensure(permitted&&src.at("recipe")==m.at("recipe")&&src.at("cycle")==m.at("cycle")&&
+                   src.value("service",J(nullptr))==m.value("service",J(nullptr))&&
                    src.value("fuel",J(nullptr))==m.value("fuel",J(nullptr)),"工序或设备超出可选清单 "+str(k));
             auto expected=src.at("ports");
             for(auto& pin:expected)if(pin.at("side")=="out"){
@@ -63,8 +73,10 @@ J boundary(const J& ir,const string& key){
 }
 J wires(const J& layout,bool copper){
     J result=J::array();
-    for(auto key:{"quota_wires","reserve_wires","startup_wires","copper"})if(copper||string_view(key)!="copper")
-        for(auto& w:layout.at(key))result.push_back(w);
+    auto append=[&](const char* key){for(auto& w:layout.at(key))result.push_back(w);};
+    for(auto key:{"quota_wires","reserve_wires","startup_wires"})append(key);
+    if(layout.contains("feed_wires"))append("feed_wires");
+    if(copper)append("copper");
     return result;
 }
 string blueprint(const J& ir,const J& layout){
@@ -74,7 +86,7 @@ string blueprint(const J& ir,const J& layout){
     set<string> automatic;
     for(auto& m:ir.at("modules")){
         auto name=str(m.at("machine"));
-        if(m.contains("machine_type")?m.at("machine_type")=="furnace":
+        if(m.contains("machine_type")?m.at("machine_type")!="assembling-machine":
            one(name,{"electric-furnace","steel-furnace","stone-furnace","recycler"}))
             automatic.insert(str(m.at("id")));
     }
@@ -85,6 +97,7 @@ string blueprint(const J& ir,const J& layout){
     }
     string name=str(ir.at("name"));
     if(name.empty())for(auto& [k,n]:ir.at("nets").items())if(n.at("demand")>0){if(!name.empty())name+=" + ";name+=k;}
+    if(name.empty()&&ir.contains("objectives"))name="FactoryCC · "+ir.at("objectives").begin().key();
     // Keep the field sequence of the single-blueprint exporter for byte-exact replay.
     string text=R"({"blueprint":{"item":"blueprint","label":)"+J(name).dump()+R"(,"version":)"+
          to_string((2LL<<48)+(1LL<<32))+R"(,"entities":)"+canonical(entities);
@@ -133,17 +146,34 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     auto& layout=result.layout;auto& metrics=result.metrics;
     auto proof=audit(ir,hardware,layout,metrics);
     auto signal=wires(layout,false);
+    const auto mode=ir.value("signals","auto");
+    ensure(mode!="none"||signal.empty(),"无信号模式出现了信号线");
+    ensure(mode!="minimal"||metrics.at("signal_links")==signal.size(),"复核的信号连线数量与选型不符");
     string sig=signal.empty()?digest(layout.at("entities")):digest(J::array({layout.at("entities"),signal}));
     J stamp={{"sig",sig},{"area",metrics.at("area")},{"bill",metrics.at("bill")}};
     J placement={{"physical",decision}};
     result.design={{"schema","factorycc.synthesis.v1"},{"production",source},{"placement",placement},{"options",J::object()},
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;
-    auto construction=economy::Book(ir).describe(layout.at("entities"),layout.at("machines").size());
+    result.summary["signals"]={{"mode",mode},{"links",signal.size()}};
+    if(ir.contains("objectives"))result.summary["services"]=proof.at("services");
+    auto construction=economy::Book(ir).describe(layout.at("entities"),beacons::joint(source)?0:layout.at("machines").size());
     ensure(construction.at("variable_us")==metrics.at("variable_us"),"蓝图建造工时与搜索结果不一致");
     result.summary["construction"]=move(construction);
     result.summary["rated_power"]=rating(ir,hardware,layout,proof.at("beacons"));
-    if(!proof.at("beacons").is_null())result.summary["beacons"]=proof.at("beacons");
+    if(!proof.at("beacons").is_null()){
+        auto& towers=result.summary["beacons"]=proof.at("beacons");
+        towers["optimized"]=beacons::optimize(source);
+        towers["joint"]=beacons::joint(source);
+        for(auto& line:towers.at("lines")){
+            auto& original=source.at("modules");
+            auto ref=ranges::find_if(original,[&](const J& row){return row.at("id")==line.at("line");});
+            line["reference"]=ref->contains("beacon")?ref->at("beacon").at("count"):J(0);
+            line["planned_machines"]=ref->at("count");
+        }
+    }
+    if(ir.contains("input_limits"))result.summary["input_limits"]=ir.at("input_limits");
+    if(layout.contains("feed_shares"))result.summary["feed_shares"]=layout.at("feed_shares");
     for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization"})result.summary[k]=metrics.at(k);
     if(metrics.contains("exchange"))result.summary["exchange"]=metrics.at("exchange");
     result.summary.update(J{{"machines",layout.at("machines").size()},{"entities",layout.at("entities").size()},

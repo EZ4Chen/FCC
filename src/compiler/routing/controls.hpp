@@ -45,8 +45,7 @@ bool paced(const Problem& p,const FactoryState& s,int id){
 int length2(Point a,Point b){Point q=a-b;return q.x*q.x+q.y*q.y;}
 Point meterCenter2(Point a,int dir){return a+secondCell(a,dir)+Point{1,1};}
 
-void placeClocks(const Problem& p,FactoryState& s,Board& occupied){
-    if(!p.quota&&ranges::none_of(p.reserves,[](auto& r){return r.release&&!r.consumers.empty();}))return;
+set<Point> controlSpace(const Problem& p,const FactoryState& s,Board& occupied){
     // A belt tail must stay clear of the added two-tile control devices.
     for(auto& c:s.circuits)if(!c.fluid){
         auto& t=s.assets.at(c.path.back());
@@ -60,6 +59,12 @@ void placeClocks(const Problem& p,FactoryState& s,Board& occupied){
             if(covers(pos,a.p,*pole))powered.insert(pos);
         }
     }
+    return powered;
+}
+
+void placeClocks(const Problem& p,FactoryState& s,Board& occupied,bool planPower){
+    if(!p.quota&&ranges::none_of(p.reserves,[](auto& r){return r.release&&!r.consumers.empty();}))return;
+    auto powered=controlSpace(p,s,occupied);
     struct Slot {int cost;Point a;int dir;};
     using Entry=pair<int,vector<Slot>>;
     vector<Entry> needs;
@@ -75,7 +80,7 @@ void placeClocks(const Problem& p,FactoryState& s,Board& occupied){
             for(int dir:{0,1}){
                 Point b=secondCell(q,dir);
                 int d=length2(center,meterCenter2(q,dir));
-                if(!occupied.wall[occupied.index(b)]&&d<=144&&(powered.contains(q)||powered.contains(b)))
+                if(!occupied.wall[occupied.index(b)]&&d<=144&&(planPower||powered.contains(q)||powered.contains(b)))
                     slots.push_back({d,q,dir});
             }
         }
@@ -171,20 +176,26 @@ J emitClocks(const Problem& p,const FactoryState& s,J& entities,int first){
     J credit={{"type","virtual"},{"name","signal-T"}},done={{"type","virtual"},{"name","signal-F"}};
     for(auto& v:s.quotas){
         int mid=v.id+1,clock=v.credit+first,debit=v.debit+first,supply=v.constant+first;
-        entities.at(mid-1)["control_behavior"]={
-            {"circuit_enabled",true},{"read_recipe_finished",true},{"recipe_finished_signal",done},
+        auto& machine=entities.at(mid-1);
+        bool growth=machine.contains("control_behavior")&&machine.at("control_behavior").value("read_recipe_finished",false);
+        require(!growth||v.gate<0,"competing tank, growth and quota signals");
+        J pulse=growth?machine.at("control_behavior").at("recipe_finished_signal"):done;
+        machine["control_behavior"]={
+            {"circuit_enabled",true},{"read_recipe_finished",true},{"recipe_finished_signal",pulse},
             {"circuit_condition",{{"first_signal",credit},{"constant",v.phase},{"comparator",">"}}}};
         auto program=[&](int id,const J& signal,const string& op,int value){
             entities.at(id-1)["control_behavior"]["arithmetic_conditions"]={
                 {"first_signal",signal},{"operation",op},{"second_constant",value},{"output_signal",credit}};
         };
         program(clock,credit,"%",v.cost*4);
-        program(debit,done,"*",-v.cost);
+        program(debit,pulse,"*",-v.cost);
         J signal=credit;
         signal.update({{"index",1},{"quality","normal"},{"comparator","="},{"count",v.increment}});
         J section={{"index",1},{"filters",J::array({signal})}};
         entities.at(supply-1)["control_behavior"]["sections"]["sections"]=J::array({section});
-        wires.push_back({mid,1,debit,1});
+        // The shared red network sees every growth completion. Only the
+        // local green lead carries this machine's own pulses to its debit.
+        wires.push_back({mid,growth?2:1,debit,growth?2:1});
         int pin=v.gate<0?1:2;
         wires.push_back({debit,pin+2,clock,pin});
         wires.push_back({clock,pin+2,clock,pin});

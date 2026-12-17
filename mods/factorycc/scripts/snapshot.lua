@@ -64,10 +64,17 @@ local function install_modules(entity,plan)
   return modules
 end
 
+local function working_speed(machine)
+  if machine.type~="lab" then return machine.crafting_speed end
+  local effects=machine.effects or {}
+  return machine.prototype.get_researching_speed(machine.quality)*(1+machine.force.laboratory_speed_modifier)
+    *math.max(0.2,1+(effects.speed or 0))
+end
+
 -- FP's amount is the number affecting EACH machine. amount_per_machine
 -- is an estimate for electricity accounting. Measure the actual combination
 -- on this disposable surface so game profiles and quality apply exactly once.
-local function measure_beacons(machine,plan,proto,recipe,research)
+local function measure_beacons(machine,plan,proto,recipe,research,record,alternates)
   local placed={}
   if not proto then return nil,placed end
   local n=plan.amount
@@ -85,13 +92,36 @@ local function measure_beacons(machine,plan,proto,recipe,research)
   local profile={}
   local source=machine.prototype.electric_energy_source_prototype
   local limit=source and 256 or n
-  local function measure()
+  local function reading()
     if not source or machine.beacons_count~=#placed then return end
     local effects=machine.effects or {}
     local active=machine.prototype.get_max_energy_usage(machine.quality)*60*math.max(0.2,1+(effects.consumption or 0))
-    profile[#profile+1]={count=#placed,speed=machine.crafting_speed,watts=active+source.drain*60,
+    return {count=#placed,speed=working_speed(machine),watts=active+source.drain*60,
       bonus=math.min(machine.productivity_bonus+research,recipe.maximum_productivity or math.huge),
       quality_probability=math.max(0,effects.quality or 0)}
+  end
+  local function measure()
+    local v=reading()
+    if not v then return end
+    profile[#profile+1]=v
+    if record and #placed>0 then record(v) end
+    -- One real receiver, with the actual modules and quality. Swapping
+    -- inventories preserves geometry and the game's non-linear attenuation.
+    if #placed<2 then return end
+    for _,alt in ipairs(alternates or {}) do
+      for j=1,#placed-1 do
+        local t=placed[j]
+        t.get_module_inventory().clear()
+        install_modules(t,alt.plan)
+        local sample=reading()
+        if sample then alt.record(sample,j) end
+      end
+      for j=1,#placed-1 do
+        local t=placed[j]
+        t.get_module_inventory().clear()
+        install_modules(t,plan)
+      end
+    end
   end
   measure()
   local function add(x,y)
@@ -117,6 +147,10 @@ local function measure_beacons(machine,plan,proto,recipe,research)
     end
     lo,rx,ry=lo+side,rx-side,ry-side
   end
+  if record then
+    for _,t in ipairs(placed) do t.destroy() end
+    return
+  end
   while #placed>n do table.remove(placed).destroy() end
   if #placed~=n or machine.beacons_count~=n or #machine.get_beacons()~=n then
     error(machine.name.." 计划每台受 "..n.." 座 "..proto.name.." 影响，实测仅有 "..machine.beacons_count.." 座生效。请核对范围和接收限制。",0)
@@ -125,6 +159,153 @@ local function measure_beacons(machine,plan,proto,recipe,research)
   return {amount=n,quality=quality,radius=radius,profile=source and profile or nil,watts=proto.get_max_energy_usage(quality)*60,
           module_slots=inv and #inv or 0,module_inventory=defines.inventory.beacon_modules,
           prototype={type=proto.type,name=proto.name,width=side,height=side,blueprint_modules=modules}},placed
+end
+
+-- Use only configurations actually specified somewhere in this plan.
+-- An explicit zero is different from a line with no tower requirement.
+local function fields(floor)
+  local sources,by_line,seen={},{},{}
+  local function scan(f,path)
+    for i,line in ipairs(f.lines or {}) do
+      local key=path.."/"..(i-1)
+      if line.class=="Floor" then scan(line,key)
+      elseif line.active~=false and line.machine.amount>0 and line.beacon and (line.beacon.amount or 0)>0 then
+        local b=line.beacon
+        local quality=b.quality_proto and b.quality_proto.name or "normal"
+        local sig={b.proto.name,quality}
+        for _,m in ipairs(b.module_set and b.module_set.modules or {}) do
+          sig[#sig+1]={m.proto.name,m.amount,m.quality_proto and m.quality_proto.name or "normal"}
+        end
+        local id=helpers.table_to_json(sig)
+        if not seen[id] then
+          seen[id]={key=key,plan=b,quality=quality}
+          sources[#sources+1]=seen[id]
+        end
+        by_line[key]=seen[id]
+      end
+    end
+  end
+  scan(floor,"floor")
+  return function(machine,line,here,tower,recipe,research)
+    local readings={}
+    local own=by_line[here]
+    local function record(a,b)
+      return function(v,n)
+        n=n or 0
+        v.sources={[a.key]=v.count-n}
+        if b then v.sources[b.key]=n end
+        readings[#readings+1]=v
+      end
+    end
+    local electric=machine.prototype.electric_energy_source_prototype and not machine.prototype.burner_prototype
+    local function mixtures(a,start)
+      local result={}
+      for j=start,#sources do
+        local b=sources[j]
+        if a~=b and a.plan.proto.name==b.plan.proto.name and a.quality==b.quality then
+          result[#result+1]={plan=b.plan,record=record(a,b)}
+        end
+      end
+      return result
+    end
+    if electric and not line.beacon then
+      for j,a in ipairs(sources) do
+        local proto=prototypes.entity[a.plan.proto.name]
+        if proto and not Snapshot.blocked_property(proto,machine.surface) then
+          measure_beacons(machine,a.plan,proto,recipe,research,record(a),mixtures(a,j+1))
+        end
+      end
+    end
+    local spec,towers=measure_beacons(machine,line.beacon,tower,recipe,research,nil,
+      electric and own and mixtures(own,1) or nil)
+    return spec,towers,#readings>0 and readings or nil
+  end
+end
+
+-- A Planner research recipe is a group of technologies of equal duration
+-- accepted by the lab. A pack costing multiple units is part of the key.
+local function research_process(line,proto)
+  local packs,allowed={},{}
+  for _,id in pairs(proto.lab_inputs) do packs[#packs+1]=id;allowed[id]=true end
+  table.sort(packs)
+  local prefix="impostor-research-"..table.concat(packs,"-").."-"
+  local name=line.recipe.proto.name
+  local ticks=tonumber(name:sub(#prefix+1):match("^%d+"))
+  if name:sub(1,#prefix)~=prefix or not ticks or ticks<=0 then error("研究中心与科技包类别不匹配 "..name,0) end
+  local selected,amounts={},{}
+  for _,v in ipairs(line.ingredients or {}) do
+    local id=v.proto.name
+    if not allowed[id] then error(proto.name.." 不能使用科技包 "..id,0) end
+    selected[id]=true
+  end
+  for _,tech in pairs(prototypes.get_technology_filtered{{filter="hidden",invert=true}}) do
+    if not tech.research_trigger and tech.research_unit_energy==ticks then
+      local extra,match={},true
+      for _,part in pairs(tech.research_unit_ingredients) do
+        if not selected[part.name] then match=false;break end
+        if part.amount~=1 then extra[#extra+1]=part.name.."-"..part.amount end
+      end
+      table.sort(extra)
+      local suffix=#extra>0 and "-"..table.concat(extra,"-") or ""
+      if match and name==prefix..ticks..suffix then
+        for _,part in pairs(tech.research_unit_ingredients) do amounts[part.name]=part.amount end
+      end
+    end
+  end
+  local ingredients={}
+  for _,id in ipairs(packs) do
+    if selected[id] then
+      if not amounts[id] then error("没有使用所选科技包和研究周期的科技 "..id,0) end
+      local p=prototypes.item[id]
+      local capacity=p.get_durability("normal") or p.science_capacity*prototypes.quality.normal.science_capacity_multiplier
+      ingredients[#ingredients+1]={type="item",name=id,amount=amounts[id]*proto.science_pack_drain_rate_percent/(100*capacity)}
+    end
+  end
+  if #ingredients==0 then error("缺少研究所需的科技包",0) end
+  return {energy=ticks/60,ingredients=ingredients,products={},service={key="custom-research-"..ticks,amount=1}}
+end
+
+-- FP's thermal operations run on real fluid boxes. The unit of work is
+-- one unit of incoming fluid. Power is energy per unit multiplied by flow.
+local function native_process(line,proto,quality)
+  local name=line.recipe.proto.name
+  if proto.type=="lab" and name:match("^impostor%-research%-") then return research_process(line,proto) end
+  if proto.type=="boiler" and name:match("^impostor%-boil%-") then
+    local input,output
+    for _,box in pairs(proto.fluidbox_prototypes) do
+      if box.production_type=="output" then output=box.filter
+      elseif box.production_type=="input" or box.production_type=="input-output" then input=box.filter end
+    end
+    if not (input and output and proto.boiler_mode=="output-to-separate-pipe" and proto.burner_prototype) then
+      error("锅炉需要独立的进液口、出汽口和固体燃料 "..proto.name,0)
+    end
+    local goal=math.min(proto.target_temperature,output.max_temperature)
+    local lo=math.max(proto.minimum_input_temperature or -math.huge,input.default_temperature)
+    local hi=math.min(proto.maximum_input_temperature or math.huge,input.max_temperature,goal)
+    local t=(line.recipe.temperatures or {})[input.name] or input.default_temperature
+    if name~=table.concat({"impostor-boil",input.name,lo,hi,output.name,goal},"-") or t<lo or t>hi or t>=goal then
+      error("锅炉的液体或温度与计划不符 "..name,0)
+    end
+    return {energy=1,ingredients={{type="fluid",name=input.name,amount=1}},
+      products={{type="fluid",name=output.name,amount=input.heat_capacity/output.heat_capacity,temperature=goal}},
+      speed=proto.get_max_energy_usage(quality)*60/(input.heat_capacity*(goal-t)),input_temperature=t}
+  end
+  if proto.type=="generator" and name=="impostor-electricity" then
+    local fuel=line.machine.fuel
+    local fluid=fuel and prototypes.fluid[fuel.proto.name]
+    local t=fuel and fuel.temperature
+    if not fluid or proto.burns_fluid or not t or t<=fluid.default_temperature or t>fluid.max_temperature then
+      error("发电机需要指定温度的热流体 "..proto.name,0)
+    end
+    local joules=fluid.heat_capacity*(math.min(t,proto.maximum_temperature)-fluid.default_temperature)*proto.effectivity
+    local flow=proto.get_fluid_usage_per_tick(quality)*60
+    local watts=proto.get_max_energy_production(quality)*60
+    if joules<=0 or flow<=0 or watts<=0 then error("发电机热功率无效 "..proto.name,0) end
+    local power=math.min(watts,flow*joules)
+    if proto.scale_fluid_usage then flow=power/joules end
+    return {energy=1,ingredients={{type="fluid",name=fluid.name,amount=1}},products={},
+      speed=flow,input_temperature=t,service={key="custom-electric-power",amount=power/flow}}
+  end
 end
 
 function Snapshot.capture(packed, force, config)
@@ -138,12 +319,18 @@ function Snapshot.capture(packed, force, config)
   local ok,err=pcall(function()
     prepare_surface(surface)
     for name,p in pairs(prototypes.fluid) do snapshot.fluids[name]={default_temperature=p.default_temperature,max_temperature=p.max_temperature} end
+    local measure=fields(packed.top_floor)
     local function walk(floor,path)
       for index,line in ipairs(floor.lines or {}) do
         local here=path.."/"..(index-1)
         if line.class=="Floor" then walk(line,here)
         elseif line.active~=false and line.machine.amount>0 then
-          local name=line.recipe.proto.name; local recipe=prototypes.recipe[name]
+          local name=line.recipe.proto.name
+          local quality=line.machine.quality_proto and line.machine.quality_proto.name or "normal"
+          local proto=prototypes.entity[line.machine.proto.name]
+          if not proto then error("设备原型已失效 "..line.machine.proto.name,0) end
+          local operation=native_process(line,proto,quality)
+          local recipe=operation or prototypes.recipe[name]
           if not recipe then error("配方原型已失效："..name,0) end
           local special={}
           local products={}
@@ -152,13 +339,13 @@ function Snapshot.capture(packed, force, config)
             if p.probability and p.probability~=1 or not p.amount then special[#special+1]="probability" end
             products[#products+1]=copy
           end
-          snapshot.recipes[name]={name=name,energy=recipe.energy,ingredients=recipe.ingredients,products=products,special_mechanics=special,
-            blocked_property=Snapshot.blocked_property(recipe),enabled=force.recipes[name].enabled}
+          if not operation then
+            snapshot.recipes[name]={name=name,energy=recipe.energy,ingredients=recipe.ingredients,products=products,special_mechanics=special,
+              blocked_property=Snapshot.blocked_property(recipe),enabled=force.recipes[name].enabled}
+          end
           for _,list in ipairs{recipe.ingredients,recipe.products} do for _,item in ipairs(list) do
             if item.type=='item' then snapshot.item_stack_sizes[item.name]=prototypes.item[item.name].stack_size end
           end end
-          local quality=line.machine.quality_proto and line.machine.quality_proto.name or "normal"
-          local proto=prototypes.entity[line.machine.proto.name]
           local perishable={}
           local function check_lifetime(id)
             local ticks=prototypes.item[id].get_spoil_ticks("normal")
@@ -174,7 +361,11 @@ function Snapshot.capture(packed, force, config)
           local machine=surface.create_entity{name=proto.name,position={0.5*proto.tile_width,0.5*proto.tile_height},quality=quality,force=force}
           if not machine then error("无法评估计划机器："..proto.name,0) end
           -- Electric furnaces select the recipe from their input at runtime.
-          if machine.type~='furnace' then
+          local lab=proto.type=="lab"
+          local thermal=operation and not lab
+          if operation then
+            if thermal and tower then error("热力设备不接受插件塔 "..proto.name,0) end
+          elseif machine.type~='furnace' then
             machine.set_recipe(name)
             if not machine.get_recipe() then error("计划机器不接受配方："..name,0) end
           else
@@ -185,9 +376,11 @@ function Snapshot.capture(packed, force, config)
             if not compatible then error("计划熔炉不接受配方："..name,0) end
           end
           local modules=install_modules(machine,line.machine)
-          local beacon,towers=measure_beacons(machine,line.beacon,tower,recipe,force.recipes[name].productivity_bonus)
+          local beacon,towers,exposure=nil,{},nil
+          local research=not operation and force.recipes[name].productivity_bonus or 0
+          if not thermal then beacon,towers,exposure=measure(machine,line,here,tower,recipe,research) end
           local ports={}
-          for _,direction in ipairs{0,4,8,12} do
+          for _,direction in ipairs(operation and {0} or {0,4,8,12}) do
             machine.direction=direction
             capture_ports(machine,ports)
           end
@@ -215,11 +408,15 @@ function Snapshot.capture(packed, force, config)
           local drain=proto.electric_energy_source_prototype and proto.electric_energy_source_prototype.drain*60 or 0
           -- Entity productivity covers the machine and its modules. Research
           -- belongs to the force's recipe. The recipe cap applies to their sum.
-          local productivity=machine.productivity_bonus+force.recipes[name].productivity_bonus
-          snapshot.evaluated[here]={beacon=beacon,perishable=perishable,fuel=fuel,crafting_speed=machine.crafting_speed,
+          -- Labs already include the force's research productivity in
+          -- their live value. Never add it again as a recipe technology.
+          local productivity=thermal and 0 or machine.productivity_bonus+research
+          local speed=thermal and operation.speed or working_speed(machine)
+          snapshot.evaluated[here]={operation=operation,beacon=beacon,exposure=exposure,perishable=perishable,fuel=fuel,crafting_speed=speed,
             productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),
-            quality_probability=math.max(0,effects.quality or 0),planets=planets,module_slots=proto.module_inventory_size,module_inventory=defines.inventory.crafter_modules,
-            peak_power_watts=peak,joules_per_craft=peak*recipe.energy/machine.crafting_speed,
+            quality_probability=math.max(0,effects.quality or 0),planets=planets,module_slots=proto.module_inventory_size,
+            module_inventory=lab and defines.inventory.lab_modules or defines.inventory.crafter_modules,
+            peak_power_watts=peak,joules_per_craft=peak*recipe.energy/speed,
             prototype={name=proto.name,type=proto.type,width=proto.tile_width,height=proto.tile_height,idle_power_watts=drain,
               fluid_ports=ports,blueprint_modules=modules,electric=proto.electric_energy_source_prototype~=nil}}
           for _,t in ipairs(towers) do t.destroy() end

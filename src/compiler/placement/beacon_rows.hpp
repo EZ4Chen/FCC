@@ -14,7 +14,7 @@ vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
     vector<Side> sides;
     for(auto& row:graph.rows){
         auto& m=p.module(row.devices.front());
-        if(m.beacon<0||!row.via.empty()||!m.charge.empty()||
+        if(m.beacon<0||!row.via.empty()||(!m.charge.empty()&&m.sharedCharge.empty())||
            !row.suppliers.empty()||m.size<2)continue;
         if(ranges::any_of(row.devices,[&](int i){
             return choice.cuts.contains(i)||(!feeds.shares.empty()&&!feeds.shares[i].empty());

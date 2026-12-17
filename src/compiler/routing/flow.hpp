@@ -13,6 +13,59 @@ struct Balance {
     vector<Shipment> shipments;
     double residual=0,peak=0;
 };
+// A loader alone can feed both lanes. With an on-belt producer, its
+// insertion side must also carry the outstanding upstream material.
+bool sharedInlet(const FactoryState& s,const Circuit& c){
+    return c.input>0&&!c.fluid&&ranges::any_of(c.tracks,[&](int id){return s.tracks[id].rate()>0;});
+}
+// Lane identities survive turns and paired underground mouths. A pickup may
+// take either side. Past it neither lane can exceed its previous load or
+// the remaining combined flow. Only use this envelope on deposits followed
+// by withdrawals, never across a mixed belt, side feed or splitter.
+int depositSide(const FactoryState& s,const Tap& tap,int dir){
+    auto& arm=s.assets.at(tap.arm);
+    Point drop=arm.stroke.active()?arm.stroke.bias:delta[arm.dir]*-1;
+    Point step=delta[dir];
+    int cross=step.x*drop.y-step.y*drop.x;
+    if(!cross)throw Blocked("ambiguous deposit lane",-1,arm.net);
+    return cross>0;
+}
+struct LaneSupply {
+    double side[2]{},remaining=0,peak=0;
+    bool draining=false;
+    double pass(const FactoryState& s,const Tap& u,int dir){
+        double before=max(side[0],side[1]);
+        if(u.amount>0){
+            if(draining)throw Blocked("interleaved lane supply");
+            side[depositSide(s,u,dir)]+=u.amount;
+        }else draining=true;
+        remaining+=u.amount;
+        if(remaining< -eps)throw Blocked("unsupplied lane");
+        for(double& q:side)q=min(q,max(0.,remaining));
+        double required=max({before,side[0],side[1]});
+        peak=max(peak,required);
+        return required;
+    }
+};
+map<Point,double> installedLaneLoads(const Problem& p,const FactoryState& s,const Circuit& c){
+    map<Point,const Tap*> ports;
+    for(int id:c.tracks)for(auto& u:s.tracks.at(id).taps)
+        require(ports.emplace(u.p,&u).second,"duplicate lane tap");
+    map<Point,double> loads;
+    LaneSupply lane;
+    for(int id:c.path){
+        auto& a=s.assets.at(id);
+        auto it=ports.find(a.p);
+        if(it==ports.end())loads[a.p]=max(lane.side[0],lane.side[1]);
+        else{
+            loads[a.p]=lane.pass(s,*it->second,a.dir);
+            ports.erase(it);
+        }
+    }
+    require(ports.empty()&&abs(lane.remaining-c.output)<=eps,"missing lane tap");
+    if(lane.peak>p.hw.capacity(c.tier)+eps)throw Blocked("deposit lane capacity",-1,c.key);
+    return loads;
+}
 Balance solve_static(ProductionView v){
     const auto& [p,s]=v;
     Balance result{s.version,{}};
@@ -27,7 +80,7 @@ Balance solve_static(ProductionView v){
         double total=0;
         for(int i=m.first;i<m.first+m.count;++i){
             double q=s.machines.at(i).load;
-            require(q>=0&&q<=s.machines[i].capacity(m)+eps,"machine capacity "+m.key);
+            if(!fcc::rates::atMost(q,s.machines[i].capacity(m)))throw Blocked("machine capacity "+m.key);
             total+=q;
             for(auto& pin:m.pins)required[i][pin.key]+=pin.amount*q;
             for(auto& [k,amount]:m.draw)returns[i][k]=amount*q;
@@ -54,7 +107,8 @@ Balance solve_static(ProductionView v){
     }
     for(auto& c:s.circuits){
         boundary.at(c.key)-=c.input-c.output;
-        double cap=p.hw.capacity(c.tier,c.input>0||c.opposedOutput);
+        double cap=p.hw.capacity(c.tier,(c.input>0&&!sharedInlet(s,c))||c.opposedOutput||c.laneSupply);
+        LaneSupply lanes;
         if(c.fluid){
             // A connected pipe is a shared volume. The ordering used by the
             // balance ledger does not define serial cuts as it does on a belt.
@@ -67,6 +121,7 @@ Balance solve_static(ProductionView v){
         auto apply=[&](int i,double rate,int group,bool buffered=false){
             level+=rate;
             if(!c.fluid&&level>cap+eps)throw Blocked("lane capacity",group,c.key);
+            if(c.through&&level>c.input+eps)throw Blocked("through belt capacity",group,c.key);
             if(level< -eps)throw Blocked("unsupplied consumer",group,c.key);
             if(!c.fluid)result.peak=max(result.peak,level/cap);
             if(buffered&&rate>0){
@@ -110,6 +165,8 @@ Balance solve_static(ProductionView v){
                 returns.at(t.taps[0].machine).at(t.key)+=t.taps[1].amount;
             }
             for(auto& tap:t.taps){
+                if(c.laneSupply&&lanes.pass(s,tap,t.dir)>p.hw.capacity(c.tier)+eps)
+                    throw Blocked("deposit lane capacity",t.group,c.key);
                 if(!c.fluid){
                     auto& arm=s.assets.at(tap.arm);
                     double armRate=arm.armRate(p.hw,false,t.key);
@@ -136,37 +193,104 @@ Balance solve_static(ProductionView v){
     return result;
 }
 
-// Dynamic programming over ordered source and sink prefixes. Each cell has
-// two possible last stations. Capacity is independent of order at that cell.
-vector<int> interleave(const Problem& p,const FactoryState& s,const string& key,vector<int> a,vector<int> b,double cap){
+// A downstream subset can draw more than its mean share, up to installed
+// speed or the whole recipe's planned consumption. Count that recipe once.
+struct Withdrawals {
+    const Problem& p;
+    const FactoryState& s;
+    map<int,double> planned;
+    int row(const Tap& u)const{return u.machine<0?-1:p.owner.at(u.machine);}
+    Withdrawals(const Problem& problem,const FactoryState& state,const vector<int>& sinks):p(problem),s(state){
+        for(int id:sinks)for(auto& u:s.tracks[id].taps)if(u.amount<0)planned[row(u)]-=u.amount;
+    }
+    double add(int id,map<int,double>& installed)const{
+        double extra=0;
+        for(auto& u:s.tracks[id].taps)if(u.amount<0){
+            int key=row(u);
+            auto& before=installed[key];
+            double after=min(planned.at(key),before+peakRate(p,s,u));
+            extra+=after-before;before=after;
+        }
+        return extra;
+    }
+};
+struct SupplyOrder {
+    int cost=INT_MAX;
+    vector<int> tracks;
+};
+
+// For the same bounded station count as the orientation scheduler, a
+// visited set fixes the inventory. No relative order of producers or
+// consumers is prescribed. Retain the cheapest route to each last stop.
+constexpr int exactStops=14;
+SupplyOrder mixedSupply(const FactoryState& s,const Withdrawals& demand,vector<int> ids,
+                        const vector<int>& sinks,double cap,double inlet){
+    int sources=(1<<ids.size())-1;
+    ids.insert(ids.end(),sinks.begin(),sinks.end());
+    int n=int(ids.size()),all=(1<<n)-1;
+    vector<double> amount(n),high(n),low(n);
+    double residual=inlet;
+    for(int i=0;i<n;++i){
+        for(auto& tap:s.tracks[ids[i]].taps){
+            amount[i]+=tap.amount;
+            high[i]=max(high[i],amount[i]);low[i]=min(low[i],amount[i]);
+        }
+        residual+=amount[i];
+    }
+    struct Cell {int cost=INT_MAX,previous=-1;};
+    vector<Cell> dp((all+1)*n);
+    auto at=[&](int used,int i)->Cell&{return dp[used*n+i];};
+    for(int used=0;used<all;++used){
+        double level=inlet;
+        for(int i=0;i<n;++i)if(used&(1<<i))level+=amount[i];
+        if(level< -eps||level>cap+eps)continue;
+        if((used&sources)==sources){
+            map<int,double> installed;
+            double remaining=residual;
+            for(int i=0;i<n;++i)if(!(used&(1<<i)))remaining+=demand.add(ids[i],installed);
+            if(remaining>cap+eps)continue;
+        }
+        for(int i=0;i<n;++i){
+            int bit=1<<i,next=used|bit;
+            if(next==used||level+low[i]< -eps||level+high[i]>cap+eps)continue;
+            auto& t=s.tracks[ids[i]];
+            if(t.mate>=0&&next!=all)continue;
+            double after=level+amount[i];
+            int penalty=amount[i]<0&&(next&sources)!=sources?int(120./(1.+after)):
+                amount[i]>0&&used&&next!=all?int(120./(1.+cap-after)):0;
+            auto& dest=at(next,i);
+            if(!used)dest.cost=penalty;
+            for(int j=0;j<n;++j)if(at(used,j).cost!=INT_MAX){
+                int d=at(used,j).cost+distance(s.tracks[ids[j]].end(),t.start())+penalty;
+                if(d<dest.cost)dest={d,j};
+            }
+        }
+    }
+    SupplyOrder result;
+    int last=-1;
+    for(int i=0;i<n;++i)if(at(all,i).cost<result.cost){result.cost=at(all,i).cost;last=i;}
+    while(last>=0){
+        result.tracks.push_back(ids[last]);
+        int prev=at(all,last).previous;
+        all^=1<<last;last=prev;
+    }
+    ranges::reverse(result.tracks);
+    return result;
+}
+
+// On long lines compare bounded orders. Each such DP considers all
+// capacity-feasible interleavings of its two sequences.
+SupplyOrder orderedSupply(const FactoryState& s,const Withdrawals& demand,
+                          const vector<int>& a,const vector<int>& b,double cap,double inlet){
     int n=int(a.size()),m=int(b.size());
     vector<double> supply(n+1),use(m+1);
+    supply[0]=inlet;
     auto& t=s.tracks;
     for(int i=0;i<n;i++)supply[i+1]=supply[i]+t[a[i]].rate();
     for(int j=0;j<m;j++)use[j+1]=use[j]-t[b[j]].rate();
-    // Pool production before any withdrawals wherever lane capacity permits.
-    // This preserves reachability when the game redistributes machine loads.
-    if(supply.back()<=cap+eps){
-        a.insert(a.end(),b.begin(),b.end());
-        return a;
-    }
-    // A contract allocates crafts to a whole process, not to each machine.
-    // A subset downstream of a supply cut may therefore run faster than
-    // its mean share. Bound it by both its installed capacity and the total
-    // planned consumption of its process. A full process is counted once.
     vector<double> suffix(m+1);
-    map<int,double> planned,installed;
-    for(int id:b)for(auto& tap:t[id].taps)if(tap.amount<0)
-        planned[tap.machine<0?-1:p.owner.at(tap.machine)]-=tap.amount;
-    for(int j=m-1;j>=0;--j){
-        suffix[j]=suffix[j+1];
-        for(auto& tap:t[b[j]].taps)if(tap.amount<0){
-            int row=tap.machine<0?-1:p.owner.at(tap.machine);
-            double& after=installed[row];
-            double next=min(planned.at(row),after+peakRate(p,s,tap));
-            suffix[j]+=next-after;after=next;
-        }
-    }
+    map<int,double> installed;
+    for(int j=m-1;j>=0;--j)suffix[j]=suffix[j+1]+demand.add(b[j],installed);
     struct Cell{int cost=100000000,prev=-1;};
     vector<array<Cell,2>> dp((n+1)*(m+1));
     const int stride=m+1;
@@ -193,20 +317,48 @@ vector<int> interleave(const Problem& p,const FactoryState& s,const string& key,
         }
     }
     int last=supply.back()>use.back()+eps&&at(n,m,0).cost<at(n,m,1).cost?0:1;
-    if(at(n,m,last).prev<0){
-        int largest=-1;
-        for(auto& track:t)if(track.key==key&&track.taps.size()>1&&
-                (largest<0||abs(track.rate())>abs(t[largest].rate())))
-            largest=int(&track-t.data());
-        throw Blocked("no capacity-feasible supply order",largest<0?-1:t.at(largest).group,key);
-    }
-    vector<int> result;
+    if(at(n,m,last).prev<0)return {};
+    SupplyOrder result;
+    result.cost=at(n,m,last).cost;
     for(int side=last;n+m;){
         int prev=at(n,m,side).prev;
-        result.push_back(side?b[--m]:a[--n]);side=prev;
+        result.tracks.push_back(side?b[--m]:a[--n]);side=prev;
     }
-    ranges::reverse(result);
+    ranges::reverse(result.tracks);
     return result;
+}
+
+vector<int> interleave(const Problem& p,const FactoryState& s,const string& key,vector<int> a,vector<int> b,
+                       double cap,double inlet=0){
+    double supplied=inlet;
+    for(int id:a)supplied+=s.tracks[id].rate();
+    if(supplied<=cap+eps){
+        a.insert(a.end(),b.begin(),b.end());
+        return a;
+    }
+    Withdrawals demand(p,s,b);
+    SupplyOrder best;
+    if(a.size()+b.size()<=exactStops)best=mixedSupply(s,demand,a,b,cap,inlet);
+    else{
+        auto orders=[&](const vector<int>& ids){
+            vector<vector<int>> result{ids};
+            auto sorted=ids;
+            for(int sign:{1,-1}){
+                ranges::stable_sort(sorted,{},[&](int i){return sign*abs(s.tracks[i].rate());});
+                if(ranges::find(result,sorted)==result.end())result.push_back(sorted);
+            }
+            return result;
+        };
+        auto src=orders(a),dst=orders(b);
+        for(auto& from:src)for(auto& to:dst){
+            auto order=orderedSupply(s,demand,from,to,cap,inlet);
+            if(order.cost<best.cost)best=move(order);
+        }
+    }
+    if(!best.tracks.empty())return move(best.tracks);
+    const Track* largest=nullptr;
+    for(auto& t:s.tracks)if(t.key==key&&t.taps.size()>1&&(!largest||abs(t.rate())>abs(largest->rate())))largest=&t;
+    throw Blocked("no capacity-feasible supply order",largest?largest->group:-1,key);
 }
 // The first pass allocates supply. Once the order and orientation of the
 // stops are known, project their real access points onto the requested edges.
@@ -330,10 +482,13 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 double input=role==Port::incoming?max(0.,boundary):0.;
                 double output=role==Port::dispatch?max(0.,-boundary):0.;
                 int maxTier=input?p.maxTier:p.hw.count();
-                if(abs(q)>p.hw.capacity(maxTier,input>0)+eps)throw Blocked("inventory belt capacity",-1,k);
-                int tier=min(maxTier,p.hw.tier(abs(q)*1.07,input>0));
+                bool lanes=!input&&!output&&abs(q)>p.hw.capacity(1)+eps&&
+                    ranges::count_if(path,[&](int id){return s.tracks[id].rate()>0;})>1;
+                if(abs(q)>p.hw.capacity(maxTier,input>0||lanes)+eps)throw Blocked("inventory belt capacity",-1,k);
+                int tier=min(maxTier,p.hw.tier(abs(q)*(lanes?1.:1.07),input>0||lanes));
                 for(int id:path)s.tracks[id].tier=tier;
                 s.circuits.push_back({k,false,tier,move(path),input,output,{},{}});
+                s.circuits.back().laneSupply=lanes;
             }
             continue;
         }
@@ -382,7 +537,7 @@ void allocate(const Problem& p,FactoryState& s,int variant){
         // Size the inlet for that cut as well, before either path is routed.
         bool paired=ranges::any_of(dst,[&](int i){return s.tracks[i].mate>=0;});
         if(paired&&boundary>0&&p.entry(k).through)throw Blocked("mixed terminal cannot continue",-1,k);
-        bool both=boundary>0&&!paired;
+        bool both=boundary>0&&!paired&&src.empty();
         double cap=p.hw.capacity(maxTier,both);
         auto emit=[&](vector<int> tracks,double input,double output){
             double peak=input,total=input;
@@ -393,7 +548,39 @@ void allocate(const Problem& p,FactoryState& s,int variant){
             for(int i:tracks)s.tracks[i].tier=tier;
             s.circuits.push_back({k,false,tier,move(tracks),input,output,{},{}});
         };
-        if(p.centralized&&boundary>cap+eps){
+        // Alternate traversal proposals may use two independent belts at a
+        // lower grade. Split only on complete matched station cuts: neither
+        // branch may rely on an imaginary transfer from the other belt.
+        if(variant&&boundary==0&&src.size()>1&&dst.size()>1&&
+           !p.feeds.contains(k)&&!paired&&ranges::none_of(ids,[&](int id){return s.tracks[id].ordered;})){
+            double total=0;
+            for(int id:src)total+=s.tracks[id].rate();
+            int whole=p.hw.tier(total*1.07);
+            double a=0,b=0,best=total;
+            size_t cutA=0,cutB=0,j=0;
+            for(size_t i=1;i<src.size();++i){
+                a+=s.tracks[src[i-1]].rate();
+                while(j<dst.size()&&b<a-eps)b-=s.tracks[dst[j++]].rate();
+                double peak=max(a,total-a);
+                if(j<dst.size()&&abs(a-b)<eps&&peak<best&&peak<=cap+eps&&p.hw.tier(peak*1.07)<whole){
+                    cutA=i;cutB=j;best=peak;
+                }
+            }
+            if(cutA){
+                vector<int> left(src.begin(),src.begin()+cutA),right(src.begin()+cutA,src.end());
+                left.insert(left.end(),dst.begin(),dst.begin()+cutB);
+                right.insert(right.end(),dst.begin()+cutB,dst.end());
+                emit(move(left),0,0);emit(move(right),0,0);
+                continue;
+            }
+        }
+        if(boundary>0&&!src.empty()){
+            if(boundary>cap+eps)throw Blocked("shared inlet capacity",-1,k);
+            // Reserve the entire continuation on every cut, even where
+            // an internal producer replenishes an earlier withdrawal.
+            double available=p.entry(k).through?boundary:cap;
+            emit(interleave(p,s,k,src,dst,available,boundary),boundary,0);
+        }else if(p.centralized&&boundary>cap+eps){
             // The inlet plan was cut at machine withdrawals. Reconstruct
             // its physical branches and derive port rates from their taps.
             if(paired||!src.empty())throw Blocked("invalid balanced inlet",-1,k);

@@ -68,6 +68,8 @@ local function init(c)
     end
   end
   c.rules=f.input_rules or {}
+  c.limits={}
+  for k,q in pairs(f.input_limits or {}) do c.limits[k]=tostring(q) end
   c.inventory=f.reserves~=nil
   c.stock={}
   for fluid in pairs(d.consumers) do c.stock[fluid]={chosen={}} end
@@ -110,7 +112,17 @@ local function layout(parent,c,w)
   select_one(parent,"厂区外形",shapes,o.shape or "auto",{cc="optimization",key="shape"})
   select_one(parent,"生产设备",{{"fixed","固定机器、插件和配方"},{"resize","按交付量重算台数"}},
     f.fixed_machines and "fixed" or "resize",{cc="machines"}).enabled=not (c.inventory or c.form.startup)
-  select_one(parent,"交付方式",{{"belt","传送带或管道"},{"chest","成品箱"}},f.delivery,{cc="setting",key="delivery"})
+  if f.optimize_beacons~=nil then
+    parent.add{type="checkbox",caption="自动优化插件塔覆盖",state=f.optimize_beacons,tags={cc="optimize_beacons"}}
+    label(parent,"按实测速度分配每台机器的负载。允许重算设备时同时优化机数。关闭后每台保持规划覆盖数，仍可共用塔。",W.DIM,w)
+  end
+  for k,q in pairs(c.form.objectives or {}) do
+    label(parent,{"",title("entity",k),"   ",W.service_rate(k,q),"    由设备直接交付"},W.BLUE,w)
+  end
+  local products=next(c.form.targets)~=nil
+  if products then
+    select_one(parent,"实物交付",{{"belt","传送带或管道"},{"chest","成品箱"}},f.delivery,{cc="setting",key="delivery"})
+  end
   if next(c.form.surplus or {}) then
     select_one(parent,"副产物出口",{{"","随成品交付"},{"top-right","右上角集中外排"},{"bottom-right","右下角集中外排"}},
       f.surplus_output or "",{cc="setting",key="surplus_output"})
@@ -118,21 +130,24 @@ local function layout(parent,c,w)
   end
   if next(c.form.outlet_rules or {}) then
     label(parent,"厂内优先 · 外排保留量",W.GOLD,w)
-    label(parent,"留空按首批需求计算。循环料还要考虑在制量，并多留一批。外排只取余量。",W.DIM,w)
+    label(parent,"留空自动计算。能稳定净增的回路从完工增量中分出少量成品，剩余用于扩产。手填时仍保留指定库存。",W.DIM,w)
     for _,key in ipairs(keys(c.form.outlet_rules)) do
       local v=c.form.outlet_rules[key]
       local e=integer(parent,title(v.kind,key),f.outlet_reserves and f.outlet_reserves[key],{cc="outlet_minimum",key=key})
       label(e.parent,"自动 "..number(v.automatic),W.DIM)
     end
   end
+  select_one(parent,"信号网络",{{"none","无信号"},{"minimal","最少信号"},{"auto","自动"},{"strong","强控制"}},f.signals,
+    {cc="setting",key="signals"})
+  label(parent,"无信号要求纯物理分配。最少信号优先减少红绿线。自动平衡抢料，强控制还会检查上游分支。原料充足时放开抓取。",W.DIM,w)
   select_one(parent,"末端限产",{{"off","关闭"},{"quota","按完工脉冲限产"}},f.regulation,
-    {cc="setting",key="regulation"}).enabled=f.delivery~="chest"
+    {cc="setting",key="regulation"}).enabled=products and f.delivery~="chest"
   label(parent,"编译器在满足生产计划的方案中，综合比较主体面积与建造采集工时。",W.DIM,w)
   integer(parent,"每组机器上限",f.limit,{cc="limit"})
   label(parent,c.form.startup and "启动投料按计划中的固定机数配置。"
     or c.inventory and "库存分流启用时保留计划中的设备和加工量。"
     or f.fixed_machines and "保留本次导入的机器、插件、燃料及计划加工量。"
-    or "按交付量和原料上限重新计算使用的台数。",W.DIM,w)
+    or "按交付量重算台数，遵守已填写的原料上限。",W.DIM,w)
 end
 local function edge_hint(rules)
   local axis
@@ -163,7 +178,7 @@ function F.startup_reason(parent,sources,w)
 end
 local function inputs(parent,c,w)
   local f=c.form.settings
-  for _,stock in ipairs(keys(c.form.accumulation)) do
+  for _,stock in ipairs(keys(c.form.accumulation or {})) do
     local v=c.form.accumulation[stock]
     label(parent,{"","自动积累 ",title("item",v.material)," × ",v.batch,"，为 ",title("item",stock),
       " 预留至少 ",v.required," 件空间。无需额外投料。"},W.BLUE,w)
@@ -194,16 +209,20 @@ local function inputs(parent,c,w)
   end
   select_one(parent,"原料入口",{{"distributed","分散输入 · 就近供货"},{"centralized","集中输入 · 同料并排"}},
     f.input_layout,{cc="setting",key="input_layout"})
-  select_one(parent,"每条带速上限",{{0,"按允许带组选择"},{1,"15 / 秒"},{2,"30 / 秒"},{3,"45 / 秒"},{4,"60 / 秒"}},
+  select_one(parent,"单条入口带速上限",{{0,"按允许带组选择"},{1,"15 / 秒"},{2,"30 / 秒"},{3,"45 / 秒"},{4,"60 / 秒"}},
     f.input_tier,{cc="setting",key="input_tier"})
   label(parent,f.input_layout=="centralized" and "同料入口并排，同种物品按入口均分需求。同侧不同原料组之间至少留两格。"
     or "允许同种原料由多个入口供给不同机列。",W.DIM,w)
+  label(parent,"规划用量仅供参考。右栏填写每秒上限，留空不限。同料共用上限，贯通带只计本厂取用量。",W.DIM,w)
   for _,k in ipairs(keys(c.form.supplies)) do
     local n=c.form.supplies[k]
     local rule=c.rules[k]
     local value=rule and rule.edge..(rule.through and "+" or "") or ""
-    select_one(parent,{"",title(n.kind,k),"  ",number(n.supply)," /s"},edges,value,
-      {cc="edge",key=k},n.kind=="item" and #edges or 5)
+    local r=field(parent,{"",title(n.kind,k),"  ",number(n.supply)," /s"})
+    select_one(r,nil,edges,value,{cc="edge",key=k},n.kind=="item" and #edges or 5)
+    local limit=r.add{type="textfield",numeric=true,allow_decimal=true,allow_negative=false,
+      text=c.limits[k] or "",tags={cc="input_limit",key=k},tooltip={"",title(n.kind,k)," 每秒进料上限，留空不限"}}
+    limit.style.width=110
   end
   label(parent,edge_hint(c.rules),W.DIM,w).name="edge_hint"
 end
@@ -305,14 +324,14 @@ function F.accept(parent,c)
   local choices={}
   local chest=(c.tab=="report" and c.delivery or c.form.settings.delivery)=="chest"
   for _,k in ipairs(c.accepts) do
-    if k=="static" or (not chest and k==(c.form.startup and "cold" or "warm")) then
+    if k=="static" or (not chest and not c.form.objectives and k==(c.form.startup and "cold" or "warm")) then
       choices[#choices+1]={k,k=="static" and "静态复核" or k=="cold" and "FB 冷启动" or "FB 热启动"}
     end
   end
-  if chest then c.accept="static" end
+  if chest or c.form.objectives then c.accept="static" end
   local picker=select_one(parent,nil,choices,c.accept,{cc="accept"})
   if #choices==1 then
-    picker.tooltip=chest and "入箱交付仅支持静态复核。" or "本机后端未启用独立的 FB 实测环境。"
+    picker.tooltip=c.form.objectives and "设备直接交付按实装产能静态复核。" or chest and "入箱交付仅支持静态复核。" or "本机后端未启用独立的 FB 实测环境。"
   end
 end
 
@@ -325,7 +344,9 @@ function F.change(c,e)
   if a=="device" then c.devices[k][t.name]=e.state or nil
   elseif a=="single" then c.devices[k]={[value]=true}
   elseif a=="limit" then f.limit=tonumber(e.text)
+  elseif a=="input_limit" then c.limits[k]=e.text~="" and e.text or nil
   elseif a=="machines" then f.fixed_machines=value=="fixed" refresh=true
+  elseif a=="optimize_beacons" then f.optimize_beacons=e.state
   elseif a=="budget" then f.optimization[k]=tonumber(e.text)
   elseif a=="adjustable" then
     f.adjustable=e.state
@@ -372,10 +393,18 @@ function F.settings(c)
   for _,v in ipairs(budgets) do
     if v[1]~="max_area" and not f.optimization[v[1]] then error("请填写"..v[2].."。",0) end
   end
-  local out={optimization=f.optimization,limit=f.limit,fixed_machines=f.fixed_machines,
+  local out={optimization=f.optimization,limit=f.limit,fixed_machines=f.fixed_machines,optimize_beacons=f.optimize_beacons,
     outlet_reserves=f.outlet_reserves,
-    delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,input_tier=f.input_tier,
+    delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,signals=f.signals,input_tier=f.input_tier,
     input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}
+  if next(c.limits) or f.input_limits then
+    out.input_limits={}
+    for k,text in pairs(c.limits) do
+      local q=tonumber(text)
+      if not q or q<=0 or q==math.huge then error(k.." 每秒进料上限需大于零，留空表示不限。",0) end
+      out.input_limits[k]=q
+    end
+  end
   for _,group in ipairs(groups) do
     local k=group[1]
     if used(c,k) then

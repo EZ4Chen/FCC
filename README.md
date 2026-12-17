@@ -6,11 +6,11 @@
 
 [下载后端](https://github.com/EZ4Chen/FCC/releases/latest) · [游戏 Mod](https://mods.factorio.com/mod/factorycc) · [从源码构建](#从源码构建) · [工程结构](docs/architecture.md) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
-**0.2.5 后端修订版（r2）**　改进回路启动、插件塔混合覆盖和建造工时核算。程序仍显示 0.2.5。游戏内编译请使用支持手动同步 FP 的新版 Mod，旧版自动同步的 Mod 与本次后端协议不匹配。
+**[0.2.6 更新说明](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.6)**　新增跨配方共用插件塔、四档信号网络、蒸汽发电和研究点数目标。铀增殖可以边扩产边出货。升级时请同时更新 Mod 和后端，在游戏里重新同步 FP 规划。
 
 ## 下载后端
 
-[**FactoryCC 0.2.5 r2 · Windows x64 · CPU 和可选 CUDA**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.5-r2/FactoryCC-Backend-0.2.5-win-x64.zip)
+[**FactoryCC 0.2.6 · Windows x64 · CPU 和可选 CUDA**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.6/FactoryCC-Backend-0.2.6-win-x64.zip)
 
 解压后让 **`FactoryCC.exe` 和 `factorycc.dll` 留在同一个文件夹**，请勿混用不同版本的文件。从旧版升级需要退出旧后端。使用 Steam 联动时，请在新目录重新运行 `.\FactoryCC.exe --install`。
 
@@ -56,7 +56,9 @@
 ## 看懂结果
 
 - **空间和费用**　综合主体面积和布局用料的标准采集工时推荐一张蓝图。物品入口专用的首对地下带和标识常量运算器不计入主体。预留用地与拼接请看完整尺寸。未估价项和额定功耗单列。
-- **插件塔**　在 Factory Planner 中设置 Coverage、塔型和插件。FCC 可以在同一道工序内混合不同的覆盖数，按游戏实测值检查每台机器的速度和取放能力，并保持计划流量。报告分别列出塔数、覆盖分布和用电。
+- **插件塔**　在 Factory Planner 中设置 Coverage、塔型和插件。打开「自动优化插件塔覆盖」后，不同配方的机器可以共用塔。选择「重算机数」还可以一起优化塔数和机数。报告分别列出塔数、实际覆盖和用电。
+- **供料与信号**　FP 的规划用量表示达产所需的供料速度。原料上限留空即不限。默认「自动」在多种成品争用物品带时调节分配。还可选「无信号」「最少信号」或「强控制」。
+- **发电与研究**　蒸汽机直接交付电力，研究中心直接产出研究点数。报告对比计划值和实装产能。电动供煤臂需要启动电力，研究需要选中对应科技。此类目标在 FCC 内仅提供静态复核，含易腐物料的计划暂不支持。
 - **副产物**　可选右上角或右下角集中外排，优先保留厂内回用量。厂外必须及时接走剩余物料。
 - **复杂产线**　持续接收成品和副产物，避免反向堵塞。回流按单批进出量单独展示。能自动积累的概率回路会按首批需求、掉率、堆叠和箱容安排缓冲，报告列出停料门限。需要外部投料时，按清单使用木箱、独立机器人配送或启动液入口。网页的「定位启动投料」可以查看具体位置。
 - **模组能力**　可选支持 [Bob’s Adjustable Inserters](https://mods.factorio.com/mod/bobinserters)。取放范围受原型与当前研究限制。其他模组的可用设备以本次采集结果为准。使用自定义取放坐标的蓝图需要相应的游戏环境。
@@ -96,11 +98,11 @@ cmake --build --preset win-x64 --target package
 
 在 `build/win-x64/` 下分别取得 `FactoryCC-Backend-<版本>-win-x64.zip` 和 `factorycc_<版本>.zip`。两种预设使用同一套 C++20 编译器源码。需要了解从生产计划到可重放设计的流程，请看[工程结构](docs/architecture.md)和[操作手册](docs/guide.md)。
 
-**源码归档**　[下载 0.2.5 r2 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.5-r2.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
+**源码归档**　[下载 0.2.6 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.6.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
 
 ## English quick start
 
-FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. For 0.2.5 r2, use the manual-sync mod. The matching mod source is in [mods/factorycc](mods/factorycc).
+FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. Use the [0.2.6 backend](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.6) with FactoryCC 0.2.6 from the [Factorio Mod Portal](https://mods.factorio.com/mod/factorycc). The Mod source is in [mods/factorycc](mods/factorycc).
 
 - **Offline demo** — Extract both files together. Open PowerShell in that directory and run `.\FactoryCC.exe --web`. Click **编译蓝图** to compile the bundled example and **复制蓝图** to copy the result.
 - **In game** — Enable Factory Planner and the matching FactoryCC mod from the Factorio Mod Portal. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single player, select a solved factory, press **Ctrl + Shift + F** and click **导入 FP 规划**. Use **同步 FP 规划** to pull later changes.
