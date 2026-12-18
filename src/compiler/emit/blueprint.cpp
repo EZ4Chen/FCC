@@ -326,6 +326,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         obj["column"]=1+layout.at("width").get<int>()/2+int(floor(pos.at("x").get<double>()));
         obj["row"]=1+layout.at("height").get<int>()/2+int(floor(pos.at("y").get<double>()));
     };
+    for(auto& port:result.summary["ports"])location(port,stoi(str(port.at("entity_id"))));
     if(ir.contains("surplus_output")){
         // Verify the actual blueprint mouths independently of the placer's
         // port ordering, including parallel belts and isolated pipe mouths.
@@ -341,7 +342,6 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
             auto& net=ir.at("nets").at(k);
             if(!net.contains("surplus"))continue;
             int id=stoi(str(port.at("entity_id")));
-            location(port,id);
             int x=port.at("column"),y=port.at("row");
             int lane=horizontal?w-x:top?y-1:h-y;
             ensure(port.at("position")==layout.at("entities").at(id-1).at("position")&&
@@ -439,7 +439,6 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.summary["branch_flows"]=move(branches);
     map<pair<string,string>,vector<double>> groups;
     for(auto& p:result.summary["ports"])if(p.at("role")=="input"&&p.contains("loader")){
-        location(p,stoi(str(p.at("entity_id"))));
         if(ir.value("input_layout","distributed")=="centralized"){
             double q=p.at("required_rate");
             ensure(q<=p.at("capacity").get<double>()+1.e-6,fcc::tr("取料量超过入口带速","Pickup rate exceeds inlet belt speed"));

@@ -128,8 +128,10 @@ void exercise(const J& hw){
         split["optimization"].update(J{{"islands",1},{"passes",3},{"rounds",0}});
         auto graded=run(split);
         J exits=J::object();
-        for(auto& v:graded.layout.at("ports"))if(v.at("role")=="output")
+        for(auto& v:graded.summary.at("ports"))if(v.at("role")=="output"){
+            check(v.at("row")>0&&v.at("column")>0,"missing grade outlet coordinates in report");
             exits[fcc::str(v.at("quality"))]=v.at("required_rate");
+        }
         check(graded.summary.at("sorting").at("filters")==2&&exits==upgraded.summary.at("quality_rates").at("part"),
               "assembler output grades must reach distinct belts at their measured rates");
         auto invalidMix=high;
