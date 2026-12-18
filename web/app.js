@@ -233,6 +233,9 @@ function fill(){
   }
   for(const k of ['limit','delivery','surplus_output','regulation','signals','input_tier','input_layout'])$(k).value=s[k]??''
   for(const k of keys(bounds))$(k).value=s.optimization[k]
+  $('searchMode').value=s.optimization.mode
+  $('intensity').value=s.optimization.intensity
+  for(const k of ['auto_workers','auto_limit'])$(k).checked=s.optimization[k]
   $('max_area').value=s.optimization.max_area??''
   $('feedback').checked=s.optimization.feedback
   setShape(s.optimization.shape)
@@ -245,6 +248,15 @@ function fill(){
   showInputs(p,s);showDevices(p,s);refresh()
 }
 function refresh(){
+  const automatic=$('searchMode').value==='auto'
+  $('intensity').disabled=!automatic
+  for(const k of ['workers','limit','rounds','islands','samples','passes']){
+    const hidden=k==='workers'?$('auto_workers').checked:k==='limit'?$('auto_limit').checked:automatic
+    $(k).disabled=hidden
+    $(k).parentElement.hidden=hidden
+  }
+  const g=state.plan.graph
+  $('autoHint').textContent=automatic?'首轮直接参与评选。规划含 '+g.freedom.groupable_rows+' 道可分组工序、'+g.constraints.return_materials+' 种回流物料，每道工序最多 '+g.constraints.max_inputs+' 种输入。实际分配见验收报告。':'按指定的起点数、轮次和内循环上限试排。'
   const chest=$('delivery').value==='chest'
   if(chest){$('accept').value='static';$('regulation').value='off'}
   const direct=!!state.plan.objectives&&!keys(state.plan.targets).length
@@ -285,7 +297,10 @@ function settings(){
     f.outlet_reserves[input.dataset.material]=+input.value
   }
   if(!$('armOption').hidden)f.adjustable=$('adjustable').checked
-  for(const key of keys(bounds))f.optimization[key]=+$(key).value
+  Object.assign(f.optimization,{mode:$('searchMode').value,intensity:$('intensity').value,
+    auto_workers:$('auto_workers').checked,auto_limit:$('auto_limit').checked})
+  if(f.optimization.auto_limit)f.limit=state.plan.settings.limit
+  for(const key of keys(bounds))if(!$(key).disabled)f.optimization[key]=+$(key).value
   if($('max_area').value)f.optimization.max_area=+$('max_area').value
   for(const el of $('deviceRows').children)if(!el.hidden){
     const key=el.dataset.group
@@ -603,6 +618,11 @@ function report(){
   if(profile)nodes.push(node('p',profile.partitions+' 种分组，'+profile.structures+' 种结构。试排 '+profile.attempts+' 次，静态复核通过 '+profile.feasible_seen+' 次，得到 '+profile.unique_layouts+' 个不同布局。共收录 '+profile.valid+' 个候选。'))
   if(profile?.paired_attempts)nodes.push(node('p','其中成对排布试排 '+profile.paired_attempts+' 次，收录 '+profile.paired_valid+' 个候选。成对排布按完整组合枚举，单独计数。'))
   if(profile?.equipment_limited)nodes.push(node('p','搜索预算内还有未试排的设备或机数组合。'))
+  if(profile?.allocation){
+    const a=profile.allocation,c=profile.config
+    nodes.push(node('p',(c.mode==='auto'?'自动':'手动')+' · '+a.budget+' 次预算 · '+c.workers+' 个线程 · 每组上限 '+r.profile.limit+' 台 · 种子 '+c.seed))
+    nodes.push(table(['轮次','各起点额度','试排 / 通过','耗时','依据'],a.rounds.map(t=>[t.round,t.limits.join(' / '),t.attempts+' / '+t.verified,fmt(t.elapsed_ms)+' ms',t.reason+(t.stop?'。'+t.stop:'')])))
+  }
   if(profile){
     const b=profile.branches
     nodes.push(node('p','分组搜索中，'+b.sampled+' 个分支达到样本要求，'+b.incomplete+' 个未达到。'+b.scanned+' 个分支扫完了当前机位的一格平移和旋转，'+b.budget_limited+' 个用尽了分配的预算。'))
@@ -653,7 +673,7 @@ function change(){
   if(state.result)state.edited=true
   refresh();lock(state.busy);figures();showSummary();message()
 }
-for(const [id,[name,lo,hi]] of Object.entries(bounds))$('budgets').append(numeric(name,lo,hi,id))
+for(const [id,[name,lo,hi]] of Object.entries(bounds))$(id==='workers'?'cpuBudget':'budgets').append(numeric(name,lo,hi,id))
 for(const [key,name,w,h] of shapeList){
   const b=action(name,()=>{setShape(key);change()})
   const shape=node('span'),icon=node('i')

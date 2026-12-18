@@ -22,6 +22,7 @@ struct Settings {
     bool feedback;
     double aspect=0;
     bool shareBeacons=true;
+    int budget=0;
     int band(const J& metrics,bool siteOnly=false)const{
         if(!aspect)return 0;
         auto distance=[&](double w,double h){return max(w/(h*aspect),h*aspect/w);};

@@ -59,6 +59,11 @@
           <label>信号网络<select id="signals"><option value="none">无信号</option><option value="minimal">最少信号</option><option value="auto">自动</option><option value="strong">强控制</option></select></label>
           <p class="note">无信号要求纯物理分配。最少信号优先减少红绿线。自动平衡抢料，强控制还会检查上游分支。原料充足时放开抓取。</p>
           <label>末端限产<select id="regulation"><option value="off">关闭</option><option value="quota">按完工脉冲限产</option></select></label>
+          <label>编译强度<select id="intensity"><option value="quick">快速 · 32 次</option><option value="standard">标准 · 128 次</option><option value="fine">精细 · 256 次</option></select></label>
+          <label>搜索参数<select id="searchMode"><option value="auto">自动</option><option value="manual">手动 · 高级设置</option></select></label>
+          <label class="check"><input id="auto_workers" type="checkbox">自动选择 CPU 线程数</label>
+          <div id="cpuBudget"></div>
+          <label class="check"><input id="auto_limit" type="checkbox">自动选择每组机器上限</label>
           <label>每组机器上限<input id="limit" type="number" min="1" max="32" required></label>
           <label>主体面积上限（格）<input id="max_area" type="number" min="1" max="300000" placeholder="留空不设上限"></label>
           <p class="note">主体按实体外框计，只排除每个物品入口的两个地下带端点和标识常量运算器。拼接按完整尺寸计算。</p>
@@ -91,6 +96,7 @@
           <label>寻路加速<select id="guide"></select></label>
           <label class="check"><input id="feedback" type="checkbox">将布线和供电反馈给布局</label>
           <hr><h3>搜索预算</h3>
+          <p class="note" id="autoHint"></p>
           <div id="budgets"></div>
           <p class="note">搜索预算决定尝试次数。只有完成布线、供电和物料复核的方案才能交付。</p>
           <hr><h3>运行环境</h3><p id="runtime" class="note"></p>

@@ -759,6 +759,7 @@ J lower(const J& snapshot){
     if(!ir.contains("space"))ir["space"]="free";
     if(!ir.contains("search"))ir["search"]="joint";
     if(!ir.contains("logistics"))ir["logistics"]="auto";
+    if(!ir.contains("optimization"))ir["optimization"]={{"mode","auto"},{"auto_workers",true},{"auto_limit",!ir.contains("limit")}};
     const J initial={{"limit",12},{"delivery","belt"},{"regulation","off"},{"signals","auto"},{"input_layout","distributed"},
                      {"input_tier",0},{"fixed_machines",true}};
     for(auto& [key,value]:initial.items())if(!ir.contains(key))ir[key]=value;

@@ -89,6 +89,13 @@ local function report(parent,c,w)
   if m.profile then
     local p=m.profile
     label(parent,"联合优化    "..p.partitions.." 种分组    "..p.structures.." 种结构    "..p.valid.." 个可行方案    "..number(p.total_ms).." ms",DIM,w)
+    if p.allocation then
+      label(parent,("预算 %d 次 · %d 线程 · 每组上限 %d 台 · 种子 %d"):format(p.allocation.budget,p.config.workers,p.limit,p.config.seed),DIM,w)
+      for _,row in ipairs(p.allocation.rounds or {}) do
+        label(parent,("第 %d 轮  %s  试排 %d 次，通过 %d 次  %s ms"):format(row.round,table.concat(row.limits," / "),row.attempts,row.verified,number(row.elapsed_ms)),DIM,w)
+        label(parent,row.reason..(row.stop and "。"..row.stop or ""),DIM,w)
+      end
+    end
   end
   if m.exchange then
     local e=m.exchange

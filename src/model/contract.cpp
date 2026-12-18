@@ -1,5 +1,6 @@
 #include <fcc/model.hpp>
 #include <fcc/model/beacons.hpp>
+#include <thread>
 
 namespace fcc {
 namespace {
@@ -157,10 +158,43 @@ void reserves(const J& ir,const map<string,set<string>>& consumers){
                 ensure(p.at("side")!="out"||ir.at("nets").at(str(p.at("net"))).at("demand")==0,"同一台机器不能按库存和配额同时控制");
 }
 }
+static J graphSize(const J& ir);
+static int rowLimit(const J& ir){
+    map<pair<string,string>,int> groups;
+    int longest=1;
+    for(auto& m:ir.at("modules")){
+        auto& n=groups[{str(m.at("machine")),str(m.at("recipe"))}];
+        n+=m.at("count").get<int>();
+        longest=max(longest,n);
+    }
+    return min(32,longest);
+}
 J searchSettings(const J& ir){
     J c=ir.value("optimization",J::object());
-    keys(c,{"seed","islands","rounds","samples","workers","passes","max_area","feedback","shape","guide"},"搜索参数");
+    keys(c,{"seed","islands","rounds","samples","workers","passes","max_area","feedback","shape","guide",
+            "mode","intensity","auto_workers","auto_limit"},"搜索参数");
+    c["mode"]=c.value("mode","manual");
+    c["intensity"]=c.value("intensity","standard");
+    ensure(one(str(c.at("mode")),{"auto","manual"})&&one(str(c.at("intensity")),{"quick","standard","fine"}),"无效的搜索模式或编译强度");
+    for(auto field:{"auto_workers","auto_limit"})c[field]=c.value(field,false);
     for(auto r:budgets)c[r.name]=c.contains(r.name)?number(c.at(r.name),r.lo,r.hi,r.name):r.initial;
+    if(c.at("mode")=="auto"){
+        auto g=graphSize(ir);
+        auto& freedom=g.at("freedom");auto& constraints=g.at("constraints");
+        bool small=g.at("machines")==1&&g.at("machine_ports")<=2&&freedom.at("equipment")==0&&freedom.at("beacons")==0;
+        bool coupled=constraints.at("return_materials")>0||constraints.at("shared_inputs")>0||
+                     constraints.at("max_inputs")>2||constraints.at("fixed_edges")>0;
+        bool wide=freedom.at("equipment")>0||freedom.at("beacons")>0||freedom.at("groupable_rows")>2;
+        int starts=small?1:wide&&!coupled?4:2;
+        int budget=c.at("intensity")=="quick"?32:c.at("intensity")=="fine"?256:128;
+        c["budget"]=budget;
+        int depth=small?8:coupled?32:16;
+        c["islands"]=starts;
+        c["passes"]=min(depth,budget/(2*starts));
+        c["rounds"]=budget<=2*starts*depth?1:2;
+        c["samples"]=2;
+    }
+    if(c.at("auto_workers")==true)c["workers"]=clamp(int(thread::hardware_concurrency()),1,min(16,c.at("islands").get<int>()));
     if(c.contains("max_area"))number(c.at("max_area"),1,300000,"面积上限");
     c["feedback"]=c.value("feedback",true);
     ensure(one(c.value("shape","auto"),{"auto","tall","portrait","square","landscape","wide"}),"无效厂区外形");
@@ -360,7 +394,8 @@ void validate(const J& ir){
 static J graphSize(const J& ir){
     const auto& rows=ir.at("modules");
     map<string,vector<int>> producers;
-    int machines=0,area=0;
+    int machines=0,area=0,groupable=0,equipment=0,towers=0,fluids=0,maxInputs=0;
+    map<string,int> consumers;
     int64_t ports=0;
     for(int i=0;i<int(rows.size());++i){
         const auto& row=rows[i];
@@ -368,8 +403,19 @@ static J graphSize(const J& ir){
         machines+=n;
         area+=n*side*row.at("size").at(1).get<int>();
         ports+=int64_t(n)*(row.at("ports").size()+row.contains("fuel"));
-        for(auto& pin:row.at("ports"))if(pin.at("side")=="out")
-            producers[str(pin.at("net"))].push_back(i);
+        if(n>1)++groupable;
+        if(row.contains("equipment")&&!ir.at("fixed_machines").get<bool>())equipment+=int(row.at("equipment").size());
+        if(row.contains("beacon")&&ir.value("optimize_beacons",true))++towers;
+        set<string> inputs;
+        if(row.contains("fuel"))inputs.insert(str(row.at("fuel").at("net")));
+        for(auto& pin:row.at("ports")){
+            auto k=str(pin.at("net"));
+            if(ir.at("nets").at(k).at("kind")=="fluid")fluids+=n;
+            if(pin.at("side")=="out")producers[k].push_back(i);
+            else inputs.insert(k);
+        }
+        for(auto& k:inputs)++consumers[k];
+        maxInputs=max(maxInputs,int(inputs.size()));
     }
     int edges=0;
     vector<int> seen(rows.size(),-1);
@@ -383,7 +429,12 @@ static J graphSize(const J& ir){
         for(auto& pin:rows[i].at("ports"))if(pin.at("side")=="in")consume(pin);
         if(rows[i].contains("fuel"))consume(rows[i].at("fuel"));
     }
+    auto shared=ranges::count_if(consumers,[](auto& entry){return entry.second>1;});
     return {{"steps",rows.size()},{"nets",ir.at("nets").size()},{"edges",edges},
+            {"freedom",{{"groupable_rows",groupable},{"beacons",towers},{"equipment",equipment}}},
+            {"constraints",{{"fluid_ports",fluids},{"max_inputs",maxInputs},{"shared_inputs",shared},
+                {"return_materials",retention::circulation(ir).size()},{"fixed_edges",ir.contains("input_rules")?ir.at("input_rules").size():0},
+                {"signal_mode",ir.value("signals","auto")}}},
             {"machines",machines},{"machine_limit",machineLimit},{"machine_ports",ports},{"machine_area",area}};
 }
 J prepareForm(const J& ir,const Catalog& catalog){
@@ -426,9 +477,11 @@ J prepareForm(const J& ir,const Catalog& catalog){
     if(!settings.contains("adjustable")&&ranges::any_of(form.at("options").at("arms"),[](const J& a){return a.contains("vectors");}))
         settings["adjustable"]=true;
     J cfg=searchSettings(ir);
+    cfg.erase("budget");
     if(!cfg.contains("shape"))cfg["shape"]="auto";
     if(!cfg.contains("guide"))cfg["guide"]="off";
     settings["optimization"]=cfg;
+    if(cfg.at("auto_limit")==true)settings["limit"]=rowLimit(ir);
     auto& allowed=settings["allowed_devices"];
     if(allowed.is_null())allowed=J::object();
     for(auto& [k,v]:form.at("defaults").items()){
@@ -466,11 +519,13 @@ J prepareForm(const J& ir,const Catalog& catalog){
 }
 J apply(const J& ir,const J& settings){
     keys(settings,controls,"编译设置");
-    for(auto required:{"limit","fixed_machines","delivery","regulation","input_layout","input_tier","allowed_devices","optimization"})
+    for(auto required:{"fixed_machines","delivery","regulation","input_layout","input_tier","allowed_devices","optimization"})
         ensure(settings.contains(required),string("未确认编译设置 ")+required);
     J result=ir;
     for(auto k:controls)if(k!="input_limits"&&k!="optimize_beacons")result.erase(string(k));
     result.update(settings);
+    if(result.at("optimization").value("auto_limit",false))result["limit"]=rowLimit(result);
+    else ensure(result.contains("limit"),"请填写每组机器上限");
     if(result.contains("input_limits")&&result.at("input_limits")==J::object())result.erase("input_limits");
     if(!result.contains("packing"))result["packing"]=result.at("regulation")=="quota"?"standard":"topology";
     protectLiquids(result);

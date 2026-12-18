@@ -5,6 +5,7 @@
 #include "search/fit.hpp"
 #include "search/capacity.hpp"
 #include "placement/paired_rows.hpp"
+#include "search/budget.hpp"
 namespace physical {
 // Read the stored poses of explicit designs created before physical row mapping.
 // Search never constructs these legacy groups or inherits saved placements.
@@ -61,24 +62,36 @@ struct Plant {
 };
 J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& elapsed,
            vector<FitWorkspace>& cache,J trace,J& selected){
-    Timer parallel(&elapsed.search);
     vector<Solution> done;
     int jobs=int(cache.size()),count=int(plants.size());
     // Split an island's finite passes among the plants assigned to it.
     // A separate workspace keeps every mapping bound to its own machines.
-    // The first generation examines every allocation. Later generations
-    // can only use evidence from completed jobs on this island.
+    // Decisions between generations use only completed batches. Always
+    // merge in job order, independently of the order workers returned.
     vector<Batch> batch((cfg.rounds+1)*jobs);
     deque<int> ready;
-    vector<int> remaining(cfg.islands),passes(jobs);
+    vector<int> passes(jobs);
+    Allocation allocation(cfg);
+    vector<Batch> paired(count);
+    {
+        Timer separate(&elapsed.paired);
+        for(int i=0;i<count;++i){
+            Settings budget=cfg;
+            budget.passes=cfg.passes/count+int(i<cfg.passes%count);
+            if(budget.passes)pairedCandidates(plants[i].problem,budget,limit,paired[i]);
+            allocation.paired+=trials(paired[i]);
+        }
+    }
+    Timer parallel(&elapsed.search);
     auto scheduleIsland=[&](int island,int gen){
+        int quota=allocation.limits[island];
         vector<int> order;
         for(int i=island;i<jobs;i+=cfg.islands)order.push_back(i);
         int active=int(order.size());
         // A closed parent needs one visit, independent samples and a
         // proposal beyond the minimum. Avoid fragmenting the same budget
         // into branches that cannot possibly complete their sample set.
-        if(gen&&cfg.feedback&&active>1&&active*(cfg.samples+2)>cfg.passes){
+        if(gen&&cfg.feedback&&active>1&&active*(cfg.samples+2)>quota){
             vector<int> rank(jobs,4),owners;
             vector<fcc::economy::Candidate> candidates;
             array<int,3> best{INT_MAX,INT_MAX,INT_MAX};
@@ -100,17 +113,15 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
                 rank[owners[choice.winner]]=0;
                 rotate(order.begin(),order.begin()+(gen-1)%active,order.end());
                 ranges::stable_sort(order,{},[&](int i){return rank[i];});
-                active=min(active,max(1,cfg.passes/(cfg.samples+2)));
+                active=min(active,max(1,quota/(cfg.samples+2)));
             }
         }
-        remaining[island]=int(order.size());
         for(int k=0;k<int(order.size());++k){
             int i=order[k];
-            passes[i]=k<active?cfg.passes/active+int(k<cfg.passes%active):0;
+            passes[i]=k<active?quota/active+int(k<quota%active):0;
             ready.push_back(gen*jobs+i);
         }
     };
-    if(jobs)for(int i=0;i<cfg.islands;++i)scheduleIsland(i,0);
     mutex lock;
     auto work=[&](){
 #ifdef FCC_CUDA
@@ -142,19 +153,20 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
 #endif
             cache[i].observer.update(true);
             total.stop();
-            if(gen<cfg.rounds){
-                lock_guard guard(lock);
-                if(!--remaining[island])scheduleIsland(island,gen+1);
-            }
         }
 #ifdef FCC_CUDA
         gpu.close();
 #endif
     };
-    vector<future<void>> threads;
-    for(int k=1;k<min(jobs,cfg.workers);k++)threads.push_back(async(launch::async,work));
-    work();
-    for(auto& worker:threads)worker.get();
+    for(int gen=0;jobs&&gen<=cfg.rounds;++gen){
+        for(int i=0;i<cfg.islands;++i)scheduleIsland(i,gen);
+        auto start=Clock::now();
+        vector<future<void>> threads;
+        for(int k=1;k<min(jobs,cfg.workers);k++)threads.push_back(async(launch::async,work));
+        work();
+        for(auto& worker:threads)worker.get();
+        allocation.observe(gen,batch,cache,Clock::now()-start);
+    }
     parallel.stop();
     // Deterministic archive order is independent of worker completion time.
     vector<int> owners;
@@ -184,19 +196,13 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
     };
     for(int gen=0;gen<=cfg.rounds;gen++)
         for(int i=0;i<jobs;i++)collect(batch[gen*jobs+i],i%count);
-    {
-        Timer paired(&elapsed.paired);
-        for(int i=0;i<count;++i){
-            Batch b;
-            Settings budget=cfg;
-            budget.passes=cfg.passes/count+int(i<cfg.passes%count);
-            if(budget.passes)pairedCandidates(plants[i].problem,budget,limit,b);
-            int before=attempts;
-            pairedValid+=int(b.reviewed.size());
-            collect(b,i);
-            pairedAttempts+=attempts-before;
-        }
+    for(int i=0;i<count;++i){
+        int before=attempts;
+        pairedValid+=int(paired[i].reviewed.size());
+        collect(paired[i],i);
+        pairedAttempts+=attempts-before;
     }
+    require(!cfg.budget||attempts<=cfg.budget,"automatic search exceeded budget");
     array<int,3> bestFit{INT_MAX,INT_MAX,INT_MAX};
     for(auto& r:done){
         auto fit=cfg.preference(r.metrics);
@@ -243,7 +249,7 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
             row["layout"]=move(rebuilt["layout"]);front.push_back(move(row));
         }
     }
-    return {{"trace",move(trace)},{"archive",move(archive)},{"frontier",move(front)},
+    return {{"trace",move(trace)},{"archive",move(archive)},{"frontier",move(front)},{"allocation",allocation.report()},
             {"attempts",attempts},{"feasible_seen",reviewed},{"unique_layouts",layouts.size()},
             {"paired_attempts",pairedAttempts},{"paired_valid",pairedValid},
             {"branches",{{"sampled",sampled},{"incomplete",incomplete},{"scanned",scanned},{"budget_limited",limited}}},
@@ -253,6 +259,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
          const J& config,bool profile,SearchObserver observer){
     Settings cfg{config.at("seed"),config.at("islands"),config.at("rounds"),config.at("samples"),
                  config.at("workers"),config.at("passes"),config.at("feedback")};
+    cfg.budget=config.value("budget",0);
     auto shape=config.value("shape",string("auto"));
     cfg.aspect=targetAspect(shape);
     int limit=config.value("max_area",300000);
@@ -355,7 +362,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
         total["search_wall_us"]=micros(elapsed.search);
         total["paired_wall_us"]=micros(elapsed.paired);
         total["replay_wall_us"]=micros(elapsed.replay);
-        for(auto key:{"attempts","feasible_seen","unique_layouts","branches","paired_attempts","paired_valid","local_variants","equipment_limited"})
+        for(auto key:{"attempts","feasible_seen","unique_layouts","branches","paired_attempts","paired_valid","local_variants","equipment_limited","allocation"})
             total[key]=report.at(key);
         report["profile"]=move(total);
     }

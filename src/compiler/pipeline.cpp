@@ -284,8 +284,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     result.summary["shape"]=search.at("shape");
     result.summary["frontier"]=result.frontier;
     for(auto key:{"total_ms","valid","partitions","structures","attempts","feasible_seen","unique_layouts",
-                  "paired_attempts","paired_valid","local_variants","branches","equipment_limited"})
+                  "paired_attempts","paired_valid","local_variants","branches","equipment_limited","allocation","config"})
         result.summary["profile"][key]=result.profile.at(key);
+    result.summary["profile"]["limit"]=ir.at("limit");
     return result;
 }
 }

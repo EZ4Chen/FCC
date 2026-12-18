@@ -405,6 +405,34 @@ void neighborhoods(const J& example){
                equal(search.at(field).begin(),search.at(field).end(),extended.at(field).begin()),
                "changing rounds changed earlier attempts");
 }
+void automaticSearch(const J& example){
+    auto ir=Compiler({}).prepare(example).source;
+    auto& o=ir["optimization"]=J{{"mode","auto"},{"workers",1}};
+    auto plan=Compiler({}).prepare(ir);
+    auto& graph=plan.form.at("graph");
+    ensure(graph.at("freedom").contains("groupable_rows")&&graph.at("constraints").contains("max_inputs"),
+           "missing structural analysis");
+    for(auto [strength,cap]:vector<pair<string,int>>{{"quick",32},{"standard",128},{"fine",256}}){
+        o["intensity"]=strength;
+        auto a=Physical(ir).search();
+        int used=a.at("paired_attempts");
+        auto& allocation=a.at("allocation");
+        ensure(allocation.at("budget")==cap&&!allocation.at("rounds").empty(),"missing automatic budget");
+        for(auto& round:allocation.at("rounds")){
+            int sum=0;
+            for(auto& n:round.at("limits"))sum+=n.get<int>();
+            ensure(sum+used<=cap&&round.at("attempts")<=sum&&round.at("reason")!="","unaccounted automatic trial");
+            used+=round.at("attempts").get<int>();
+        }
+        ensure(used==a.at("attempts"),"automatic trial count includes work outside its budget");
+        if(strength=="standard"){
+            o["workers"]=2;
+            auto b=Physical(ir).search();
+            ensure(!a.at("frontier").empty()&&a.at("archive")==b.at("archive")&&a.at("trace")==b.at("trace"),
+                   "automatic scheduling depends on wall time or worker count");
+        }
+    }
+}
 void sharedIntermediate(const J& hw){
     auto ir=plant(hw);
     ir["fixed_machines"]=true;
@@ -883,6 +911,7 @@ int main(){
         directCapacity(example.at("hardware"));
         structuralChoices(example);
         sampling(example);
+        automaticSearch(example);
         blockedExit(example.at("hardware"));
         boundedSites(example);
         neighborhoods(example);

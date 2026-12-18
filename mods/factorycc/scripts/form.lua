@@ -51,7 +51,7 @@ local function init(c)
   local f=d.settings
   local p=preferences(c.index)
   if p.shape then f.optimization.shape=p.shape end
-  if p.limit then f.limit=p.limit end
+  if p.limit then f.limit=p.limit f.optimization.auto_limit=false end
   if f.adjustable~=nil and p.adjustable~=nil then f.adjustable=p.adjustable end
   c.devices={}
   for _,group in ipairs(groups) do
@@ -143,7 +143,14 @@ local function layout(parent,c,w)
   select_one(parent,"末端限产",{{"off","关闭"},{"quota","按完工脉冲限产"}},f.regulation,
     {cc="setting",key="regulation"}).enabled=products and f.delivery~="chest"
   label(parent,"编译器在满足生产计划的方案中，综合比较主体面积与建造采集工时。",W.DIM,w)
-  integer(parent,"每组机器上限",f.limit,{cc="limit"})
+  select_one(parent,"搜索参数",{{"auto","自动"},{"manual","手动 · 搜索页"}},o.mode,{cc="optimization",key="mode"})
+  if o.mode=="auto" then
+    select_one(parent,"编译强度",{{"quick","快速 · 32 次"},{"standard","标准 · 128 次"},{"fine","精细 · 256 次"}},o.intensity,{cc="optimization",key="intensity"})
+  end
+  parent.add{type="checkbox",caption="自动选择 CPU 线程数",state=o.auto_workers,tags={cc="automatic",key="auto_workers"}}
+  if not o.auto_workers then integer(parent,"CPU 线程",o.workers,{cc="budget",key="workers"}) end
+  parent.add{type="checkbox",caption="自动选择每组机器上限",state=o.auto_limit,tags={cc="automatic",key="auto_limit"}}
+  if not o.auto_limit then integer(parent,"每组机器上限",f.limit,{cc="limit"}) end
   label(parent,c.form.startup and "启动投料按计划中的固定机数配置。"
     or c.inventory and "库存分流启用时保留计划中的设备和加工量。"
     or f.fixed_machines and "保留本次导入的机器、插件、燃料及计划加工量。"
@@ -310,7 +317,16 @@ local function search(parent,c,w)
   for _,k in ipairs(c.guides) do choices[#choices+1]={k,names[k]} end
   select_one(parent,"粗布线",choices,o.guide,{cc="optimization",key="guide"})
   parent.add{type="checkbox",caption="将布线与供电结果反馈给布局",state=o.feedback,tags={cc="feedback"}}
-  for _,v in ipairs(budgets) do integer(parent,v[2],o[v[1]],{cc="budget",key=v[1]}) end
+  if o.mode=="auto" then
+    local g=c.form.graph
+    label(parent,("首轮参与评选。%d 道工序可分组，%d 种回流物料，每道工序最多 %d 种输入。实际参数见结果。")
+      :format(g.freedom.groupable_rows,g.constraints.return_materials,g.constraints.max_inputs),W.DIM,w)
+  end
+  for _,v in ipairs(budgets) do
+    if v[1]~="workers" and (o.mode=="manual" or v[1]=="seed" or v[1]=="max_area") then
+      integer(parent,v[2],o[v[1]],{cc="budget",key=v[1]})
+    end
+  end
   label(parent,F.area_note,W.DIM,w)
   label(parent,"主体面积上限留空时自动估算。可用加速设备由本机编译服务决定。",W.DIM,w)
 end
@@ -359,7 +375,10 @@ function F.change(c,e)
       end
     end
   elseif a=="feedback" then f.optimization.feedback=e.state
-  elseif a=="optimization" then f.optimization[k]=value
+  elseif a=="optimization" then f.optimization[k]=value refresh=k=="mode"
+  elseif a=="automatic" then
+    f.optimization[k]=e.state refresh=true
+    if k=="auto_limit" and e.state then preferences(c.index).limit=nil end
   elseif a=="setting" then
     f[k]=value~="" and value or nil
     if k=="delivery" and value=="chest" then f.regulation="off" c.accept="static" end
@@ -389,11 +408,15 @@ end
 
 function F.settings(c)
   local f=c.form.settings
-  if not f.limit then error("请填写每组机器上限。",0) end
+  if not f.limit and not f.optimization.auto_limit then error("请填写每组机器上限。",0) end
+  local search={}
+  for k,v in pairs(f.optimization) do search[k]=v end
   for _,v in ipairs(budgets) do
-    if v[1]~="max_area" and not f.optimization[v[1]] then error("请填写"..v[2].."。",0) end
+    local k=v[1]
+    if (k=="workers" and search.auto_workers) or (k~="workers" and k~="seed" and k~="max_area" and search.mode=="auto") then search[k]=nil
+    elseif k~="max_area" and not search[k] then error("请填写"..v[2].."。",0) end
   end
-  local out={optimization=f.optimization,limit=f.limit,fixed_machines=f.fixed_machines,optimize_beacons=f.optimize_beacons,
+  local out={optimization=search,limit=f.limit,fixed_machines=f.fixed_machines,optimize_beacons=f.optimize_beacons,
     outlet_reserves=f.outlet_reserves,
     delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,signals=f.signals,input_tier=f.input_tier,
     input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}
