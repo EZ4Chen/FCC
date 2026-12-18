@@ -32,7 +32,7 @@ J realized(const J& ir,const J& reply){
         for(auto& k:keys){
             const auto& src=*original.at(str(k));
             auto matches=[&](const J& candidate){
-                for(auto field:{"machine","size","upgrades","inventory","fluid_ports","bonus","electric","machine_type","module_slots","exposure"})
+                for(auto field:{"machine","size","upgrades","inventory","fluid_ports","bonus","electric","machine_type","ejection","module_slots","exposure"})
                     if(m.value(field,J(nullptr))!=candidate.value(field,J(nullptr)))return false;
                 int count=m.at("count");
                 if(count>=beacons::required(m,candidate.at("speed")))

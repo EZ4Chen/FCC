@@ -99,6 +99,50 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     };
     reviewStartup(p,s,used,supply,inside);
     reviewCleanup(p,s,used,supply,inside);
+    map<Point,int> bins;
+    map<int,Point> discharge;
+    map<Point,map<string,double>> take;
+    for(int i=0;i<int(s.machines.size());++i)if(auto& outlet=p.module(i).ejection){
+        auto& device=s.machines[i];
+        discharge[i]=device.origin+rotateBy(*outlet,device.turn)-corner(p.module(i).dimensions,device.turn);
+    }
+    for(auto& stage:s.sorters){
+        auto& box=s.assets.at(stage.box);
+        require(discharge.contains(stage.machine)&&box.p==discharge.at(stage.machine)&&box.name=="wooden-chest"&&
+                used.insert(stage.box).second&&bins.emplace(box.p,stage.machine).second,"missing discharge bin");
+        if(stage.relay<0){discharge.erase(stage.machine);continue;}
+        auto& arm=s.assets.at(stage.relay);
+        require(used.insert(stage.relay).second&&arm.pickup(p.hw)==box.p&&
+                p.hw.at(arm.name).filters>=int(stage.reserved.size()),"invalid sorting transfer");
+        supply(arm.p);
+        discharge.at(stage.machine)=arm.drop(p.hw);
+    }
+    require(discharge.empty(),"unconnected automatic outlet");
+    if(!bins.empty()){
+        for(auto& t:s.tracks)for(auto& u:t.taps)if(u.arm>=0&&u.machine>=0&&u.amount>0&&p.module(u.machine).ejection)
+            take[s.assets.at(u.arm).pickup(p.hw)][t.key]+=u.amount;
+        // Trace every output back from its last filter. Each relay must
+        // pass all remaining items and retain exactly the completed ones.
+        map<int,map<string,double>> downstream;
+        for(auto& stage:views::reverse(s.sorters)){
+            auto& further=downstream[stage.machine];
+            auto& here=take.at(s.assets.at(stage.box).p);
+            if(stage.relay>=0){
+                auto& arm=s.assets.at(stage.relay);
+                vector<string> reserved;
+                for(auto& [k,q]:here)if(!further.contains(k))reserved.push_back(k);
+                double load=0;
+                for(auto& [k,q]:further)load+=q/arm.armRate(p.hw,true,k);
+                require(load>0&&load<=1+eps&&reserved==stage.reserved,"invalid sorting capacity or filter");
+            }
+            for(auto& [k,q]:here)further[k]+=q;
+            require(int(further.size())<=p.hw.bufferSlots,"insufficient discharge slots");
+        }
+    }
+    auto reaches=[&](Point q,int machine,bool output){
+        if(output&&p.module(machine).ejection)return bins.contains(q)&&bins.at(q)==machine;
+        return inside(q,machine);
+    };
     set<tuple<string,int,int>> directEdges;
     for(auto& link:s.direct){
         auto& a=s.assets.at(link.arm);supply(a.p);
@@ -113,7 +157,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         auto& a=s.assets.at(u.arm);
         supply(a.p);
         bool pickup=u.machine<0?a.pickup(p.hw)==u.p&&u.amount<0:
-                                   inside(a.pickup(p.hw),u.machine)&&u.amount>0;
+                                   reaches(a.pickup(p.hw),u.machine,true)&&u.amount>0;
         auto endpoint=a.drop(p.hw)-box.p;
         require(p.inventory&&box.name==p.hw.chest&&box.net==key&&
                 p.boundary.at(key)<0&&p.hw.arm(a.name)&&a.net==key&&
@@ -381,7 +425,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             }
             Point src=a.pickup(p.hw),dst=a.drop(p.hw);
             if(tap.amount>0)swap(src,dst);
-            require(src==tap.p&&inside(dst,tap.machine),
+            require(src==tap.p&&reaches(dst,tap.machine,tap.amount>0),
                     "wrong inserter face");
             if(!used.insert(tap.arm).second){
                 require(t==tail&&partner>=0&&sharing.contains(tap.arm)&&sharing.at(tap.arm)==partner,
@@ -471,6 +515,12 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     // A machine with co-products must sort them physically before they
     // reach separate boxes or belts. A selective return also keeps spoiled
     // material out of the next catalyst cycle.
+    for(const auto& stage:s.sorters)if(stage.relay>=0&&!stage.reserved.empty()){
+        auto& e=entities.at(first-1+stage.relay);
+        e["use_filters"]=true;e["filter_mode"]="blacklist";
+        int index=0;
+        for(auto& key:stage.reserved)e["filters"].push_back({{"index",++index},{"name",key},{"quality","normal"},{"comparator","="}});
+    }
     auto filter=[&](const Tap& u,const string& key){
         if(u.machine<0||u.arm<0)return;
         const auto& m=p.module(u.machine);

@@ -79,6 +79,24 @@ void exercise(const J& hw){
         check(rejected,"unchecked consumption target");
     }
     {
+        auto split=ir;
+        auto machine=op("recycle",1,.5,1.,{pin("feed",-1),pin("a",1),pin("b",1),pin("c",1)});
+        machine.update(J{{"machine","recycler"},{"machine_type","furnace"},{"size",{2,4}},{"ejection",{0,-1}}});
+        split["modules"]=J::array({machine});
+        split["nets"]={{"feed",item(.5)},{"a",item(0,.5)},{"b",item(0,.5)},{"c",item(0,.5)}};
+        auto result=run(split);
+        int boxes=0,relays=0,outputs=0;
+        for(auto& e:result.layout.at("entities")){
+            boxes+=e.at("name")=="wooden-chest";
+            if(!e.value("use_filters",false))continue;
+            if(e.value("filter_mode","")=="blacklist"){
+                check(e.at("filters").size()==2,"sorting transfer loses a product");
+                ++relays;
+            }else ++outputs;
+        }
+        check(boxes==2&&relays==1&&outputs==3,"automatic furnace discharge topology");
+    }
+    {
         auto early=ir;
         auto& devices=early["hardware"]["items"];
         devices["transport-belt"]["open_inlet"]=true;

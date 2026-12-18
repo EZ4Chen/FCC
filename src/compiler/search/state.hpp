@@ -93,6 +93,7 @@ struct Module {
     int count,size,first;
     Point dimensions{};
     bool thermal=false;
+    optional<Point> ejection;
     Point extent(int turn)const{return turn%2?Point{dimensions.y,dimensions.x}:dimensions;}
     Point face(int slot,int turn)const{
         int k=slot%size;
@@ -342,10 +343,11 @@ struct Problem {
             auto kind=v.value("machine_type","");
             m.thermal=kind=="boiler"||kind=="generator";
             m.maturation=kind=="container";
-            if(m.maturation)m.single=true;
+            if(v.contains("ejection"))m.ejection=Point{v.at("ejection")[0],v.at("ejection")[1]};
+            if(m.maturation||m.ejection)m.single=true;
             m.crafts=v.at("crafts");m.cap=v.at("speed").get<double>()/v.at("cycle").get<double>();
             require(m.count>0&&m.count<=4096-int(owner.size()),"machine budget exceeded");
-            require(min(m.dimensions.x,m.dimensions.y)>=(m.maturation?1:2)&&m.size<=7&&(m.thermal||m.dimensions.x==m.dimensions.y),
+            require(min(m.dimensions.x,m.dimensions.y)>=(m.maturation?1:2)&&m.size<=7&&(m.thermal||m.ejection||m.dimensions.x==m.dimensions.y),
                     "unsupported footprint "+m.name+" "+m.key);
             require(!v.contains("loads")&&!v.contains("locked_loads"),"unsupported load lock "+m.key);
             m.electric=v.value("electric",m.size>=3);
@@ -460,10 +462,10 @@ struct Problem {
             if(outputs.size()>1)m.single=true;
             bool perishable=ranges::any_of(inputs,[&](auto& pin){return perish.contains(pin.key);})||!m.freshness.empty();
             for(const auto& pin:outputs)
-                if(perishable||outputs.size()>1||inventory||m.draw.contains(pin.key))m.filtered.insert(pin.key);
+                if(perishable||outputs.size()>1||inventory||m.draw.contains(pin.key)||m.ejection)m.filtered.insert(pin.key);
             int faces=m.single?4:m.size>=3?12-int(outputs.size()):2;
             int exports=int(ranges::count_if(outputs,[](auto& pin){return pin.amount>0;}));
-            if((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces)
+            if(!m.ejection&&((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces))
                 throw Blocked("unsupported solid faces "+m.key);
             stable_sort(inputs.begin(),inputs.end(),[](auto& a,auto& b){return a.amount<b.amount;});
             if(inputs.size()>=4)m.single=true;
@@ -727,6 +729,16 @@ struct Circuit {
 };
 struct Shipment {string key; int from,to; double rate;};
 struct Direct {Shipment flow; int arm;};
+struct SortingStage {
+    int machine,box,relay=-1;
+    vector<string> reserved;
+    SortingStage shifted(int offset)const{
+        auto copy=*this;
+        copy.box+=offset;
+        if(copy.relay>=0)copy.relay+=offset;
+        return copy;
+    }
+};
 struct Quota {
     int id,credit,debit,constant;
     int increment,cost,phase;
@@ -790,6 +802,7 @@ struct FactoryState {
     }
     vector<Circuit> circuits;
     vector<Shipment> shipments;
+    vector<SortingStage> sorters;
     vector<Direct> direct;
     vector<Tap> deposits;
     Point anchor{};

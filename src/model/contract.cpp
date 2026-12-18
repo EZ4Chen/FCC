@@ -41,7 +41,11 @@ void machine(const J& m,const string& key,bool burner){
     number(size.at(0),type=="container"?1:2,7,key);
     number(size.at(1),type=="container"?1:2,7,key);
     bool thermal=one(type,{"boiler","generator"});
-    ensure(thermal||size.at(0)==size.at(1),fcc::tr("设备尺寸无效 ","Invalid equipment dimensions: ")+key);
+    if(m.contains("ejection")){
+        const auto& at=m.at("ejection");
+        ensure(type=="furnace"&&at.is_array()&&at.size()==2&&at[1]==-1&&at[0].is_number_integer()&&
+               at[0]>=0&&at[0]<size[0]&&!burner,fcc::tr("自动出料位置与设备不符 ","Invalid automatic discharge position for ")+key);
+    }else ensure(thermal||size.at(0)==size.at(1),fcc::tr("设备尺寸无效 ","Invalid equipment dimensions: ")+key);
     if(thermal)ensure((type=="boiler")==burner&&!m.contains("beacon")&&m.at("upgrades").empty()&&m.at("bonus")==0,
                       fcc::tr("热力设备的燃料或插件与实测不符 ","Thermal equipment fuel or modules differ from measurements: ")+key);
     positive(m.at("speed"),key);positive(m.at("watts"),key,true);positive(m.at("bonus"),key,true);

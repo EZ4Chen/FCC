@@ -230,6 +230,7 @@ struct Bank {
     vector<Asset> assets;
     vector<Track> tracks;
     vector<Direct> direct;
+    vector<SortingStage> sorters;
     vector<Tap> deposits;
     vector<ChargeSite> charges;
     const Machine& device(int id)const{
@@ -313,6 +314,7 @@ struct Bank {
         for(auto& a:next.assets)if(!(sharedEdge&&a.beacon>=0&&a.p.x==0))
             assets.push_back(next.placed(p,a,pose));
         for(auto d:next.direct){d.arm+=offset;direct.push_back(move(d));}
+        for(auto& stage:next.sorters)sorters.push_back(stage.shifted(offset));
         for(auto site:next.charges){
             for(auto& a:site.equipment)a=next.placed(p,move(a),pose);
             charges.push_back(move(site));
@@ -327,6 +329,7 @@ struct Bank {
         int offset=int(s.assets.size()),first=int(s.tracks.size());
         for(auto& a:assets)s.assets.push_back(placed(p,a,pose));
         for(auto a:direct){a.arm+=offset;s.direct.push_back(move(a));}
+        for(auto& stage:sorters)s.sorters.push_back(stage.shifted(offset));
         for(auto drop:deposits){
             drop.p=position(pose,drop.p);
             drop.chest+=offset;drop.arm+=offset;
@@ -369,6 +372,7 @@ struct Mapping {
     vector<int> pairBeacons(int depth,const Partition& choice);
     void pairFluids(vector<int>& paired,int depth,const Partition& choice);
     optional<Bank> recycleRow(const Row& row,int first,int n,bool narrow)const;
+    Bank discharge(int id)const;
     void addCharge(Bank& b,int id,const string& key,int amount,int f,Point hand,Point box,Point marker,Point end)const{
         const Hardware::Arm* arm=nullptr;
         for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.filters>0&&(!p.requester||a.wire>=sqrt(1.25))){
@@ -431,6 +435,15 @@ struct Mapping {
             int begin=paired.empty()?0:paired[row.devices.front()];
             if(begin==int(row.devices.size()))continue;
             auto& m=p.module(row.devices.front());
+            if(m.ejection){
+                for(;begin<int(row.devices.size());++begin){
+                    auto b=discharge(row.devices[begin]);
+                    bindInlets(b);
+                    if(!placeBeacons(p,b,opposed))throw Blocked("beacon coverage",-1,m.key);
+                    banks.push_back(move(b));
+                }
+                continue;
+            }
             if(m.thermal){
                 while(begin<int(row.devices.size())){
                     int n=min({depth,p.limit,int(row.devices.size())-begin});
@@ -1622,5 +1635,6 @@ struct Mapping {
 }
 
 #include "placement/recycle_rows.hpp"
+#include "placement/discharge.hpp"
 #include "placement/beacon_rows.hpp"
 #include "placement/fluid_rows.hpp"

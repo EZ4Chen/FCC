@@ -320,7 +320,7 @@ struct Reader {
             if(towers!=data.contains("beacon"))
                 throw Issue("BEACON_CAPTURE",recipe+fcc::tr(" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。"," lacks beacon measurements matching the plan. Export a new snapshot with the current mod."),{{"line",key}});
             ensure(proto.at("name")==machine.at("proto").at("name")&&quality(machine)=="normal"&&
-                   !data.value("quality_probability",0.)&&proto.at("name")!="recycler",
+                   !data.value("quality_probability",0.),
                    recipe+fcc::tr(" 机器或品质与采集结果不符"," has a different machine or quality from the snapshot"));
             if(raw.contains("special_mechanics"))for(auto& s:list(raw.at("special_mechanics")))
                 ensure(s=="probability",recipe+fcc::tr(" 含特殊生产机制"," uses a special production mechanic"));
@@ -429,6 +429,7 @@ struct Reader {
                  {"inventory",data.value("module_inventory",J(nullptr))},{"fluid_ports",proto.value("fluid_ports",J::array())},
                  {"machine_type",proto.value("type","assembling-machine")},{"electric",proto.at("electric")},{"ports",move(ports)}};
             if(data.contains("module_slots"))m["module_slots"]=data.at("module_slots");
+            if(proto.contains("ejection"))m["ejection"]=proto.at("ejection");
             if(proto.value("idle_power_watts",0.)>0)m["idle_watts"]=proto.at("idle_power_watts");
             if(double draw=utility(row,"ingredients","custom-electric-power");draw>0)m["fp_watts"]=draw;
             for(auto key:{"custom-pollution","custom-spores"}){
