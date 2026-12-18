@@ -58,7 +58,7 @@ J auditBeacons(const J& layout,const map<string,const J*>& modules,map<string,in
         int hits=0;
         for(size_t i=0;i<rows.size();++i){
             auto& m=*receiver[i];
-            if(one(m.value("machine_type",""),{"boiler","generator","container"}))continue;
+            if(one(m.value("machine_type",""),{"boiler","generator","container","cargo-landing-pad"}))continue;
             auto& center=entities.at(i).at("position");
             double limit=.5*(m.at("size").at(0).get<int>()+z)+radius;
             if(abs(center.at("x").get<double>()-x)>=limit||abs(center.at("y").get<double>()-y)>=limit)continue;
@@ -190,7 +190,10 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         int n=number(row.at(1),0,m.at("count").get<int>()-1,key);
         ensure(instances.emplace(key,n).second,fcc::tr("设备编号重复 ","Duplicate equipment ID: ")+key);
         const auto& entity=entities.at(index++);
-        ensure(entity.at("name")==m.at("machine")&&entity.at("recipe")==m.at("recipe"),fcc::tr("机器与原工序不一致 ","Machine does not match the original step: ")+key);
+        ensure(entity.at("name")==m.at("machine")&&
+               (m.contains("landing")?!entity.contains("recipe"):entity.at("recipe")==m.at("recipe"))&&
+               entity.value("launch_to_orbit_automatically",false)==(m.contains("silo")&&m.at("silo").contains("payload")),
+               fcc::tr("机器与原工序不一致 ","Machine does not match the original step: ")+key);
         double load=row.at(2);
         ensure(load>=0&&(m.contains("beacon")||rates::atMost(load,m.at("speed").get<double>()/m.at("cycle").get<double>())),fcc::tr("单机负载超限 ","Machine load exceeds its limit: ")+key);
         work[key]+=load;

@@ -32,14 +32,15 @@ void checkModules(const J& m,const string& key){
 }
 void machine(const J& m,const string& key,bool burner){
     auto type=m.value("machine_type","assembling-machine");
-    ensure(!str(m.at("machine")).empty()&&one(type,{"assembling-machine","furnace","generator","boiler","lab","container","rocket-silo"}),
+    const bool pad=type=="cargo-landing-pad";
+    ensure(!str(m.at("machine")).empty()&&one(type,{"assembling-machine","furnace","generator","boiler","lab","container","rocket-silo","cargo-landing-pad"}),
            fcc::tr("无效的机器类型 ","Invalid machine type: ")+key);
-    if(m.contains("electric"))ensure(m.at("electric").is_boolean()&&m.at("electric")==(!burner&&type!="container"),fcc::tr("能源与燃料不符 ","Energy source and fuel disagree: ")+key);
+    if(m.contains("electric"))ensure(m.at("electric").is_boolean()&&m.at("electric")==(!burner&&type!="container"&&!pad),fcc::tr("能源与燃料不符 ","Energy source and fuel disagree: ")+key);
     ensure(burner||!one(str(m.at("machine")),{"steel-furnace","stone-furnace"}),fcc::tr("燃烧炉缺少燃料 ","Burner has no fuel: ")+key);
     auto& size=m.at("size");
     ensure(size.is_array()&&size.size()==2,fcc::tr("设备尺寸无效 ","Invalid equipment dimensions: ")+key);
-    for(auto& side:size)number(side,type=="container"?1:2,type=="rocket-silo"?9:7,key);
-    ensure(m.contains("silo")==bool(type=="rocket-silo"),fcc::tr("发射井工序缺少实测参数 ","Mismatched rocket silo parameters: ")+key);
+    for(auto& side:size)number(side,type=="container"?1:2,type=="rocket-silo"?9:pad?8:7,key);
+    ensure(m.contains("silo")==bool(type=="rocket-silo")&&m.contains("landing")==pad,fcc::tr("发射井工序缺少实测参数 ","Mismatched rocket silo parameters: ")+key);
     bool thermal=one(type,{"boiler","generator"});
     if(m.contains("ejection")){
         const auto& at=m.at("ejection");
@@ -316,6 +317,7 @@ void validate(const J& ir){
         }
     }
     bool stochastic=false;
+    map<string,double> launches,arrivals;
     set<string> emitters;
     for(auto& line:ir.at("modules"))if(line.contains("beacon"))emitters.insert(str(line.at("id")));
     int total=0;
@@ -341,7 +343,34 @@ void validate(const J& ir){
                    n.at("spoil").value("result","")==str(ports[1].at("net"))&&
                    nearly(cycle*n.at("stack_size").get<double>()*60,n.at("spoil").at("ticks")),fcc::tr("容器转化与过期结果不符 ","Container conversion does not match the expiry result: ")+id);
         }
-        ensure(m.contains("service")==one(type,{"generator","lab","rocket-silo"}),fcc::tr("设备与交付方式不匹配 ","Equipment does not match the delivery method: ")+id);
+        if(type=="cargo-landing-pad"){
+            auto& pad=m.at("landing");
+            ensure(pad.at("type")==type&&pad.at("name")==m.at("machine")&&pad.at("size")==m.at("size")&&
+                   count==1&&arrivals.empty()&&!m.contains("fuel")&&m.at("upgrades").empty()&&m.at("watts")==0&&
+                   !m.at("ports").empty()&&ranges::all_of(m.at("ports"),[](auto& pin){return pin.at("side")=="out";}),
+                   fcc::tr("地面发射产物须由唯一的着陆平台接收","Launch products need one cargo landing pad on this surface"));
+            arrivals[str(pad.at("payload"))]=crafts;
+        }
+        bool autoLaunch=type=="rocket-silo"&&m.at("silo").contains("payload");
+        if(type=="rocket-silo"){
+            auto& spec=m.at("silo");
+            double parts=positive(spec.at("required"),id);
+            ensure(m.at("recipe")==spec.at("recipe")&&!nets.contains(str(spec.at("part")))&&
+                   positive(spec.at("capacity"),id)>=parts&&m.value("electric",false)&&
+                   ranges::all_of(m.at("ports"),[](auto& pin){return pin.at("side")=="in";}),
+                   fcc::tr("火箭组件不能作为外部物料搬运 ","Rocket parts cannot cross the silo boundary: ")+id);
+            double q=(1.+m.at("bonus").get<double>())/parts;
+            if(spec.contains("launch_speed"))
+                ensure(rates::atMost(q*crafts,count*positive(spec.at("launch_speed"),id)),fcc::tr("计划发射频率超过井数上限","Launch rate exceeds silo capacity"));
+            if(autoLaunch){
+                auto key=str(spec.at("payload"));
+                ensure(spec.at("platforms")==false&&spec.contains("launch_speed")&&ranges::any_of(m.at("ports"),[&](auto& pin){
+                    return pin.at("net")==key&&nearly(pin.at("amount"),q);
+                }),fcc::tr("发射载荷与组件配比不符","Payload does not match rocket part requirements"));
+                launches[key]+=crafts*q;
+            }
+        }
+        ensure(m.contains("service")==(!autoLaunch&&one(type,{"generator","lab","rocket-silo"})),fcc::tr("设备与交付方式不匹配 ","Equipment does not match the delivery method: ")+id);
         if(m.contains("service")){
             auto& v=m.at("service");
             auto key=str(v.at("key"));
@@ -351,11 +380,9 @@ void validate(const J& ir){
                    nets.at(str(m.at("ports")[0].at("net"))).at("kind")=="fluid",fcc::tr("无效的蒸汽发电工序 ","Invalid steam power step: ")+id);
             else if(type=="rocket-silo"){
                 auto& spec=m.at("silo");
-                ensure(key=="custom-silo-part"&&m.at("recipe")==spec.at("recipe")&&
-                       !nets.contains(str(spec.at("part")))&&spec.at("required")>0&&spec.at("capacity")>=spec.at("required")&&
-                       m.value("electric",false)&&nearly(v.at("amount"),1.+m.at("bonus").get<double>())&&
-                       ranges::all_of(m.at("ports"),[](auto& pin){return pin.at("side")=="in";}),
-                       fcc::tr("火箭组件不能作为外部物料搬运 ","Rocket parts cannot cross the silo boundary: ")+id);
+                bool whole=key=="custom-silo-rocket"&&spec.at("platforms")==true&&spec.contains("launch_speed");
+                ensure((whole||key=="custom-silo-part")&&nearly(v.at("amount"),(1.+m.at("bonus").get<double>())/
+                       (whole?spec.at("required").get<double>():1.)),fcc::tr("井内交付数量不匹配 ","Incorrect silo delivery quantity: ")+id);
             }else{
                 int ticks=researchTicks(key);
                 ensure(ticks&&nearly(cycle*60,ticks)&&nearly(v.at("amount"),1.+m.at("bonus").get<double>())&&
@@ -426,6 +453,9 @@ void validate(const J& ir){
             delta[k]-=positive(f.at("amount"),k)*crafts;used.insert(k);
         }
     }
+    ensure(launches.size()==arrivals.size()&&ranges::all_of(launches,[&](auto& v){
+        return arrivals.contains(v.first)&&nearly(arrivals.at(v.first),v.second);
+    }),fcc::tr("卫星发射与地面接收量不一致","Launches differ from cargo pad arrivals"));
     ensure(stochastic==ir.contains("risk_horizon"),fcc::tr("仅概率配方需填写库存风险评估时长","Only probabilistic recipes need an inventory risk horizon"));
     if(stochastic)number(ir.at("risk_horizon"),1,86400,fcc::tr("库存评估秒数","Inventory assessment duration in seconds"));
     ensure(ir.contains("reliability")==ir.contains("accumulation"),fcc::tr("冷启动概率只适用于自动积累启动原料","Cold start probability applies only to automatic startup accumulation"));

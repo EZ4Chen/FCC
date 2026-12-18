@@ -90,6 +90,25 @@ void exercise(const J& hw){
         auto result=run(silo);
         check(result.layout.at("ports").size()==3&&result.summary.at("services").at("custom-silo-part").at("planned")==.1,
               "silo parts must remain in the machine");
+        silo.erase("objectives");
+        machine.erase("service");
+        machine["silo"].update(J{{"platforms",false},{"payload","satellite"},{"launch_speed",.03}});
+        machine["ports"].push_back(pin("satellite",-.02));
+        auto pad=op("launch",1,.002,1.,J::array({pin("science",1000)}));
+        pad.update(J{{"machine","cargo-landing-pad"},{"machine_type","cargo-landing-pad"},{"size",{8,8}},
+                     {"electric",false},{"watts",0},{"landing",{{"type","cargo-landing-pad"},{"size",{8,8}},
+                     {"name","cargo-landing-pad"},{"payload","satellite"}}}});
+        silo["modules"]={machine,pad};
+        silo["nets"]["satellite"]=item(.002);
+        silo["nets"]["science"]=item(0.,2.);
+        auto launch=run(silo);
+        check(launch.layout.at("entities").at(0).at("launch_to_orbit_automatically")==true&&
+              !launch.layout.at("entities").at(1).contains("recipe"),"rocket delivery must land at the pad");
+        silo["modules"][1]["crafts"]=.003;
+        silo["nets"]["science"]["demand"]=3.;
+        bool rejected=false;
+        try{compiler.prepare(silo);}catch(const std::exception&){rejected=true;}
+        check(rejected,"cargo arrivals exceeding actual launches");
     }
     {
         auto split=ir;

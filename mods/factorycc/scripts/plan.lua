@@ -59,7 +59,7 @@ function P.parse(factory,tr)
     local n=name(v)
     local kind=v.proto and v.proto.category
     -- Planner models power, pollution etc. as synthetic entity products.
-    local service=kind=="entity" and n and (n=="custom-electric-power" or n:match("^custom%-research%-%d+$"))
+    local service=kind=="entity" and n and (n=="custom-electric-power" or n=="custom-silo-rocket" or n:match("^custom%-research%-%d+$"))
     if not service and kind~="item" and kind~="fluid" then g.other=g.other+1 return end
     if not n or not valid(v.amount) then error(tr("物料流量无效，请在 Factory Planner 中重新求解。","Invalid material rate. Solve the factory again in Factory Planner."),0) end
     -- Planner qualifies exported fluid names by temperature. Recipe

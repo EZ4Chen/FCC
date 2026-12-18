@@ -269,6 +269,32 @@ end
 -- one unit of incoming fluid. Power is energy per unit multiplied by flow.
 local function native_process(tr,line,proto,quality)
   local name=line.recipe.proto.name
+  if proto.type=="rocket-silo" and proto.fixed_recipe and name~=proto.fixed_recipe.name then
+    local part=proto.fixed_recipe.products[1].name
+    local required=proto.rocket_parts_required
+    local suffix="-from-"..required.."-"..part
+    if name:sub(-#suffix)~=suffix then error(tr("发射井组件与计划不符 ","Incorrect rocket parts for ")..name,0) end
+    local launch={energy=1,ingredients={{type="item",name=part,amount=required}},products={}}
+    -- FP exposes the occupation of the launcher separately from the
+    -- concurrent crafting work. The same physical silos must cover both.
+    for _,v in ipairs(line.ingredients) do
+      if v.proto.name==part then launch.speed=v.amount/(required*line.machine.amount) end
+    end
+    if proto.launch_to_space_platforms and name=="impostor-rocket"..suffix then
+      launch.service={key="custom-silo-rocket",amount=1}
+    else
+      local payload=name:sub(1,-#suffix-1):match("^impostor%-launch%-(.+)$")
+      local item=payload and prototypes.item[payload]
+      local pad=prototypes.entity["cargo-landing-pad"]
+      if proto.launch_to_space_platforms or not item or #item.rocket_launch_products==0 or not pad then
+        error(tr("无法核对火箭载荷及其地面交付 ","Cannot verify the payload and ground delivery for ")..name,0)
+      end
+      launch.ingredients[2]={type="item",name=payload,amount=1}
+      launch.products=item.rocket_launch_products
+      launch.landing={name=pad.name,type=pad.type,size={pad.tile_width,pad.tile_height},payload=payload}
+    end
+    return launch
+  end
   if proto.type=="container" then
     local key=name:match("^impostor%-spoiling%-(.+)$")
     local item=key and prototypes.item[key]

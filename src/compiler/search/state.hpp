@@ -92,7 +92,7 @@ struct Module {
     string key,name,recipe,fuel;
     int count,size,first;
     Point dimensions{};
-    bool thermal=false;
+    bool thermal=false,launch=false,landing=false;
     optional<Point> ejection;
     Point extent(int turn)const{return turn%2?Point{dimensions.y,dimensions.x}:dimensions;}
     Point face(int slot,int turn)const{
@@ -343,11 +343,13 @@ struct Problem {
             auto kind=v.value("machine_type","");
             m.thermal=kind=="boiler"||kind=="generator";
             m.maturation=kind=="container";
+            m.launch=v.contains("silo")&&v.at("silo").contains("payload");
+            m.landing=kind=="cargo-landing-pad";
             if(v.contains("ejection"))m.ejection=Point{v.at("ejection")[0],v.at("ejection")[1]};
-            if(m.maturation||m.ejection||kind=="rocket-silo")m.single=true;
+            if(m.maturation||m.ejection||kind=="rocket-silo"||m.landing)m.single=true;
             m.crafts=v.at("crafts");m.cap=v.at("speed").get<double>()/v.at("cycle").get<double>();
             require(m.count>0&&m.count<=4096-int(owner.size()),"machine budget exceeded");
-            require(min(m.dimensions.x,m.dimensions.y)>=(m.maturation?1:2)&&m.size<=(kind=="rocket-silo"?9:7)&&(m.thermal||m.ejection||m.dimensions.x==m.dimensions.y),
+            require(min(m.dimensions.x,m.dimensions.y)>=(m.maturation?1:2)&&m.size<=(kind=="rocket-silo"?9:m.landing?8:7)&&(m.thermal||m.ejection||m.dimensions.x==m.dimensions.y),
                     "unsupported footprint "+m.name+" "+m.key);
             require(!v.contains("loads")&&!v.contains("locked_loads"),"unsupported load lock "+m.key);
             m.electric=v.value("electric",m.size>=3);

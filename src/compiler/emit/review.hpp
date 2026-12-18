@@ -481,7 +481,9 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         auto extent=v.extent(m.turn);
         auto& e=add(m.origin,v.name,m.turn,extent.x/2.);
         e["position"]["y"]=m.origin.y+extent.y/2.-s.height/2;
-        e["recipe"]=v.recipe;e["quality"]="normal";
+        if(!v.landing)e["recipe"]=v.recipe;
+        if(v.launch)e["launch_to_orbit_automatically"]=true;
+        e["quality"]="normal";
         if(!v.requests.empty())e["items"]=v.requests;
         loads.push_back({v.key,i-v.first,m.load});
     }

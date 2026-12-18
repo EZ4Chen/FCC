@@ -192,6 +192,9 @@ struct Reader {
             if(kind=="fluid")key=fluidName(key);
             if(row.contains("amount")&&row.at("amount")!=0){
                 double solved=amount(row.at("amount"),key);
+                // FP reports whole rockets on the launcher and target only.
+                // The IR ledger checks their sum against the silo work.
+                if(!consumes&&kind=="entity"&&key=="custom-silo-rocket"&&!outputs.contains(key))outputs[key]=solved;
                 const auto& flow=consumes?inputs:outputs;
                 if(directed&&(!flow.contains(key)||!nearly(flow.at(key),solved,1.e-5)))
                     throw Issue("FP_FLOW_MISMATCH",fcc::tr("FP 目标与顶层求解流量不一致 ","FP target differs from the top-level solution for ")+key+fcc::tr("，请重新求解。",". Solve the plan again."),
@@ -431,11 +434,12 @@ struct Reader {
             if(data.contains("module_slots"))m["module_slots"]=data.at("module_slots");
             if(proto.contains("ejection"))m["ejection"]=proto.at("ejection");
             if(proto.contains("silo"))m["silo"]=proto.at("silo");
+            if(raw.contains("landing"))m["landing"]=raw.at("landing");
             if(proto.value("idle_power_watts",0.)>0)m["idle_watts"]=proto.at("idle_power_watts");
             if(double draw=utility(row,"ingredients","custom-electric-power");draw>0)m["fp_watts"]=draw;
-            for(auto key:{"custom-pollution","custom-spores"}){
-                double q=utility(row,"products",key)+utility(row,"byproducts",key)-utility(row,"ingredients",key);
-                if(q!=0)m["emissions"][key]=q;
+            for(auto emission:{"custom-pollution","custom-spores"}){
+                double q=utility(row,"products",emission)+utility(row,"byproducts",emission)-utility(row,"ingredients",emission);
+                if(q!=0)m["emissions"][emission]=q;
             }
             if(raw.contains("service")){
                 m["service"]=raw.at("service");
@@ -485,22 +489,76 @@ struct Reader {
     // Parts remain in the silo. They have no pickup point, external
     // supply belt or delivery chest, even when FP lists an item target.
     void silos(const Rates& inputs,Rates& outputs){
+        map<string,Operation*> launches;
+        map<string,vector<Operation*>> sources;
         for(auto& op:operations)if(op.module.contains("silo")){
             auto& m=op.module;
             auto& spec=m.at("silo");
             auto part=str(spec.at("part"));
-            ensure(m.at("recipe")==spec.at("recipe")&&!inputs.contains(part)&&outputs.contains(part),
-                   fcc::tr("火箭组件只能在本井内制造和使用。","Rocket parts must be made and used in the same silo."));
-            auto& pins=m.at("ports");
-            auto pin=ranges::find_if(pins,[&](auto& p){return p.at("side")=="out"&&p.at("net")==part;});
-            ensure(pin!=pins.end()&&!probability::randomPin(*pin),fcc::tr("发射井缺少确定的组件产量","Missing deterministic rocket part yield"));
-            m["service"]={{"key","custom-silo-part"},{"amount",pin->at("amount")}};
-            pins.erase(pin);
-            objectives["custom-silo-part"]=outputs.at(part);
-            op.produces.erase(part);
-            nets.erase(part);
+            if(inputs.contains(part))throw Issue("SILO_EXTERNAL_PARTS",fcc::tr(
+                "火箭组件无法送入发射井。请在 FP 中加入同一发射井的组件生产工序，消除外购组件后重新求解。",
+                "Rocket parts cannot be delivered into a silo. Add its parts recipe in FP and solve without external rocket parts."),{{"material",part}});
+            if(m.at("recipe")==spec.at("recipe"))sources[part].push_back(&op);
+            else ensure(launches.emplace(part,&op).second,fcc::tr("同一组件的发射工序须合并","Combine launch steps that share the same rocket parts"));
         }
-        if(objectives.contains("custom-silo-part"))erase_if(outputs,[&](auto& kv){return !nets.contains(kv.first);});
+        for(auto& [part,rows]:sources){
+            auto flight=launches.contains(part)?launches.at(part):nullptr;
+            ensure(bool(flight)!=outputs.contains(part),fcc::tr("同一批组件需要明确的装配或发射目标","Choose either part assembly or launch for the same silo output"));
+            double launchesPerSecond=0;
+            int count=0;
+            for(auto* op:rows){
+                auto& m=op->module;
+                auto& pins=m.at("ports");
+                auto pin=ranges::find_if(pins,[&](auto& p){return p.at("side")=="out"&&p.at("net")==part;});
+                ensure(pin!=pins.end()&&!probability::randomPin(*pin),fcc::tr("发射井缺少确定的组件产量","Missing deterministic rocket part yield"));
+                double yield=amount(pin->at("amount"),part);
+                pins.erase(pin);op->produces.erase(part);
+                if(!flight){
+                    m["service"]={{"key","custom-silo-part"},{"amount",yield}};
+                    objectives["custom-silo-part"]=outputs.at(part);
+                    continue;
+                }
+                auto& launcher=flight->module;
+                auto& spec=m.at("silo");
+                ensure(spec==launcher.at("silo")&&m.at("machine")==launcher.at("machine")&&
+                       m.value("quality","normal")==launcher.value("quality","normal"),
+                       fcc::tr("发射与组件生产须使用同一型号和品质的发射井","Launch and part assembly require the same silo model and quality"));
+                double rockets=yield/amount(spec.at("required"),part);
+                double q=rockets*m.at("crafts").get<double>();
+                count+=m.at("count").get<int>();
+                launchesPerSecond+=q;
+                spec["launch_speed"]=launcher.at("speed");
+                if(launcher.contains("fp_watts"))m["fp_watts"]=m.value("fp_watts",0.)+launcher.at("fp_watts").get<double>()*q/launcher.at("crafts").get<double>();
+                if(spec.at("platforms")==true){
+                    m["service"]={{"key","custom-silo-rocket"},{"amount",rockets}};
+                }else{
+                    auto cargo=str(launcher.at("landing").at("payload"));
+                    spec["payload"]=cargo;
+                    pins.push_back({{"net",cargo},{"side","in"},{"amount",rockets}});
+                    op->needs.insert(cargo);
+                }
+            }
+            nets.erase(part);
+            outputs.erase(part);
+            if(!flight)continue;
+            auto& launcher=flight->module;
+            ensure(nearly(launchesPerSecond,launcher.at("crafts")),fcc::tr("组件产率与发射计划不平衡","Rocket part rate does not match planned launches"));
+            if(launcher.contains("landing")){
+                // Launching overlaps crafting. The only extra building is
+                // the landing pad, which receives the result in batches.
+                auto pad=launcher.at("landing");
+                launcher["machine"]=pad.at("name");launcher["machine_type"]=pad.at("type");launcher["size"]=pad.at("size");
+                launcher["speed"]=launcher.at("speed").get<double>()*count;
+                launcher["count"]=1;launcher["electric"]=false;launcher["watts"]=0;
+                for(auto k:{"silo","module_slots","idle_watts","fp_watts","exposure"})launcher.erase(k);
+                auto& pins=launcher.at("ports");
+                pins.erase(remove_if(pins.begin(),pins.end(),[](auto& p){return p.at("side")=="in";}),pins.end());
+                flight->needs.clear();
+            }else launcher=nullptr;
+            launches.erase(part);
+        }
+        ensure(launches.empty(),fcc::tr("发射计划缺少对应的组件工序","A launch requires its rocket part recipe"));
+        erase_if(operations,[](auto& op){return op.module.is_null();});
     }
     J read(){
         auto& plan=snap.at("planner");auto& floor=plan.at("top_floor");
