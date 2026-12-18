@@ -234,6 +234,7 @@ struct PairedRows {
         board.machines(p,s);
         for(int i=0;i<int(s.assets.size());i++)board.claim(s.assets[i].p,i);
         trial.wires=power(p,s,board,trial.grid,spaced?GridPolicy::Cover:GridPolicy::Local,prune);
+        heating::route(p,s,board);
         trial.value=score(p,s);
     }
 };

@@ -8,6 +8,7 @@
 #include "routing/sharing.hpp"
 #include "routing/cleanup.hpp"
 #include "routing/freshness.hpp"
+#include "routing/heat.hpp"
 #include "search/startup.hpp"
 namespace physical {
 using Wires=vector<array<int,2>>;
@@ -84,6 +85,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     reviewReserves(p,s,b,used);
     fuelGates(p,s);
     reviewFeedMeters(p,s,used);
+    if(p.heat)heating::review(p,s,&used);
     if(p.lightning){
         vector<Point> rods;
         for(int i=0;i<int(s.assets.size());i++)if(s.assets[i].name=="lightning-rod"){
@@ -368,7 +370,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                                other.dir==(a.dir+2)%4)break;
                             if(ranges::any_of(terminal.taps,[&](auto& tap){return tap.arm==next;}))break;
                         }
-                        if(next>=0&&!p.hw.pole(s.assets[next].name)&&s.assets[next].name!="lightning-rod"&&
+                        if(next>=0&&!p.hw.pole(s.assets[next].name)&&s.assets[next].name!="lightning-rod"&&s.assets[next].name!="heat-pipe"&&
                            ranges::none_of(s.cleanup,[&](auto& outlet){return outlet.arm==next;}))
                             throw Blocked("unintended side feed at "+to_string(a.p.x)+","+to_string(a.p.y)+
                                           " into "+s.assets[next].name,-1,c.key);
@@ -686,6 +688,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             {"stock",move(stock)},{"shipments",move(flows)},{"paths",move(paths)},{"width",s.width},{"height",s.height},
             {"anchor",s.anchor},{"watts",int64_t(ceil(installed))}};
     if(!networks.empty())layout["fluid_networks"]=move(networks);
+    if(p.heat)layout["heat"]=heating::review(p,s);
     if(!s.cleanup.empty())layout["cleanup"]=emitCleanup(s,layout.at("entities"),first);
     if(!s.freshness.empty())layout["freshness"]=s.freshness;
     emitFeedMeters(p,s,first,layout);

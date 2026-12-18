@@ -601,6 +601,14 @@ function report(){
     nodes.push(node('h3',tr('流体网络','Fluid networks')),table([tr('物料','Material'),tr('设备数','Machines'),tr('直接接触','Direct links'),tr('供给 / 秒','Supply / s'),tr('需求 / 秒','Demand / s')],
       r.fluid_networks.map(t=>[label(t.key),t.machines.length,t.direct,fmt(t.supply),fmt(t.demand)])))
   }
+  if(r.heat){
+    const h=r.heat
+    nodes.push(node('h3',tr('外部供热','External heat')),
+      node('p',tr('工艺 ','Process ')+fmt(h.process_watts/1e6)+tr(' MW · 实装防冻 ',' MW · Installed heating ')+fmt(h.heating_watts/1e6)+' MW (FP '+fmt(h.planned_heating_watts/1e6)+' MW)'),
+      table([tr('供热口','Heat inlet'),tr('行','Row'),tr('列','Column'),tr('供热功率','Heat supply'),tr('入口温度下界','Lower temperature bound')],
+        h.inlets.map(v=>[sides[v.edge],v.row,v.column,fmt(v.watts/1e6)+' MW','> '+fmt(v.minimum_temperature)+' °C'])),
+      node('p',tr('各入口功率按稳态负荷估算。温度为静态下界，冷启动需要预热热管，运行时还需保留传热温差。','Inlet power estimates assume steady operation. Temperatures are lower bounds. Preheat the pipes and allow for the temperature drop under load.'),'note'))
+  }
   if(r.freshness){
     nodes.push(node('h3',tr('保质期与等待','Shelf life and waiting')),node('p',tr('按已安装的输送路径、机械臂和批量估算。满带停留时间用于评估积压。停机和下游堵塞会增加损耗。','Estimates use installed routes, inserters and batch sizes. Full-belt time indicates the effect of a backlog. Stoppages and downstream congestion increase spoilage.'),'note'))
     for(const [key,t] of Object.entries(r.freshness)){

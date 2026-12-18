@@ -434,6 +434,7 @@ struct Arrangement {
         }
         connectReserves(p,s);
         s.meterWires=feedWires(p,s);
+        heating::route(p,s,occupied);
         trial.value=score(p,s);
     }
     // Try a bounded set of prioritized leaves on the unchanged physical
@@ -588,6 +589,10 @@ struct Arrangement {
             if(!ForkGeometry{p,s,b,cut,t.start(),t.heading()}.fits(v))throw Blocked("splitter footprint",t.group,t.key);
             for(auto q:{v.trunk,v.leaf(),v.input(),v.onward(),v.takeoff()})b.wall[b.index(q)]=1;
         }else b.reserve(p,s,&feedback.exits);
+        // Give heat and material routes both construction orders. A dry
+        // logistics ring can otherwise isolate an interior machine.
+        if(p.heat&&p.heat->heating>0&&grid!=GridPolicy::Cover)
+            heating::route(p,s,b,true);
         if(grid==GridPolicy::Reserve){
             Timer wiring(work?&work->power:nullptr);
             trial.wires=power(p,s,b,trial.grid,grid,pruneGrid);

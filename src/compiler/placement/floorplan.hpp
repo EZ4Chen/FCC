@@ -124,6 +124,8 @@ public:
         // Exact coverage still needs the original separation.
         for(auto& bank:m.banks){
             array<Point,4> pad{};
+            if(count>1&&m.p.heat&&m.p.heat->heating>0)
+                for(auto& side:pad)side={1,1};
             for(auto& a:bank.assets)if(a.beacon>=0&&!m.p.optimizeBeacons){
                 const auto& spec=m.p.beacons.at(a.beacon);
                 for(int r=0;r<4;++r){

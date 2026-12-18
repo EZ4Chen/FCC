@@ -94,6 +94,8 @@ struct Module {
     Point dimensions{};
     bool thermal=false,launch=false,landing=false;
     optional<Point> ejection;
+    optional<Point> heatSocket;
+    double workingTemperature=0;
     Point extent(int turn)const{return turn%2?Point{dimensions.y,dimensions.x}:dimensions;}
     Point face(int slot,int turn)const{
         int k=slot%size;
@@ -252,6 +254,12 @@ struct Problem {
     bool topSurplus=false;
     int limit, maxTier;
     bool lightning,inventory,quota,centralized;
+    struct HeatSupply {
+        double process=0,heating=0,capacity=0,maximum=0,gradient=0;
+        int radius=0;
+        map<string,double> loads;
+    };
+    optional<HeatSupply> heat;
     string signalMode;
     struct Entry {int dir;bool through;};
     map<string,Entry> entries;
@@ -281,6 +289,16 @@ struct Problem {
         require(inletLayout=="distributed"||inletLayout=="centralized","invalid input layout");
         centralized=inletLayout=="centralized";
         lightning=ir.at("planet")=="fulgora";
+        if(ir.contains("heat")){
+            auto& pipe=ir.at("hardware").at("heat");
+            auto& h=heat.emplace();
+            h.process=ir.at("heat").at("process");h.heating=ir.at("heat").at("heating");
+            h.capacity=pipe.at("capacity");h.maximum=pipe.at("maximum");h.gradient=pipe.at("gradient");
+            if(h.heating>0){
+                h.radius=pipe.at("radius");
+                h.loads=pipe.at("loads").get<map<string,double>>();
+            }
+        }
         inventory=ir.at("delivery")=="chest";
         quota=ir.value("regulation","off")=="quota";
         signalMode=ir.value("signals","auto");
@@ -344,6 +362,11 @@ struct Problem {
             m.size=max(m.dimensions.x,m.dimensions.y);
             auto kind=v.value("machine_type","");
             m.thermal=kind=="boiler"||kind=="generator";
+            if(v.contains("heat")){
+                auto& socket=v.at("heat");
+                m.heatSocket=Point{socket.at("x"),socket.at("y")}+delta[socket.at("direction").get<int>()/4];
+                m.workingTemperature=socket.at("minimum");
+            }
             m.maturation=kind=="container";
             m.launch=v.contains("silo")&&v.at("silo").contains("payload");
             m.landing=kind=="cargo-landing-pad";
@@ -467,7 +490,7 @@ struct Problem {
             bool perishable=ranges::any_of(inputs,[&](auto& pin){return perish.contains(pin.key);})||!m.freshness.empty();
             for(const auto& pin:outputs)
                 if(perishable||outputs.size()>1||inventory||m.draw.contains(pin.key)||m.ejection)m.filtered.insert(pin.key);
-            int faces=m.single?4:m.size>=3?12-int(outputs.size()):2;
+            int faces=m.size>=3?12-int(outputs.size()):m.single?4:2;
             int exports=int(ranges::count_if(outputs,[](auto& pin){return pin.amount>0;}));
             if(!m.ejection&&((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces))
                 throw Blocked("unsupported solid faces "+m.key);

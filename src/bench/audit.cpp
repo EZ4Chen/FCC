@@ -219,7 +219,7 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         actual[{from,k,true}]+=q;actual[{to,k,false}]+=q;
     }
     map<string,int> sizes;
-    map<string,int> prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0}};
+    map<string,int> prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0},{"heat-pipe",1}};
     set<string> splitters;
     for(auto& m:ir.at("modules"))sizes[str(m.at("machine"))]=m.at("size").at(0);
     for(auto& [kind,group]:profile.items())if(kind!="circuit_reach")for(auto& v:group){

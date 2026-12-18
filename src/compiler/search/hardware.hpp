@@ -88,7 +88,7 @@ struct Hardware {
     bool adjustable=false;
     vector<Pole> poles;
     map<string,int> splitters;
-    map<string,int> grades,prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0}};
+    map<string,int> grades,prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0},{"heat-pipe",1}};
     string pipe,buried,chest;
     int chestSide=1;
     bool fullHands=false;

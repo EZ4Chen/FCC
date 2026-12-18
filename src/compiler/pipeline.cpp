@@ -248,6 +248,10 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         if(cause=="inventory belt capacity")cause=fcc::tr("库存回路的总流量超过所选带组的可用容量","Total loop flow exceeds the selected belt group's capacity");
         if(cause=="deposit lane capacity")cause=fcc::tr("回路机械臂向同一侧放料过多，无法在该侧完成输送","Loop inserters overload one lane of the belt");
         if(cause=="inserter capacity")cause=fcc::tr("当前排布下机械臂的取放速率不足","Inserter throughput is too low in this layout");
+        if(cause=="heat coverage")cause=fcc::tr("热管无法从边界接到换热器或覆盖所有需防冻的设备","Heat pipes cannot reach all exchangers and freezable entities from the boundary");
+        if(cause=="heat connection")cause=fcc::tr("存在未接到外部供热口的热管","Some heat pipes lack an external connection");
+        if(cause=="heat capacity")cause=fcc::tr("热管额定功率或温度不足","Insufficient heat pipe rating or temperature");
+        if(cause=="heat balance")cause=fcc::tr("换热器热功率与规划不符","Heat exchanger duty differs from the plan");
         if(cause=="reserve signal reach")cause=fcc::tr("库存控制信号超出了电路线的连接距离","Inventory control exceeds circuit wire reach");
         if(cause=="missing pickup control")cause=fcc::tr("分料需要判断运算器，请重新导出含该设备和电路距离的快照","Splitting requires a decider combinator. Export a new snapshot with this device and its wire reach");
         if(cause=="missing circuit reach")cause=fcc::tr("设备快照缺少电路连接距离","Equipment snapshot lacks circuit wire reach");

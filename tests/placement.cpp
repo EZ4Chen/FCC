@@ -247,6 +247,41 @@ void exercise(const J& hw){
         boiler.update(J{{"machine","boiler"},{"machine_type","boiler"},{"size",{3,2}},{"speed",6.},{"watts",1800000},
             {"electric",false},{"fuel",{{"net","coal"},{"amount",.075}}},
             {"fluid_ports",{pipe(1,-.5,1.5,"water","input"),pipe(1,3.5,1.5,"water","input"),pipe(2,1.5,-.5,"steam","output")}}});
+        {
+            auto hot=ir;
+            auto unit=boiler;
+            unit.erase("fuel");
+            unit.update(J{{"machine","heat-exchanger"},{"count",1},{"crafts",1.},{"speed",1.},{"watts",1.e7},
+                           {"heat",{{"direction",8},{"x",1},{"y",1},{"minimum",500},{"maximum",1000},{"transfer",2.e9}}}});
+            hot["modules"]=J::array({unit});
+            hot["nets"]={{"water",water},{"steam",steam}};
+            hot["nets"]["water"]["supply"]=1.;
+            hot["nets"]["steam"].update(J{{"temperature",500},{"demand",10.}});
+            hot["heat"]={{"process",1.e7},{"heating",0}};
+            hot["hardware"]["heat"]={{"pipe","heat-pipe"},{"capacity",1.e9},{"maximum",1000},{"gradient",1},{"radius",1},
+                {"loads",{{"assembling-machine-2",100000},{"transport-belt",10000},{"inserter",30000}}}};
+            auto source=run(hot).summary.at("heat");
+            check(source.at("process_watts")==1.e7&&source.at("inlets").size()==1&&
+                  source.at("inlets").at(0).at("minimum_temperature")>500,"heat exchanger needs connected high-temperature heat");
+            hot["heat"]["process"]=1.e6;
+            bool invalid=false;
+            try{compiler.prepare(hot);}catch(const std::exception&){invalid=true;}
+            check(invalid,"insufficient heat for planned boiler rate");
+            hot["planet"]="aquilo";
+            hot["heat"]={{"process",0},{"heating",1.e5}};
+            hot["nets"]={{"feed",item(1.)},{"part",item(0,1.)}};
+            hot["modules"]=J::array({op("gear",1,1.,1.,{pin("feed",-1),pin("part",1)})});
+            auto cold=run(hot);
+            auto& heat=cold.summary.at("heat");
+            int pipes=0;
+            for(auto& e:cold.layout.at("entities"))pipes+=e.at("name")=="heat-pipe";
+            check(pipes>0&&heat.at("pipes")==pipes&&heat.at("heating_watts")>heat.at("planned_heating_watts"),
+                  "installed logistics must contribute to Aquilo heating");
+            hot.erase("heat");
+            invalid=false;
+            try{compiler.prepare(hot);}catch(const std::exception&){invalid=true;}
+            check(invalid,"missing onsite heat");
+        }
         generator.update(J{{"machine","steam-engine"},{"machine_type","generator"},{"recipe","impostor-electricity"},
             {"size",{3,5}},{"speed",30.},{"watts",0},{"service",{{"key","custom-electric-power"},{"amount",30000.}}},
             {"fluid_ports",{pipe(1,1.5,5.5,"steam","input"),pipe(1,1.5,-.5,"steam","input")}}});

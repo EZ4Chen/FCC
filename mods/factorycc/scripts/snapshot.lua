@@ -314,8 +314,9 @@ local function native_process(tr,line,proto,quality)
       if box.production_type=="output" then output=box.filter
       elseif box.production_type=="input" or box.production_type=="input-output" then input=box.filter end
     end
-    if not (input and output and proto.boiler_mode=="output-to-separate-pipe" and proto.burner_prototype) then
-      error(tr("锅炉需要独立的进液口、出汽口和固体燃料 ","Boiler needs independent water and steam ports and solid fuel: ")..proto.name,0)
+    local thermal=proto.heat_energy_source_prototype
+    if not (input and output and proto.boiler_mode=="output-to-separate-pipe" and (proto.burner_prototype or thermal)) then
+      error(tr("锅炉需要独立的进液口、出汽口及燃料或热力接口 ","Boiler needs separate fluid ports and a fuel or heat source: ")..proto.name,0)
     end
     local goal=math.min(proto.target_temperature,output.max_temperature)
     local lo=math.max(proto.minimum_input_temperature or -math.huge,input.default_temperature)
@@ -324,7 +325,17 @@ local function native_process(tr,line,proto,quality)
     if name~=table.concat({"impostor-boil",input.name,lo,hi,output.name,goal},"-") or t<lo or t>hi or t>=goal then
       error(tr("锅炉的液体或温度与计划不符 ","Boiler fluid or temperature differs from the plan: ")..name,0)
     end
-    return {energy=1,ingredients={{type="fluid",name=input.name,amount=1}},
+    local heat
+    if thermal then
+      local socket=thermal.connections and thermal.connections[1]
+      if not socket or #thermal.connections~=1 then
+        error(tr("换热器需要一个明确的热力接口 ","Expected one heat connection on ")..proto.name,0)
+      end
+      heat={x=math.floor(proto.tile_width/2+socket.position[1]),y=math.floor(proto.tile_height/2+socket.position[2]),
+        direction=socket.direction,minimum=thermal.min_working_temperature,maximum=thermal.max_temperature,
+        transfer=thermal.max_transfer*60}
+    end
+    return {energy=1,heat=heat,ingredients={{type="fluid",name=input.name,amount=1}},
       products={{type="fluid",name=output.name,amount=input.heat_capacity/output.heat_capacity,temperature=goal}},
       speed=proto.get_max_energy_usage(quality)*60/(input.heat_capacity*(goal-t)),input_temperature=t}
   end
@@ -502,6 +513,31 @@ function Snapshot.capture(packed, force, tr, config)
     end
     walk(packed.top_floor,"floor")
     snapshot.hardware=capture_hardware(force)
+    local heat,frost=false,false
+    for _,v in pairs(packed.top_floor.ingredients or {}) do
+      heat=heat or v.proto.name=="custom-heat-power"
+      frost=frost or v.proto.name=="custom-heating-power"
+    end
+    if heat or frost then
+      local pipe=prototypes.entity["heat-pipe"]
+      local core=pipe and pipe.heat_buffer_prototype
+      if not core or snapshot.hardware.locked[pipe.name] or pipe.tile_width~=1 or pipe.tile_height~=1 then
+        error(tr("热力输入需要已解锁的热管。","Heat input requires an unlocked heat pipe."),0)
+      end
+      local ports={}
+      for _,c in pairs(core.connections) do ports[c.direction]=true end
+      if not (ports[0] and ports[4] and ports[8] and ports[12]) then
+        error(tr("热管需要四向连接。","The heat pipe needs connections on all four sides."),0)
+      end
+      local loads={}
+      if frost then
+        for name,p in pairs(prototypes.entity) do
+          if p.heating_energy>0 then loads[name]=p.heating_energy*60 end
+        end
+      end
+      snapshot.hardware.heat={pipe=pipe.name,capacity=core.max_transfer*60,maximum=core.max_temperature,
+        gradient=core.min_temperature_gradient,radius=pipe.heating_radius or 0,loads=loads}
+    end
     snapshot.construction=capture_construction(force)
     -- A planner export must also work in a world that has replaced the
     -- default kit. Project the requested single-device rules from the

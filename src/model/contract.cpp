@@ -35,7 +35,8 @@ void machine(const J& m,const string& key,bool burner){
     const bool pad=type=="cargo-landing-pad";
     ensure(!str(m.at("machine")).empty()&&one(type,{"assembling-machine","furnace","generator","boiler","lab","container","rocket-silo","cargo-landing-pad"}),
            fcc::tr("无效的机器类型 ","Invalid machine type: ")+key);
-    if(m.contains("electric"))ensure(m.at("electric").is_boolean()&&m.at("electric")==(!burner&&type!="container"&&!pad),fcc::tr("能源与燃料不符 ","Energy source and fuel disagree: ")+key);
+    bool heated=m.contains("heat");
+    if(m.contains("electric"))ensure(m.at("electric").is_boolean()&&m.at("electric")==(!burner&&!heated&&type!="container"&&!pad),fcc::tr("能源与燃料不符 ","Energy source and fuel disagree: ")+key);
     ensure(burner||!one(str(m.at("machine")),{"steel-furnace","stone-furnace"}),fcc::tr("燃烧炉缺少燃料 ","Burner has no fuel: ")+key);
     auto& size=m.at("size");
     ensure(size.is_array()&&size.size()==2,fcc::tr("设备尺寸无效 ","Invalid equipment dimensions: ")+key);
@@ -47,7 +48,18 @@ void machine(const J& m,const string& key,bool burner){
         ensure(type=="furnace"&&at.is_array()&&at.size()==2&&at[1]==-1&&at[0].is_number_integer()&&
                at[0]>=0&&at[0]<size[0]&&!burner,fcc::tr("自动出料位置与设备不符 ","Invalid automatic discharge position for ")+key);
     }else ensure(thermal||size.at(0)==size.at(1),fcc::tr("设备尺寸无效 ","Invalid equipment dimensions: ")+key);
-    if(thermal)ensure((type=="boiler")==burner&&!m.contains("beacon")&&m.at("upgrades").empty()&&m.at("bonus")==0,
+    if(heated){
+        auto& h=m.at("heat");
+        keys(h,{"x","y","direction","minimum","maximum","transfer"},key);
+        int x=number(h.at("x"),0,size.at(0).get<int>()-1,key),y=number(h.at("y"),0,size.at(1).get<int>()-1,key);
+        int d=number(h.at("direction"),0,12,key);
+        ensure(type=="boiler"&&!burner&&m.value("electric",true)==false&&
+               ((d==0&&y==0)||(d==4&&x+1==size.at(0))||(d==8&&y+1==size.at(1))||(d==12&&x==0))&&
+               positive(h.at("minimum"),key,true)<positive(h.at("maximum"),key)&&
+               positive(h.at("transfer"),key)>=positive(m.at("watts"),key),
+               fcc::tr("换热器的热力接口或热功率无效 ","Invalid heat connection or duty for ")+key);
+    }
+    if(thermal)ensure((type=="boiler")==bool(burner||heated)&&!m.contains("beacon")&&m.at("upgrades").empty()&&m.at("bonus")==0,
                       fcc::tr("热力设备的燃料或插件与实测不符 ","Thermal equipment fuel or modules differ from measurements: ")+key);
     positive(m.at("speed"),key);positive(m.at("watts"),key,true);positive(m.at("bonus"),key,true);
     ensure(m.at("fluid_ports").is_array()||(m.at("fluid_ports").is_object()&&m.at("fluid_ports").empty()),fcc::tr("流体接口格式不符 ","Invalid fluid port format: ")+key);
@@ -214,12 +226,29 @@ void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
-             "reliability","risk_horizon","grid_import","eligible_planets"},fcc::tr("生产 IR","Production IR"));
+             "reliability","risk_horizon","grid_import","eligible_planets","heat"},fcc::tr("生产 IR","Production IR"));
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
     ensure(!ir.contains("optimize_beacons")||ir.at("optimize_beacons").is_boolean(),fcc::tr("插件塔自动优化开关无效","Invalid automatic beacon optimization switch"));
-    ensure(!one(str(ir.at("planet")),{"aquilo","platform"}),fcc::tr("该场地尚不支持","Unsupported surface"));
+    ensure(ir.at("planet")!="platform",fcc::tr("该场地尚不支持","Unsupported surface"));
+    bool cold=ir.at("planet")=="aquilo";
+    double heat=0;
+    if(ir.contains("heat")){
+        auto& loads=ir.at("heat");
+        keys(loads,{"process","heating"},fcc::tr("热负荷","Heat demand"));
+        heat=positive(loads.at("process"),"heat",true);
+        bool heating=positive(loads.at("heating"),"heating",true)>0;
+        ensure(heating==cold&&(heating||heat>0)&&ir.contains("hardware")&&ir.at("hardware").contains("heat"),
+               fcc::tr("热量与场地不符或缺少热管原型，请重新采集","Heat demand and surface disagree or pipe data is missing. Capture the plan again."));
+        auto& pipe=ir.at("hardware").at("heat");
+        ensure(pipe.at("pipe")=="heat-pipe"&&pipe.at("loads").is_object()&&
+               (!cold||(!pipe.at("loads").empty()&&number(pipe.at("radius"),1,16,"heat-pipe")>0))&&
+               positive(pipe.at("capacity"),"heat-pipe")>0&&positive(pipe.at("maximum"),"heat-pipe")>0,
+               fcc::tr("无效的热管原型","Invalid heat pipe prototype"));
+        positive(pipe.at("gradient"),"heat-pipe",true);
+        for(auto& [key,q]:pipe.at("loads").items())positive(q,key);
+    }else ensure(!cold,fcc::tr("玄冥星需要防冻热量数据，请重新采集","Aquilo needs heating data. Capture the plan again."));
     if(ir.contains("eligible_planets")){
         const auto& eligible=ir.at("eligible_planets");
         ensure(eligible.is_array()&&ranges::find(eligible,ir.at("planet"))!=eligible.end(),
@@ -338,6 +367,7 @@ void validate(const J& ir){
         if(m.contains("emissions"))for(auto& [k,q]:m.at("emissions").items())
             ensure(one(k,{"custom-pollution","custom-spores"})&&q.is_number()&&isfinite(q.get<double>()),fcc::tr("排放统计无效 ","Invalid emissions: ")+id);
         machine(m,id,m.contains("fuel"));
+        if(m.contains("heat"))heat-=crafts*cycle/m.at("speed").get<double>()*m.at("watts").get<double>();
         auto type=m.value("machine_type","assembling-machine");
         if(type=="container"){
             auto& ports=m.at("ports");
@@ -472,6 +502,8 @@ void validate(const J& ir){
             ensure(v==check,fcc::tr("启动缓冲与设定的概率不符","Startup buffer does not match the selected probability"));
         }
     }
+    ensure(abs(heat)<=1.e-5*max(1.,ir.value("heat",J::object()).value("process",0.)),
+           fcc::tr("换热器所需热功率与 FP 供热量不符","Heat exchanger duty does not match the heat supplied in FP"));
     for(auto& [k,v]:nets.items())ensure(used.contains(k)&&nearly(delta.at(k),v.at("demand"),1.e-5),fcc::tr("生产 IR 物料不守恒 ","Unbalanced material in production IR: ")+k);
     for(auto& [k,q]:objectives)ensure(nearly(q,0.,1.e-5),fcc::tr("设备交付量与目标不一致 ","Machine delivery quantity differs from target: ")+k);
     if(ir.contains("outlet_reserves")){

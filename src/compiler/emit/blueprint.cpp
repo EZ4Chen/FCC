@@ -32,7 +32,7 @@ J realized(const J& ir,const J& reply){
         for(auto& k:keys){
             const auto& src=*original.at(str(k));
             auto matches=[&](const J& candidate){
-                for(auto field:{"machine","size","upgrades","inventory","fluid_ports","bonus","electric","machine_type","ejection","silo","landing","module_slots","exposure"})
+                for(auto field:{"machine","size","upgrades","inventory","fluid_ports","bonus","electric","machine_type","ejection","silo","landing","heat","module_slots","exposure"})
                     if(m.value(field,J(nullptr))!=candidate.value(field,J(nullptr)))return false;
                 int count=m.at("count");
                 if(count>=beacons::required(m,candidate.at("speed")))
@@ -234,6 +234,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.summary=stamp;
     result.summary["compiler"]=buildInfo();
     if(layout.contains("freshness"))result.summary["freshness"]=layout.at("freshness");
+    if(layout.contains("heat"))result.summary["heat"]=layout.at("heat");
     if(ir.contains("risk_horizon"))
         result.summary["variability"]=assessment::variability(ir,assessment::measuredRoutes(ir,layout));
     result.summary["signals"]={{"mode",mode},{"links",signal.size()}};
@@ -317,6 +318,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         }
     }
     for(auto& u:result.summary["retention"])location(u,u.at("reader"));
+    if(result.summary.contains("heat"))for(auto& u:result.summary.at("heat").at("inlets"))location(u,u.at("entity_id"));
     if(result.summary.contains("cleanup"))for(auto& u:result.summary["cleanup"])location(u,u.at("entity_id"));
     if(ir.contains("accumulation"))for(auto& rule:result.summary.at("retention")){
         auto key=str(rule.at("material"));

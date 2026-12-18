@@ -154,6 +154,7 @@ struct Reader {
             auto& proto=v.at("proto");
             string key=str(proto.at("name")),kind=proto.value("category","item");
             if(kind=="entity"&&one(key,{"custom-pollution","custom-spores"}))continue;
+            if(kind=="entity"&&field=="ingredients"&&one(key,{"custom-heat-power","custom-heating-power"}))continue;
             if(kind=="entity"&&serviceKey(key)){
                 if(field!="ingredients")r[key]+=amount(v.at("amount"),key,boundary);
                 continue;
@@ -434,6 +435,7 @@ struct Reader {
             if(data.contains("module_slots"))m["module_slots"]=data.at("module_slots");
             if(proto.contains("ejection"))m["ejection"]=proto.at("ejection");
             if(proto.contains("silo"))m["silo"]=proto.at("silo");
+            if(raw.contains("heat"))m["heat"]=raw.at("heat");
             if(raw.contains("landing"))m["landing"]=raw.at("landing");
             if(proto.value("idle_power_watts",0.)>0)m["idle_watts"]=proto.at("idle_power_watts");
             if(double draw=utility(row,"ingredients","custom-electric-power");draw>0)m["fp_watts"]=draw;
@@ -622,6 +624,9 @@ struct Reader {
         J doc={{"schema","factorycc.production.v1"},{"name",plan.value("name","")},{"planet",planet},
                {"mods",snap.at("mods")},{"nets",move(nets)},{"modules",move(rows)}};
         if(infer&&restricted)doc["eligible_planets"]=planets;
+        double process=utility(floor,"ingredients","custom-heat-power");
+        double heating=utility(floor,"ingredients","custom-heating-power");
+        if(process>0||heating>0)doc["heat"]={{"process",process},{"heating",heating}};
         if(!objectives.empty())doc["objectives"]=objectives;
         if(objectives.contains("custom-electric-power"))
             doc["grid_import"]=utility(floor,"ingredients","custom-electric-power");

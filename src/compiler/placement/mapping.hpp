@@ -391,21 +391,23 @@ struct Mapping {
     // Coordinates always refer to the actual, unrotated fluid boxes.
     Bank thermalRow(const Row& row,int first,int count)const{
         auto& m=p.module(row.devices[first]);
-        bool burner=!m.fuel.empty();
+        bool boiler=!m.fuel.empty()||m.heatSocket.has_value();
         auto dim=m.dimensions;
-        int pitch=dim.x+int(burner);
+        int pitch=dim.x+int(boiler);
         Bank b;
-        b.size={pitch*count+int(burner),dim.y+(burner?3:1)};
+        b.size={pitch*count+int(boiler),dim.y+(m.heatSocket?2:boiler?3:1)};
         int top=0;
         for(auto& pin:m.pins)if(pin.fluid){
             auto q=m.face(pin.slot,0);
             if(q.y<0)top=1;
-            if(burner?(pin.amount>0?q.y!=-1:q.x!=-1&&q.x!=dim.x):(q.y!=-1&&q.y!=dim.y))
+            if(boiler?(pin.amount>0?q.y!=-1:q.x!=-1&&q.x!=dim.x):(q.y!=-1&&q.y!=dim.y))
                 throw Blocked("unsupported thermal port arrangement",-1,pin.key);
         }
         for(int j=0;j<count;++j){
             int id=row.devices[first+j];
-            b.devices.push_back({id,{{pitch*j+int(burner),top},0,graph.load[id]}});
+            auto pos=Point{pitch*j+int(boiler),top};
+            b.devices.push_back({id,{pos,0,graph.load[id]}});
+            if(m.heatSocket)b.assets.push_back({pos+*m.heatSocket,"heat-pipe",0,0,{}});
         }
         for(auto& pin:m.pins){
             auto& t=b.tracks.emplace_back(Track{pin.key,-1,pin.fluid?-1:1,0,{}});
@@ -464,6 +466,9 @@ struct Mapping {
             bool parallel=liquids==2&&(m.pins[0].slot/(m.size*2)==m.pins[1].slot/(m.size*2))
                           &&m.pins.size()<=5;
             int length=liquids>1&&!parallel?1:min(depth,p.limit);
+            // Two continuous headers enclose the spaces between adjacent
+            // machines. Keep a heat path open to the hands on both sides.
+            if(parallel&&p.heat&&p.heat->heating>0)length=1;
             int total=int(row.devices.size());
             if(row.coupled()){
                 Bank b=build(row,0,total,0,false,opposed);
@@ -1013,6 +1018,39 @@ struct Mapping {
             occupied[port.y<0?0:port.x==z?1:port.y==z?2:3]=z;
         }
         b.devices.push_back({id,{{3,3},turn,graph.load[id]}});
+        // Parallel belts across a whole face can seal the middle hands
+        // away from heat. For independent terminal flows use the corners,
+        // including free corners on a side with a fluid connection.
+        if(p.heat&&p.heat->heating&&pins.size()>4&&m.draw.empty()&&m.charge.empty()&&
+           !p.centralized&&z>=3&&pins.size()<=8&&ranges::all_of(pins,[&](auto& k){
+               double q=graph.rate(p,id,k);
+               return abs(q+p.boundary.at(k))<=eps&&!p.entry(k).through&&!p.retention.contains(k)&&
+                      abs(q)<=p.hw.limit(1,k)+eps;
+           })){
+            vector<pair<Point,int>> sites;
+            for(int offset:{0,z-1})for(int f=0;f<4;++f){
+                Point a=b.position({{},f},{3+offset,2});
+                if(ranges::none_of(b.tracks,[&](auto& t){return t.taps.front().p==a;}))
+                    sites.emplace_back(a,f);
+            }
+            if(sites.size()>=pins.size()){
+                auto adjacent=[&](Point q){
+                    return ranges::any_of(b.tracks,[&](auto& t){return distance(q,t.taps.front().p)==1;});
+                };
+                stable_partition(sites.begin(),sites.end(),[&](auto& v){return !adjacent(v.first);});
+                for(int j=0;j<int(pins.size());++j){
+                    auto& k=pins[j];
+                    auto [a,f]=sites[j];
+                    double q=graph.rate(p,id,k);
+                    auto pick=p.hw.pick(k,q,1,false,m.filtered.contains(k));
+                    auto& t=b.tracks.emplace_back(Track{k,-1,(f+(q<0?2:0))%4,0,{}});
+                    t.separateInlet=q<0;
+                    t.taps.push_back({id,a+delta[f],q,int(b.assets.size())});
+                    b.assets.push_back(Asset::straight(a,pick,(f+(q>0?2:0))%4,k));
+                }
+                return b;
+            }
+        }
         int part=0,unassigned=int(pins.size());
         for(auto& key:pins){
             --unassigned;
@@ -1522,6 +1560,7 @@ struct Mapping {
             return cell(ids[first],solids);
         }
         if(n==1&&row.via.empty()&&z>=3&&feeds.split(ids[first]))return cell(ids[first],solids);
+        if(n==1&&row.via.empty()&&liquids>=2&&z>=3&&solids.size()>4)return cell(ids[first],solids);
         if(n==1&&liquids==1&&z>=3&&(solids.size()>=4||(!solids.empty()&&
            (abs(graph.rate(p,ids[first],solids.front()))>min(p.hw.lane()/2,4.8*z)+eps||
             (solids.size()>1&&abs(graph.rate(p,ids[first],solids[1]))>p.hw.limit(2,solids[1])+eps)))))

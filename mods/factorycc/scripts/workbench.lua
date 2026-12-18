@@ -109,6 +109,17 @@ return Locale.view(function(tr,lang)
       for _,net in ipairs(m.fluid_networks) do joins=joins+net.direct end
       label(parent,tr("独立流体网络 ","")..W.count(#m.fluid_networks," 个","independent fluid network")..tr("，设备直连 "," and ")..W.count(joins," 处","direct connection")..tr("。已逐网核对流量。",". Flow verified in each network."),BLUE,w)
     end
+    if m.heat then
+      local h=m.heat
+      label(parent,tr("外部供热","External heat"),GOLD,w)
+      label(parent,(tr("工艺 %.4g MW，实装防冻 %.4g MW（FP %.4g MW），共 %d 根热管。",
+        "Process %.4g MW, installed heating %.4g MW (FP %.4g MW), %d heat pipes.")):format(h.process_watts/1e6,h.heating_watts/1e6,h.planned_heating_watts/1e6,h.pipes),BLUE,w)
+      for _,q in ipairs(h.inlets) do
+        label(parent,directions[q.edge]..(tr("侧第 %d 行第 %d 列，%.4g MW，入口温度需高于 %.2f °C。",
+          " edge, row %d, column %d. Supply %.4g MW above %.2f °C.")):format(q.row,q.column,q.watts/1e6,q.minimum_temperature),BLUE,w)
+      end
+      label(parent,tr("各入口功率按稳态负荷估算。温度为静态下界，冷启动需要预热热管，运行时还需保留传热温差。","Inlet power estimates assume steady operation. Temperatures are lower bounds. Preheat the pipes and allow for the temperature drop under load."),DIM,w)
+    end
     if m.freshness then
       label(parent,tr("保质期与等待","Shelf life and waiting"),GOLD,w)
       for k,t in pairs(m.freshness) do
