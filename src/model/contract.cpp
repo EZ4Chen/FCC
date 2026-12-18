@@ -677,7 +677,8 @@ J prepareForm(const J& ir,const Catalog& catalog){
     auto& allowed=settings["allowed_devices"];
     if(allowed.is_null())allowed=J::object();
     for(auto& [k,v]:form.at("defaults").items()){
-        bool needed=k=="chests"?ir.at("delivery")=="chest":k=="tanks"?ir.contains("reserves")||needsCharge(ir,"fluid")||protectFluid:
+        bool needed=k=="buffers"?!form.at("options").at(k).empty():k=="pumps"?needsCharge(ir,"fluid")||protectFluid:
+                    k=="chests"?ir.at("delivery")=="chest":k=="tanks"?ir.contains("reserves")||needsCharge(ir,"fluid")||protectFluid:
                     one(k,{"pipes","buried_pipes"})?form.at("fluids")==true:true;
         if(!needed){allowed.erase(k);continue;}
         if(allowed.contains(k))continue;

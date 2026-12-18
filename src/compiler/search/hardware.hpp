@@ -1,6 +1,7 @@
 #pragma once
 #include "routing/channel.hpp"
 #include <fcc/economy.hpp>
+#include <fcc/model/retention.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -66,9 +67,23 @@ struct Hardware {
     };
     vector<Belt> belts{Belt{}};
     vector<Arm> arms;
+    struct Chest {string name; int slots=0; double wire=0;};
+    vector<Chest> buffers;
+    // Use catalogue keys inside the search. Only actual prototypes and
+    // their installed quality belong in the blueprint and purchase list.
+    map<string,pair<string,string>> variants;
+    const string& prototype(const string& key)const{
+        auto it=variants.find(key);
+        return it==variants.end()?key:it->second.first;
+    }
+    string quality(const string& key)const{
+        auto it=variants.find(key);
+        return it==variants.end()?"normal":it->second.second;
+    }
     // One swing carries at most a single stack of the transported item.
     // Only caps below an available hand can change the physical search.
     map<string,int> stackCaps;
+    map<string,int> slotSizes;
     int stackCap(const string& key)const{
         auto it=stackCaps.find(key);
         return it==stackCaps.end()?INT_MAX:it->second;
@@ -93,12 +108,10 @@ struct Hardware {
     string pipe,buried,chest;
     int chestSide=1,chestSlots=0;
     bool fullHands=false;
-    string starterBox;
+    int requesterSlots=0;
     int hubSize=0,providerSlots=0;
     double hubRadius=0,hubWatts=0;
     double pumpWatts=0,pumpPerTick=0,controlWire=0,pumpWire=0,boxWire=0;
-    int bufferSlots=0;
-    double bufferWire=0;
     map<string,double> circuitReach;
     bool twoTiles(const string& name)const{
         return name=="arithmetic-combinator"||name=="decider-combinator"||name=="pump";
@@ -167,7 +180,8 @@ struct Hardware {
     Hardware(const J& data,const J& production):construction(production){
         auto& nets=production.at("nets");
         auto unit=[&](const J& v){
-            string name=v.at("name");
+            string name=v.at("kind")=="startup-pump"?"pump":v.at("name").get<string>();
+            if(v.contains("quality"))variants[name]={v.at("prototype"),v.at("quality")};
             int weight=v.at("weight");
             require(weight>0&&weight<1000&&prices.emplace(name,weight).second,"invalid/duplicate device "+name);
             return name;
@@ -223,6 +237,7 @@ struct Hardware {
         for(auto& [key,net]:nets.items())if(net.contains("stack_size")){
             int size=net.at("stack_size");
             require(net.at("kind")=="item"&&size>0&&net.at("stack_size")==size,"invalid stack size "+key);
+            slotSizes[key]=retention::slotSize(production,key);
             if(size<largest)stackCaps.emplace(key,size);
         }
         for(auto& v:data.at("poles")){
@@ -251,12 +266,25 @@ struct Hardware {
                         array{-y,x,y,-x}[d/4]==r,"invalid fluid socket");
             }
         }
+        for(auto& v:data.at("buffers")){
+            auto name=unit(v);
+            require(v.at("size")==J{1,1}&&v.at("slots")>0,"invalid transfer chest");
+            buffers.push_back({name,v.at("slots"),v.value("wire",0.)});
+        }
+        for(auto& v:data.at("pumps")){
+            unit(v);
+            pumpWatts=v.at("watts");pumpWire=v.at("wire");pumpPerTick=v.at("per_tick");
+            auto accepts=[&](const J& links){
+                return ranges::any_of(links,[&](const J& link){return ranges::find(pipeCategories,link.get<string>())!=pipeCategories.end();});
+            };
+            require(accepts(v.at("inputs"))&&accepts(v.at("outputs")),"incompatible pump connection category");
+        }
         if(data.contains("startup"))for(auto& v:data.at("startup")){
             auto name=unit(v);
             if(v.at("kind")=="startup-box"){
                 require(v.at("slots")>0,"empty priming box");
-                if(name=="wooden-chest"){bufferSlots=v.at("slots");bufferWire=v.value("wire",0.);}
-                if(starterBox.empty()||name=="requester-chest"){starterBox=name;boxWire=v.value("wire",0.);}
+                require(name=="requester-chest","expected requester chest");
+                requesterSlots=v.at("slots");boxWire=v.value("wire",0.);
             }else if(name=="roboport"){
                 hubSize=v.at("size").at(0);hubRadius=v.at("radius");hubWatts=v.at("watts");
                 require(hubSize>0&&hubSize<=15&&v.at("size")==J{hubSize,hubSize}&&hubRadius>0&&
@@ -265,13 +293,6 @@ struct Hardware {
             }else if(name=="passive-provider-chest"){
                 providerSlots=v.at("slots");
                 require(providerSlots>0,"empty provider chest");
-            }else if(name=="pump"){
-                pumpWatts=v.at("watts");pumpWire=v.at("wire");pumpPerTick=v.value("per_tick",0.);
-                auto accepts=[&](const J& links){
-                    return ranges::any_of(links,[&](const J& link){return ranges::find(pipeCategories,link.get<string>())!=pipeCategories.end();});
-                };
-                require(accepts(v.at("inputs")),"priming pump inlet category");
-                require(accepts(v.at("outputs")),"pump outlet category");
             }else{
                 require(name=="decider-combinator","invalid priming device");
                 controlWire=v.at("wire");

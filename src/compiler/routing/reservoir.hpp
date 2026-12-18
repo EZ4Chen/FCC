@@ -24,7 +24,7 @@ map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const map
     int first=int(s.machines.size())+1;
     for(auto& [_,v]:stores)for(int id:v.readersAndControls()){
         auto& a=s.assets.at(id-first);
-        pins[id]={a.p*2+Point{1,1},v.boxes.contains(id)?p.hw.bufferWire:p.hw.at(a.name).wire};
+        pins[id]={a.p*2+Point{1,1},v.boxes.contains(id)?p.buffer.wire:p.hw.at(a.name).wire};
     }
     for(auto& [_,v]:stores)for(int id:v.loopPins())if(!v.boxes.contains(id)){
         if(id<first){

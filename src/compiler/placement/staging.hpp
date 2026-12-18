@@ -8,7 +8,7 @@ inline optional<Bank> Mapping::stageTransfers(int id,const vector<string>& keys)
     auto& m=p.module(id);
     auto [w,h]=m.dimensions;
     bool radial=m.ejection||m.maturation;
-    if((!radial&&m.size<3)||!p.hw.bufferSlots||p.centralized||p.inventory||feeds.split(id)||
+    if((!radial&&m.size<3)||!p.buffer.slots||p.centralized||p.inventory||feeds.split(id)||
        !m.draw.empty()||!m.charge.empty()||m.pins.size()!=keys.size())return {};
     struct Lane {string key;double q;Hardware::Pick pick;};
     vector<Lane> boxes,plain;
@@ -83,7 +83,7 @@ inline optional<Bank> Mapping::stageTransfers(int id,const vector<string>& keys)
         Point hand=atFace(f,offset),box=hand+delta[f];
         int relay=int(b.assets.size());
         b.assets.push_back(Asset::straight(hand,r.pick,(f+reverse)%4,r.key));
-        b.assets.push_back({box,"wooden-chest",0,0,r.key});
+        b.assets.push_back({box,p.buffer.name,0,0,r.key});
         add(r,box+delta[f],(f+reverse)%4,(f+2+reverse)%4,relay);
         // Both output belts leave normal to the face. A lateral exit
         // travelling round the corner could occupy the next pair's tap.

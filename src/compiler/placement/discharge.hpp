@@ -181,7 +181,7 @@ inline Bank Mapping::discharge(int id){
     for(int i=0;i<int(outputs.size());i+=2){
         Point box=origin+*m.ejection+delta[0]*i;
         auto& stage=b.sorters.emplace_back(SortingStage{id,int(b.assets.size())});
-        b.assets.push_back({box,"wooden-chest",0,0,m.key});
+        b.assets.push_back({box,p.buffer.name,0,0,m.key});
         set<string> later;
         double onward=0;
         for(int j=i+2;j<int(outputs.size());++j){later.insert(outputs[j].key);onward+=outputs[j].rate;}
@@ -197,7 +197,7 @@ inline Bank Mapping::discharge(int id){
             if(!later.contains(key))reserved.insert(key);
         }
         if(later.empty())continue;
-        if(int(later.size()+reserved.size())>p.hw.bufferSlots)throw Blocked("storage bank capacity",-1,m.key);
+        if(int(later.size()+reserved.size())>p.buffer.slots)throw Blocked("storage bank capacity",-1,m.key);
         auto transfer=transferFor(i+2,int(reserved.size()));
         if(!transfer||onward<=0)throw Blocked("inserter capacity",-1,m.key);
         stage.reserved.assign(reserved.begin(),reserved.end());

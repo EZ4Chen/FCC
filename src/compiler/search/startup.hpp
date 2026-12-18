@@ -49,7 +49,7 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
     for(auto& c:s.charges){
         require(pending.erase({c.machine,c.key})==1&&p.module(c.machine).charge.at(c.key)==c.count,
                 "invalid initial charge");
-        auto& box=use(c.box,p.hw.starterBox,c.key);
+        auto& box=use(c.box,p.starterBox(),c.key);
         auto& arm=use(c.arm,s.assets.at(c.arm).name,c.key);
         auto& tag=use(c.indicator,p.requester?"decider-combinator":"constant-combinator",c.key);
         if(p.requester)require(min({p.hw.at(arm.name).wire,p.hw.boxWire,p.hw.controlWire})>=sqrt(1.25),
@@ -71,14 +71,19 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
             }),"disconnected startup roboport");
             linked.push_back(q);
         }
-        set<string> materials;
+        map<string,int64_t> materials;
         for(auto& c:s.charges){
-            materials.insert(c.key);
+            materials[c.key]+=c.count;
             require(ranges::any_of(linked,[&](Point q){
                 return hubCovers(p.hw,q,s.assets.at(c.box).p);
             }),"uncovered startup requester");
         }
-        require(int(materials.size())<=p.hw.providerSlots,"insufficient provider slots");
+        int64_t slots=0;
+        for(auto& [k,n]:materials){
+            if(!p.hw.slotSizes.contains(k))throw Blocked("missing stack size",-1,k);
+            slots+=1+(n-1)/p.hw.slotSizes.at(k);
+        }
+        if(slots>p.hw.providerSlots)throw Blocked("storage bank capacity");
     }else require(s.provider<0&&s.providerMark<0&&s.roboports.empty(),"unexpected startup network");
     auto fluids=p.primingFluids;
     for(auto& c:s.fills){

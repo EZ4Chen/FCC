@@ -644,6 +644,31 @@ void exercise(const J& hw){
     auto twin=run(dense);
     for(auto& e:twin.layout.at("entities"))check(!e.at("name").get<std::string>().starts_with("express-"),"disallowed belt grade");
     check(twin.layout.at("startup").empty(),"unexpected start lot on the two-lane case");
+    {
+        auto graded=small;
+        auto& devices=graded["hardware"]["items"];
+        devices["steel-chest"]={{"kind","startup-box"},{"size",{1,1}},{"slots",48},{"wire",9},
+            {"qualities",{{"legendary",{{"slots",120},{"wire",9}}}}}};
+        devices["medium-electric-pole"]["qualities"]["rare"]={{"radius",5.5},{"wire",13},{"circuit",13}};
+        devices["fast-inserter"]["qualities"]["rare"]={{"rotation",.064},{"extension",.16}};
+        graded["allowed_devices"]={{"buffers",{"steel-chest@legendary"}},{"poles",{"medium-electric-pole@rare"}},
+                                   {"arms",{"fast-inserter@rare","long-handed-inserter"}}};
+        auto built=run(graded);
+        int chests=0,arms=0,poles=0;
+        for(auto& e:built.layout.at("entities")){
+            auto id=fcc::str(e.at("name"));
+            check(id.find('@')==std::string::npos&&id!="wooden-chest","internal choice or unselected chest in blueprint");
+            if(id=="steel-chest"&&e.at("quality")=="legendary")++chests;
+            if(id=="fast-inserter"&&e.at("quality")=="rare")++arms;
+            if(id=="medium-electric-pole"&&e.at("quality")=="rare")++poles;
+        }
+        check(chests&&arms&&poles,"installed logistics quality lost");
+        for(auto& r:built.summary.at("retention"))if(r.contains("boxes"))
+            check(r.at("capacity")==r.at("boxes").size()*120*100,"incorrect graded slot count");
+        graded["allowed_devices"]["buffers"].push_back("wooden-chest");
+        auto competing=run(graded);
+        check(competing.design.at("placement").at("physical").contains("buffer"),"storage selection missing on replay");
+    }
     small["hardware"]["items"]["wooden-chest"]["slots"]=1;
     auto smaller=run(small);
     for(auto& r:smaller.summary.at("retention"))if(r.at("material")=="salt")

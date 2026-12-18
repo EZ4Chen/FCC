@@ -242,9 +242,9 @@ return Locale.view(function(tr,lang)
         if v.mode=="request" then
           action=tr("集中供货箱共放 ","Place a total of ")..total..tr(" 件，自动配送到 "," items in the provider chest for automatic delivery to ")..v.n..tr(" 个申请箱。"," requester chests.")
         elseif v.n==1 then
-          action=tr("左上角起算，","From the top left, ")..location(v)..tr("的木箱放 ",": add to the wooden chest ")..total..tr(" 件。"," items.")
+          action=tr("左上角起算，","From the top left, ")..location(v)..tr("的启动箱放 ",": add to the startup chest ")..total..tr(" 件。"," items.")
         else
-          action=v.n..tr(" 个木箱，每箱 "," wooden chests × ")..v.count..tr(" 件，共 "," items, total ")..total..tr(" 件。按标识手动放入一次。"," items. Add once as marked.")
+          action=v.n..tr(" 个启动箱，每箱 "," startup chests × ")..v.count..tr(" 件，共 "," items, total ")..total..tr(" 件。按标识手动放入一次。"," items. Add once as marked.")
         end
         label(parent,{"",title("item",v.item),"    ",action},BLUE,w)
         F.startup_reason(parent,v.blocked_sources,w)

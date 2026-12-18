@@ -221,11 +221,14 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
     map<string,int> sizes;
     map<string,int> prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0},{"heat-pipe",1}};
     set<string> splitters;
+    map<string,set<string>> logisticGrades;
     for(auto& m:ir.at("modules"))sizes[str(m.at("machine"))]=m.at("size").at(0);
     for(auto& [kind,group]:profile.items())if(kind!="circuit_reach")for(auto& v:group){
         int cost=v.at("weight");
-        prices[str(v.at("name"))]=cost;
-        sizes[str(v.at("name"))]=v.at("size").at(0);
+        string name=v.value("prototype",str(v.at("name")));
+        logisticGrades[name].insert(v.value("quality","normal"));
+        prices[name]=cost;
+        sizes[name]=v.at("size").at(0);
         if(v.contains("splitter"))splitters.insert(str(v.at("splitter")));
         if(v.contains("tunnel"))prices[str(v.at("tunnel"))]=5*cost;
         if(v.contains("splitter"))prices[str(v.at("splitter"))]=8*cost;
@@ -327,7 +330,12 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         if(!fixtures.contains(int(i)+1)){
             x0=min(x0,int(x));y0=min(y0,int(y));x1=max(x1,int(x)+dx);y1=max(y1,int(y)+dy);
         }
-        if(i>=size_t(machines))bill+=prices.at(name);
+        if(i>=size_t(machines)){
+            if(logisticGrades.contains(name))
+                ensure(logisticGrades.at(name).contains(e.value("quality","normal")),
+                       fcc::tr("实装物流设备品质未获允许 ","Installed logistics quality is not allowed: ")+name);
+            bill+=prices.at(name);
+        }
     }
     int area=(x1-x0)*(y1-y0);
     ensure(metrics.at("body_origin")==J{x0,y0}&&metrics.at("body_span")==J{x1-x0,y1-y0}&&

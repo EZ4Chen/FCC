@@ -36,7 +36,7 @@ vector<Load> loads(const Problem& p,const FactoryState& s){
         auto& a=s.assets[i];
         int n=p.hw.side(a.name);
         auto last=a.branchSide?a.other():p.hw.twoTiles(a.name)?secondCell(a.p,a.dir):a.p+Point{n-1,n-1};
-        warm(a.name,int(s.machines.size())+i+1,{min(a.p.x,last.x),min(a.p.y,last.y)},
+        warm(p.hw.prototype(a.name),int(s.machines.size())+i+1,{min(a.p.x,last.x),min(a.p.y,last.y)},
              {max(a.p.x,last.x),max(a.p.y,last.y)});
     }
     return out;

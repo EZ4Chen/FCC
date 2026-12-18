@@ -118,7 +118,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     }
     for(auto& stage:s.sorters){
         auto& box=s.assets.at(stage.box);
-        require(discharge.contains(stage.machine)&&box.p==discharge.at(stage.machine)&&box.name=="wooden-chest"&&
+        require(discharge.contains(stage.machine)&&box.p==discharge.at(stage.machine)&&box.name==p.buffer.name&&
                 used.insert(stage.box).second&&bins.emplace(box.p,stage.machine).second,"missing discharge bin");
         if(stage.relay<0){discharge.erase(stage.machine);continue;}
         auto& arm=s.assets.at(stage.relay);
@@ -146,7 +146,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 require(load>0&&load<=1+eps&&reserved==stage.reserved,"invalid sorting capacity or filter");
             }
             for(auto& [k,q]:here)further[k]+=q;
-            require(int(further.size())<=p.hw.bufferSlots,"insufficient discharge slots");
+            require(int(further.size())<=p.buffer.slots,"insufficient discharge slots");
         }
     }
     auto reaches=[&](Point q,int machine,bool output){
@@ -419,7 +419,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 Point src=arm.pickup(p.hw),dst=arm.drop(p.hw);
                 if(tap.amount>0)swap(src,dst);
                 require(!c.fluid&&index[q]>previous&&tap.machine<0&&s.tracks.at(t).port!=retention::Port::none&&
-                        box.name=="wooden-chest"&&box.net==c.key&&arm.net==c.key&&
+                        box.name==p.buffer.name&&box.net==c.key&&arm.net==c.key&&
                         src==tap.p&&dst==box.p&&used.insert(tap.arm).second,"invalid stock transfer");
                 supply(arm.p);used.insert(tap.buffer);previous=index[q];continue;
             }
@@ -450,7 +450,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 auto& feed=s.assets.at(tap.relay);
                 Point nearBox=feed.pickup(p.hw),nearMachine=feed.drop(p.hw);
                 if(tap.amount>0)swap(nearBox,nearMachine);
-                require(box>=0&&s.assets.at(box).name=="wooden-chest"&&
+                require(box>=0&&s.assets.at(box).name==p.buffer.name&&
                         s.assets[box].net==c.key&&nearBox==dst&&feed.net==c.key,
                         "incorrect staging transfer");
                 double& combined=relayLoads[tap.relay];
@@ -525,7 +525,8 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         loads.push_back({v.key,i-v.first,m.load});
     }
     for(auto& a:s.assets){
-        auto& e=add(a.p,a.name,a.dir,p.hw.side(a.name)/2.);
+        auto& e=add(a.p,p.hw.prototype(a.name),a.dir,p.hw.side(a.name)/2.);
+        if(p.hw.variants.contains(a.name))e["quality"]=p.hw.quality(a.name);
         if(a.beacon>=0){
             auto& b=p.beacons.at(a.beacon);
             e["quality"]=b.quality;

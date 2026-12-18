@@ -8,6 +8,7 @@ return Locale.view(function(tr,lang)
   local F={area_note=tr("计算主体面积时，先排除每个物品入口专用的两个地下带端点和常量运算器，再取其余全部实体的外接矩形。电杆和其他功能设施都计入。","Main area is the bounding rectangle of all entities except the two underground belt ends and constant combinator dedicated to each item inlet. Poles and all other equipment count.")}
   local groups={
     {"belts",tr("传送带与配套地下带","Belts and matching underground belts"),true},{"arms",tr("机械臂","Inserters"),true},{"poles",tr("供电设施","Power supply"),true},
+    {"buffers",tr("中转与缓冲箱","Transfer and buffer chests"),true},{"pumps",tr("泵","Pumps")},
     {"chests",tr("成品箱","Output chests")},{"pipes",tr("管道","Pipes")},{"buried_pipes",tr("地下管道","Pipes to ground")},{"tanks",tr("读数储罐","Monitored tanks")}
   }
   local shapes={{"auto",tr("自动紧凑","Auto compact")},{"tall",tr("瘦高    1 ∶ 2","Tall    1 ∶ 2")},{"portrait",tr("偏高    2 ∶ 3","Portrait    2 ∶ 3")},
@@ -29,6 +30,12 @@ return Locale.view(function(tr,lang)
     return chosen
   end
   local function used(c,k)
+    if k=="buffers" then return #c.form.options.buffers>0 end
+    if k=="pumps" then
+      for _,v in pairs(c.form.outlet_rules or {}) do if v.kind=="fluid" then return true end end
+      for _,charge in ipairs(c.form.startup or {}) do if charge.kind=="fluid" then return true end end
+      return false
+    end
     if k=="tanks" then
       for _,v in pairs(c.form.outlet_rules or {}) do if v.kind=="fluid" then return true end end
       for _,charge in ipairs(c.form.startup or {}) do if charge.kind=="fluid" then return true end end
@@ -242,7 +249,7 @@ return Locale.view(function(tr,lang)
         label(parent,{"",title("fluid",g.fluid),tr("    回流优先，罐存高于 ","    Returns first. Above a tank level of "),number(g.minimum),tr(" 后才开启回路外的 ",", enable "),#g.consumers,tr(" 道工序。"," steps outside the loop.")},W.DIM,w)
       end
       if boxes then
-        select_one(parent,tr("启动箱","Startup chest"),{{"manual",tr("木箱 · 手动放入","Wooden · manual")},{"request",tr("申请箱 · 独立物流网","Requester · isolated network")}},f.startup_mode,{cc="setting",key="startup_mode"})
+        select_one(parent,tr("启动箱","Startup chest"),{{"manual",tr("所选缓冲箱 · 手动放入","Selected buffer chest · manual")},{"request",tr("申请箱 · 独立物流网","Requester · isolated network")}},f.startup_mode,{cc="setting",key="startup_mode"})
       end
     end
     select_one(parent,tr("原料入口","Inlets"),{{"distributed",tr("分散输入 · 就近供货","Distributed · nearby")},{"centralized",tr("集中输入 · 同料并排","Grouped · same material")}},
@@ -294,8 +301,13 @@ return Locale.view(function(tr,lang)
     end
     if v.kind=="pipe-to-ground" then return tr("地下跨度 ","Underground span ")..v.span end
     if v.kind=="tank" then return tr("容量 ","Capacity ")..number(v.volume)..tr("  ·  信号线长 ","  ·  Circuit reach ")..v.wire end
-    if v.kind=="chest" then return v.size[1].." × "..v.size[2].."  ·  "..W.count(v.slots," 槽","slot") end
+    if v.kind=="startup-pump" then return number(v.per_tick*60).."/s  ·  "..number(v.watts/1000).." kW" end
+    if v.kind=="chest" or v.kind=="startup-box" then return v.size[1].." × "..v.size[2].."  ·  "..W.count(v.slots," 槽","slot") end
     return tr("四向连接","Four-way")
+  end
+  local function device_title(v)
+    if v.quality then return {"",title("entity",v.prototype)," · ",title("quality",v.quality)} end
+    return title("entity",v.name)
   end
   local function device_text(box,v,adjustable)
     local tip=v.name..(v.tunnel and "   "..v.tunnel or "")..(v.splitter and "   "..v.splitter or "")
@@ -306,7 +318,7 @@ return Locale.view(function(tr,lang)
       end
       tip=tip..tr("\n旋转与伸缩同时进行。实际搬运量还受供料、带速和抓取量影响。","\nRotation and extension happen together. Throughput also depends on supply, belt speed and hand size.")
     end
-    box.caption={"",title("entity",v.name),"    ",description(v,adjustable)}
+    box.caption={"",device_title(v),"    ",description(v,adjustable)}
     box.tooltip=tip
   end
   local function devices(parent,c,w)
@@ -332,7 +344,7 @@ return Locale.view(function(tr,lang)
           local items,selected={}
           for _,v in ipairs(opts) do
             if c.devices[k][v.name] then selected=v.name end
-            items[#items+1]={v.name,{"",title("entity",v.name),"  ",description(v)}}
+            items[#items+1]={v.name,{"",device_title(v),"  ",description(v)}}
           end
           select_one(parent,caption,items,selected,{cc="single",key=k})
         end

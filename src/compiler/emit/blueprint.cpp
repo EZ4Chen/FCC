@@ -112,7 +112,7 @@ void annotate(J& layout,Language target){
                 str(charge.at("material")),charge.at("threshold").get<int>()));
         else if(charge.at("mode")=="manual")
             mark(charge.at("indicator"),localizedFormat(
-                "启动时向相邻木箱放入 {} × {}，只放一次","Add {} × {} to the adjacent wooden chest once at startup.",
+                "启动时向相邻启动箱放入 {} × {}，只放一次","Add {} × {} to the adjacent startup chest once at startup.",
                 str(charge.at("material")),charge.at("count").get<int>()));
     }
 }

@@ -400,7 +400,7 @@ struct Mapping {
             sign={{min(marker.x,end.x),min(marker.y,end.y)},"decider-combinator",f,0,key};
         }
         b.charges.push_back({id,amount,key,{Asset::straight(hand,{arm,1},f,key,1),
-                                          Asset{box,p.hw.starterBox,0,0,key},move(sign)}});
+                                          Asset{box,p.starterBox(),0,0,key},move(sign)}});
     }
     // A thermal row has a continuous steam side. The perpendicular
     // water taps sit between boilers, with fuel delivered from behind.
@@ -721,20 +721,27 @@ struct Mapping {
         const Hardware::Arm* arm=nullptr;
         auto rank=[&](auto& a){return tuple{-p.hw.beltRate(a,key),a.weight,a.name};};
         for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.wire>=1&&(!arm||rank(a)<rank(*arm)))arm=&a;
-        if(!arm||!p.hw.bufferSlots||p.hw.bufferWire<1||rule.stack<=0)
-            throw runtime_error("missing inventory station hardware "+key);
+        if(!arm||!p.buffer.slots||p.buffer.wire<1||rule.stack<=0)
+            throw Blocked("storage bank capacity",-1,key);
         auto ports=rule.ports();
         require(ports.size()>=2&&ports.size()<=4,"invalid storage balance "+key);
         int capacity=p.hw.hand(*arm,key);
         int count=1;
         for(auto [role,rate]:ports)count=max(count,int(ceil(abs(rate)/p.hw.beltRate(*arm,key)-1.e-9)));
-        int64_t size=int64_t(rule.stack)*p.hw.bufferSlots;
+        int64_t size=int64_t(rule.stack)*p.buffer.slots;
         // Keep space for simultaneous fresh deposits, returns and withdrawals.
         // Each extra parallel box adds both storage and active hands.
         int64_t needed=int64_t(max(rule.minimum,rule.protectedCycle()))+max(rule.working,rule.first);
-        while(count<=7&&count*(size-2*capacity)<=needed)++count;
-        while(count<=7&&rule.fill&&count*(size-capacity)-max(rule.working,rule.cycle)<rule.fill)++count;
-        if(count>7)throw Blocked("storage bank capacity",-1,key);
+        if(size<=2LL*capacity)throw Blocked("storage bank capacity",-1,key);
+        int64_t required=max<int64_t>(count,needed/(size-2LL*capacity)+1);
+        if(rule.fill){
+            int64_t load=int64_t(rule.fill)+max(rule.working,rule.cycle);
+            required=max(required,1+(load-1)/(size-capacity));
+        }
+        // Each box alone occupies one tile. Reject impossible banks
+        // before allocating a vector proportional to the requested stock.
+        if(required>p.maxArea||required>INT_MAX/size)throw Blocked("storage bank capacity",-1,key);
+        count=int(required);
         Bank b;
         // Adjacent stations share the longitudinal belt corridors. Only
         // the short faces need a transverse tap and a turn on either side.
@@ -746,7 +753,7 @@ struct Mapping {
         for(int i=0;i<count;++i){
             Point center{3+pitch*i,3};
             int box=int(b.assets.size());
-            b.assets.push_back({center,"wooden-chest",0,0,key});
+            b.assets.push_back({center,p.buffer.name,0,0,key});
             int face=0;
             for(auto [role,flow]:ports){
                 int d=ports.size()==2?2*face++:face++;

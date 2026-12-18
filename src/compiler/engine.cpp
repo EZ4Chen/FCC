@@ -238,6 +238,7 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
             auto decisions=placement;
             decisions.erase("equipment");
             decisions.erase("line_counts");
+            decisions.erase("buffer");
             auto rebuilt=replay(plants[owners[id]].problem,decisions);
             require(rebuilt["metrics"]["area"]==r.value.area&&rebuilt["metrics"]["body_area"]==r.value.bodyArea&&
                     rebuilt["metrics"]["bill"]==r.value.bill&&rebuilt["metrics"]["variable_us"]==r.value.effort.us&&
@@ -274,7 +275,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
         rejected.update(selection);
         trace.push_back(move(rejected));
     };
-    auto offer=[&](const J& ir,const J& selection,double scale){
+    auto offerOne=[&](const J& ir,const J& selection,double scale){
         ++examined;
         int footprint=0;
         for(auto& m:ir.at("modules")){
@@ -290,7 +291,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
             return false;
         }
         try{
-            Problem problem(ir,hardware,scale);
+            Problem problem(ir,hardware,scale,selection.value("buffer",""));
             if(auto deficit=transferDeficit(problem)){
                 J rejected={{"phase",ir.value("fixed_machines",true)?"infeasible":"equipment rejected"},{"reason","transfer capacity"},
                             {"error","face capacity"},{"net",deficit->at("module")},{"capacity",move(*deficit)}};
@@ -307,10 +308,25 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
             event["module"]=e.module;
             if(ir.value("fixed_machines",true))event["phase"]="unsupported";
         }catch(const Blocked& e){
-            if(ir.value("fixed_machines",true))throw;
+            if(ir.value("fixed_machines",true)&&hardware.buffers.size()<=1)throw;
             reject(selection,e);
         }
         return true;
+    };
+    // Different slot counts change the number of transfer stations, the
+    // wiring and the space needed to reach the belts. Compare real layouts
+    // using the existing shared trial budget, including fixed-machine plans.
+    bool limitedBoxes=false;
+    auto offer=[&](const J& ir,J selection,double scale){
+        if(hardware.buffers.size()<=1)return offerOne(ir,selection,scale);
+        bool possible=false;
+        for(auto& box:hardware.buffers){
+            if(!available()){limitedBoxes=true;break;}
+            selection["buffer"]=box.name;
+            possible|=offerOne(ir,selection,scale);
+            if(!possible)break; // equipment-independent machine footprint
+        }
+        return possible;
     };
     bool exhaustive=equipmentChoices(production,[&](const Equipment& choice){
         if(!available())return false;
@@ -342,6 +358,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
             return true;
         });
     });
+    exhaustive=exhaustive&&!limitedBoxes;
     if(plants.empty()&&exhaustive&&least!=INT_MAX&&least>limit)
         trace.push_back({{"phase","infeasible"},{"reason","machine footprint"},{"machine_area",least},{"limit",limit}});
     if(!exhaustive)trace.push_back({{"phase","incomplete"},{"reason","equipment budget"}});
@@ -416,7 +433,9 @@ J dispatch(J request,SearchObserver observer){
         placement.erase("equipment");
         placement.erase("line_counts");
     }
-    Problem p(production,hardware,inputScale(production));
+    require((hardware.buffers.size()>1)==placement.contains("buffer"),"missing or unexpected transfer chest choice");
+    Problem p(production,hardware,inputScale(production),placement.value("buffer",""));
+    placement.erase("buffer");
     p.guidance=guide;
     auto response=replay(p,placement);
     if(resize){

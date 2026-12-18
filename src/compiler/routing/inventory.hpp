@@ -105,7 +105,7 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
     for(auto& [key,r]:p.retention)if(!r.fluid){
         auto& v=result.at(key);
         require(!v.boxes.empty()&&r.exported==!v.external.empty(),"missing stock reader or outlet "+key);
-        int64_t capacity=int64_t(v.boxes.size())*p.hw.bufferSlots*r.stack;
+        int64_t capacity=int64_t(v.boxes.size())*p.buffer.slots*r.stack;
         int protectedStock=r.grower.empty()?r.protectedCycle():r.margin;
         if(!r.grower.empty()){
             for(int i=0;i<int(s.machines.size());++i)if(p.module(i).key==r.grower)v.finish.insert(i+1);
@@ -154,7 +154,7 @@ void placeGrowth(const Problem& p,FactoryState& s,Board& board,const set<Point>&
     for(auto& [key,v]:inventories(p,s))if(v.pilot){
         Point origin=s.assets[v.source-first].p;
         Point hand=s.assets[v.pilot-first].p;
-        double reach=min({p.hw.boxWire,p.hw.controlWire,p.hw.at(s.assets[v.pilot-first].name).wire,6.});
+        double reach=min({p.buffer.wire,p.hw.controlWire,p.hw.at(s.assets[v.pilot-first].name).wire,6.});
         auto free=[&](Point x){return x.x>=0&&x.y>=0&&x.x<s.width&&x.y<s.height&&
             !board.wall.at(board.index(x))&&distance(x,s.anchor)>1;};
         for(int& id:s.growth[key]){
@@ -196,7 +196,7 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
         gate(v.external,">",v.release);
         J rule={{"material",key},{"kind","item"},{"first",r.first},{"minimum",r.minimum},
                 {"cycle",r.cycle},{"working",r.working},{"margin",r.margin},{"reader",*v.boxes.begin()},{"boxes",v.boxes}};
-        rule["capacity"]=int64_t(v.boxes.size())*p.hw.bufferSlots*r.stack;
+        rule["capacity"]=int64_t(v.boxes.size())*p.buffer.slots*r.stack;
         if(!v.external.empty())rule.update(J{{"open_above",v.release},{"outlets",v.external}});
         if(!v.local.empty())rule.update(J{{"consume_above",v.threshold},{"consumers",v.local}});
         if(!v.recycle.empty())rule["recycle"]=v.recycle;

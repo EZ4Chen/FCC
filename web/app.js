@@ -6,8 +6,8 @@ const client={version:'@display@',release:'@RELEASE@',build:'@build@',commit:'@c
 const $=id=>document.getElementById(id)
 const state={session:'',plan:null,source:null,job:null,result:null,view:null,edited:false,busy:false}
 const board=new Board($('canvas'),$('hover'),$('legend'),$('fit'))
-const categories={belts:tr('传送带与地下带','Belts and underground belts'),arms:tr('机械臂','Inserters'),poles:tr('供电设施','Power supply'),pipes:tr('地上管道','Pipes'),buried_pipes:tr('地下管道','Pipes to ground'),tanks:tr('可读储罐','Monitored tanks'),chests:tr('成品箱','Output chests')}
-const multiple=new Set(['belts','arms','poles'])
+const categories={belts:tr('传送带与地下带','Belts and underground belts'),arms:tr('机械臂','Inserters'),poles:tr('供电设施','Power supply'),pipes:tr('地上管道','Pipes'),buried_pipes:tr('地下管道','Pipes to ground'),tanks:tr('可读储罐','Monitored tanks'),buffers:tr('中转与缓冲箱','Transfer and buffer chests'),pumps:tr('泵','Pumps'),chests:tr('成品箱','Output chests')}
+const multiple=new Set(['belts','arms','poles','buffers'])
 const shapeList=[['tall',tr('瘦高','Slim'),1,2],['portrait',tr('偏高','Tall'),2,3],['square',tr('正方','Square'),1,1],['landscape',tr('偏宽','Wide'),3,2],['wide',tr('矮胖','Flat'),2,1]]
 const bounds={seed:[tr('随机种子','Seed'),0,2147483647],workers:[tr('线程数','Threads'),1,16],islands:[tr('独立起点','Starts'),1,64],rounds:[tr('迭代轮次','Rounds'),0,32],samples:[tr('每轮样本','Samples/round'),2,32],passes:[tr('内循环上限','Inner limit'),1,512]}
 const opposite={left:'right',right:'left',top:'bottom',bottom:'top'}
@@ -226,6 +226,7 @@ function describe(v){
     return reach+tr(' · 抓取 ',' · Hand ')+v.hand+' · '+fmt(v.rotation*21600)+tr('°/秒 · ','°/s · ')+fmt(v.watts/1000)+' kW'+(v.full?tr(' · 满手再转运',' · Waits for a full hand'):'')
   }
   if(v.kind==='pole')return tr('覆盖半径 ','Supply radius ')+v.radius+tr(' · 线长 ',' · Wire reach ')+v.wire+' · '+count(v.connections,' 个接头','connection')
+  if(v.kind==='startup-pump')return fmt(v.per_tick*60)+'/s · '+fmt(v.watts/1000)+' kW'
   if(v.kind==='tank')return tr('容量 ','Capacity ')+v.volume+' · '+v.ports.length+tr(' 个管口',' ports')
   return v.span?tr('地下跨度 ','Underground span ')+v.span:v.slots?v.size.join(' × ')+' · '+count(v.slots,' 个槽位','slot'):v.size.join(' × ')+tr(' 格',' tiles')
 }
@@ -242,7 +243,8 @@ function showDevices(plan,s){
     const choices=plan.options[key],selected=s.allowed_devices[key]||plan.defaults[key]
     if(!choices.length)section.append(node('p',tr('本次采集未找到可用原型。','No suitable prototypes found in this snapshot.'),'note'))
     for(const device of choices){
-      const row=checked(label(device.name),device.name,key,selected.includes(device.name),multiple.has(key)?'checkbox':'radio')
+      const name=device.quality?label(device.prototype)+' · '+label(device.quality):label(device.name)
+      const row=checked(name,device.name,key,selected.includes(device.name),multiple.has(key)?'checkbox':'radio')
       row.title=[device.name,device.tunnel,device.splitter].filter(Boolean).join(' / ')
       const detail=node('small',describe(device))
       if(device.kind==='arm'){
@@ -320,7 +322,7 @@ function refresh(){
   }
   for(const el of $('deviceRows').children){
     const k=el.dataset.group
-    el.hidden=k==='chests'?!chest:k==='tanks'?!guard&&!state.plan.liquid_guards&&!state.plan.startup?.some(v=>v.kind==='fluid')&&
+    el.hidden=k==='buffers'?!state.plan.options.buffers.length:k==='pumps'?!state.plan.startup?.some(v=>v.kind==='fluid')&&!Object.values(state.plan.outlet_rules||{}).some(v=>v.kind==='fluid'):k==='chests'?!chest:k==='tanks'?!guard&&!state.plan.liquid_guards&&!state.plan.startup?.some(v=>v.kind==='fluid')&&
       !Object.values(state.plan.outlet_rules||{}).some(v=>v.kind==='fluid'):['pipes','buried_pipes'].includes(k)?!state.plan.fluids:false
   }
   $('gap').textContent=$('input_layout').value==='centralized'?tr('同料入口并排，同种物品按入口均分需求。同侧不同原料组之间至少留两格。','Group inlets by material and split demand evenly. Leave at least two tiles between different groups on the same edge.'):tr('同种原料可分散到多个入口，靠近各自机列。','Several inlets can supply the same material near each row.')
@@ -762,8 +764,8 @@ function report(){
     for(const v of boxes.values()){
       const total=v.count*v.n
       const action=v.mode==='request'?tr('集中供货箱共放 ','Place a total of ')+total+tr(' 件，自动配送到 ',' items in the provider chest for automatic delivery to ')+v.n+tr(' 个申请箱。',' requester chests.'):
-        v.n===1?tr('左上角起算，','From the top left, ')+location(v)+tr('的木箱放 ',': add to the wooden chest ')+total+tr(' 件。',' items.'):
-        count(v.n,' 个木箱','wooden chest')+tr('，每箱 ',' × ')+count(v.count,' 件','item')+tr('，共 ',', total ')+count(total,' 件','item')+tr('。用「定位启动投料」查看各箱。','. Choose Find startup charges to locate each chest.')
+        v.n===1?tr('左上角起算，','From the top left, ')+location(v)+tr('的启动箱放 ',': add to the startup chest ')+total+tr(' 件。',' items.'):
+        count(v.n,' 个启动箱','startup chest')+tr('，每箱 ',' × ')+count(v.count,' 件','item')+tr('，共 ',', total ')+count(total,' 件','item')+tr('。用「定位启动投料」查看各箱。','. Choose Find startup charges to locate each chest.')
       nodes.push(node('p',label(v.material)+' · '+action+startupReason(v)))
     }
   }

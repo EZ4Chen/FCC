@@ -225,6 +225,9 @@ struct UnsupportedPorts : Blocked {
 };
 struct Problem {
     const Hardware& hw;
+    Hardware::Chest buffer;
+    string starterBox()const{return requester?"requester-chest":buffer.name;}
+    int maxArea=300000;
     DirectMoves moves;
     Guidance guidance=Guidance::Off;
     bool compareGuides=false;
@@ -291,7 +294,13 @@ struct Problem {
     }
     double pace=1;
     double fixtureRating=0;
-    Problem(const J& ir,const Hardware& profile,double scale):hw(profile),moves(profile),loops(retention::circulation(ir)),retention(retention::derive(ir,loops)),feeds(fcc::sharing::feeds(ir)){
+    Problem(const J& ir,const Hardware& profile,double scale,const string& boxKey={}):hw(profile),moves(profile),loops(retention::circulation(ir)),retention(retention::derive(ir,loops)),feeds(fcc::sharing::feeds(ir)){
+        if(!hw.buffers.empty()){
+            auto selected=boxKey.empty()?hw.buffers.begin():ranges::find(hw.buffers,boxKey,&Hardware::Chest::name);
+            require(selected!=hw.buffers.end(),"unavailable transfer chest");
+            buffer=*selected;
+        }else require(boxKey.empty(),"unexpected transfer chest");
+        if(ir.contains("optimization"))maxArea=ir.at("optimization").value("max_area",maxArea);
         optimizeBeacons=fcc::beacons::optimize(ir);
         bool joint=optimizeBeacons&&!ir.value("fixed_machines",true);
         auto inletLayout=ir.value("input_layout",string("distributed"));
@@ -549,8 +558,10 @@ struct Problem {
                     require(ir.at("fixed_machines")==true,"solid startup needs fixed production");
                     auto it=ranges::find(modules,v.at("line").get<string>(),&Module::key);
                     require(it!=modules.end()&&it->count==v.at("machines")&&
-                            hw.starterBox==(requester?"requester-chest":"wooden-chest"),"invalid priming chest");
+                            (requester?hw.requesterSlots:buffer.slots)>0,"invalid priming chest");
                     int count=v.at("count");
+                    if(hw.slotSizes.contains(key)&&count>int64_t(requester?hw.requesterSlots:buffer.slots)*hw.slotSizes.at(key))
+                        throw Blocked("storage bank capacity",-1,key);
                     require(count>=1&&it->charge.emplace(key,count).second&&
                         (it->draw.contains(key)||ranges::any_of(it->pins,[&](auto& pin){
                             return pin.key==key&&pin.amount<0&&!pin.fluid;
@@ -963,7 +974,7 @@ Score score(const Problem& p,const FactoryState& s,int bodyArea){
     auto variable=p.machinePurchases;
     for(auto& a:s.assets){
         auto* tower=a.beacon>=0?&p.beacons.at(a.beacon):nullptr;
-        ++variable[{a.name,tower?tower->quality:"normal",true}];
+        ++variable[{p.hw.prototype(a.name),tower?tower->quality:p.hw.quality(a.name),true}];
         if(tower)fcc::economy::addModules(variable,tower->requests);
     }
     return {bodyArea,p.hw.construction.evaluate(variable),s.width*s.height,towerCount(p,s),installedBill(p,s)};

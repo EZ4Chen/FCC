@@ -5,11 +5,12 @@
 namespace fcc {
 namespace {
 const map<string,string> types{{"arms","arm"},{"belts","belt"},{"poles","pole"},
-    {"chests","chest"},{"pipes","pipe"},{"buried_pipes","pipe-to-ground"},{"tanks","tank"}};
+    {"chests","chest"},{"buffers","startup-box"},{"pumps","startup-pump"},
+    {"pipes","pipe"},{"buried_pipes","pipe-to-ground"},{"tanks","tank"}};
 const J defaults={{"belts",{"transport-belt","fast-transport-belt","express-transport-belt"}},
     {"arms",{"inserter","long-handed-inserter","fast-inserter","bulk-inserter"}},
     {"poles",{"medium-electric-pole"}},{"pipes",{"pipe"}},{"buried_pipes",{"pipe-to-ground"}},
-    {"chests",{"passive-provider-chest"}},{"tanks",{"storage-tank"}}};
+    {"chests",{"passive-provider-chest"}},{"buffers",{"wooden-chest"}},{"pumps",{"pump"}},{"tanks",{"storage-tank"}}};
 J environment(J mods){
     ensure(mods.is_object()&&mods.contains("base"),fcc::tr("缺少游戏和 Mod 版本","Missing game and mod versions"));
     for(auto k:{"factoryplanner","factorio-bus","factorycc","factorybench"})mods.erase(k);
@@ -39,7 +40,14 @@ J device(const J& items,const string& name,J v){
         v["weight"]=w*w;
         return v;
     }
-    if(kind=="chest"){
+    if(kind=="startup-pump"){
+        ensure(size==J{1,2}&&positive(v.at("per_tick"))&&positive(v.at("wire"))&&positive(v.at("watts")),
+               fcc::tr("泵的尺寸、流量或接线距离无效","Invalid pump footprint, flow or circuit reach"));
+        v["weight"]=3;
+        return v;
+    }
+    if(kind=="chest"||kind=="startup-box"){
+        if(kind=="startup-box")ensure(size==J{1,1},fcc::tr("中转箱需要单格占地","A transfer chest must occupy one tile"));
         int side=number(size.at(0),1,15,fcc::tr("成品箱边长","Output chest side length"));
         ensure(size==J{side,side},fcc::tr("成品箱需要正方形占地","An output chest must have a square footprint"));
         number(v.at("slots"),1,INT_MAX,fcc::tr("箱子容量","Chest capacity"));v["weight"]=2;
@@ -124,13 +132,29 @@ J Catalog::describe(const J& ir)const{
         }
         for(auto& [group,type]:types)if(type==v.value("kind","")){
             try{
-                auto entry=device(items,name,v);
-                if(type=="arm"&&!ir.at("mods").contains("bobinserters"))entry.erase("vectors");
-                if(type=="tank"&&needsCharge(ir,"fluid")){
-                    for(int d:{0,8})ensure(ranges::any_of(entry.at("ports"),[&](auto& port){return port.at(2)==d;}),
-                                           fcc::tr("启动储罐需要上、下两侧管口","The startup tank requires top and bottom ports"));
+                if(group=="buffers"&&name=="requester-chest")continue;
+                auto plain=v;
+                plain.erase("qualities");
+                auto add=[&](J spec,const string& grade){
+                    auto entry=device(items,name,move(spec));
+                    if(type=="arm"&&!ir.at("mods").contains("bobinserters"))entry.erase("vectors");
+                    if(type=="tank"&&needsCharge(ir,"fluid")){
+                        for(int d:{0,8})ensure(ranges::any_of(entry.at("ports"),[&](auto& port){return port.at(2)==d;}),
+                                               fcc::tr("启动储罐需要上、下两侧管口","The startup tank requires top and bottom ports"));
+                    }
+                    if(!grade.empty()){
+                        auto key=name+"@"+grade;
+                        ensure(grade!="normal"&&!items.contains(key),fcc::tr("设备品质标识冲突 ","Ambiguous equipment quality ID: ")+key);
+                        entry["prototype"]=name;entry["name"]=key;entry["quality"]=grade;
+                    }
+                    groups[group].push_back(move(entry));
+                };
+                add(plain,{});
+                if(v.contains("qualities"))for(auto& [grade,values]:v.at("qualities").items()){
+                    J spec=plain;
+                    spec.update(values);
+                    add(move(spec),grade);
                 }
-                groups[group].push_back(move(entry));
             }
             catch(const exception& e){rejected[name]=string(e.what());}
         }
@@ -147,9 +171,11 @@ J Catalog::describe(const J& ir)const{
         for(auto it=names.begin();it!=names.end();)
             if(items.contains(str(*it))&&items.at(str(*it)).value("locked",false))it=names.erase(it);
             else ++it;
-        if(names.empty()&&!options.empty()&&category=="poles")names.push_back(options.front().at("name"));
+        if((category=="buffers"||category=="pumps")&&!items.contains(str(defaults.at(category).front())))names.clear();
+        if(names.empty()&&!options.empty()&&one(category,{"poles","buffers","pumps"}))names.push_back(options.front().at("name"));
     }
-    return {{"options",move(groups)},{"rejected",move(rejected)},{"defaults",move(selected)},{"fluids",wet(ir)}};
+    return {{"options",move(groups)},{"rejected",move(rejected)},{"defaults",move(selected)},{"fluids",wet(ir)},
+            {"belt_stack_limit",source(ir).value("belt_stack_limit",1)}};
 }
 J Catalog::resolve(const J& ir,const J& groups)const{
     auto allowed=ir.value("allowed_devices",J::object());
@@ -158,8 +184,12 @@ J Catalog::resolve(const J& ir,const J& groups)const{
     J result=J::object();
     const auto rules=retention::derive(ir);
     const bool fluids=wet(ir),valve=retention::uses(rules,true),buffer=retention::uses(rules,false);
+    const bool manual=needsCharge(ir,"item")&&ir.value("startup_mode","manual")!="request";
+    const bool eject=ranges::any_of(ir.at("modules"),[](auto& m){return m.contains("ejection");});
     for(auto& [key,_]:types){
-        bool need=key=="chests"?ir.at("delivery")=="chest":key=="tanks"?ir.contains("reserves")||needsCharge(ir,"fluid")||valve:
+        bool need=key=="buffers"?buffer||manual||!groups.at(key).empty():
+                  key=="pumps"?needsCharge(ir,"fluid")||valve:
+                  key=="chests"?ir.at("delivery")=="chest":key=="tanks"?ir.contains("reserves")||needsCharge(ir,"fluid")||valve:
                   one(key,{"pipes","buried_pipes"})?fluids:true;
         auto& dst=result[key]=J::array();
         if(!need&&!allowed.contains(key))continue;
@@ -167,6 +197,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
             const map<string,string> devices{
                 {"arms",fcc::tr("电动机械臂","electric inserters")},{"belts",fcc::tr("传送带","belts")},
                 {"poles",fcc::tr("电线杆","electric poles")},{"chests",fcc::tr("交付箱","delivery chests")},
+                {"buffers",fcc::tr("中转与缓冲箱","transfer and buffer chests")},{"pumps",fcc::tr("泵","pumps")},
                 {"pipes",fcc::tr("管道","pipes")},{"buried_pipes",fcc::tr("地下管道","underground pipes")},
                 {"tanks",fcc::tr("储液罐","storage tanks")}};
             throw Issue(Outcome::Infeasible,"TECH_REQUIRED",fcc::localizedFormat(
@@ -176,7 +207,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
         }
         const auto& names=allowed.contains(key)?allowed.at(key):defaults.at(key);
         ensure(names.is_array()&&!names.empty(),fcc::tr("请至少选择一种设备 ","Select at least one device for ")+key);
-        if(!one(key,{"arms","poles","belts"}))ensure(names.size()==1,fcc::tr("该类别只允许一种设备 ","Select only one device for ")+key);
+        if(!one(key,{"arms","poles","belts","buffers"}))ensure(names.size()==1,fcc::tr("该类别只允许一种设备 ","Select only one device for ")+key);
         set<string> seen;
         for(auto& name:names){
             ensure(seen.insert(str(name)).second,fcc::tr("重复选择了设备 ","Duplicate device: ")+str(name));
@@ -206,28 +237,27 @@ J Catalog::resolve(const J& ir,const J& groups)const{
     // pickup actually requires a counter.
     const auto& catalog=source(ir);
     const bool sharing=ir.value("signals","auto")!="none"&&!fcc::sharing::feeds(ir).empty()&&catalog.at("items").contains("decider-combinator");
-    const bool eject=ranges::any_of(ir.at("modules"),[](auto& m){return m.contains("ejection");});
     // A single inlet that exceeds a whole belt can use several pickups
     // feeding an empty staging chest. It needs no signal equipment.
-    const auto& stock=catalog.at("items");
-    bool staging=stock.contains("wooden-chest")&&!stock.at("wooden-chest").value("locked",false)&&(
+    bool staging=!result.at("buffers").empty()&&(
         ranges::any_of(ir.at("modules"),[](const J& m){return m.value("machine_type","")=="container";})||
         ranges::any_of(ir.at("nets"),[&](const J& n){
             return n.at("kind")=="item"&&n.at("supply")>result.at("belts").back().at("speed");
         }));
+    if(!manual&&!buffer&&!eject&&!staging)result.at("buffers").clear();
     if(ir.contains("startup")||valve||buffer||sharing||eject||staging){
         auto& items=source(ir).at("items");
         auto put=[&](string name,const string& kind,int height,int weight){
             ensure(items.contains(name),fcc::tr("请重新导出含库存控制设备的快照，缺少 ","Export a snapshot with inventory control equipment. Missing ")+name);
             J v=items.at(name);
+            v.erase("qualities");
             ensure(v.at("kind")==kind&&v.at("size")==J{1,height},fcc::tr("投料设备与测量接口不符 ","Charge equipment does not match the measured port: ")+name);
             v["name"]=name;v["weight"]=weight;
             result["startup"].push_back(move(v));
         };
         bool water=needsCharge(ir,"fluid"),box=needsCharge(ir,"item"),request=ir.value("startup_mode","manual")=="request";
-        if(box)put(request?"requester-chest":"wooden-chest","startup-box",1,2);
+        if(box&&request)put("requester-chest","startup-box",1,2);
         if(buffer||eject||staging){
-            if(!box||request)put("wooden-chest","startup-box",1,2);
             for(auto& [key,r]:rules)if(!r.fluid)
                 ensure(r.stack>0,fcc::tr("库存反馈缺少物品堆叠数，请重新导出计划 ","Missing stack size for inventory feedback. Export the plan again for ")+key);
         }
@@ -247,8 +277,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
         bool growth=ranges::any_of(rules,[](auto& q){return !q.second.grower.empty();});
         if(water||request||shared||sharing||growth)put("decider-combinator","startup-control",2,2);
         if(water||valve){
-            put("pump","startup-pump",2,3);
-            auto& pump=items.at("pump");
+            auto& pump=result.at("pumps").at(0);
             auto& pipe=result.at("pipes").at(0);
             auto& tank=result.at("tanks").at(0);
             auto connects=[](const J& a,const J& b){
@@ -292,7 +321,8 @@ J Catalog::resolve(const J& ir,const J& groups)const{
         for(auto& m:ir.at("modules"))if(controlled.contains(str(m.at("id"))))add(str(m.at("machine")));
         for(auto& v:result.at("poles")){
             auto name=str(v.at("name"));
-            if(!result.at("tanks").empty()||buffer||reach.contains(name))add(name);
+            if(v.contains("circuit")&&positive(v.at("circuit")))result["circuit_reach"][name]=v.at("circuit");
+            else if(!result.at("tanks").empty()||buffer||reach.contains(name))add(name);
         }
     }
     set<string> tubes;
