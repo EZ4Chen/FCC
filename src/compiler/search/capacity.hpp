@@ -12,7 +12,7 @@ optional<J> transferDeficit(const Problem& p){
     for(auto& m:p.modules){
         auto [w,h]=m.dimensions;
         int positions=2*(w+h)*m.count;
-        double need=0,input=0,output=0,binLoad=0;
+        double inputSlots=0,outputSlots=0,input=0,output=0,binLoad=0;
         for(auto& pin:m.pins)if(!pin.fluid){
             double peak=0,shared=0;
             for(auto& a:p.hw.arms){
@@ -31,14 +31,17 @@ optional<J> transferDeficit(const Problem& p){
             double in=(back?back:max(0.,-pin.amount))*m.crafts;
             double out=max(0.,pin.amount+back)*m.crafts;
             input+=in;output+=out;
-            need+=slots(in)+slots(out);
+            inputSlots+=slots(in);
+            outputSlots+=slots(out);
             binLoad+=out/peak;
         }
+        // Only outgoing items may bypass the perimeter. Even a perfect
+        // discharge bin cannot help the inserters feeding the machine.
+        bool bin=m.ejection&&binLoad<=4*m.count+eps;
+        double need=inputSlots+(bin?0.:outputSlots);
         if(need<=positions+eps)continue;
-        // Automatic discharge may bypass the machine perimeter altogether.
-        // All products then cross the first one-tile bin, including relays.
-        if(m.ejection&&binLoad<=4*m.count+eps)continue;
         return J{{"module",m.key},{"recipe",m.recipe},{"machine",m.name},{"count",m.count},
+                 {"input_only",bin},
                  {"input_rate",input},{"output_rate",output},{"required_positions",ceil(need-eps)},
                  {"available_positions",positions},{"automatic_discharge",bool(m.ejection)}};
     }

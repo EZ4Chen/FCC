@@ -17,6 +17,7 @@ using J=nlohmann::json;
 struct Blocked : runtime_error {
     int group; string net;
     int release=-1; // consumer module whose direct partition cannot be built
+    vector<pair<int,string>> transfers; // untried alternatives at a blocked machine
     double requiredRate=0,availableRate=0;
     Blocked(string reason,int g=-1,string k=""):runtime_error(reason),group(g),net(k){}
 };

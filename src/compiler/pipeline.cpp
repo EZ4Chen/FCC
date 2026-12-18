@@ -186,7 +186,8 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                     str(d.at("recipe")),d.at("count").get<int>(),str(d.at("machine")),
                     d.at("input_rate").get<double>(),d.at("output_rate").get<double>(),
                     d.at("required_positions").get<double>(),d.at("available_positions").get<int>());
-                if(d.at("automatic_discharge")==true)message+=fcc::tr("自动出料箱的取出能力也不足。"," The automatic discharge bin also lacks pickup capacity.");
+                if(d.at("input_only")==true)message+=fcc::tr("仅进料就超出了周边取放能力，自动出料无法消除这个缺口。"," Input alone exceeds the available positions even with automatic discharge.");
+                else if(d.at("automatic_discharge")==true)message+=fcc::tr("自动出料箱的取出能力也不足。"," The automatic discharge bin also lacks pickup capacity.");
                 throw Issue(Outcome::Infeasible,"TRANSFER_CAPACITY",move(message),move(d));
             }
             if(e.value("reason","")=="machine footprint")throw Issue(Outcome::Infeasible,"AREA_LIMIT",fcc::tr("仅生产机器的占地已超过面积上限","Production machines alone exceed the area limit"),

@@ -3,7 +3,7 @@
 namespace physical {
 // A furnace can discharge to a bin or retain products for parallel pickup
 // when an inserter occupies the ejection tile. An empty tile spills items.
-inline Bank Mapping::discharge(int id)const{
+inline Bank Mapping::discharge(int id){
     const auto& m=p.module(id);
     struct Output {string key;double rate;};
     vector<Output> outputs;
@@ -39,12 +39,23 @@ inline Bank Mapping::discharge(int id)const{
     };
     auto pickup=p.hw.pick(input,intake,1,false,m.filtered.contains(input));
     int count=max(1,int(ceil(intake/pickup.rate-eps)));
-    if(!m.freshness.empty()||(m.draw.empty()&&(count>m.dimensions.y||(outputs.size()>2&&!transferFor(2,2))))){
-        if(m.draw.empty()&&m.freshness.empty()){
+    vector<string> modes;
+    optional<Bank> staged;
+    if(m.freshness.empty()){
+        if(m.draw.empty()){
             vector<string> keys;
             for(auto& pin:m.pins)keys.push_back(pin.key);
-            if(auto staged=stageTransfers(id,keys))return move(*staged);
+            staged=stageTransfers(id,keys);
+            if(staged)modes.push_back("staged");
         }
+        if(count<=2*m.dimensions.y&&intake<=p.hw.capacity(p.maxTier,true)+eps&&
+           (outputs.size()<=2||transferFor(2,0)))modes.push_back("sorter");
+    }
+    if(m.draw.empty()||!m.freshness.empty())modes.push_back("parallel");
+    if(modes.empty())throw Blocked("inserter capacity",-1,input);
+    auto mode=transfer(id,modes);
+    if(mode=="staged")return move(*staged);
+    if(mode=="parallel"){
         // Avoid holding perishable products in a sorting queue. High
         // transfer rates also need independent runs instead of a relay.
         struct Run {string key;double rate;int hands;Hardware::Pick pick;};
@@ -158,7 +169,6 @@ inline Bank Mapping::discharge(int id)const{
     b.devices.push_back({id,{origin,0,graph.load[id]}});
     // A deficit loop delivers gross intake from the stock bank. Items
     // that cannot stack may require pickups on both long sides.
-    if(count>2*m.dimensions.y||intake>p.hw.capacity(p.maxTier,true)+eps)throw Blocked("inserter capacity",-1,input);
     for(int j=0;j<count;j+=m.dimensions.y){
         int d=j?1:3;
         auto& feed=b.tracks.emplace_back(Track{input,-1,j?2:0,0,{}});

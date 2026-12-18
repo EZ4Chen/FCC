@@ -227,8 +227,12 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
                 {"conditions",J::array({empty})},
                 {"outputs",J::array({J{{"signal",event},{"copy_count_from_input",true}}})}};
             J conditions=J::array({J{{"first_signal",event},{"comparator",">"},{"constant",v.period-1}}});
+            auto& growth=rule["growth"];
+            growth={{"arm",v.pilot},{"period",v.period},{"machines",v.finish},{"counter",a},{"gate",b}};
             if(r.requested){
-                J above=stock(r.requested+v.period/2-1);above["compare_type"]="and";conditions.push_back(above);
+                int minimum=r.requested+v.period/2-1;
+                growth["early_above"]=minimum;
+                J above=stock(minimum);above["compare_type"]="and";conditions.push_back(above);
             }
             J full=stock(v.external.empty()?v.threshold:v.release);
             full["compare_type"]="or";conditions.push_back(full);
@@ -238,7 +242,6 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
                 {"circuit_hand_read_mode",1},{"circuit_condition",{{"first_signal",enable},{"comparator",">"},{"constant",0}}}};
             for(auto wire:vector<array<int,4>>{{v.source,1,b,1},{v.source,2,b,2},{a,1,v.source,1},
                 {a,3,a,1},{a,2,v.pilot,2},{b,4,v.pilot,2}})wires.push_back(wire);
-            rule["growth"]={{"arm",v.pilot},{"period",v.period},{"machines",v.finish},{"counter",a},{"gate",b}};
         }
         if(v.belt){
             auto& reader=entities.at(v.belt-1);

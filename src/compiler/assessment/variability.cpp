@@ -38,24 +38,6 @@ using probability::Draw;
 struct Totals {
     double mean=0,variance=0,low=0,high=0;
 };
-// Extremes must be possible on a single shared roll. Disjoint intervals
-// cannot be added together, even for two entries of the same product.
-pair<double,double> limits(const vector<Draw>& draws,bool bonus){
-    set<double> cuts={0.};
-    for(auto& d:draws){cuts.insert(d.begin);if(d.end<1.)cuts.insert(d.end);}
-    double minimum=numeric_limits<double>::infinity(),maximum=0;
-    for(auto point:cuts){
-        double lo=0,hi=0;
-        for(auto& d:draws)if(point>=d.begin&&point<d.end){
-            double exempt=bonus?d.ignored:0;
-            if(d.independent==1.)lo+=max(0.,d.low-exempt);
-            hi+=max(0.,d.high-exempt)+(d.extra>0);
-        }
-        minimum=min(minimum,lo);
-        maximum=max(maximum,hi);
-    }
-    return {minimum,maximum};
-}
 }
 J variability(const J& ir,const Routes& routes){
     int horizon=ir.at("risk_horizon");
@@ -71,7 +53,7 @@ J variability(const J& ir,const Routes& routes){
             for(bool productive:{false,true}){
                 double rate=crafts*(productive?bonus:1);
                 if(!rate)continue;
-                auto [lo,hi]=limits(draws,productive);
+                auto [lo,hi]=probability::limits(draws,productive);
                 row.low+=lo*rate;row.high+=hi*rate;
                 for(size_t i=0;i<draws.size();++i){
                     auto moments=draws[i].moments(productive);

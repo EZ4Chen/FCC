@@ -21,6 +21,7 @@ struct Row {
 // row at a device. A released sink is served by a belt instead of direct arms.
 struct Partition {
     set<int> cuts,released,spaced,gathered;
+    map<int,string> transfers;
     int directSink=-1;
     string directKey,feedKey;
     vector<int> feedOrder;
@@ -370,10 +371,23 @@ struct Mapping {
     vector<Bank> banks;
     int clearance;
     bool balanced;
+    map<int,string> requested,transfers;
+    vector<pair<int,string>> alternatives;
+    // The first choice is a starting point. Keep other ways to serve the
+    // same device available to a separate, fully routed search branch.
+    string transfer(int id,const vector<string>& modes){
+        if(modes.size()==1)return modes.front();
+        auto it=requested.find(id);
+        auto& selected=it==requested.end()?modes.front():it->second;
+        if(ranges::find(modes,selected)==modes.end())throw Blocked("unavailable transfer",-1,p.module(id).key);
+        if(transfers.emplace(id,selected).second)
+            for(auto& mode:modes)if(mode!=selected)alternatives.emplace_back(id,mode);
+        return selected;
+    }
     vector<int> pairBeacons(int depth,const Partition& choice);
     void pairFluids(vector<int>& paired,int depth,const Partition& choice);
     optional<Bank> recycleRow(const Row& row,int first,int n,bool narrow)const;
-    Bank discharge(int id)const;
+    Bank discharge(int id);
     optional<Bank> stageTransfers(int id,const vector<string>& keys)const;
     void addCharge(Bank& b,int id,const string& key,int amount,int f,Point hand,Point box,Point marker,Point end)const{
         const Hardware::Arm* arm=nullptr;
@@ -431,7 +445,7 @@ struct Mapping {
     Mapping(const Problem& prob,int depth,bool opposed=false,int gap=2,const Partition& choice={},
             DirectSites::Cache* sites=nullptr)
         :p(prob),graph(p,choice),feeds(p,graph.load,graph.stationOrder(),choice.feedKey,choice.feedOrder),
-         direct{p,sites},clearance(max(1,gap)),balanced(choice.balanced){
+         direct{p,sites},clearance(max(1,gap)),balanced(choice.balanced),requested(choice.transfers){
         vector<int> paired;
         if(choice.beaconRows&&!p.beacons.empty())paired=pairBeacons(min(p.limit,depth),choice);
         if(choice.fluidRows)pairFluids(paired,min(p.limit,depth),choice);
@@ -621,6 +635,8 @@ struct Mapping {
             }
         }catch(Blocked& e){
             if(!row.via.empty())e.release=p.module(row.devices.front()).first;
+            for(auto& option:alternatives)if(p.module(option.first).first==p.module(row.devices.front()).first)
+                e.transfers.push_back(option);
             throw;
         }
         if(p.inventory){
@@ -632,7 +648,7 @@ struct Mapping {
     // Up to four cells can face a common corner. Each retains its own
     // input partitions and track directions. Evaluate tower contacts for
     // the complete bank before exposing it to the factory placer.
-    int shareCells(Bank& first,const Row& row,int start,int depth,int liquids,const Partition& choice)const{
+    int shareCells(Bank& first,const Row& row,int start,int depth,int liquids,const Partition& choice){
         // Keep both long edges accessible for dense, all-belt cells.
         // Two such columns can still meet at an identical tower strip.
         int columns=!liquids&&first.tracks.size()>=4?1:2;
@@ -1005,9 +1021,11 @@ struct Mapping {
     // A single machine with many distinct ingredients has four exposed
     // faces. Assign independent taps in descending flow order, using the
     // outer belts only after all four near belts have been allocated.
-    Bank cell(int id,const vector<string>& pins)const{
-        if(pins.size()>8)return terminalCell(id,pins);
-        if(auto staged=stageTransfers(id,pins))return move(*staged);
+    Bank cell(int id,const vector<string>& pins){
+        auto staged=stageTransfers(id,pins);
+        vector<string> modes;
+        if(pins.size()>8)modes.push_back("mixed");
+        if(staged)modes.push_back("staged");
         Bank b;
         int z=p.module(id).size;
         b.size={z+6,z+6};
@@ -1026,35 +1044,40 @@ struct Mapping {
         // Parallel belts across a whole face can seal the middle hands
         // away from heat. For independent terminal flows use the corners,
         // including free corners on a side with a fluid connection.
+        vector<pair<Point,int>> sites;
         if(p.heat&&p.heat->heating&&pins.size()>4&&m.draw.empty()&&m.charge.empty()&&
            !p.centralized&&z>=3&&pins.size()<=8&&ranges::all_of(pins,[&](auto& k){
                double q=graph.rate(p,id,k);
                return abs(q+p.boundary.at(k))<=eps&&!p.entry(k).through&&!p.retention.contains(k)&&
                       abs(q)<=p.hw.limit(1,k)+eps;
            })){
-            vector<pair<Point,int>> sites;
             for(int offset:{0,z-1})for(int f=0;f<4;++f){
                 Point a=b.position({{},f},{3+offset,2});
                 if(ranges::none_of(b.tracks,[&](auto& t){return t.taps.front().p==a;}))
                     sites.emplace_back(a,f);
             }
-            if(sites.size()>=pins.size()){
-                auto adjacent=[&](Point q){
-                    return ranges::any_of(b.tracks,[&](auto& t){return distance(q,t.taps.front().p)==1;});
-                };
-                stable_partition(sites.begin(),sites.end(),[&](auto& v){return !adjacent(v.first);});
-                for(int j=0;j<int(pins.size());++j){
-                    auto& k=pins[j];
-                    auto [a,f]=sites[j];
-                    double q=graph.rate(p,id,k);
-                    auto pick=p.hw.pick(k,q,1,false,m.filtered.contains(k));
-                    auto& t=b.tracks.emplace_back(Track{k,-1,(f+(q<0?2:0))%4,0,{}});
-                    t.separateInlet=q<0;
-                    t.taps.push_back({id,a+delta[f],q,int(b.assets.size())});
-                    b.assets.push_back(Asset::straight(a,pick,(f+(q>0?2:0))%4,k));
-                }
-                return b;
+            if(sites.size()>=pins.size())modes.push_back("corners");
+        }
+        modes.push_back("independent");
+        auto mode=transfer(id,modes);
+        if(mode=="mixed")return terminalCell(id,pins);
+        if(mode=="staged")return move(*staged);
+        if(mode=="corners"){
+            auto adjacent=[&](Point q){
+                return ranges::any_of(b.tracks,[&](auto& t){return distance(q,t.taps.front().p)==1;});
+            };
+            stable_partition(sites.begin(),sites.end(),[&](auto& v){return !adjacent(v.first);});
+            for(int j=0;j<int(pins.size());++j){
+                auto& k=pins[j];
+                auto [a,f]=sites[j];
+                double q=graph.rate(p,id,k);
+                auto pick=p.hw.pick(k,q,1,false,m.filtered.contains(k));
+                auto& t=b.tracks.emplace_back(Track{k,-1,(f+(q<0?2:0))%4,0,{}});
+                t.separateInlet=q<0;
+                t.taps.push_back({id,a+delta[f],q,int(b.assets.size())});
+                b.assets.push_back(Asset::straight(a,pick,(f+(q>0?2:0))%4,k));
             }
+            return b;
         }
         int part=0,unassigned=int(pins.size());
         for(auto& key:pins){
@@ -1391,7 +1414,7 @@ struct Mapping {
         return b;
     }
     Bank build(const Row& row,int first,int n,int liquids,bool gathered,bool opposed,
-               const SupplySpacing* spacing=nullptr)const{
+               const SupplySpacing* spacing=nullptr){
         Bank b;
         const auto& ids=row.devices;
         auto& m=p.module(ids[first]);

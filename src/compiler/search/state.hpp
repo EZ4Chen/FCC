@@ -2,6 +2,7 @@
 #include "search/hardware.hpp"
 #include <fcc/economy.hpp>
 #include <fcc/model/beacons.hpp>
+#include <fcc/model/probability.hpp>
 #include <fcc/model/retention.hpp>
 #include <fcc/model/sharing.hpp>
 #include <ranges>
@@ -131,6 +132,7 @@ struct Module {
     bool single=false,electric=false;
     bool laboratory=false,maturation=false;
     map<string,J> freshness;
+    map<string,double> peakBatch;
     map<string,double> draw; // local catalyst withdrawals per craft
     map<string,int> charge;
     set<string> sharedCharge,filtered,stochastic;
@@ -438,7 +440,10 @@ struct Problem {
                 double qty=p.at("amount").get<double>()*(out?1:-1);
                 if(perish.contains(k)){
                     m.filtered.insert(k);
-                    if(out)m.freshness[k]=p.value("freshness",J::object());
+                    if(out){
+                        m.freshness[k]=p.value("freshness",J::object());
+                        m.peakBatch[k]=fcc::probability::peakBatch(p,m.bonus);
+                    }
                     else if(m.laboratory&&boundary.at(k)>0){
                         double extra=qty*(1/perish.at(k).entry.value_or(1.)-1);
                         qty+=extra;boundary.at(k)-=extra*m.crafts;

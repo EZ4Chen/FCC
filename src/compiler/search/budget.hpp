@@ -12,17 +12,20 @@ struct Allocation {
     const Settings& cfg;
     vector<int> limits;
     int spent=0,paired=0;
-    pair<int,int> previous{INT_MAX,INT_MAX};
+    const Solution* previous=nullptr;
     J rounds=J::array();
     string reason;
     explicit Allocation(const Settings& c):cfg(c),limits(c.islands,c.passes),
         reason(c.budget?fcc::tr("按规模、分组自由度和约束分配首轮","Allocated the first round by scale, grouping options and constraints"):fcc::tr("按指定参数分配","Using the specified search parameters")){}
-    void observe(int gen,const vector<Batch>& history,vector<FitWorkspace>& cache,Duration elapsed){
+    void observe(int gen,const vector<Batch>& history,const vector<Batch>& pairedRows,
+                 vector<FitWorkspace>& cache,Duration elapsed){
         int quota=accumulate(limits.begin(),limits.end(),0);
         if(!quota)return;
         int jobs=int(cache.size()),valid=0,attempts=0,closed=0;
         vector<int> near(cfg.islands),routed(cfg.islands);
-        vector<pair<int,int>> best(cfg.islands,{INT_MAX,INT_MAX});
+        using Loss=decltype(fcc::economy::Balance{}.rank(1,{}));
+        const Loss worst{numeric_limits<double>::infinity(),numeric_limits<double>::infinity(),INT_MAX};
+        vector<Loss> best(cfg.islands,worst);
         map<string,int> failures;
         for(int i=0;i<jobs;++i){
             auto& b=history[gen*jobs+i];
@@ -33,23 +36,45 @@ struct Allocation {
                 ++failures[e.at("error").get<string>()];
                 if(e.contains("routed")||e.contains("routing_rounds"))++routed[island];
             }
-            if(cache[i].front.empty())continue;
-            auto& result=recommend(cache[i].front,cfg);
-            best[island]=min(best[island],pair{result.score.bodyArea,result.score.bill});
         }
         spent+=attempts;
-        closed=int(ranges::count_if(best,[](auto v){return v.first<INT_MAX;}));
-        auto winner=ranges::min_element(best);
-        bool improved=*winner<previous;
-        previous=min(previous,*winner);
         auto& row=rounds.emplace_back(J{{"round",gen+1},{"limits",limits},{"attempts",attempts},
             {"verified",valid},{"failures",failures},{"reason",reason},{"elapsed_ms",micros(elapsed)/1000.}});
-        if(closed){row["best_area"]=winner->first;row["best_bill"]=winner->second;}
+        Finalists pool;
+        vector<pair<int,const Solution*>> points;
+        auto include=[&](const Batch& batch,int island){
+            for(auto& s:batch.closed){
+                pool.add(cfg,s,points.size());
+                points.emplace_back(island,&s);
+            }
+        };
+        for(int g=0;g<=gen;++g)for(int i=0;i<jobs;++i)include(history[g*jobs+i],i%cfg.islands);
+        for(auto& b:pairedRows)include(b,-1);
+        int winner=-1;
+        bool improved=false,same=false;
+        if(!pool.options.empty()){
+            auto selection=fcc::economy::select(pool.options);
+            auto [island,chosen]=points[pool.ids[selection.winner]];
+            auto loss=[&](const Solution& s){return selection.balance.rank(s.value.bodyArea,s.value.effort);};
+            // A new ideal can move every relative score. Reprice the
+            // preceding winner against this round's identical reference.
+            improved=!previous||pool.preference<cfg.preference(previous->metrics)||loss(*chosen)<loss(*previous);
+            previous=chosen;
+            winner=island;
+            for(auto id:pool.ids){
+                auto [owner,s]=points[id];
+                if(owner>=0)best[owner]=min(best[owner],loss(*s));
+            }
+            closed=int(ranges::count_if(best,[&](auto& v){return v!=worst;}));
+            same=ranges::all_of(best,[&](auto& v){return v==loss(*chosen);});
+            row["best_area"]=chosen->value.bodyArea;
+            row["best_bill"]=chosen->value.bill;
+            row["best_variable_us"]=selection.balance.priced()?J(chosen->value.effort.us):J(nullptr);
+        }
         if(!cfg.budget||gen==cfg.rounds)return;
         int available=cfg.budget-spent-paired;
         int cap=available/(cfg.rounds-gen);
         fill(limits.begin(),limits.end(),0);
-        bool same=closed==cfg.islands&&ranges::all_of(best,[&](auto v){return v==*winner;});
         bool easy=valid*2>=attempts&&!ranges::any_of(near,[](int n){return n>0;});
         if(!available||(cfg.feedback&&same&&easy&&gen>0&&!improved)){
             row["stop"]=available?fcc::tr("多个起点收敛且本轮无改善","Several starts converged with no improvement this round"):fcc::tr("预算用尽","Budget exhausted");
@@ -71,8 +96,8 @@ struct Allocation {
             reason=fcc::tr("起点结果有差异，保留优胜布局并从新分组探索","Starts produced different results. Keep the best layout and explore new groups");
         }else if(!closed&&!failures.empty()){
             reason=fcc::tr("本轮没有通过的布局，重新选择分组和朝向","No layout passed this round. Try new groups and orientations");
-        }else if(improved&&closed){
-            priority=int(winner-best.begin());
+        }else if(improved&&winner>=0){
+            priority=winner;
             reason=fcc::tr("优先细化本轮有改善的布局","Refine layouts that improved this round");
         }
         // Keep a complete independent sample set on every other island.

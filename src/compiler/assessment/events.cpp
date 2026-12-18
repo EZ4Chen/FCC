@@ -22,6 +22,10 @@ struct Sample {
     int stops=0,blocks=0,recoveries=0,controls=0;
     double longest=0,peak=0,expired=0,sent=0;
 };
+struct Withdrawal {
+    double above=-1;
+    bool stage=false,pilot=false;
+};
 struct Channel {
     string key;
     double life=0,entry=1,lag=0,capacity=unlimited;
@@ -29,9 +33,13 @@ struct Channel {
     double stop=unlimited,floor=0,cycle=0,period=0;
     // On a staged recycle loop, the measured box inventory excludes
     // committed circulating stock. It still includes any excess.
-    double pipeline=0,credit=0,held=0;
+    double pipeline=0,credit=0,held=0,earlyAbove=0;
     double stock=0,flying=0,serviceWait=-1;
     bool automatic=false,seen=false,maturation=false,served=false,hatches=false;
+    bool enabled(const Withdrawal& gate)const{
+        return stock+(gate.stage?held:0)>gate.above+eps||
+               (gate.pilot&&period&&credit>=period&&stock>earlyAbove+eps);
+    }
     bool primed()const{
         if(order>0&&!seen)return false;
         // A single completed wave can precede sustained operation by
@@ -66,7 +74,7 @@ struct Channel {
         }
     }
 };
-struct Intake {int id;double quantity,above=-1;bool ingredient=true;};
+struct Intake {int id;double quantity,ingredient;Withdrawal gate;};
 struct Product {
     int id;
     vector<probability::Draw> draws;
@@ -75,7 +83,7 @@ struct Product {
 };
 struct Output {int id;double amount,expires;};
 struct Worker {
-    double interval=0,craft=0,bonus=0,progress=0;
+    double interval=0,craft=0,nextStart=0,bonus=0,progress=0;
     bool aging=false,busy=false,finished=false,controlled=false;
     vector<Intake> inputs;
     vector<Product> products;
@@ -144,23 +152,44 @@ struct Model {
             }
         }
         map<int,int> armMachine;
-        for(auto& path:layout.at("paths"))for(auto& tap:path.at("taps"))
-            if(tap[0]>0&&tap[2]>0)armMachine[tap[2].get<int>()]=tap[0];
-        map<int,map<int,double>> stages,gates,work;
+        map<int,set<int>> downstream;
+        for(auto& path:layout.at("paths")){
+            set<int> recipients;
+            for(auto& tap:path.at("taps"))if(tap[0]>0){
+                if(tap[2]>0)armMachine[tap[2].get<int>()]=tap[0];
+                if(tap[3]<0)recipients.insert(tap[0].get<int>());
+            }
+            // A local outlet is on the stock box. Its arm has no machine
+            // number, so follow the actual branch to its receiving machines.
+            for(auto& tap:path.at("taps"))if(tap[0]==0&&tap[2]>0&&tap[3]>0)
+                downstream[tap[2].get<int>()]=recipients;
+        }
+        map<int,map<int,Withdrawal>> withdrawals;
+        map<int,map<int,double>> gates,work;
         map<int,vector<int>> growth;
-        for(auto& rule:layout.at("retention"))if(rule.contains("boxes")){
+        for(auto& rule:layout.at("retention")){
             int k=ids.at(str(rule.at("material")));
             auto& f=nets[k];
             f.floor=rule.value("open_above",0.);
+            if(!rule.contains("boxes"))continue; // A belt or tank can guard an outlet too.
             f.cycle=rule.value("working",0.);
             for(auto& step:rule.value("stages",J::array()))
-                stages[armMachine.at(step.at("arm"))][k]=step.at("above");
+                withdrawals[armMachine.at(step.at("arm"))][k]={step.at("above"),true,false};
             for(int arm:rule.value("upstream",J::array()))gates[armMachine.at(arm)][k]=f.stop;
+            int pilot=0;
             if(rule.contains("growth")){
                 auto& g=rule.at("growth");f.period=g.at("period");
+                pilot=g.at("arm");f.earlyAbove=g.value("early_above",0.);
                 for(int id:g.at("machines"))growth[id].push_back(k);
             }
+            for(int arm:rule.value("consumers",J::array()))for(int id:downstream.at(arm)){
+                auto& gate=withdrawals[id][k];
+                gate.above=rule.at("consume_above");
+                gate.pilot|=arm==pilot;
+            }
         }
+        for(auto& rule:layout.value("reserves",J::array()))for(int id:rule.at("consumers"))
+            withdrawals[id][ids.at(str(rule.at("fluid")))].above=rule.at("minimum");
         if(layout.contains("freshness"))for(auto& [key,v]:layout.at("freshness").items()){
             int k=ids.at(key);
             for(auto& c:v.value("controls",J::array()))gates[c.at("machine").get<int>()][k]=c.at("below");
@@ -183,8 +212,12 @@ struct Model {
                 int id=ids.at(str(p.at("net")));
                 double q=p.at("amount");
                 auto& f=nets[id];
-                double threshold=stages[pos].contains(id)?stages[pos].at(id):-1.;
-                w.inputs.push_back({id,q,threshold,ingredient});
+                // Ingredients and fuel can share the same stock. Check the
+                // complete debit before starting, and inherit freshness only
+                // from the ingredient part of the pickup.
+                auto it=ranges::find(w.inputs,id,&Intake::id);
+                if(it==w.inputs.end())w.inputs.push_back({id,q,ingredient?q:0.,withdrawals[pos][id]});
+                else{it->quantity+=q;if(ingredient)it->ingredient+=q;}
                 f.lot=min(f.lot,q);
                 f.maturation|=w.aging;
                 draw[id]+=q*load;
@@ -287,6 +320,7 @@ struct Trial {
     }
     void begin(Worker& w){
         if(w.busy||(!w.batch.empty()&&!release(w)))return;
+        if(now+eps<w.nextStart)return;
         if(paused&&!w.aging&&ranges::any_of(w.inputs,[&](auto& u){return nets[u.id].life>0;}))return;
         for(auto [key,limit]:w.gates){
             auto& f=nets[key];
@@ -299,7 +333,7 @@ struct Trial {
         w.controlled=false;
         for(auto& input:w.inputs){
             auto& f=nets[input.id];
-            if(f.stock+eps<input.quantity||f.stock+f.held<=input.above){
+            if(f.stock+eps<input.quantity||!f.enabled(input.gate)){
                 wait(w,input.id,false);return;
             }
         }
@@ -307,15 +341,23 @@ struct Trial {
         double weight=0,fresh=0,mature=0;
         for(auto& input:w.inputs){
             auto& f=nets[input.id];
-            double share=f.take(input.quantity,now);
+            double share=input.ingredient?f.take(input.ingredient,now):1.;
+            if(input.quantity>input.ingredient)f.take(input.quantity-input.ingredient,now);
+            if(input.gate.pilot)f.credit=0;
             if(f.cycle)f.held+=input.quantity;
             if(f.life&&input.ingredient){
-                weight+=input.quantity;fresh+=input.quantity*share;
+                weight+=input.ingredient;fresh+=input.ingredient*share;
                 if(w.aging)mature=share*f.life;
             }
         }
         if(first<0&&ranges::any_of(w.inputs,[&](auto& in){return nets[in.id].automatic;}))first=now;
         w.busy=true;
+        // The planned load spaces starts. A lightly loaded machine can
+        // unload a completed batch during the idle part of that interval.
+        // A delayed start never earns credit for extra future crafts.
+        double finish=now+(w.aging?w.interval:w.craft);
+        w.nextStart=now+w.interval;
+        if(w.nextStart>finish+eps)pending.push({w.nextStart,resume,0});
         double inherited=weight>0?fresh/weight:1.;
         auto uniform=[&](){return double(w.rng()>>11)*0x1.0p-53;};
         w.progress+=w.bonus;
@@ -332,7 +374,7 @@ struct Trial {
             if(f.life){
                 double atOutput=freshness::product(inherited,w.craft,f.life,p.fixedSpoil,p.fresh,p.reset);
                 if(atOutput<=0){f.stats.expired+=counts[i];continue;}
-                expires=now+w.interval+atOutput*f.life;
+                expires=finish+atOutput*f.life;
                 pending.push({expires,expiry,p.id});
             }
             if(w.aging){
@@ -342,7 +384,7 @@ struct Trial {
                 pending.push({now+mature+f.lag,arrival,p.id,counts[i],expires});
             }else w.batch.push_back({p.id,counts[i],expires});
         }
-        pending.push({now+w.interval,completion,int(&w-workers.data())});
+        pending.push({finish,completion,int(&w-workers.data())});
     }
     void deliver(int k){
         auto& f=nets[k];
@@ -353,8 +395,7 @@ struct Trial {
         // An outlet cannot spend circulating catalyst. The early hand is
         // paid for by real completion pulses, never by an initial balance.
         if(f.period)protectedStock+=f.cycle+f.pipeline-f.held-f.flying;
-        bool early=f.period&&f.credit>=f.period;
-        if(f.stock+eps>=quantum&&(f.stock>protectedStock||early)){
+        if(f.stock+eps>=quantum&&f.enabled({protectedStock,false,true})){
             f.take(quantum,now);f.stats.sent+=quantum;f.seen=true;
             if(f.period)f.credit=0;
             if(f.serviceWait>=0){

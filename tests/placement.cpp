@@ -156,16 +156,12 @@ void exercise(const J& hw){
         split["modules"]=J::array({machine});
         split["nets"]={{"feed",item(.5)},{"a",item(0,.5)},{"b",item(0,.5)},{"c",item(0,.5)}};
         auto result=run(split);
-        int boxes=0,relays=0,outputs=0;
+        int boxes=0,outputs=0;
         for(auto& e:result.layout.at("entities")){
             boxes+=e.at("name")=="wooden-chest";
-            if(!e.value("use_filters",false))continue;
-            if(e.value("filter_mode","")=="blacklist"){
-                check(e.at("filters").size()==2,"sorting transfer loses a product");
-                ++relays;
-            }else ++outputs;
+            outputs+=e.value("use_filters",false);
         }
-        check(boxes==2&&relays==1&&outputs==3,"automatic furnace discharge topology");
+        check(!boxes&&outputs==3,"compact parallel pickup did not compete with the sorting bank");
         auto& rapid=split["modules"][0];
         rapid["crafts"]=1.;
         rapid["ports"]={pin("feed",-16),pin("a",40),pin("b",24),pin("c",20)};
@@ -233,6 +229,8 @@ void exercise(const J& hw){
         heavy["nets"]={{"a",item(46.875)},{"b",item(46.875)},{"c",item(46.875)},{"d",item(46.875)},
                        {"finished",item(0,.09375)}};
         auto result=run(heavy);
+        check(result.design.at("placement").at("physical").at("transfers").at(0)==J::array({0,"staged"}),
+              "selected intermediate transfer was not recorded for replay");
         int boxes=0;
         for(auto& e:result.layout.at("entities"))boxes+=e.at("name")=="wooden-chest";
         check(boxes==8&&result.layout.at("startup").empty()&&result.layout.at("ports").size()==17,
@@ -526,6 +524,9 @@ void exercise(const J& hw){
         check(stress.at("expired")>0&&stress.at("hatch_risk")==true&&stress.at("restarted")==false,
               "post-hatch recovery incorrectly certified");
         using namespace fcc::freshness;
+        check(fcc::probability::peakBatch(pin("pack",1.5),.5)==2&&
+              fcc::probability::peakBatch(J{{"net","pack"},{"amount",2.5},{"exempt",1.}},.5)==3,
+              "control threshold did not account for a complete productivity pulse");
         check(fcc::nearly(Exposure{3600,0,0}.required(10,.5),20)&&
               fcc::nearly(Exposure{3600,60,0}.required(10,.5),600./29)&&
               Exposure{3600,10,1000}.required(10,.5)>Exposure{3600,50,0}.required(10,.5)&&
@@ -547,6 +548,18 @@ void exercise(const J& hw){
         line["fuel"]={{"net","nutrients"},{"amount",.25}};
         food["modules"]=J::array({line});
         auto local=run(food);
+        check(local.summary.at("simulation").at("steady")==1,"outlet spent the first fuel before the ingredients arrived");
+        auto pulsed=food;
+        pulsed["delivery"]="belt";
+        pulsed["modules"][0].update(J{{"bonus",.5},{"crafts",1./59.75}});
+        pulsed["nets"]["fruit"]["supply"]=5./59.75;
+        pulsed["nets"]["nutrients"]["demand"]=1.;
+        auto lowLoad=run(pulsed);
+        auto& observation=lowLoad.summary.at("simulation");
+        auto& nutrients=observation.at("materials").at("nutrients");
+        check(observation.at("steady")==1&&observation.at("ramp_seconds")<2*59.75&&
+              nutrients.at("delivered_per_second")>=.95&&nutrients.at("delivered_per_second")<=1.,
+              "low-load self-fuel line missed its first batch or its planned delivery window");
         check(local.layout.at("startup").at(0).at("count")==1&&local.layout.at("stock").size()>=3,
               "self-fuel must be primed and served separately from bulk delivery");
         auto& guard=local.layout.at("retention").at(0);

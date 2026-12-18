@@ -52,6 +52,21 @@ struct Solution {
     J metrics,placement;
     size_t identity=0;
 };
+// Budget feedback and delivery use the same admissible class and prices.
+// Keep every closed candidate until the common area and cost ideals are known.
+struct Finalists {
+    Settings::Rank preference=Settings::worst;
+    vector<size_t> ids;
+    vector<fcc::economy::Candidate> options;
+    void add(const Settings& cfg,const Solution& s,size_t id){
+        auto rank=cfg.preference(s.metrics);
+        if(rank>preference)return;
+        if(rank<preference){preference=rank;ids.clear();options.clear();}
+        ids.push_back(id);
+        auto& v=s.value;
+        options.push_back({v.bodyArea,v.effort,v.area,v.beacons,s.metrics.value("machine_count",0)});
+    }
+};
 struct Batch {
     vector<Solution> closed;
     J events=J::array();
@@ -281,6 +296,7 @@ struct Arrangement {
         if(partition.beaconRows)row["beacon_rows"]=true;
         if(partition.fluidRows)row["fluid_rows"]=true;
         if(partition.headerInlet)row["header_inlet"]=true;
+        if(!partition.transfers.empty())row["transfers"]=partition.transfers;
         if(partition.tailQuota)row["tail_quota"]=true;
         if(partition.directSink>=0)row["direct_focus"]={partition.directSink,partition.directKey};
         if(!partition.feedOrder.empty())row["inlet_order"]={partition.feedKey,partition.feedOrder};
@@ -683,6 +699,9 @@ J replayFit(const Problem& p,const J& placement){
     d.partition.beaconRows=placement.value("beacon_rows",false);
     d.partition.fluidRows=placement.value("fluid_rows",false);
     d.partition.headerInlet=placement.value("header_inlet",false);
+    d.partition.transfers=placement.value("transfers",map<int,string>{});
+    for(auto& [id,mode]:d.partition.transfers)
+        require(id>=0&&id<int(p.owner.size())&&!mode.empty(),"invalid transfer selection");
     require(!d.partition.headerInlet||d.partition.fluidRows,"header inlet requires a fluid row");
     d.partition.tailQuota=placement.value("tail_quota",false);
     if(placement.contains("direct_focus")){
@@ -719,6 +738,7 @@ J replayFit(const Problem& p,const J& placement){
     if(placement.contains("power_entry"))exact["power_entry"]=placement.at("power_entry");
     require(exact==placement,"unknown physical decisions");
     Mapping m(p,d.depth,d.opposed,d.gap,d.partition);
+    require(m.transfers==d.partition.transfers,"inconsistent transfer decisions");
     RouteFeedback feedback;
     d.prepare(m,t,0);d.realize(p,t,feedback);compactEntry(p,t,&placement);
     return {{"metrics",check(p,t)},{"layout",materialize(p,t.s,t.wires)}};

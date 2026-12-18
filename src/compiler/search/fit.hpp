@@ -268,6 +268,7 @@ string grouping(const Mapping& m){
     ranges::sort(edges);
     ostringstream all;
     all<<key<<hexfloat;
+    for(auto& [id,mode]:m.transfers)all<<'!'<<id<<'/'<<mode;
     for(int id=0;id<int(m.feeds.shares.size());++id)
         for(auto& [material,parts]:m.feeds.shares[id])for(auto& part:parts)
             all<<'@'<<id<<'/'<<material.size()<<':'<<material<<'/'<<part.inlet<<'/'<<part.rate;
@@ -903,7 +904,7 @@ struct Neighborhood {
 // per-generation trial counter and decision set, never another row's samples.
 void refine(const Problem& p,const Settings& cfg,int limit,int island,int generation,FitWorkspace& cache,
             const FitResult* parent,int& version,set<string>& seen,Batch& result,int waiting,
-            const Remap* request=nullptr,bool explore=false,bool varyCover=false){
+            const Remap* request=nullptr,bool explore=false,bool varyCover=false,optional<Remap>* alternative=nullptr){
     const int first=version;
     int startVersion=first,branch=result.branches++;
     bool repriced=false,repacked=request!=nullptr;
@@ -911,6 +912,18 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     Neighborhood neighborhood;
     bool scanning=false;
     int stop=cfg.passes;
+    // A different transfer topology needs its own sample set. Reserve a
+    // share of this batch even if the original mapping never routes.
+    auto branchTransfer=[&](const Arrangement& current,const vector<pair<int,string>>& moves){
+        if(!alternative||*alternative||moves.empty()||cfg.passes<2*cfg.samples||version+cfg.samples>stop)return;
+        const auto& [id,mode]=moves[(island+generation*cfg.islands)%moves.size()];
+        auto next=current;
+        next.partition.transfers[id]=mode;
+        next.pruneGrid=false;
+        *alternative=Remap{move(next),"change transfer",nullptr};
+        ++waiting;
+        stop=min(stop,cfg.passes-max(cfg.samples,cfg.passes/(waiting+2)));
+    };
     int clearance=0;
     vector<FitResult> feasible;
     vector<Solution> variants;
@@ -1303,6 +1316,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 if(start==Start::Dense)d.gap=p.inventory?0:1;
             }
             auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+            d.partition.transfers=m.transfers;
+            branchTransfer(d,m.alternatives);
             if(init||structure.empty()){
                 auto key=grouping(m);
                 if(!structure.empty()&&structure!=key){
@@ -1349,7 +1364,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 vector<Floorplan> alternatives;
                 bool guide=!probing&&!guidedTried&&!guided&&cfg.feedback&&
                            !pressure.demand.empty()&&version+1<cfg.passes;
-                int held=request&&start==Start::Remap&&version==first+1?
+                int held=request&&request->base&&start==Start::Remap&&version==first+1?
                     regroupLocal(d.floor,*request->base,m):0;
                 if(held)event["retained_groups"]=held;
                 else d.floor=place.generate(rng,budget,ratio,cfg.aspect>0,guide?&alternatives:nullptr);
@@ -1487,6 +1502,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 if(scanning)neighborhood.consider(recommend(feasible,cfg,parent));
             }
         }catch(const Blocked& e){
+            if(init)branchTransfer(d,e.transfers);
             event["phase"]="blocked";event["error"]=e.what();event["net"]=e.net;
             if(!fb.links.empty())event["routed"]=true;
             auto& fail=fb.failure;
@@ -1680,7 +1696,10 @@ Batch fitBatch(const Problem& p,Settings cfg,int limit,int island,int generation
     }
     bool cover=!p.beacons.empty()&&cfg.feedback;
     int waiting=int(bool(change))+int(bool(explorer))+int(bool(other))+int(cover);
-    refine(p,cfg,limit,island,generation,cache,parent?&*parent:nullptr,version,seen,result,waiting);
+    optional<Remap> transfer;
+    refine(p,cfg,limit,island,generation,cache,parent?&*parent:nullptr,version,seen,result,waiting,
+           nullptr,false,false,&transfer);
+    if(transfer)++waiting;
     if(!parent&&cfg.feedback&&cfg.aspect&&!cache.front.empty()&&
        ranges::none_of(cache.front,[&](const auto& point){return !cfg.band(point.metrics,true);})){
         propose(recommend(cache.front,cfg),0);
@@ -1700,6 +1719,7 @@ Batch fitBatch(const Problem& p,Settings cfg,int limit,int island,int generation
         budget.passes=version+min(left,share);
         refine(p,budget,limit,island,generation,cache,from,version,seen,result,0,remap,scan,vary);
     };
+    if(transfer)visit(nullptr,&*transfer,false,false);
     if(change)visit(nullptr,&*change,false,false);
     if(explorer)visit(&*explorer,nullptr,true,false);
     if(other)visit(&*other,nullptr,scanOther,false);

@@ -223,13 +223,17 @@ void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layou
         auto& info=layout.at("freshness").at(c.key);
         double rate=0,batch=0;
         map<int,int> readers;
+        set<int> producers;
         bool dedicated=true;
         for(int id:c.tracks){
             auto& t=s.tracks[id];
             if(t.mate>=0)dedicated=false;
             for(auto& u:t.taps)if(u.amount>0&&u.machine>=0){
                 auto& m=p.module(u.machine);
-                rate+=u.amount;batch+=u.amount/s.machines[u.machine].load;
+                rate+=u.amount;
+                // The belt sees a completion pulse, not a fractional average
+                // productivity bonus. Count each machine once across its arms.
+                if(producers.insert(u.machine).second)batch+=m.peakBatch.at(c.key);
                 if(m.maturation||m.freshness.empty()||!p.hw.circuitReach.contains(m.name)||
                    entities.at(u.machine).contains("control_behavior")||
                    ranges::count_if(m.pins,[](auto& pin){return pin.amount>0;})!=1)continue;

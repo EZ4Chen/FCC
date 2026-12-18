@@ -1,4 +1,5 @@
 #include <fcc/compiler.hpp>
+#include <fcc/economy.hpp>
 #include <fcc/bench.hpp>
 #include "physical.hpp"
 #include "emit/blueprint.hpp"
@@ -425,6 +426,18 @@ void automaticSearch(const J& example){
             used+=round.at("attempts").get<int>();
         }
         ensure(used==a.at("attempts"),"automatic trial count includes work outside its budget");
+        vector<economy::Candidate> eligible;
+        for(auto& v:a.at("archive"))if(v.value("eligible",false))
+            eligible.push_back({v.at("body_area"),{v.at("variable_us"),str(v.at("unpriced_key"))},
+                                v.at("area"),v.value("tower_count",0),v.value("machine_count",0)});
+        if(!eligible.empty()){
+            auto selected=economy::select(eligible);
+            auto& best=eligible[selected.winner];
+            auto& last=allocation.at("rounds").back();
+            ensure(last.at("best_area")==best.body&&last.at("best_variable_us")==
+                   (selected.balance.priced()?J(best.effort.us):J(nullptr)),
+                   "budget feedback and delivery used different construction objectives");
+        }
         if(strength=="standard"){
             o["workers"]=2;
             auto b=Physical(ir).search();
@@ -742,6 +755,41 @@ void rateBoundaries(J ir){
     auditRates(ir,report);
     ensure(report.at("passed")==false&&report.at("errors").size()==3,"small measured input cap ignored");
 }
+void transferChoices(const J& hw){
+    auto ir=plant(hw);
+    ir["fixed_machines"]=true;
+    auto row=device(2,1.,0,150000);
+    row.update(J{{"id","recycle"},{"recipe","recycle"},{"machine_type","furnace"},{"machine","recycler"},
+                 {"size",{2,4}},{"ejection",{0,-1}},{"cycle",1.},{"crafts",.5},{"count",1},
+                 {"ports",{pin("feed",-1),pin("a",1),pin("b",1),pin("c",1)}}});
+    ir["modules"]=J::array({row});
+    ir["nets"]={{"feed",item(.5)},{"a",item(0,.5)},{"b",item(0,.5)},{"c",item(0,.5)}};
+    ir["optimization"].update(J{{"islands",1},{"rounds",0}});
+    Physical problem(ir);
+    auto result=problem.search();
+    ensure(result.at("attempts")<=32,"transfer alternatives exceeded the island budget");
+    bool sorter=false,parallel=false;
+    for(auto& entry:result.at("archive")){
+        auto& placement=entry.at("placement");
+        auto modes=placement.at("transfers").get<map<int,string>>();
+        bool separate=modes.at(0)=="parallel";
+        ensure(separate||modes.at(0)=="sorter","unrecorded transfer decision");
+        if(separate?parallel:sorter)continue;
+        auto replay=problem.replay(placement);
+        int boxes=0,relays=0,outputs=0;
+        for(auto& e:replay.layout.at("entities")){
+            boxes+=e.at("name")=="wooden-chest";
+            if(!e.value("use_filters",false))continue;
+            if(e.value("filter_mode","")=="blacklist"){
+                ensure(e.at("filters").size()==2,"sorting transfer loses a product");
+                ++relays;
+            }else ++outputs;
+        }
+        if(separate)parallel=!boxes&&!relays&&outputs==3;
+        else sorter=boxes==2&&relays==1&&outputs==3;
+    }
+    ensure(sorter&&parallel,"automatic furnace discharge alternatives did not both survive replay");
+}
 void transferBounds(const J& hw){
     auto ir=plant(hw);
     ir["fixed_machines"]=true;
@@ -778,6 +826,21 @@ void transferBounds(const J& hw){
         {"ports",{pin("result",-1),pin("copper",125),pin("steel",125),pin("circuit",125),pin("concrete",125)}}});
     for(auto& [key,net]:recycling["nets"].items())net=key=="result"?item(1):item(0,125);
     check(recycling);
+    // One non-stackable input per swing. A free discharge path still
+    // leaves exactly twelve positions around the 2 x 4 furnace.
+    auto inbound=recycling;
+    inbound["modules"][0]["ports"]={pin("result",-40),pin("copper",1)};
+    inbound["nets"]={{"result",item(40)},{"copper",item(0,1)}};
+    inbound["nets"]["result"]["stack_size"]=1;
+    check(inbound);
+    auto rejected=Physical(inbound).search();
+    auto& bound=rejected.at("trace")[0].at("capacity");
+    ensure(bound.at("input_only")==true&&bound.at("available_positions")==12,
+           "an empty discharge bin hid an impossible intake");
+    inbound["modules"][0]["ports"]={pin("result",-28),pin("copper",100)};
+    inbound["nets"]["result"]["supply"]=28;
+    inbound["nets"]["copper"]["demand"]=100;
+    ensure(Physical(inbound).search().at("attempts")>0,"counted automatic output against intake positions");
     auto free=ir;
     free["fixed_machines"]=false;
     free["modules"][0]["count"]=2;
@@ -975,6 +1038,7 @@ int main(){
         }
         supplies(example.at("hardware"));
         limitedEquipment(example);
+        transferChoices(example.at("hardware"));
         transferBounds(example.at("hardware"));
         equipment(example.at("hardware"));
         directCapacity(example.at("hardware"));

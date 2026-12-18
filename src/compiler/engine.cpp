@@ -167,7 +167,7 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
         for(int k=1;k<min(jobs,cfg.workers);k++)threads.push_back(async(launch::async,work));
         work();
         for(auto& worker:threads)worker.get();
-        allocation.observe(gen,batch,cache,Clock::now()-start);
+        allocation.observe(gen,batch,paired,cache,Clock::now()-start);
     }
     parallel.stop();
     // Deterministic archive order is independent of worker completion time.
@@ -205,15 +205,13 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
         pairedAttempts+=attempts-before;
     }
     require(!cfg.budget||attempts<=cfg.budget,"automatic search exceeded budget");
-    Settings::Rank bestFit=Settings::worst;
-    for(auto& r:done){
-        auto fit=cfg.preference(r.metrics);
-        bestFit=min(bestFit,fit);
-        if(cfg.aspect)r.metrics["shape_band"]=fit[0];
+    Finalists pool;
+    for(size_t i=0;i<done.size();++i){
+        auto& r=done[i];
+        pool.add(cfg,r,i);
+        if(cfg.aspect)r.metrics["shape_band"]=cfg.band(r.metrics);
     }
     J front=J::array(),archive=J::array();
-    vector<size_t> ids;
-    vector<fcc::economy::Candidate> options;
     set<string> structures;
     map<string,int> partitions;
     for(auto& r:done){
@@ -224,20 +222,15 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
         string key=prefix+row.value("grouping",string("paired"));
         row.erase("grouping");
         row["partition"]=partitions.try_emplace(move(key),int(partitions.size())).first->second;
-        if(cfg.preference(row)==bestFit){
-            row["eligible"]=true;
-            auto& v=r.value;
-            ids.push_back(archive.size());
-            options.push_back({v.bodyArea,v.effort,v.area,v.beacons,row.value("machine_count",0)});
-        }
+        if(cfg.preference(row)==pool.preference)row["eligible"]=true;
         row["placement"]=placement;
         archive.push_back(move(row));
     }
-    if(!options.empty()){
-        auto choice=fcc::economy::select(options);
-        selected=plants[owners[ids[choice.winner]]].selection;
+    if(!pool.options.empty()){
+        auto choice=fcc::economy::select(pool.options);
+        selected=plants[owners[pool.ids[choice.winner]]].selection;
         for(auto index:choice.frontier){
-            auto id=ids[index];
+            auto id=pool.ids[index];
             auto& r=done[id];
             auto& placement=r.placement;
             auto row=archive.at(id);

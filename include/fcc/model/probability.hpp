@@ -71,6 +71,28 @@ inline vector<Draw> distribution(const J& pin,double bonus){
     }
     return out;
 }
+// Extremes must be possible on a single shared roll. Disjoint intervals
+// cannot be added together, even for two entries of the same product.
+inline pair<double,double> limits(const vector<Draw>& draws,bool bonus){
+    set<double> cuts={0.};
+    for(auto& d:draws){cuts.insert(d.begin);if(d.end<1.)cuts.insert(d.end);}
+    double minimum=numeric_limits<double>::infinity(),maximum=0;
+    for(auto point:cuts){
+        double lo=0,hi=0;
+        for(auto& d:draws)if(point>=d.begin&&point<d.end){
+            double exempt=bonus?d.ignored:0;
+            if(d.independent==1.)lo+=max(0.,d.low-exempt);
+            hi+=max(0.,d.high-exempt)+(d.extra>0);
+        }
+        minimum=min(minimum,lo);
+        maximum=max(maximum,hi);
+    }
+    return {minimum,maximum};
+}
+inline double peakBatch(const J& pin,double bonus){
+    auto draws=distribution(pin,bonus);
+    return limits(draws,false).second+ceil(bonus-1.e-10)*limits(draws,true).second;
+}
 inline void validate(const J& pin,double bonus){
     auto draws=distribution(pin,bonus);
     bool variable=false;
