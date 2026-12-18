@@ -526,14 +526,22 @@ void exercise(const J& hw){
               "self-fuel must be primed and served separately from bulk delivery");
         auto& guard=local.layout.at("retention").at(0);
         check(guard.at("outlets").size()==local.layout.at("stock").size()&&
-              local.layout.at("reserve_wires").size()==guard.at("outlets").size()+2&&
+              local.layout.at("reserve_wires").size()==guard.at("outlets").size()+3&&
               local.layout.at("entities").at(0).at("control_behavior").at("read_fuel")==true,
               "unmetered self-fuel output or refill");
+        int controls=0;
         for(auto& wire:local.layout.at("reserve_wires"))if(wire[0]==1){
             auto& arm=local.layout.at("entities").at(wire[2].get<int>()-1);
             auto& limit=arm.at("control_behavior").at("circuit_condition");
-            check(limit.at("constant")==1&&limit.at("comparator")=="≤","fuel pickup waits until starved");
+            if(wire[1]==2){
+                check(limit.at("constant")==1&&limit.at("comparator")=="≤","fuel pickup waits until starved");
+                controls|=1;
+            }else{
+                check(limit.at("constant")==guard.at("minimum")&&limit.at("comparator")=="≤","fuel slot omitted from reserve");
+                controls|=2;
+            }
         }
+        check(controls==3,"burner and shared fuel signals must be independent");
     }
     {
         auto food=ir;

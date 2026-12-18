@@ -188,10 +188,14 @@ map<string,FuelGate> fuelGates(const Problem& p,const FactoryState& s){
                 auto& tap=t.taps.back();
                 auto& m=p.module(tap.machine);
                 if(p.hw.circuitReach.contains(m.name)){
-                    auto& arm=s.assets.at(tap.arm);
                     auto& at=s.machines[tap.machine];
-                    auto d=at.origin*2+m.extent(at.turn)-arm.p*2-Point{1,1};
-                    if(.5*hypot(double(d.x),double(d.y))<=min(p.hw.circuitReach.at(m.name),p.hw.at(arm.name).wire)+eps){
+                    auto reachable=[&](int id){
+                        auto& arm=s.assets.at(id);
+                        auto d=at.origin*2+m.extent(at.turn)-arm.p*2-Point{1,1};
+                        return .5*hypot(double(d.x),double(d.y))<=min(p.hw.circuitReach.at(m.name),p.hw.at(arm.name).wire)+eps;
+                    };
+                    if(reachable(tap.arm)){
+                        if(!reachable(gate.refill))throw Blocked("reserve signal reach",-1,key);
                         gate.machine=tap.machine;
                         gate.burner=tap.arm;
                     }
@@ -279,6 +283,10 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
                 {"first_signal",{{"type","item"},{"name",key},{"quality","normal"}}},
                 {"constant",1},{"comparator","≤"}}}};
             wires.push_back({gate.machine+1,2,first+gate.burner,2});
+            // The fuel slot and the belt hold the same reserve. Reading
+            // both on red lets the belt drain between deliveries instead
+            // of repeatedly topping up in front of a stranded tail.
+            wires.push_back({gate.machine+1,1,first+gate.refill,1});
         }
         J outlets=J::array();
         for(int id:gate.outlets){
