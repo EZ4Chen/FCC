@@ -353,6 +353,7 @@ void validate(const J& ir){
         }
     }
     bool stochastic=false;
+    set<string> graded,consumed;
     map<string,double> launches,arrivals;
     set<string> emitters;
     for(auto& line:ir.at("modules"))if(line.contains("beacon"))emitters.insert(str(line.at("id")));
@@ -464,6 +465,19 @@ void validate(const J& ir){
             string k=str(p.at("net")),side=str(p.at("side"));
             ensure(nets.contains(k)&&one(side,{"in","out"})&&pins.emplace(side,k).second,fcc::tr("物料端口错误 ","Invalid material port: ")+id+" "+k);
             double q=positive(p.at("amount"),k);
+            if(side=="in")consumed.insert(k);
+            if(p.contains("qualities")){
+                const auto& grades=p.at("qualities");
+                ensure(side=="out"&&nets.at(k).at("kind")=="item"&&grades.is_object()&&!grades.empty(),
+                       fcc::tr("只有物品产出可指定品质分布 ","Only item products can have a quality distribution: ")+k);
+                double sum=0;
+                for(auto& [grade,chance]:grades.items()){
+                    ensure(!grade.empty(),fcc::tr("缺少产物品质 ","Missing output quality: ")+k);
+                    sum+=positive(chance,k);
+                }
+                ensure(nearly(sum,1.,1.e-9),fcc::tr("品质概率之和不为 1 ","Quality probabilities do not add up to 1 for ")+k);
+                graded.insert(k);
+            }
             if(p.contains("freshness")){
                 auto& rule=p.at("freshness");
                 keys(rule,{"percent_spoiled","always_fresh","reset_freshness_on_craft"},fcc::tr("新鲜度继承 ","Freshness inheritance: ")+k);
@@ -486,10 +500,14 @@ void validate(const J& ir){
         }
         if(m.contains("fuel")){
             auto& f=m.at("fuel");string k=str(f.at("net"));
+            consumed.insert(k);
             ensure(nets.at(k).at("kind")=="item",fcc::tr("无效的燃料 ","Invalid fuel: ")+k);
             delta[k]-=positive(f.at("amount"),k)*crafts;used.insert(k);
         }
     }
+    for(auto& k:graded)ensure(!consumed.contains(k)&&nets.at(k).at("demand")>0,
+        fcc::tr("升品产物仅支持按各品质合计交付。厂内消耗或回流需明确各品质去向 ",
+                "Upgraded items can be delivered as a combined output. Internal use or feedback needs routing by quality for ")+k);
     ensure(launches.size()==arrivals.size()&&ranges::all_of(launches,[&](auto& v){
         return arrivals.contains(v.first)&&nearly(arrivals.at(v.first),v.second);
     }),fcc::tr("卫星发射与地面接收量不一致","Launches differ from cargo pad arrivals"));

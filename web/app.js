@@ -601,6 +601,15 @@ function report(){
     nodes.push(node('h3',tr('流体网络','Fluid networks')),table([tr('物料','Material'),tr('设备数','Machines'),tr('直接接触','Direct links'),tr('供给 / 秒','Supply / s'),tr('需求 / 秒','Demand / s')],
       r.fluid_networks.map(t=>[label(t.key),t.machines.length,t.direct,fmt(t.supply),fmt(t.demand)])))
   }
+  if(r.quality_rates){
+    const names={normal:tr('普通','Normal'),uncommon:tr('精良','Uncommon'),rare:tr('稀有','Rare'),epic:tr('史诗','Epic'),legendary:tr('传说','Legendary')}
+    const grades=[...new Set([...Object.keys(names),...Object.values(r.quality_rates).flatMap(Object.keys)])]
+      .filter(q=>Object.values(r.quality_rates).some(row=>q in row))
+    nodes.push(node('h3',tr('升品产物','Quality outputs')),
+      node('p',tr('目标按各品质合计。各档在同一出口混合交付，以下为每秒期望产量。','The target counts all qualities together. Each outlet mixes grades. The figures below are expected rates per second.'),'note'),
+      table([tr('物品','Item'),...grades.map(q=>names[q]||q)],
+        Object.entries(r.quality_rates).map(([k,row])=>[label(k),...grades.map(q=>String(Number((row[q]||0).toPrecision(5))))])))
+  }
   if(r.heat){
     const h=r.heat
     nodes.push(node('h3',tr('外部供热','External heat')),

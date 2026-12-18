@@ -529,11 +529,18 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     // A machine with co-products must sort them physically before they
     // reach separate boxes or belts. A selective return also keeps spoiled
     // material out of the next catalyst cycle.
+    // Omitting the quality comparison matches all grades of the named
+    // product. A relay's blacklist must match exactly what its outlet takes.
+    auto itemFilter=[&](int machine,const string& key,int index){
+        J x={{"index",index},{"name",key}};
+        if(!p.module(machine).grades.contains(key))x.update(J{{"quality","normal"},{"comparator","="}});
+        return x;
+    };
     for(const auto& stage:s.sorters)if(stage.relay>=0&&!stage.reserved.empty()){
         auto& e=entities.at(first-1+stage.relay);
         e["use_filters"]=true;e["filter_mode"]="blacklist";
         int index=0;
-        for(auto& key:stage.reserved)e["filters"].push_back({{"index",++index},{"name",key},{"quality","normal"},{"comparator","="}});
+        for(auto& key:stage.reserved)e["filters"].push_back(itemFilter(stage.machine,key,++index));
     }
     auto filter=[&](const Tap& u,const string& key){
         if(u.machine<0||u.arm<0)return;
@@ -542,8 +549,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             if(!p.hw.at(s.assets[u.arm].name).filters)throw Blocked("selective transfer requires filtered inserter",-1,key);
             if(p.perish.contains(key))entities.at(first-1+u.arm)["spoil_priority"]="fresh-first";
             entities.at(first-1+u.arm)["use_filters"]=true;
-            entities.at(first-1+u.arm)["filters"]=J::array({
-                {{"index",1},{"name",key},{"quality","normal"},{"comparator","="}}});
+            entities.at(first-1+u.arm)["filters"]=J::array({itemFilter(u.machine,key,1)});
             if(m.maturation&&u.amount<0){
                 if(p.hw.at(s.assets[u.arm].name).filters<2)throw Blocked("missing maturation filter",-1,key);
                 entities.at(first-1+u.arm)["filters"].push_back({{"index",2},{"name",p.perish.at(key).result},
@@ -552,7 +558,15 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         }
     };
     for(auto& t:s.tracks)for(auto& tap:t.taps)if(t.mate<0)filter(tap,t.key);
-    for(auto& u:s.deposits)filter(u,s.assets.at(u.chest).net);
+    for(auto& u:s.deposits){
+        auto& key=s.assets.at(u.chest).net;
+        filter(u,key);
+        if(u.machine>=0&&p.module(u.machine).grades.contains(key)){
+            int slots=p.module(u.machine).grades.at(key);
+            if(slots>p.hw.chestSlots)throw Blocked("storage bank capacity",-1,key);
+            entities.at(first-1+u.chest)["bar"]=slots;
+        }
+    }
     for(auto& a:s.direct)if(p.perish.contains(a.flow.key))
         filter({a.flow.from,{},a.flow.rate,a.arm},a.flow.key);
     for(auto [a,b]:wires)links.push_back({a+first,5,b+first,5});

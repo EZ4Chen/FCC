@@ -134,6 +134,7 @@ struct Module {
     map<string,double> draw; // local catalyst withdrawals per craft
     map<string,int> charge;
     set<string> sharedCharge,filtered,stochastic;
+    map<string,int> grades;
     J requests=J::array();
 };
 enum class Guidance { Off, CPU, CUDA };
@@ -424,6 +425,7 @@ struct Problem {
             map<int,string> boxes;
             for(auto& p:ports){
                 string k=p.at("net"); bool out=p.at("side")=="out";
+                if(p.contains("qualities"))m.grades.emplace(k,int(p.at("qualities").size()));
                 if(out&&(p.contains("probability")||p.value("variable_amount",false))){
                     m.stochastic.insert(k);stochastic=true;
                 }

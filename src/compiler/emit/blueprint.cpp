@@ -265,6 +265,19 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
             line["planned_machines"]=ref->at("count");
         }
     }
+    map<string,map<string,double>> grades;
+    for(auto& m:ir.at("modules"))for(auto& pin:m.at("ports"))
+        if(pin.contains("qualities"))grades.try_emplace(str(pin.at("net")));
+    if(!grades.empty()){
+        for(auto& m:ir.at("modules"))for(auto& pin:m.at("ports")){
+            auto it=grades.find(str(pin.at("net")));
+            if(it==grades.end()||pin.at("side")!="out")continue;
+            double rate=m.at("crafts").get<double>()*pin.at("amount").get<double>();
+            if(!pin.contains("qualities"))it->second["normal"]+=rate;
+            else for(auto& [grade,chance]:pin.at("qualities").items())it->second[grade]+=rate*chance.get<double>();
+        }
+        result.summary["quality_rates"]=grades;
+    }
     if(ir.contains("input_limits"))result.summary["input_limits"]=ir.at("input_limits");
     if(auto intake=boundary(ir,"consumption_target");!intake.empty())result.summary["consumption"]=move(intake);
     if(layout.contains("feed_shares"))result.summary["feed_shares"]=layout.at("feed_shares");

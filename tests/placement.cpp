@@ -71,6 +71,22 @@ void exercise(const J& hw){
         high["nets"]={{"feed",item(1.)},{"part",item(0,1.)}};
         auto built=run(high);
         check(built.layout.at("entities").at(0).at("quality")=="rare","machine quality lost on installation");
+        high["modules"][0]["ports"][1]["qualities"]={{"normal",.95},{"uncommon",.045},{"rare",.005}};
+        auto upgraded=run(high);
+        check(upgraded.summary.at("targets").at("part")==1.&&upgraded.summary.at("quality_rates").at("part").at("rare")==.005,
+              "quality distribution must preserve total delivery");
+        auto invalidMix=high;
+        invalidMix["modules"][0]["ports"][1]["qualities"]["normal"]=.5;
+        bool rejected=false;
+        try{compiler.prepare(invalidMix);}catch(const std::exception&){rejected=true;}
+        check(rejected,"incomplete quality distribution");
+        auto internal=high;
+        internal["modules"].push_back(op("finish",1,1.,1.,{pin("part",-1),pin("done",1)}));
+        internal["nets"]["part"]=item();
+        internal["nets"]["done"]=item(0,1.);
+        rejected=false;
+        try{compiler.prepare(internal);}catch(const std::exception&){rejected=true;}
+        check(rejected,"upgraded products credited to a normal ingredient");
         high["modules"][0]["quality"]="";
         bool invalid=false;
         try{compiler.prepare(high);}catch(const std::exception&){invalid=true;}

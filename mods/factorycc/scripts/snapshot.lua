@@ -501,9 +501,13 @@ function Snapshot.capture(packed, force, tr, config)
             silo={part=fixed.products[1].name,recipe=fixed.name,required=proto.rocket_parts_required,
               capacity=proto.rocket_parts_storage_cap,platforms=proto.launch_to_space_platforms}
           end
+          local chance=math.max(0,effects.quality or 0)
+          -- The force determines the highest unlocked tier. The recipe and
+          -- its inputs are normal even on a higher quality machine.
+          local chances=chance>0 and prototypes.quality.normal.get_roll_chances(chance,force) or nil
           snapshot.evaluated[here]={operation=operation,beacon=beacon,exposure=exposure,perishable=perishable,fuel=fuel,crafting_speed=speed,
             productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),research_bonus=research,
-            quality_probability=math.max(0,effects.quality or 0),planets=planets,module_slots=proto.module_inventory_size,
+            quality_probability=chance,quality_chances=chances,planets=planets,module_slots=proto.module_inventory_size,
             module_inventory=lab and defines.inventory.lab_modules or defines.inventory.crafter_modules,
             peak_power_watts=peak,joules_per_craft=peak*recipe.energy/speed,
             prototype={name=proto.name,quality=machine.quality.name,type=proto.type,width=proto.tile_width,height=proto.tile_height,idle_power_watts=drain,

@@ -24,7 +24,7 @@ Routes measuredRoutes(const J& ir,const J& layout){
         route.boxes=row.at("capacity");
         route.stop=row.value("stop_at",0.);
     }
-    // Finished goods chests are barred at the first slot in the blueprint.
+    // Count only the slots available below the installed chest bar.
     for(auto& box:layout.at("stock")){
         auto k=str(box.at("item"));
         auto& entity=layout.at("entities").at(box.at("entity_id").get<int>()-1);

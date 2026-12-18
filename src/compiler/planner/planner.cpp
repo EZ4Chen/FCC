@@ -242,8 +242,8 @@ struct Reader {
         for(auto& [k,_]:objectives)outputs.erase(k);
         return outputs;
     }
-    Rates pins(J& ports,const J& raw,bool output,double bonus,const J& selected){
-        Rates values,exempt,chance;vector<string> order;
+    Rates pins(J& ports,const J& raw,bool output,double bonus,const J& selected,const J& grades=J{}){
+        Rates values,exempt,chance,eligible;vector<string> order;
         map<string,vector<probability::Draw>> draws;
         Names variable;
         for(auto& p:list(raw)){
@@ -285,6 +285,8 @@ struct Reader {
             if(output){
                 auto base=draw.moments(false).mean,extra=draw.moments(true).mean;
                 values[key]+=base+bonus*extra;
+                if(!grades.empty()&&kind=="item"&&p.value("affected_by_quality",false))
+                    eligible[key]+=base+bonus*extra;
                 exempt[key]+=max(0.,base-extra);
                 if(draw.variable())variable.insert(key);
                 draws[key].push_back(draw);
@@ -295,6 +297,14 @@ struct Reader {
             if(exempt[k]>0)pin["exempt"]=exempt[k];
             if(chance.at(k)<1)pin["probability"]=chance.at(k);
             if(variable.contains(k))pin["variable_amount"]=true;
+            if(eligible.contains(k)){
+                // Repeated product entries can have different quality flags.
+                double share=eligible.at(k)/values.at(k);
+                J parts=J::object();
+                for(auto& [grade,p]:grades.items())if(p>0)parts[grade]=share*p.get<double>();
+                if(share<1)parts["normal"]=parts.value("normal",0.)+(1-share);
+                if(parts.size()>1||!parts.contains("normal"))pin["qualities"]=move(parts);
+            }
             if(probability::randomPin(pin))for(auto& draw:draws.at(k))pin["draws"].push_back(draw.encode());
             ports.push_back(move(pin));
         }
@@ -323,9 +333,17 @@ struct Reader {
             bool towers=row.contains("beacon")&&!row.at("beacon").is_null()&&row.at("beacon").value("amount",0.)!=0;
             if(towers!=data.contains("beacon"))
                 throw Issue("BEACON_CAPTURE",recipe+fcc::tr(" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。"," lacks beacon measurements matching the plan. Export a new snapshot with the current mod."),{{"line",key}});
-            ensure(proto.at("name")==machine.at("proto").at("name")&&quality(machine)==proto.value("quality","normal")&&
-                   !data.value("quality_probability",0.),
+            ensure(proto.at("name")==machine.at("proto").at("name")&&quality(machine)==proto.value("quality","normal"),
                    recipe+fcc::tr(" 机器或品质与采集结果不符"," has a different machine or quality from the snapshot"));
+            double effect=amount(data.value("quality_probability",0.),recipe,true);
+            auto grades=data.value("quality_chances",J::object());
+            ensure(grades.is_object()&&grades.empty()==(effect==0),
+                   recipe+fcc::tr(" 升品效果与品质分布不符，请重新采集"," has inconsistent quality measurements. Capture the plan again."));
+            if(effect>0){
+                double sum=0;
+                for(auto& [grade,prob]:grades.items())sum+=amount(prob,grade,true);
+                ensure(nearly(sum,1.,1.e-9),recipe+fcc::tr(" 各品质概率之和不为 1"," has quality probabilities that do not add up to 1"));
+            }
             if(raw.contains("special_mechanics"))for(auto& s:list(raw.at("special_mechanics")))
                 ensure(s=="probability",recipe+fcc::tr(" 含特殊生产机制"," uses a special production mechanic"));
             if(data.contains("planets")){
@@ -355,7 +373,7 @@ struct Reader {
                 selected[k]=raw.at("input_temperature");
             }
             auto grossIn=pins(ports,raw.at("ingredients"),false,0.,selected);
-            auto grossOut=pins(ports,raw.at("products"),true,bonus,selected);
+            auto grossOut=pins(ports,raw.at("products"),true,bonus,selected,grades);
             if(data.contains("perishable"))for(auto& [id,life]:data.at("perishable").items()){
                 ensure(life.is_object()&&life.contains("ticks"),fcc::tr("缺少易腐物料的过期去向，请重新采集 ","Missing expiry outcome. Capture a new snapshot for ")+id);
                 ensure(grossIn.contains(id)||grossOut.contains(id)||
@@ -466,7 +484,7 @@ struct Reader {
                     auto& curve=m["beacon"]["profile"]=J::array();
                     const auto& readings=measured.at("profile");
                     ensure(readings.is_array()&&readings.size()<=257,fcc::tr("插件塔测量数据无效 ","Invalid beacon measurements: ")+key);
-                    for(auto& v:readings)if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==0)
+                    for(auto& v:readings)if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==effect)
                         curve.push_back({{"count",v.at("count")},{"speed",v.at("speed")},{"watts",v.at("watts")}});
                 }
             }
@@ -474,7 +492,7 @@ struct Reader {
                (!data.contains("fuel")||data.at("fuel").is_null())&&
                (towers||!row.contains("beacon")||row.at("beacon").is_null())){
                 // Do not change the material balance for incidental effects.
-                for(auto& v:data.at("exposure"))if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==0)
+                for(auto& v:data.at("exposure"))if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==effect)
                     m["exposure"].push_back({{"sources",v.at("sources")},{"speed",v.at("speed")},{"watts",v.at("watts")}});
             }
             if(data.contains("fuel")&&!data.at("fuel").is_null()){

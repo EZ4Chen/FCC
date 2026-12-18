@@ -109,6 +109,23 @@ return Locale.view(function(tr,lang)
       for _,net in ipairs(m.fluid_networks) do joins=joins+net.direct end
       label(parent,tr("独立流体网络 ","")..W.count(#m.fluid_networks," 个","independent fluid network")..tr("，设备直连 "," and ")..W.count(joins," 处","direct connection")..tr("。已逐网核对流量。",". Flow verified in each network."),BLUE,w)
     end
+    if m.quality_rates then
+      label(parent,tr("升品产物","Quality outputs"),GOLD,w)
+      label(parent,tr("目标按各品质合计。各档在同一出口混合交付，以下为每秒期望产量。","The target counts all qualities together. Each outlet mixes grades. The figures below are expected rates per second."),DIM,w)
+      for key,rates in pairs(m.quality_rates) do
+        local line={"",title("item",key)}
+        local q=prototypes.quality.normal
+        while q do
+          if rates[q.name] then
+            line[#line+1]="    "
+            line[#line+1]=title("quality",q.name)
+            line[#line+1]=(" %.5g"):format(rates[q.name])
+          end
+          q=q.next
+        end
+        label(parent,line,BLUE,w)
+      end
+    end
     if m.heat then
       local h=m.heat
       label(parent,tr("外部供热","External heat"),GOLD,w)

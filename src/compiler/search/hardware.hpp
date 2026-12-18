@@ -90,7 +90,7 @@ struct Hardware {
     map<string,int> splitters;
     map<string,int> grades,prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0},{"heat-pipe",1}};
     string pipe,buried,chest;
-    int chestSide=1;
+    int chestSide=1,chestSlots=0;
     bool fullHands=false;
     string starterBox;
     int hubSize=0,providerSlots=0;
@@ -281,6 +281,7 @@ struct Hardware {
             auto& v=data.at("chests").at(0);
             chest=providerSlots&&v.at("name")=="passive-provider-chest"?"passive-provider-chest":unit(v);
             chestSide=v.at("size").at(0);
+            chestSlots=v.at("slots");
             require(chestSide>=1&&chestSide<=15&&v.at("size").at(1)==chestSide,"invalid provider size");
         }
         channels.padding=max({14,channels.reach+2,pipeReach+4});
