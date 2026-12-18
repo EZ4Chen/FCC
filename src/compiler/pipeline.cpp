@@ -170,6 +170,18 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         J lane,exit,closest;
         int reversed=0,routed=0;
         for(auto& e:search.at("trace")){
+            if(e.at("phase")=="infeasible"&&e.value("reason","")=="transfer capacity"){
+                auto d=e.at("capacity");
+                d["attempts"]=search.at("attempts");
+                string message=fcc::localizedFormat(
+                    "{} 的 {} 台 {} 共需进料 {:.6g} 件/秒、出料 {:.6g} 件/秒。按所选机械臂的取放上限，至少需要 {:.0f} 个周边位置，实际只有 {} 个。",
+                    "{} across {} × {} needs {:.6g}/s in and {:.6g}/s out. The selected inserters require at least {:.0f} perimeter positions, but only {} are available.",
+                    str(d.at("recipe")),d.at("count").get<int>(),str(d.at("machine")),
+                    d.at("input_rate").get<double>(),d.at("output_rate").get<double>(),
+                    d.at("required_positions").get<double>(),d.at("available_positions").get<int>());
+                if(d.at("automatic_discharge")==true)message+=fcc::tr("自动出料箱的取出能力也不足。"," The automatic discharge bin also lacks pickup capacity.");
+                throw Issue("TRANSFER_CAPACITY",move(message),move(d));
+            }
             if(e.value("reason","")=="machine footprint")throw Issue("AREA_LIMIT",fcc::tr("仅生产机器的占地已超过面积上限","Production machines alone exceed the area limit"),
                 {{"machine_area",e.at("machine_area")},{"limit",e.at("limit")}});
             if(e.contains("error"))++failures[str(e.at("error"))];

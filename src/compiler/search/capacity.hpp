@@ -3,6 +3,48 @@
 
 namespace physical {
 
+// Bound the number of occupied perimeter positions, independently of the
+// layout. A short arm blocks a second base behind it. In its place allow
+// even two long arms, and let mixed belts divide their swing time freely.
+// Adjustable arms can approach from other angles, so this bound is invalid.
+optional<J> transferDeficit(const Problem& p){
+    if(p.hw.adjustable||p.hw.arms.empty())return {};
+    for(auto& m:p.modules){
+        auto [w,h]=m.dimensions;
+        int positions=2*(w+h)*m.count;
+        double need=0,input=0,output=0,binLoad=0;
+        for(auto& pin:m.pins)if(!pin.fluid){
+            double peak=0,shared=0;
+            for(auto& a:p.hw.arms){
+                double rate=p.hw.hand(a,pin.key)*a.swings;
+                peak=max(peak,rate);
+                shared=max(shared,a.reach==2?2*rate:p.hw.beltRate(a,pin.key));
+            }
+            peak=max(peak,shared);
+            // With k dedicated positions the remaining load costs at least
+            // (q-k*peak)/shared. Its minimum is at floor(q/peak) or ceil.
+            auto slots=[&](double q){
+                double whole=floor(q/peak);
+                return whole+min(1.,(q-whole*peak)/shared);
+            };
+            double back=m.draw.contains(pin.key)?m.draw.at(pin.key):0.;
+            double in=(back?back:max(0.,-pin.amount))*m.crafts;
+            double out=max(0.,pin.amount+back)*m.crafts;
+            input+=in;output+=out;
+            need+=slots(in)+slots(out);
+            binLoad+=out/peak;
+        }
+        if(need<=positions+eps)continue;
+        // Automatic discharge may bypass the machine perimeter altogether.
+        // All products then cross the first one-tile bin, including relays.
+        if(m.ejection&&binLoad<=4*m.count+eps)continue;
+        return J{{"module",m.key},{"recipe",m.recipe},{"machine",m.name},{"count",m.count},
+                 {"input_rate",input},{"output_rate",output},{"required_positions",ceil(need-eps)},
+                 {"available_positions",positions},{"automatic_discharge",bool(m.ejection)}};
+    }
+    return {};
+}
+
 // Zero selects the requested machine. Positive entries refer to measured
 // catalogue positions in the original IR, before pooling or resizing.
 using Equipment=vector<int>;

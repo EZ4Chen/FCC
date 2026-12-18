@@ -742,6 +742,40 @@ void rateBoundaries(J ir){
     auditRates(ir,report);
     ensure(report.at("passed")==false&&report.at("errors").size()==3,"small measured input cap ignored");
 }
+void transferBounds(const J& hw){
+    auto ir=plant(hw);
+    ir["fixed_machines"]=true;
+    auto row=device(3,1.25,0,375000);
+    row.update(J{{"id","heavy"},{"recipe","reactor"},{"cycle",8},{"crafts",.15625},{"count",1},
+                 {"ports",{pin("copper",-500),pin("steel",-500),pin("circuit",-500),pin("concrete",-500),pin("result",1)}}});
+    ir["modules"]=J::array({row});
+    ir["nets"]={{"copper",item(78.125)},{"steel",item(78.125)},{"circuit",item(78.125)},
+                {"concrete",item(78.125)},{"result",item(0,.15625)}};
+    auto check=[&](const J& plan){
+        try{run(plan);}catch(const Issue& e){
+            ensure(e.code=="TRANSFER_CAPACITY"&&e.details.at("attempts")==0&&
+                   e.details.at("required_positions")>e.details.at("available_positions"),
+                   "missing pre-search transfer proof");
+            return;
+        }
+        throw runtime_error("accepted an overloaded machine");
+    };
+    check(ir);
+    auto free=ir;
+    free["fixed_machines"]=false;
+    free["modules"][0]["count"]=2;
+    auto sized=Physical(free).search();
+    ensure(sized.at("attempts")>0&&sized.at("trace")[0].at("phase")=="equipment rejected",
+           "a single overloaded allocation ruled out a larger machine count");
+    auto& m=ir["modules"][0];
+    m.update(J{{"recipe","ramp"},{"cycle",.5},{"crafts",2.5},
+               {"ports",{pin("concrete",-100),pin("steel",-10),pin("rail",-8),pin("result",1)}}});
+    ir["nets"]={{"concrete",item(250)},{"steel",item(25)},{"rail",item(20)},{"result",item(0,2.5)}};
+    auto explored=Physical(ir).search();
+    ensure(explored.at("attempts")>0,"rejected a borderline transfer using a belt estimate");
+    ir["nets"]["concrete"]["stack_size"]=1;
+    check(ir);
+}
 void equipment(const J& hw){
     auto gear=[&](int limit,double rate,int count,J machine,J option){
         J ir=plant(hw);
@@ -916,6 +950,7 @@ int main(){
         auto example=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON"));
         supplies(example.at("hardware"));
         limitedEquipment(example);
+        transferBounds(example.at("hardware"));
         equipment(example.at("hardware"));
         directCapacity(example.at("hardware"));
         structuralChoices(example);

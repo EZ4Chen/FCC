@@ -297,7 +297,15 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
             return false;
         }
         try{
-            auto& plant=plants.emplace_back(Plant{selection,Problem(ir,hardware,scale)});
+            Problem problem(ir,hardware,scale);
+            if(auto deficit=transferDeficit(problem)){
+                J rejected={{"phase",ir.value("fixed_machines",true)?"infeasible":"equipment rejected"},{"reason","transfer capacity"},
+                            {"error","face capacity"},{"net",deficit->at("module")},{"capacity",move(*deficit)}};
+                rejected.update(selection);
+                trace.push_back(move(rejected));
+                return true; // A different allocation can have more machines.
+            }
+            auto& plant=plants.emplace_back(Plant{selection,move(problem)});
             plant.problem.guidance=guide;
             plant.problem.compareGuides=compare;
         }catch(const Blocked& e){
