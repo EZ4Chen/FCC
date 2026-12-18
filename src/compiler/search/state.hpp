@@ -467,6 +467,7 @@ struct Problem {
                 throw Blocked("unsupported solid faces "+m.key);
             stable_sort(inputs.begin(),inputs.end(),[](auto& a,auto& b){return a.amount<b.amount;});
             if(inputs.size()>=4)m.single=true;
+            if(inputs.size()+outputs.size()>2&&hw.limit(2)==0)m.single=true;
             for(int i=0;i<int(inputs.size());++i){inputs[i].slot=i;m.pins.push_back(inputs[i]);}
             for(auto pin:outputs){pin.slot=4;m.pins.push_back(pin);}
             if(quota)scale=min(scale,m.cap*m.count/m.crafts);
@@ -854,7 +855,7 @@ struct Footprint {
         }
         occupied=material=body;
         vector<unsigned char> input(s.assets.size());
-        for(auto& c:s.circuits)if(c.input&&!c.fluid){
+        for(auto& c:s.circuits)if(c.input&&!c.fluid&&c.marker>=0){
             input.at(c.marker)=input.at(c.path.at(0))=input.at(c.path.at(1))=1;
         }
         for(int i=0;i<int(s.assets.size());++i){

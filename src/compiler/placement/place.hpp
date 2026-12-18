@@ -203,6 +203,8 @@ struct Board {
                 if(t.bypass==Point{})for(auto& tap:t.taps)headers.insert(tap.p);
             }
             int reach=min(depth-(c.through?4:2),c.fluid?p.hw.pipeReach:p.hw.belts.at(c.tier).span);
+            bool open=!c.fluid&&p.hw.belts.at(c.tier).open;
+            if(open)reach=1;
             for(int j=0;j<m;j++){
                 if(j>=pitch&&(adjacent||best<0||prev[j-pitch]<prev[best]))best=j-pitch;
                 cost[j]=inf;
@@ -217,7 +219,7 @@ struct Board {
                     auto tail=s.edge((d+2)%4,j+1);
                     if(wall[index(tail)]||wall[index(tail-u)])continue;
                 }
-                int length=2;
+                int length=open?1:2;
                 while(length<=reach&&(wall[index(q+u*length)]||
                      (wall[index(q+u*(length+1))]&&!headers.contains(q+u*(length+1)))))++length;
                 if(length>reach)continue;
@@ -243,10 +245,10 @@ struct Board {
         for(int i=k-1;i>=0;--i){
             auto& c=*ports[i];c.boundary=s.edge(d,j+1);c.span=spans[i*m+j];
             claim(c.boundary);claim(c.boundary+delta[d]);
-            claim(c.inlet()-delta[d]);
+            if(c.span>1)claim(c.inlet()-delta[d]);
             if(!c.fluid||!wall[index(c.inlet())])claim(c.inlet());
             if(c.through){claim(s.outlet(c));claim(s.outlet(c)-delta[d]);}
-            c.marker=s.add(c.boundary+delta[d],"constant-combinator",d,0,c.key);
+            if(c.span>1)c.marker=s.add(c.boundary+delta[d],"constant-combinator",d,0,c.key);
             j=parent[i*m+j];
         }
         protectGaps(p,s,d);

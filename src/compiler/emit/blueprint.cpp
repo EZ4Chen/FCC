@@ -214,6 +214,13 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         validate(ir);
     }
     auto proof=audit(ir,hardware,layout,metrics);
+    if(ir.contains("hardware")&&ir.at("hardware").contains("locked")){
+        auto& locked=ir.at("hardware").at("locked");
+        for(auto& e:layout.at("entities")){
+            auto name=str(e.at("name"));
+            if(locked.contains(name))throw Issue("TECH_REQUIRED",fcc::tr("当前阵营尚未解锁蓝图所需设备 ","A required blueprint entity is locked for this force: ")+name);
+        }
+    }
     auto signal=wires(layout,false);
     const auto mode=ir.value("signals","auto");
     ensure(mode!="none"||signal.empty(),fcc::tr("无信号模式出现了信号线","Circuit wires found in a layout with circuits disabled"));

@@ -287,9 +287,17 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
     }
     set<int> fixtures;
     for(auto& port:layout.at("ports"))if(port.at("role")=="input"&&port.contains("loader")){
-        int id=stoi(str(port.at("entity_id"))),label=port.at("marker_id"),end=mouths.at(id);
+        int id=stoi(str(port.at("entity_id"))),end=mouths.at(id);
         auto& a=entities.at(id-1);auto& b=entities.at(end-1);
         ensure(nearly(inletDemand.at(id),port.at("required_rate")),fcc::tr("入口与实际取料点的供需不符 ","Inlet supply differs from demand at pickup points: ")+str(port.at("item")));
+        if(port.value("surface_inlet",false)){
+            ensure(!port.contains("marker_id")&&!a.contains("type")&&!b.contains("type")&&a.at("name")==b.at("name")&&
+                   a.at("direction")==b.at("direction")&&ranges::any_of(profile.at("belts"),[&](const auto& belt){
+                       return belt.at("name")==a.at("name")&&belt.value("open_inlet",false);
+                   }),fcc::tr("地面传送带入口与路径不符","Surface belt inlet differs from its route"));
+            continue;
+        }
+        int label=port.at("marker_id");
         ensure(a.at("type")=="input"&&b.at("type")=="output"&&a.at("name")==b.at("name")&&
                entities.at(label-1).at("name")=="constant-combinator"&&
                fixtures.insert(id).second&&fixtures.insert(end).second&&fixtures.insert(label).second,

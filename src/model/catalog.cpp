@@ -53,12 +53,13 @@ J device(const J& items,const string& name,J v){
         ensure(positive(v.at("speed"))&&buried.at("kind")=="tunnel"&&buried.at("size")==size&&
                abs(speed-buried.at("speed").get<double>())<=1e-6,fcc::tr("缺少同速配套地下带","Missing an underground belt with matching speed"));
         v["span"]=number(buried.at("span"),2,255,fcc::tr("地下带跨度","Underground belt span"));
+        if(buried.value("locked",false))v["span"]=0;
         v["weight"]=max(1,int(ceil(speed/15.-1e-9)));
         v.erase("splitter");
         string loader;double maximum=1.e9;int fixtureLength=0;
         for(auto& [key,p]:items.items()){
             auto type=p.value("kind","");
-            if(type=="splitter"&&!v.contains("splitter")&&p.at("size")==J{2,1}&&
+            if(type=="splitter"&&!p.value("locked",false)&&!v.contains("splitter")&&p.at("size")==J{2,1}&&
                positive(p.at("speed"))&&abs(p.at("speed").get<double>()-speed)<=1.e-6)v["splitter"]=key;
             if(type=="loader"&&(p.at("size")==J{1,2}||p.at("size")==J{1,1})&&
                positive(p.at("speed"))&&p.at("speed")>=speed-1.e-6){
@@ -117,6 +118,10 @@ J Catalog::describe(const J& ir)const{
     for(auto& [group,_]:types)groups[group]=J::array();
     for(auto& [name,v]:items.items()){
         ensure(!name.empty()&&v.is_object(),fcc::tr("无效设备原型","Invalid equipment prototype"));
+        if(v.value("locked",false)){
+            rejected[name]=fcc::tr("当前阵营尚未解锁","Not yet unlocked by this force");
+            continue;
+        }
         for(auto& [group,type]:types)if(type==v.value("kind","")){
             try{
                 auto entry=device(items,name,v);
@@ -136,7 +141,15 @@ J Catalog::describe(const J& ir)const{
         double x=a.at("speed"),y=b.at("speed");
         return x!=y?x<y:a.at("name")<b.at("name");
     });
-    return {{"options",move(groups)},{"rejected",move(rejected)},{"defaults",defaults},{"fluids",wet(ir)}};
+    J selected=defaults;
+    for(auto& [category,names]:selected.items()){
+        auto& options=groups.at(category);
+        for(auto it=names.begin();it!=names.end();)
+            if(items.contains(str(*it))&&items.at(str(*it)).value("locked",false))it=names.erase(it);
+            else ++it;
+        if(names.empty()&&!options.empty()&&category=="poles")names.push_back(options.front().at("name"));
+    }
+    return {{"options",move(groups)},{"rejected",move(rejected)},{"defaults",move(selected)},{"fluids",wet(ir)}};
 }
 J Catalog::resolve(const J& ir,const J& groups)const{
     auto allowed=ir.value("allowed_devices",J::object());
@@ -150,6 +163,8 @@ J Catalog::resolve(const J& ir,const J& groups)const{
                   one(key,{"pipes","buried_pipes"})?fluids:true;
         auto& dst=result[key]=J::array();
         if(!need&&!allowed.contains(key))continue;
+        if(need&&groups.at(key).empty())throw Issue("TECH_REQUIRED",
+            fcc::tr("当前阵营缺少已解锁且可用的设备，请检查科技 ","This force has no unlocked supported equipment for ")+key);
         const auto& names=allowed.contains(key)?allowed.at(key):defaults.at(key);
         ensure(names.is_array()&&!names.empty(),fcc::tr("请至少选择一种设备 ","Select at least one device for ")+key);
         if(!one(key,{"arms","poles","belts"}))ensure(names.size()==1,fcc::tr("该类别只允许一种设备 ","Select only one device for ")+key);

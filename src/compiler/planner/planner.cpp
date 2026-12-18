@@ -308,6 +308,14 @@ struct Reader {
             const auto& data=snap.at("evaluated").at(key);
             const auto& proto=data.at("prototype");
             const auto& raw=data.contains("operation")?data.at("operation"):snap.at("recipes").at(recipe);
+            if(!raw.value("enabled",true))throw Issue("RECIPE_LOCKED",
+                fcc::tr("当前阵营尚未解锁所选配方 ","The force has not unlocked the selected recipe: ")+recipe);
+            if(snap.contains("hardware")&&snap.at("hardware").contains("locked")){
+                auto& locked=snap.at("hardware").at("locked");
+                auto name=str(proto.at("name"));
+                if(locked.contains(name))throw Issue("MACHINE_LOCKED",
+                    fcc::tr("当前阵营尚未解锁计划设备 ","The force has not unlocked the planned machine: ")+name);
+            }
             bool towers=row.contains("beacon")&&!row.at("beacon").is_null()&&row.at("beacon").value("amount",0.)!=0;
             if(towers!=data.contains("beacon"))
                 throw Issue("BEACON_CAPTURE",recipe+fcc::tr(" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。"," lacks beacon measurements matching the plan. Export a new snapshot with the current mod."),{{"line",key}});

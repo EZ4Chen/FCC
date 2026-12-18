@@ -1,5 +1,25 @@
 local function capture(force)
   local items,reach={},{}
+  local known_items,available={},{}
+  for _,r in pairs(force.recipes) do
+    if not r.prototype.hidden then
+      for _,product in pairs(r.products) do
+        if product.type=="item" then
+          known_items[product.name]=true
+          if r.enabled then available[product.name]=true end
+        end
+      end
+    end
+  end
+  local locked={}
+  local function check_unlock(p)
+    local known=false
+    for _,stack in pairs(p.items_to_place_this or {}) do
+      if available[stack.name] then return end
+      known=known or known_items[stack.name]
+    end
+    if known then locked[p.name]=true end
+  end
   local function known(id)
     local t=force.technologies[id]
     return t and t.researched or false
@@ -33,6 +53,7 @@ local function capture(force)
     return next_groups
   end
   for name,p in pairs(prototypes.entity) do
+    check_unlock(p)
     local k=p.type
     if k=='assembling-machine' or k=='furnace' or k=='electric-pole' then
       local length=p.get_max_circuit_wire_distance('normal')
@@ -114,6 +135,10 @@ local function capture(force)
       end
     end
   end
-  return {schema='factorycc.hardware.v1',mods=script.active_mods,items=items,circuit_reach=reach}
+  for name,v in pairs(items) do
+    if locked[name] then v.locked=true end
+    if v.kind=="belt" then v.open_inlet=locked["constant-combinator"] or locked[v.tunnel] end
+  end
+  return {schema='factorycc.hardware.v1',mods=script.active_mods,items=items,circuit_reach=reach,locked=locked}
 end
 return capture

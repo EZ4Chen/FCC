@@ -78,6 +78,19 @@ void exercise(const J& hw){
         try{compiler.prepare(disposal);}catch(const std::exception&){rejected=true;}
         check(rejected,"unchecked consumption target");
     }
+    {
+        auto early=ir;
+        auto& devices=early["hardware"]["items"];
+        devices["transport-belt"]["open_inlet"]=true;
+        devices["underground-belt"]["locked"]=true;
+        early["allowed_devices"]={{"belts",{"transport-belt"}},{"arms",{"inserter"}},{"poles",{"small-electric-pole"}}};
+        early["modules"]=J::array({op("two-feeds",1,.1,5.,{pin("left",-1),pin("right",-1),pin("result",1)})});
+        early["nets"]={{"left",item(.1)},{"right",item(.1)},{"result",item(0,.1)}};
+        auto result=run(early);
+        for(auto& e:result.layout.at("entities"))
+            check(e.at("name")!="underground-belt"&&e.at("name")!="constant-combinator"&&
+                  e.at("name")!="long-handed-inserter","locked or excluded early equipment");
+    }
     auto linked=ir;
     auto& drops=linked["modules"][0]["ports"];
     drops[1]["draws"]=J::array({fcc::probability::Draw{1,1,0,0,1,0,.1}.encode()});

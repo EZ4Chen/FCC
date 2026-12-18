@@ -17,6 +17,7 @@ struct PairedRows {
 
     bool routed()const{return p.centralized||!p.entries.empty();}
     explicit PairedRows(const Problem& problem):p(problem),graph(p){
+        if(p.hw.limit(2)==0||ranges::any_of(p.hw.belts,[](auto& b){return b.open;}))return;
         if(p.inventory||p.quota||!p.surplus.empty()||graph.rows.size()!=1||p.productDir()!=1)return;
         auto& row=graph.rows[0];
         if(row.coupled())return;

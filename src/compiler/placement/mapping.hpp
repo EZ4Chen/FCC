@@ -1378,6 +1378,8 @@ struct Mapping {
             }
         };
         auto solids=keys(ids);
+        if(n==1&&!liquids&&row.via.empty()&&solids.size()>2&&p.hw.limit(2)==0)
+            return cell(ids[first],solids);
         if(gathered&&liquids==0&&row.via.empty()&&m.draw.empty()&&!feeds.split(ids[first]))
             if(auto one=gather(ids,first,n,top,gap,solids))return move(*one);
         if(!m.draw.empty()||!m.charge.empty()){

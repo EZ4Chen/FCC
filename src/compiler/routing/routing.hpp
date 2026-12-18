@@ -437,8 +437,8 @@ void installPaths(const Problem& p,FactoryState& s,const Board& b,
         };
         bool upstream=c.input>0;
         if(upstream){
-            put(c.boundary,c.inward,1,c.tier);
-            put(c.inlet()-delta[c.inward],c.inward,2,c.tier);
+            put(c.boundary,c.inward,c.span==1?0:1,c.tier);
+            put(c.inlet()-delta[c.inward],c.inward,c.span==1?0:2,c.tier);
         }
         for(int id:c.tracks){
             auto& t=s.tracks[id];
@@ -522,7 +522,7 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
             !t->ordered&&t->taps.size()==1&&b.index(t->end())==jobs[passages.access.reversible.size()].a);
     }
     vector<int> locks;
-    for(auto& c:s.circuits)if(c.input&&!c.fluid){
+    for(auto& c:s.circuits)if(c.input&&!c.fluid&&c.span>1){
         int base=(1+c.inward%2+2*(c.tier-1))*b.n;
         for(int x=0;x<=c.span;x++)locks.push_back(base+b.index(c.boundary+delta[c.inward]*x));
     }

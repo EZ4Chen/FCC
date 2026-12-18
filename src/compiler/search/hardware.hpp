@@ -28,6 +28,7 @@ struct Hardware {
         double speed,loaderSpeed;
         int span;
         string splitter;
+        bool open=false;
         const string& type(int kind)const{return kind?tunnel:name;}
     };
     struct Arm {
@@ -165,10 +166,10 @@ struct Hardware {
         if(data.contains("circuit_reach"))circuitReach=data.at("circuit_reach");
         for(auto& v:data.at("belts")){
             Belt a{unit(v),v.at("tunnel"),v.at("loader"),v.at("speed"),v.at("loader_speed"),v.at("span"),
-                   v.value("splitter",string{})};
+                   v.value("splitter",string{}),v.value("open_inlet",false)};
             int i=int(belts.size());
             require(a.speed>0&&a.speed>=belts.back().speed&&a.loaderSpeed+1e-6>=a.speed&&
-                    a.span>=2&&a.span<=255,"invalid belt or tunnel "+a.name);
+                    (a.span>=2||(a.span==0&&a.open))&&a.span<=255,"invalid belt or tunnel "+a.name);
             require(prices.emplace(a.tunnel,5*prices.at(a.name)).second,"duplicate tunnel "+a.tunnel);
             grades[a.name]=grades[a.tunnel]=i;
             if(v.contains("wire"))circuitReach[a.name]=v.at("wire");

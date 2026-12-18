@@ -141,7 +141,6 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     for(auto& c:s.circuits){
         if(c.input){
             require(c.fluid||c.tier<=p.maxTier,"inlet above requested belt tier");
-            auto& marker=s.assets.at(c.marker);
             auto& a=s.assets.at(c.path.at(0));
             auto& b2=s.assets.at(c.path.at(1));
             int dir=c.inward;
@@ -155,15 +154,22 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 require(!c.fluid&&c.output==0&&end.kind==0&&end.p==s.outlet(c)&&end.dir==dir&&
                         onward.insert(c.path.back()).second,"invalid through connection");
             }
-            int markerOffset=distance(marker.p,c.boundary);
-            require(marker.name=="constant-combinator"&&marker.net==c.key&&markerOffset>0&&
-                    markerOffset<c.span&&marker.p==c.boundary+delta[dir]*markerOffset&&
-                    used.insert(c.marker).second,"missing input signal");
-            require(a.p==c.boundary&&c.span>=2&&b2.p==a.p+delta[dir]*c.span&&
+            bool open=!c.fluid&&p.hw.belts.at(c.tier).open;
+            if(open){
+                require(c.span==1&&c.marker<0&&a.name==p.hw.belts.at(c.tier).name&&a.dir==dir&&
+                        !a.kind&&!b2.kind,"incorrect surface inlet");
+            }else{
+                auto& marker=s.assets.at(c.marker);
+                int markerOffset=distance(marker.p,c.boundary);
+                require(marker.name=="constant-combinator"&&marker.net==c.key&&markerOffset>0&&
+                        markerOffset<c.span&&marker.p==c.boundary+delta[dir]*markerOffset&&
+                        used.insert(c.marker).second,"missing input signal");
+            }
+            require(a.p==c.boundary&&b2.p==a.p+delta[dir]*c.span&&
                     s.assets.at(c.path.at(2)).p==c.inlet()&&a.name==b2.name&&b2.dir==dir,
                     "misplaced input pair");
             if(c.fluid)require(a.name==p.hw.buried&&a.dir==(dir+2)%4,"incorrect fluid inlet");
-            else require(a.name==p.hw.belts.at(c.tier).tunnel&&a.dir==dir&&
+            else if(!open)require(a.name==p.hw.belts.at(c.tier).tunnel&&a.dir==dir&&
                          a.kind==1&&b2.kind==2,"incorrect belt inlet");
         }
         auto* load=demand?&(*demand)[c.key]:nullptr;
@@ -556,13 +562,15 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                     {"entity_id",to_string(id)},{"position",entities.at(id-1).at("position")},
                     {"required_rate",required+c.output}};
             if(c.input){
-                int marker=c.marker+first;
-                port["marker_id"]=marker;
-                auto& label=entities.at(marker-1);
-                J signal={{"index",1},{"name",c.key},{"quality","normal"},{"comparator","="},{"count",1}};
-                if(c.fluid){signal["type"]="fluid";signal["name"]=p.prototype(c.key);}
-                J section={{"index",1},{"filters",J::array({signal})}};
-                label["control_behavior"]["sections"]["sections"]=J::array({section});
+                if(c.marker>=0){
+                    int marker=c.marker+first;
+                    port["marker_id"]=marker;
+                    auto& label=entities.at(marker-1);
+                    J signal={{"index",1},{"name",c.key},{"quality","normal"},{"comparator","="},{"count",1}};
+                    if(c.fluid){signal["type"]="fluid";signal["name"]=p.prototype(c.key);}
+                    J section={{"index",1},{"filters",J::array({signal})}};
+                    label["control_behavior"]["sections"]["sections"]=J::array({section});
+                }else port["surface_inlet"]=true;
                 if(c.through){
                     int end=c.path.back()+first;
                     double speed=p.hw.capacity(c.tier,true);
