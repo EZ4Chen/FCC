@@ -25,6 +25,15 @@ void exercise(){
     check(tiny.at("trials")==4&&tiny.at("steady")==4&&tiny.at("blocked")>0&&tiny.at("shortage")>0&&
           tiny.at("recovered")>0&&tiny.at("events")<10000,"finite co-product buffer did not block and recover");
     for(auto& row:tiny.at("materials"))check(row.at("peak")<=1,"inventory overflow");
+    auto sorter=layout;
+    sorter["sorting"]["stages"]=J::array({
+        J{{"id",7},{"item","a"},{"speed",15},{"from",J::array({J{{"machine",1},{"lane",0},{"tiles",2}}})}},
+        J{{"id",9},{"speed",15},{"from",J::array({J{{"stage",7},{"tiles",2}}})}}});
+    auto shared=simulate(ir,sorter,routes);
+    auto& jam=shared.at("sorting");
+    check(shared.at("steady")==4&&jam.at("blocked")>0&&jam.at("recovered")>0&&
+          jam.at("blocked").get<int>()==jam.at("recovered").get<int>()+jam.at("pending").get<int>(),
+          "a full filter must block the shared lane until it can drain");
     routes.at("a").belt=routes.at("b").belt=1000;
     auto roomy=simulate(ir,layout,routes);
     check(roomy.at("blocked")==0&&roomy.at("shortage")>0,"room hid balanced production risk");

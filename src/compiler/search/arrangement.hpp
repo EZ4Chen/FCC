@@ -333,7 +333,7 @@ struct Arrangement {
     void plan(const Mapping& map,mt19937& rng,int noise){
         supplyFork.reset();
         routeLeg.reset();
-        for(auto& v:floor.poses)v.reverse=0;
+        for(auto& v:floor.poses)v.reverse.clear();
         auto s=bind(map);
         schedule(map.p,s,rng,noise);
         chains.clear();
@@ -341,11 +341,10 @@ struct Arrangement {
         int id=0;
         for(int i=0;i<int(map.banks.size());i++){
             auto& pose=floor.poses[i];
-            if(map.banks[i].tracks.size()>32)throw Blocked("reversal mask capacity");
             int j=0;
             for(auto& ref:map.banks[i].tracks){
                 int d=s.tracks[id++].dir;
-                if(d>=0&&d!=(ref.dir+pose.turn)%4)pose.reverse|=1u<<j;
+                if(d>=0&&d!=(ref.dir+pose.turn)%4)pose.reverse.insert(j);
                 ++j;
             }
         }
@@ -359,12 +358,12 @@ struct Arrangement {
         int id=0;
         for(int i=0;i<int(map.banks.size());++i){
             auto& pose=floor.poses[i];
-            auto count=map.banks[i].tracks.size();
-            require(count<=32&&(count==32||!(pose.reverse>>count)),"invalid reversal mask");
+            int count=int(map.banks[i].tracks.size());
+            require(pose.reverse.empty()||(*pose.reverse.begin()>=0&&*pose.reverse.rbegin()<count),"invalid reversed track");
             int j=0;
             for(auto& ref:map.banks[i].tracks){
                 auto& t=s.tracks[id++];
-                if(pose.reverse&(1u<<j)){
+                if(pose.reverse.contains(j)){
                     require(ref.dir>=0&&ref.mate<0&&!ref.ordered,"cannot reverse fixed terminal");
                     ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
                 }
@@ -731,7 +730,7 @@ J replayFit(const Problem& p,const J& placement){
             d.gap>=int(!p.inventory)&&d.gap<=2&&
             f.width>=3&&f.height>=3&&1LL*f.width*f.height<=300000,"invalid bounded site");
     for(auto& v:placement.at("poses"))
-        f.poses.push_back({{v.at(0),v.at(1)},v.at(2),v.at(3)});
+        f.poses.push_back({{v.at(0),v.at(1)},v.at(2),v.at(3).get<set<int>>()});
     Trial t;
     if(placement.contains("forks"))t.forks.sites=placement.at("forks").get<vector<ForkSite>>();
     auto exact=d.decisions(t.forks.sites);

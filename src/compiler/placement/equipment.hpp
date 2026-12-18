@@ -117,6 +117,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
                 if(u.machine<0)taps[u.p]=peak;
                 downstream+=peak;
             }else{++sources;taps[u.p]=-1.;}
+            if(u.sorted>=0)continue;
             auto& arm=s.assets[u.arm];
             // Only slow an unshared arm whose peak demand at nameplate speed
             // remains well below a single-item swing rate.

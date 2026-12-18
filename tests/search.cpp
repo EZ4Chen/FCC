@@ -561,7 +561,7 @@ void mixedSupply(const J& hw){
     check(run(ir),false);
     check(p.replay({{"batch_inputs",true},{"chains",{{3,1},{0,6,2,4},{5},{7}}},
                     {"depth",9},{"effort",2},{"gap",2},{"height",16},{"opposed",true},
-                    {"poses",{{4,1,0,2},{4,8,2,2},{11,6,0,2},{12,1,0,0}}},
+                    {"poses",{{4,1,0,J::array({1})},{4,8,2,J::array({1})},{11,6,0,J::array({1})},{12,1,0,J::array()}}},
                     {"power_entry",{6,1}},{"variant",1},{"width",24}}),true);
     // Replace one producer with the same flow at the boundary. The first
     // consumer must draw four before the on-site producer adds another 4.5.
@@ -593,7 +593,7 @@ void directTree(J ir){
     ir["input_rules"]={{"iron-plate",{{"edge","left"},{"through",true}}}};
     Physical p(ir);
     J decision={{"batch_inputs",true},{"chains",J::array({J::array({1}),J::array({0})})},{"depth",9},
-                {"effort",5},{"gap",2},{"height",6},{"opposed",true},{"poses",J::array({{3,0,2,0}})},
+                {"effort",5},{"gap",2},{"height",6},{"opposed",true},{"poses",J::array({{3,0,2,J::array()}})},
                 {"power_entry",{5,0}},{"variant",1},{"width",10}};
     bool congested=false;
     try{p.replay(decision);}catch(const invalid_argument& e){congested=string_view(e.what())=="routing congestion";}
@@ -768,10 +768,19 @@ void transferChoices(const J& hw){
     Physical problem(ir);
     auto result=problem.search();
     ensure(result.at("attempts")<=32,"transfer alternatives exceeded the island budget");
-    bool sorter=false,parallel=false;
+    bool sorter=false,parallel=false,mixed=false;
     for(auto& entry:result.at("archive")){
         auto& placement=entry.at("placement");
         auto modes=placement.at("transfers").get<map<int,string>>();
+        if(modes.at(0).starts_with("mix")){
+            if(!mixed){
+                auto replay=problem.replay(placement);
+                auto& summary=replay.layout.at("sorting").at("summary");
+                mixed=summary.at("trunks")==1&&summary.at("filters")==2&&summary.at("outlets")==3;
+                ensure(mixed,"shared discharge did not separate three products");
+            }
+            continue;
+        }
         bool separate=modes.at(0)=="parallel";
         ensure(separate||modes.at(0)=="sorter","unrecorded transfer decision");
         if(separate?parallel:sorter)continue;

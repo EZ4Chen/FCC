@@ -111,7 +111,7 @@ struct Netlist {
         }
         for(auto* receiver:priority){
             auto& sink=*receiver;
-            if(sink.single||sink.beaconCount>4||sink.pins.size()>3||mapped[sink.first]||choice.released.contains(sink.first))continue;
+            if(p.separate(sink)||sink.single||sink.beaconCount>4||sink.pins.size()>3||mapped[sink.first]||choice.released.contains(sink.first))continue;
             for(auto& x:sink.pins){
                 if(sink.first==choice.directSink&&x.key!=choice.directKey)continue;
                 double need=-x.amount*sink.crafts;
@@ -119,7 +119,7 @@ struct Netlist {
                 struct Source {const Module* m; double unit; int n; double lo,hi;};
                 vector<Source> src;
                 int total=0;
-                for(auto& a:p.modules)if(!a.single&&a.beaconCount<=4&&a.size==sink.size&&a.pins.size()<=3&&!mapped[a.first]&&a.first!=sink.first)
+                for(auto& a:p.modules)if(!p.separate(a)&&!a.single&&a.beaconCount<=4&&a.size==sink.size&&a.pins.size()<=3&&!mapped[a.first]&&a.first!=sink.first)
                     for(auto& o:a.pins)if(o.key==x.key&&o.amount>0){
                         src.push_back({&a,o.amount,0,0,0});total+=a.count;
                     }
@@ -209,6 +209,8 @@ struct Netlist {
             vector<string> sig{m.name,m.recipe};
             for(auto& x:m.pins)sig.push_back((x.amount<0?"-":"+")+x.key+
                                             (x.fluid?to_string(x.slot):""));
+            if(p.sortQualities)for(auto& [item,parts]:m.rolls)
+                for(auto& [grade,_]:parts)sig.push_back("quality:"+item+"/"+grade);
             sort(sig.begin()+2,sig.end());
             if(m.beacon>=0)sig.push_back("beacon:"+to_string(m.beacon)+"/"+to_string(m.beaconCount));
             auto [it,inserted]=types.try_emplace(sig,int(rows.size()));
@@ -221,7 +223,7 @@ struct Netlist {
 struct Pose {
     Point pos{};
     int turn=0;
-    unsigned reverse=0;
+    set<int> reverse;
     bool operator==(const Pose&) const = default;
 };
 struct Bank {
@@ -232,6 +234,7 @@ struct Bank {
     vector<Track> tracks;
     vector<Direct> direct;
     vector<SortingStage> sorters;
+    Collection collection;
     vector<Tap> deposits;
     vector<ChargeSite> charges;
     const Machine& device(int id)const{
@@ -294,13 +297,15 @@ struct Bank {
                 t.mate+=first;t.feed=position(pose,t.feed);t.entry=(t.entry+pose.turn)%4;
             }
             t.dir=(t.dir+pose.turn)%4;
-        }else if(t.entry>=0)t.entry=(t.entry+pose.turn)%4;
+        }
+        if(t.mate<0&&t.entry>=0)t.entry=(t.entry+pose.turn)%4;
         for(auto& tap:t.taps){
             tap.p=position(pose,tap.p);
             if(tap.arm>=0)tap.arm+=offset;
             if(tap.chest>=0)tap.chest+=offset;
             if(tap.buffer>=0)tap.buffer+=offset;
             if(tap.relay>=0)tap.relay+=offset;
+            if(tap.sorted>=0)tap.sorted+=offset;
         }
         for(auto& q:t.manifold)q=position(pose,q);
         t.bypass=rotateBy(t.bypass,pose.turn);
@@ -317,6 +322,7 @@ struct Bank {
             assets.push_back(next.placed(p,a,pose));
         for(auto d:next.direct){d.arm+=offset;direct.push_back(move(d));}
         for(auto& stage:next.sorters)sorters.push_back(stage.shifted(offset));
+        collection.append(next.collection,offset);
         for(auto site:next.charges){
             for(auto& a:site.equipment)a=next.placed(p,move(a),pose);
             charges.push_back(move(site));
@@ -332,6 +338,7 @@ struct Bank {
         for(auto& a:assets)s.assets.push_back(placed(p,a,pose));
         for(auto a:direct){a.arm+=offset;s.direct.push_back(move(a));}
         for(auto& stage:sorters)s.sorters.push_back(stage.shifted(offset));
+        s.collection.append(collection,offset);
         for(auto drop:deposits){
             drop.p=position(pose,drop.p);
             drop.chest+=offset;drop.arm+=offset;
@@ -377,17 +384,24 @@ struct Mapping {
     // same device available to a separate, fully routed search branch.
     string transfer(int id,const vector<string>& modes){
         if(modes.size()==1)return modes.front();
+        // A specific machine-side decision fully identifies the local path.
+        if(auto it=transfers.find(id);it!=transfers.end()&&it->second=="local")transfers.erase(it);
         auto it=requested.find(id);
         auto& selected=it==requested.end()?modes.front():it->second;
         if(ranges::find(modes,selected)==modes.end())throw Blocked("unavailable transfer",-1,p.module(id).key);
-        if(transfers.emplace(id,selected).second)
-            for(auto& mode:modes)if(mode!=selected)alternatives.emplace_back(id,mode);
+        if(transfers.emplace(id,selected).second){
+            // Visit the other local paths before changing the whole feed.
+            // In a single-start budget there may be only one remap.
+            auto pos=ranges::find_if(alternatives,[&](auto& option){return option.first==id;});
+            for(auto& mode:modes)if(mode!=selected)pos=next(alternatives.emplace(pos,id,mode));
+        }
         return selected;
     }
     vector<int> pairBeacons(int depth,const Partition& choice);
     void pairFluids(vector<int>& paired,int depth,const Partition& choice);
     optional<Bank> recycleRow(const Row& row,int first,int n,bool narrow)const;
     Bank discharge(int id);
+    bool collect(const Row& row,int depth,const Partition& choice,bool opposed);
     optional<Bank> stageTransfers(int id,const vector<string>& keys)const;
     void addCharge(Bank& b,int id,const string& key,int amount,int f,Point hand,Point box,Point marker,Point end)const{
         const Hardware::Arm* arm=nullptr;
@@ -453,6 +467,11 @@ struct Mapping {
             int begin=paired.empty()?0:paired[row.devices.front()];
             if(begin==int(row.devices.size()))continue;
             auto& m=p.module(row.devices.front());
+            if(!begin&&collect(row,min(depth,p.limit),choice,opposed))continue;
+            if(p.separate(m))throw Blocked("quality sorting unavailable",-1,m.key);
+            if(!m.ejection&&ranges::count_if(m.pins,[](auto& pin){return !pin.fluid;})>6&&
+               ranges::count_if(m.pins,[](auto& pin){return pin.amount>0&&!pin.fluid;})>1)
+                throw Blocked("face capacity",-1,m.key);
             if(m.ejection){
                 for(;begin<int(row.devices.size());++begin){
                     auto b=discharge(row.devices[begin]);
@@ -1802,6 +1821,7 @@ struct Mapping {
 
 #include "placement/recycle_rows.hpp"
 #include "placement/discharge.hpp"
+#include "placement/collection.hpp"
 #include "placement/staging.hpp"
 #include "placement/beacon_rows.hpp"
 #include "placement/fluid_rows.hpp"

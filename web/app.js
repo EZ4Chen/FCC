@@ -195,9 +195,14 @@ function showInputs(plan,s){
       $('edges').append(field)
     }
   }
-  $('qualityPanel').hidden=!plan.quality_groups
-  $('qualityPanel').open=!!s.material_qualities
+  $('qualityPanel').hidden=!plan.quality_groups&&!plan.quality_sorting
+  $('qualityPanel').open=!!s.material_qualities||!!s.sort_qualities
   $('gradeRows').replaceChildren()
+  if(plan.quality_sorting){
+    const row=node('label',tr('按品质分开交付（传送带）','Separate outputs by quality (belts)')),toggle=node('input')
+    toggle.type='checkbox';toggle.id='sortQualities';toggle.checked=!!s.sort_qualities
+    row.append(toggle);$('gradeRows').append(row)
+  }
   for(const [key,g] of Object.entries(plan.quality_groups||{})){
     const names=g.items.map(label).join(' · ')
     const row=node('label',names),picker=node('select')
@@ -330,6 +335,7 @@ function refresh(){
   const g=state.plan.graph
   $('autoHint').textContent=automatic?tr('首轮直接参与评选。规划含 ','The first round counts. This plan has ')+count(g.freedom.groupable_rows,' 道可分组工序','groupable step')+tr('、',', ')+count(g.constraints.return_materials,' 种回流物料','recirculated material')+tr('，每道工序最多 ',' and up to ')+count(g.constraints.max_inputs,' 种输入','input')+tr('。实际分配见验收报告。',' per step. See the report for actual settings.'):tr('按指定的起点数、轮次和内循环上限试排。','Try layouts using the specified starts, rounds and inner limit.')
   const chest=$('delivery').value==='chest'
+  if($('sortQualities'))$('sortQualities').disabled=chest
   if(chest){$('accept').value='static';$('regulation').value='off'}
   const direct=!!state.plan.objectives&&!keys(state.plan.targets).length
   $('delivery').closest('label').hidden=direct
@@ -408,6 +414,7 @@ function settings(){
   const materialGrades=[]
   for(const el of $('gradeRows').querySelectorAll('select'))if(!el.disabled&&el.value!=='normal')materialGrades.push([el.dataset.materialGrade,el.value])
   if(materialGrades.length)f.material_qualities=Object.fromEntries(materialGrades)
+  if(f.delivery==='belt'&&$('sortQualities')?.checked)f.sort_qualities=true
   const layers=[]
   for(const el of $('stackRows').querySelectorAll('[data-layers]'))if(el.value!==''||el.validity.badInput){
     const n=el.valueAsNumber,max=state.plan.belt_stack_limit
@@ -673,12 +680,23 @@ function report(){
       stackRows.map(([k,v])=>[label(k),v.base,v.multiplier??tr('自动','Auto'),v.measured,v.planned,r.belt_stacks?.[k]??1])))
   if(r.material_qualities)nodes.push(node('h3',tr('物料品质','Material quality')),table([tr('物品','Item'),tr('品质','Quality')],
     Object.entries(r.material_qualities).map(([k,q])=>[label(k),label(q)])))
+  if(r.sorting){
+    const s=r.sorting,b=r.simulation?.sorting
+    nodes.push(node('h3',tr('混带分拣','Mixed belt sorting')),
+      table([tr('机器','Machines'),tr('混合带','Mixed belts'),tr('合流','Merges'),tr('筛选分流器','Filtered splitters')],
+        [[s.machines,s.trunks,s.merges,s.filters]]))
+    if(s.by_quality)nodes.push(table([tr('出口','Output'),tr('品质','Quality'),tr('行','Row'),tr('列','Column'),tr('计划 / 秒','Planned / s')],
+      r.ports.filter(p=>p.role==='output'&&p.quality).map(p=>[label(p.item),label(p.quality),p.row,p.column,String(Number(p.required_rate.toPrecision(5)))])))
+    if(b&&r.simulation.trials)nodes.push(node('p',tr('堵塞次数 ','Blockages ')+b.blocked+tr(' · 恢复 ',' · Recovered ')+b.recovered+
+      tr(' · 未恢复 ',' · Pending ')+b.pending+tr(' · 最长 ',' · Longest ')+fmt(b.longest_seconds)+' s','note'))
+  }
   if(r.quality_rates){
     const names={normal:tr('普通','Normal'),uncommon:tr('精良','Uncommon'),rare:tr('稀有','Rare'),epic:tr('史诗','Epic'),legendary:tr('传说','Legendary')}
     const grades=[...new Set([...Object.keys(names),...Object.values(r.quality_rates).flatMap(Object.keys)])]
       .filter(q=>Object.values(r.quality_rates).some(row=>q in row))
     nodes.push(node('h3',tr('升品产物','Quality outputs')),
-      node('p',tr('目标按各品质合计。各档在同一出口混合交付，以下为每秒期望产量。','The target counts all qualities together. Each outlet mixes grades. The figures below are expected rates per second.'),'note'),
+      node('p',r.sorting?.by_quality?tr('目标按各品质合计，各档分带交付。以下为每秒期望产量。','Each quality has separate output belts. Rates per second count toward one combined target.'):
+        tr('目标按各品质合计。各档在同一出口混合交付，以下为每秒期望产量。','The target counts all qualities together. Each outlet mixes grades. The figures below are expected rates per second.'),'note'),
       table([tr('物品','Item'),...grades.map(q=>names[q]||q)],
         Object.entries(r.quality_rates).map(([k,row])=>[label(k),...grades.map(q=>String(Number((row[q]||0).toPrecision(5))))])))
   }

@@ -4,6 +4,7 @@
 #include <deque>
 #include <queue>
 #include <random>
+#include <ranges>
 
 namespace fcc::assessment {
 namespace {
@@ -80,8 +81,23 @@ struct Product {
     vector<probability::Draw> draws;
     double fixedSpoil=0;
     bool fresh=false,reset=false;
+    int grade=-1;
+    vector<pair<double,int>> chances;
 };
-struct Output {int id;double amount,expires;};
+struct Output {int id;double amount,expires;int grade=-1;};
+// A filter can hold back the other products on the same lane. The two
+// lanes have independent queues, including after a two-input junction.
+struct SortLane {
+    int item=-1,next=-1,grade=-1;
+    double capacity=0,occupied=0,speed=0,travel=0,freeAt=0,blockedAt=-1;
+    struct Packet {
+        double due;
+        int sequence;
+        Output cargo;
+        bool operator>(const Packet& b)const{return tie(due,sequence)>tie(b.due,b.sequence);}
+    };
+    priority_queue<Packet,vector<Packet>,greater<Packet>> line;
+};
 struct Worker {
     double interval=0,craft=0,nextStart=0,bonus=0,progress=0;
     bool aging=false,busy=false,finished=false,controlled=false;
@@ -90,20 +106,26 @@ struct Worker {
     vector<pair<int,double>> gates;
     vector<int> growth;
     vector<Output> batch;
+    int lane=-1;
+    double travel=0;
     int waiting=-1;
     bool jam=false;
     double since=0;
-    mt19937_64 rng;
+    mt19937_64 rng,qualityRng;
 };
 struct Model {
     vector<Channel> nets;
+    vector<SortLane> lanes;
     vector<Worker> workers;
     double coldLimit=3600,settle=0,longestLife=0;
     int horizon,seed,runs;
     bool stochastic,hasCharges=false;
     Model(const J& ir,const J& layout,const Routes& routes){
         auto& opt=ir.at("optimization");
-        seed=opt.value("seed",0);stochastic=ir.contains("risk_horizon");
+        bool separate=ir.value("sort_qualities",false)&&layout.contains("sorting");
+        map<string,int> grades;
+        auto gradeId=[&](const string& key){return grades.try_emplace(key,int(grades.size())).first->second;};
+        seed=opt.value("seed",0);stochastic=ir.contains("risk_horizon")||separate;
         horizon=ir.value("risk_horizon",600);
         string level=opt.value("intensity","standard");
         runs=!stochastic?1:level=="quick"?4:level=="fine"?16:8;
@@ -132,7 +154,7 @@ struct Model {
             for(auto& p:m.at("ports")){
                 string k=p.at("net");
                 users[k].push_back(name);
-                if(probability::randomPin(p))relevant.insert(k);
+                if(probability::randomPin(p)||(separate&&p.contains("qualities")))relevant.insert(k);
             }
             if(m.contains("fuel"))users[str(m.at("fuel").at("net"))].push_back(name);
         }
@@ -195,6 +217,30 @@ struct Model {
             for(auto& c:v.value("controls",J::array()))gates[c.at("machine").get<int>()][k]=c.at("below");
             for(auto& m:v.at("production"))work[m.at("machine").get<int>()][k]=m.at("craft_seconds");
         }
+        map<int,pair<int,double>> beltEntry;
+        if(layout.contains("sorting")){
+            map<int,int> stage;
+            for(auto& cut:layout.at("sorting").at("stages")){
+                int base=int(lanes.size());
+                stage[cut.at("id")]=base;
+                lanes.resize(base+2);
+                double speed=cut.at("speed").get<double>()/2;
+                for(int i:{0,1}){
+                    auto& lane=lanes[base+i];
+                    lane.speed=speed;
+                    if(cut.contains("item"))lane.item=ids.at(str(cut.at("item")));
+                    if(separate&&cut.contains("quality"))lane.grade=gradeId(str(cut.at("quality")));
+                    for(auto& edge:cut.at("from")){
+                        double cells=edge.at("tiles").get<double>()*4;
+                        lane.capacity=max(lane.capacity,cells);
+                        if(edge.contains("stage")){
+                            auto& before=lanes.at(stage.at(edge.at("stage"))+i);
+                            before.next=base+i;before.travel=cells/speed;
+                        }else if(edge.at("lane")==i)beltEntry[edge.at("machine")]={base+i,cells/speed};
+                    }
+                }
+            }
+        }
         map<int,double> upstream,draw;
         int pos=0;
         for(auto& machine:layout.at("machines")){
@@ -203,6 +249,7 @@ struct Model {
             if(!active.contains(name))continue;
             auto& m=*rows.at(name);
             auto& w=workers.emplace_back();
+            if(auto it=beltEntry.find(pos);it!=beltEntry.end())tie(w.lane,w.travel)=it->second;
             double load=machine.at(2);
             w.interval=1./load;w.bonus=m.value("bonus",0.);
             w.aging=m.value("machine_type","")=="container";
@@ -231,6 +278,18 @@ struct Model {
                 auto rule=p.value("freshness",J::object());
                 w.products.push_back({id,probability::distribution(p,w.bonus),rule.value("percent_spoiled",0.),
                     rule.value("always_fresh",false),rule.value("reset_freshness_on_craft",false)});
+                if(separate&&w.lane>=0){
+                    auto& product=w.products.back();
+                    product.grade=gradeId(ir.at("nets").at(nets[id].key).value("quality","normal"));
+                    if(p.contains("qualities")){
+                        double cdf=0;
+                        for(auto& [key,prob]:p.at("qualities").items()){
+                            cdf+=prob.get<double>();
+                            product.chances.emplace_back(cdf,gradeId(key));
+                        }
+                        product.chances.back().first=1.;
+                    }
+                }
                 upstream[id]+=p.at("amount").get<double>()*load;
             }
             if(m.contains("fuel"))use(m.at("fuel"),false);
@@ -263,19 +322,23 @@ struct Model {
 };
 struct Trial {
     vector<Channel> nets;
+    vector<SortLane> lanes;
+    int sequence=0,jams=0,cleared=0;
+    double longestJam=0,nextSort=unlimited;
     vector<Worker> workers;
     priority_queue<Event,vector<Event>,greater<Event>> pending;
     stop_token stop;
     double now=0,first=-1,ready=-1,window=-1;
     int events=0,remaining;
     bool steady=false,truncated=false,paused=false;
-    Trial(const Model& m,int run,stop_token cancel):nets(m.nets),workers(m.workers),stop(cancel),remaining(int(workers.size())){
+    Trial(const Model& m,int run,stop_token cancel):nets(m.nets),lanes(m.lanes),workers(m.workers),stop(cancel),remaining(int(workers.size())){
         // Separate streams keep each machine's first, second, ... drops
         // identical when only transport time or another machine changes.
         int id=0;
         for(auto& w:workers){
             seed_seq seq{m.seed,run,++id};
             w.rng.seed(seq);
+            if(w.lane>=0)w.qualityRng.seed(uint64_t(m.seed)^uint64_t(run)<<32^uint64_t(id)*0x9e3779b97f4a7c15ULL);
         }
         for(int i=0;i<int(nets.size());++i){
             auto& f=nets[i];
@@ -296,6 +359,51 @@ struct Trial {
         stats.longest=max(stats.longest,now-w.since);
         ++stats.recoveries;w.waiting=-1;
     }
+    double enqueue(int index,double due,const Output& b){
+        auto& lane=lanes[index];
+        double q=clamp(lane.capacity-lane.occupied,0.,b.amount);
+        if(q<=eps)return 0;
+        lane.line.push({due,sequence++,{b.id,q,b.expires,b.grade}});
+        lane.occupied+=q;
+        nextSort=min(nextSort,due);
+        return q;
+    }
+    void sort(){
+        if(nextSort>now+eps)return;
+        nextSort=unlimited;
+        // A downstream withdrawal frees the preceding conveyor on this
+        // event. Nothing can overtake a blocked head at the same splitter.
+        for(auto& lane:views::reverse(lanes)){
+            while(!lane.line.empty()){
+                auto packet=lane.line.top();
+                double releaseAt=max(lane.freeAt,packet.due);
+                if(releaseAt>now+eps){nextSort=min(nextSort,releaseAt);break;}
+                auto& b=packet.cargo;
+                double q;
+                if(lane.next>=0&&(lane.item!=b.id||(lane.grade>=0&&lane.grade!=b.grade))){
+                    q=enqueue(lane.next,now+lane.travel,b);
+                }else{
+                    auto& f=nets[b.id];
+                    q=clamp(f.capacity-f.stock-f.flying,0.,b.amount);
+                    if(q>eps){
+                        f.flying+=q;
+                        pending.push({now+f.lag,arrival,b.id,q,b.expires});
+                    }
+                }
+                if(q<=eps){
+                    if(steady&&lane.blockedAt<0){lane.blockedAt=now;++jams;}
+                    nextSort=now;break;
+                }
+                lane.freeAt=(lane.blockedAt>=0?now:releaseAt)+q/lane.speed;
+                if(lane.blockedAt>=0){
+                    longestJam=max(longestJam,now-lane.blockedAt);
+                    ++cleared;lane.blockedAt=-1;
+                }
+                lane.line.pop();lane.occupied-=q;
+                if((b.amount-=q)>eps)lane.line.push(packet);
+            }
+        }
+    }
     bool release(Worker& w){
         int blocked=-1;
         for(auto& b:w.batch){
@@ -303,6 +411,11 @@ struct Trial {
             if(b.amount<=eps)continue;
             if(b.expires<=now+eps){
                 f.stats.expired+=b.amount;b.amount=0;continue;
+            }
+            if(w.lane>=0){
+                b.amount-=enqueue(w.lane,now+w.travel,b);
+                if(b.amount>eps){blocked=b.id;break;}
+                continue;
             }
             // A large craft can unload over several pickups. A blocked
             // sibling holds the worker, not the already delivered items.
@@ -382,7 +495,15 @@ struct Trial {
                 // service interval is not a bacterium's remaining life.
                 f.flying+=counts[i];
                 pending.push({now+mature+f.lag,arrival,p.id,counts[i],expires});
-            }else w.batch.push_back({p.id,counts[i],expires});
+            }else if(!p.chances.empty()){
+                // A quality roll never changes the shared co-product draw.
+                // Keep its identity until the correct splitter removes it.
+                for(double n=counts[i];n>eps;n-=1){
+                    double draw=double(w.qualityRng()>>11)*0x1.0p-53;
+                    auto grade=ranges::find_if(p.chances,[&](auto v){return draw<v.first;})->second;
+                    w.batch.push_back({p.id,min(1.,n),expires,grade});
+                }
+            }else w.batch.push_back({p.id,counts[i],expires,p.grade});
         }
         pending.push({finish,completion,int(&w-workers.data())});
     }
@@ -438,7 +559,10 @@ struct Trial {
                 if(!(events%4096)&&stop.stop_requested())throw runtime_error(fcc::tr("编译已取消","Compilation cancelled"));
                 auto e=pending.top();pending.pop();handle(e);
             }while(!pending.empty()&&pending.top().at<=now+eps);
+            if(!lanes.empty())sort();
             for(auto& w:workers)begin(w);
+            if(isfinite(nextSort)&&nextSort>now+eps&&(pending.empty()||pending.top().at>nextSort+eps))
+                pending.push({nextSort,resume,0});
             if(ready<0&&remaining==0&&ranges::all_of(nets,&Channel::primed)){
                 ready=now;window=now+m.settle;
                 end=window;
@@ -510,6 +634,8 @@ J simulate(const J& ir,const J& layout,const Routes& routes,stop_token stop){
     Model m(ir,layout,routes);
     vector<Summary> stats(m.nets.size());
     int events=0,count=0,ready=0,first=0,unresolved=0,dry=0,blocked=0,spoiled=0,recovered=0;
+    int jams=0,cleared=0;
+    double longestJam=0;
     double startup=0,ramp=0;
     bool truncated=false;
     J restart;
@@ -525,7 +651,10 @@ J simulate(const J& ir,const J& layout,const Routes& routes,stop_token stop){
         if(t.first>=0){++first;startup+=t.first;}
         if(!t.steady)continue;
         ++ready;ramp+=t.ready;
-        bool anyDry=false,anyBlock=false,stuck=false,loss=false,restored=false;
+        jams+=t.jams;cleared+=t.cleared;
+        longestJam=max(longestJam,t.longestJam);
+        for(auto& lane:t.lanes)if(lane.blockedAt>=0)longestJam=max(longestJam,t.now-lane.blockedAt);
+        bool anyDry=false,anyBlock=t.jams>0,stuck=t.jams>t.cleared,loss=false,restored=t.cleared>0;
         for(int k=0;k<int(t.nets.size());++k){
             auto& s=t.nets[k].stats;
             stats[k].add(s);
@@ -541,6 +670,8 @@ J simulate(const J& ir,const J& layout,const Routes& routes,stop_token stop){
               {"requires_charge",m.hasCharges},{"shortage",dry},{"blocked",blocked},{"spoiled",spoiled},
               {"recovered",recovered},{"pending",unresolved},{"materials",J::object()}};
     if(first)report["first_batch_seconds"]=startup/first;
+    if(!m.lanes.empty())report["sorting"]={{"blocked",jams},{"recovered",cleared},
+        {"pending",jams-cleared},{"longest_seconds",longestJam}};
     if(!restart.is_null())report["restart"]=move(restart);
     if(ready){
         report["ramp_seconds"]=ramp/ready;

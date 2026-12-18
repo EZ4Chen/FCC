@@ -1,5 +1,6 @@
 #pragma once
 #include "search/hardware.hpp"
+#include "routing/mixture.hpp"
 #include <fcc/economy.hpp>
 #include <fcc/model/beacons.hpp>
 #include <fcc/model/probability.hpp>
@@ -137,6 +138,7 @@ struct Module {
     map<string,int> charge;
     set<string> sharedCharge,filtered,stochastic;
     map<string,int> grades;
+    map<string,map<string,double>> rolls;
     J requests=J::array();
 };
 enum class Guidance { Off, CPU, CUDA };
@@ -257,6 +259,8 @@ struct Problem {
     // Boundary balance includes both requested and incidental production.
     // Only the latter bypasses storage when a corner has been selected.
     map<string,double> surplus;
+    bool sortQualities=false;
+    bool separate(const Module& m)const{return sortQualities&&!m.rolls.empty();}
     map<string,string> itemGrades;
     string itemQuality(const string& key)const{
         auto it=itemGrades.find(key);
@@ -323,6 +327,7 @@ struct Problem {
             }
         }
         inventory=ir.at("delivery")=="chest";
+        sortQualities=ir.value("sort_qualities",false);
         quota=ir.value("regulation","off")=="quota";
         signalMode=ir.value("signals","auto");
         require(!quota||!inventory,"delivery pacing requires external outlets");
@@ -449,7 +454,11 @@ struct Problem {
             map<int,string> boxes;
             for(auto& p:ports){
                 string k=p.at("net"); bool out=p.at("side")=="out";
-                if(p.contains("qualities"))m.grades.emplace(k,int(p.at("qualities").size()));
+                if(p.contains("qualities")){
+                    if(sortQualities)stochastic=true;
+                    m.grades.emplace(k,int(p.at("qualities").size()));
+                    m.rolls[k]=p.at("qualities").get<map<string,double>>();
+                }
                 if(out&&(p.contains("probability")||p.value("variable_amount",false))){
                     m.stochastic.insert(k);stochastic=true;
                 }
@@ -522,7 +531,10 @@ struct Problem {
                 if(perishable||outputs.size()>1||inventory||m.draw.contains(pin.key)||m.ejection)m.filtered.insert(pin.key);
             int faces=m.size>=3?12-int(outputs.size()):m.single?4:2;
             int exports=int(ranges::count_if(outputs,[](auto& pin){return pin.amount>0;}));
-            if(!m.ejection&&((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces))
+            bool collectable=exports>1&&inputs.size()<=2&&!perishable&&!inventory&&m.draw.empty()&&
+                !hw.splitters.empty()&&m.beacon<0&&m.charge.empty()&&
+                ranges::none_of(outputs,[&](auto& pin){return pin.fluid||hw.layers(pin.key)>1;});
+            if(!m.ejection&&!collectable&&((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces))
                 throw UnsupportedPorts(m.key);
             stable_sort(inputs.begin(),inputs.end(),[](auto& a,auto& b){return a.amount<b.amount;});
             if(inputs.size()>=4)m.single=true;
@@ -727,6 +739,7 @@ struct Tap {
     // Machine identity survives rotating a bank and reversing its track.
     int across=-1;
     int relay=-1; // a shared direct arm between a staging chest and this machine
+    int sorted=-1; // last physical belt feeding this tap, not an inserter
     bool bridges(const Tap& z)const{
         return machine>=0&&z.machine>=0&&(across==z.machine||z.across==machine);
     }
@@ -805,6 +818,33 @@ struct Circuit {
     Point inlet()const{return boundary+delta[inward]*(span+1);}
 };
 struct Shipment {string key; int from,to; double rate;};
+// The collector can be rotated and packed with its producers. References
+// into its fixed assets survive placement, unlike absolute tile addresses.
+struct Collection {
+    struct Source {int machine,belt,arm;};
+    struct Stage {int id;vector<int> parents;};
+    struct Outlet {
+        SortKey key;
+        vector<pair<int,double>> producers;
+    };
+    vector<Source> sources;
+    vector<Stage> stages;
+    vector<int> belts;
+    map<int,SortKey> filters;
+    map<int,Outlet> outlets;
+    void append(const Collection& next,int offset){
+        for(auto step:next.stages){
+            step.id+=offset;
+            for(auto& v:step.parents)v+=offset;
+            stages.push_back(move(step));
+        }
+        for(auto [machine,belt,arm]:next.sources)
+            sources.push_back({machine,belt+offset,arm<0?-1:arm+offset});
+        for(int id:next.belts)belts.push_back(id+offset);
+        for(auto& [id,k]:next.filters)filters.emplace(id+offset,k);
+        for(auto& [id,v]:next.outlets)outlets.emplace(id+offset,v);
+    }
+};
 struct Direct {Shipment flow; int arm;};
 struct SortingStage {
     int machine,box,relay=-1;
@@ -880,6 +920,7 @@ struct FactoryState {
     vector<Circuit> circuits;
     vector<Shipment> shipments;
     vector<SortingStage> sorters;
+    Collection collection;
     vector<Direct> direct;
     vector<Tap> deposits;
     Point anchor{};

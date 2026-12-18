@@ -263,6 +263,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
             stack["multiplier"]=ir.at("stack_multipliers").at(k);
     }
     if(ir.contains("belt_stacks"))result.summary["belt_stacks"]=ir.at("belt_stacks");
+    if(layout.contains("sorting"))result.summary["sorting"]=layout.at("sorting").at("summary");
     if(layout.contains("freshness"))result.summary["freshness"]=layout.at("freshness");
     if(layout.contains("heat"))result.summary["heat"]=layout.at("heat");
     if(ir.contains("risk_horizon"))

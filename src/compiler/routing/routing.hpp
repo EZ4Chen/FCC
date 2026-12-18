@@ -542,6 +542,10 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
                 gaps.push_back({b.index(a+delta[t.dir]*inset),t.dir,len,t.tier,grade,true});
                 continue;
             }
+            // Keep side-loaded receiver belts on the surface. A tunnel
+            // mouth at the deposit would sever the sorted branch.
+            if(t.taps[j-1].sorted>=0)a=a+delta[t.dir];
+            if(t.taps[j].sorted>=0)z=z-delta[t.dir];
             if(t.enterOnTap&&j==1)a=a+delta[t.dir];
             if(t.leaveOnTap&&j+1==int(t.taps.size()))z=z-delta[t.dir];
             int len=distance(a,z);

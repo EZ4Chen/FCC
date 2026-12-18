@@ -51,7 +51,11 @@ inline Bank Mapping::discharge(int id){
         if(count<=2*m.dimensions.y&&intake<=p.hw.capacity(input,p.maxTier,true)+eps&&
            (outputs.size()<=2||transferFor(2,0)))modes.push_back("sorter");
     }
-    if(m.draw.empty()||!m.freshness.empty())modes.push_back("parallel");
+    // Every positive product and the incoming feed needs a separate
+    // run. A side can admit at most two, even with unlimited arm speed.
+    int minRuns=1+int(ranges::count_if(m.pins,[](auto& v){return v.amount>0;}));
+    if((m.draw.empty()||!m.freshness.empty())&&minRuns<=min(8,2*(m.dimensions.x+m.dimensions.y)))
+        modes.push_back("parallel");
     if(modes.empty())throw Blocked("inserter capacity",-1,input);
     auto mode=transfer(id,modes);
     if(mode=="staged")return move(*staged);

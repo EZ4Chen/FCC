@@ -360,6 +360,7 @@ struct Board {
     void reserve(const Problem& p,FactoryState& s,ExitConflicts* conflicts=nullptr,int leaf=-1){
         machines(p,s);
         for(auto& a:s.assets){
+            if(a.branchSide)claim(a.other());
             if(p.hw.twoTiles(a.name))claim(secondCell(a.p,a.dir));
             int side=p.hw.side(a.name);
             for(int x=0;x<side;++x)for(int y=0;y<side;++y)claim(a.p+Point{x,y});
@@ -435,6 +436,10 @@ struct Board {
                 conflicts->reversible&=reversible;
             }
             if(!conflicts->ids.empty())throw Blocked("occupied exit",-1,conflicts->example.at("material").get<string>());
+        }
+        for(auto& t:s.tracks)if(t.separateInlet&&t.entry>=0&&t.mate<0){
+            Point ahead=t.taps.back().p+delta[t.dir];
+            if(!wall.at(index(ahead)))claim(ahead);
         }
         protectOutletGaps(p,s);
         reserveInputs(p,s);

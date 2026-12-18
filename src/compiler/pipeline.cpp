@@ -26,7 +26,8 @@ bool cudaAvailable() noexcept {
 namespace {
 void screen(Result& r,const Progress& progress){
     auto& ir=r.layout.at("ir");
-    if(!ir.contains("risk_horizon")&&!r.layout.contains("freshness"))return;
+    if(!ir.contains("risk_horizon")&&!r.layout.contains("freshness")&&
+       !(r.layout.contains("sorting")&&r.layout.at("sorting").at("summary").at("by_quality")==true))return;
     auto routes=assessment::measuredRoutes(ir,r.layout);
     r.summary["simulation"]=assessment::simulate(ir,r.layout,routes,progress.stop);
 }
@@ -278,6 +279,8 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         if(cause=="through belt capacity")cause=fcc::tr("本厂补料后没有留下足够的贯通运力","Insufficient through capacity after replenishing this factory");
         if(cause=="inventory belt capacity")cause=fcc::tr("库存回路的总流量超过所选带组的可用容量","Total loop flow exceeds the selected belt group's capacity");
         if(cause=="deposit lane capacity")cause=fcc::tr("回路机械臂向同一侧放料过多，无法在该侧完成输送","Loop inserters overload one lane of the belt");
+        if(cause=="quality sorting unavailable")cause=fcc::tr("当前设备和物流条件无法为各品质分别布置出口","The selected equipment and logistics cannot provide separate quality outlets");
+        if(cause=="mixed lane capacity")cause=fcc::tr("混合带的单侧带道运力不足","One lane of the mixed belt is overloaded");
         if(cause=="inserter capacity")cause=fcc::tr("当前排布下机械臂的取放速率不足","Inserter throughput is too low in this layout");
         if(cause=="heat coverage")cause=fcc::tr("热管无法从边界接到换热器或覆盖所有需防冻的设备","Heat pipes cannot reach all exchangers and freezable entities from the boundary");
         if(cause=="heat connection")cause=fcc::tr("存在未接到外部供热口的热管","Some heat pipes lack an external connection");

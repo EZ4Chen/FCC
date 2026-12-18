@@ -10,6 +10,7 @@
 #include "routing/freshness.hpp"
 #include "routing/heat.hpp"
 #include "search/startup.hpp"
+#include "emit/collection.hpp"
 namespace physical {
 using Wires=vector<array<int,2>>;
 struct Evidence {
@@ -116,6 +117,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             retained.insert(i);
         }else discharge[i]=q;
     }
+    reviewCollection(p,s,used,discharge,at,supply,inside);
     for(auto& stage:s.sorters){
         auto& box=s.assets.at(stage.box);
         require(discharge.contains(stage.machine)&&box.p==discharge.at(stage.machine)&&box.name==p.buffer.name&&
@@ -415,6 +417,10 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 require(type.full&&drop.stack==p.hw.layers(c.key)&&type.beltStack>=drop.stack&&
                         p.hw.hand(type,c.key)>=drop.stack,"belt stack without a capable inserter");
             }
+            if(tap.sorted>=0){
+                require(!c.fluid&&index[q]>previous,"missing sorted belt contact");
+                previous=index[q];continue;
+            }
             if(tap.chest>=0){
                 require(!c.fluid&&index[q]>previous&&tap.machine<0,"unreachable collection point");
                 previous=index[q];inspectChest(tap,c.key);continue;
@@ -559,6 +565,11 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         if(a.kind)e["type"]=a.kind==1?"input":"output";
         if(a.name==p.hw.chest&&int(&a-s.assets.data())!=s.provider)e["bar"]=1;
     }
+    for(auto& [id,key]:s.collection.filters){
+        auto& filter=entities.at(first-1+id)["filter"];
+        filter={{"name",key.item}};
+        if(!key.quality.empty())filter.update(J{{"quality",key.quality},{"comparator","="}});
+    }
     // A machine with co-products must sort them physically before they
     // reach separate boxes or belts. A selective return also keeps spoiled
     // material out of the next catalyst cycle.
@@ -669,7 +680,10 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         }
         for(int i:c.tracks)for(auto& t:s.tracks[i].taps){
             if(t.chest>=0)deposit(t);
-            taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,s.researchRate(p,c.key,t.machine,t.amount)});
+            if(t.sorted>=0){
+                for(auto [producer,q]:s.collection.outlets.at(t.sorted).producers)
+                    taps.push_back({producer+1,ids.at(t.p),0,q});
+            }else taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,s.researchRate(p,c.key,t.machine,t.amount)});
         }
         paths.push_back({{"key",c.key},{"tier",c.tier},{"assets",move(path)},{"taps",move(taps)}});
         if(!c.fluid&&p.hw.layers(c.key)>1)paths.back()["stack_height"]=p.hw.layers(c.key);
@@ -706,6 +720,14 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             }
             else{auto& kit=p.hw.belts.at(c.tier);
                 if(p.itemGrades.contains(c.key))port["quality"]=p.itemQuality(c.key);
+                if(c.output&&p.sortQualities){
+                    for(int route:c.tracks)for(auto& u:s.tracks[route].taps)if(u.sorted>=0){
+                        auto& grade=s.collection.outlets.at(u.sorted).key.quality;
+                        require(!grade.empty()&&(!paths.back().contains("quality")||paths.back().at("quality")==grade),
+                                "mixed delivery grades");
+                        paths.back()["quality"]=port["quality"]=grade;
+                    }
+                }
                 if(p.hw.layers(c.key)>1)port["stack_height"]=p.hw.layers(c.key);
                 port["capacity"]=p.hw.capacity(c.key,c.tier,true);
                 port["loader"]=kit.loader;port["rate"]=floor(kit.loaderSpeed)==kit.loaderSpeed?J(int(kit.loaderSpeed)):J(kit.loaderSpeed);}
@@ -746,6 +768,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             {"stock",move(stock)},{"shipments",move(flows)},{"paths",move(paths)},{"width",s.width},{"height",s.height},
             {"anchor",s.anchor},{"watts",int64_t(ceil(installed))}};
     if(!networks.empty())layout["fluid_networks"]=move(networks);
+    if(!s.collection.sources.empty())layout["sorting"]=describeCollection(p,s,first);
     if(p.heat)layout["heat"]=heating::review(p,s);
     if(!s.cleanup.empty())layout["cleanup"]=emitCleanup(s,layout.at("entities"),first);
     if(!s.freshness.empty())layout["freshness"]=s.freshness;

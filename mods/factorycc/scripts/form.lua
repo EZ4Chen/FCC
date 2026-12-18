@@ -81,6 +81,7 @@ return Locale.view(function(tr,lang)
     c.grades={}
     for k,g in pairs(c.form.quality_groups or {}) do c.grades[k]=g.selected end
     c.show_grades=f.material_qualities~=nil
+    c.sort_qualities=f.sort_qualities==true
     c.stacks={}
     for k,q in pairs(f.stack_multipliers or {}) do c.stacks[k]=tostring(q) end
     c.layers={}
@@ -281,6 +282,10 @@ return Locale.view(function(tr,lang)
       end
     end
     label(parent,edge_hint(c.rules),W.DIM,w).name="edge_hint"
+    if c.form.quality_sorting then
+      parent.add{type="checkbox",caption=tr("按品质分开交付（传送带）","Separate outputs by quality (belts)"),
+        state=c.sort_qualities,tags={cc="sort_qualities"}}.enabled=c.form.settings.delivery=="belt"
+    end
     if c.form.quality_groups then
       parent.add{type="checkbox",caption=tr("物料与配方品质","Material and recipe quality"),state=c.show_grades,tags={cc="show_grades"}}
       if c.show_grades then
@@ -459,6 +464,7 @@ return Locale.view(function(tr,lang)
     elseif a=="single" then c.devices[k]={[value]=true}
     elseif a=="limit" then f.limit=tonumber(e.text)
     elseif a=="input_limit" then c.limits[k]=e.text~="" and e.text or nil
+    elseif a=="sort_qualities" then c.sort_qualities=e.state
     elseif a=="show_grades" then c.show_grades=e.state refresh=true
     elseif a=="material_grade" then c.grades[k]=value
     elseif a=="show_stacks" then c.show_stacks=e.state refresh=true
@@ -526,6 +532,7 @@ return Locale.view(function(tr,lang)
       outlet_reserves=f.outlet_reserves,
       delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,signals=f.signals,input_tier=f.input_tier,
       input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}
+    if f.delivery=="belt" and c.sort_qualities then out.sort_qualities=true end
     if f.reliability then
       local percent=tonumber(c.reliability)
       if not percent or percent<=0 or percent>=100 then error(tr("冷启动成功概率须大于 0 且小于 100%。","Cold start success must be greater than 0 and below 100%."),0) end

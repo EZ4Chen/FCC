@@ -25,6 +25,7 @@ class Floorplanner {
     vector<array<Point,2>> boxes;
     vector<array<Point,4>> clearance;
     vector<Point> centers;
+    vector<int> collectors;
     int count;
     struct Sequence {
         vector<int> order,rank,turn;
@@ -75,6 +76,20 @@ class Floorplanner {
             if(net.edge&8)r=width;
             wire+=(r-l+b-t)*(net.terminals.size()>3?3:2);
         }
+        // A bank centre says nothing about the side of a long takeoff.
+        // Price the actual outlet positions and the turns to the exit.
+        for(int i:collectors){
+            auto& bank=m.banks[i];
+            int turn=s.turn[i];
+            auto size=bank.box(turn);
+            Point corner=centers[i]-Point{size.x/2,size.y/2};
+            for(auto& t:bank.tracks)if(t.separateOutlet&&t.taps.front().sorted>=0){
+                int dir=m.p.outDir(t.key);
+                Point end=bank.position({corner,turn},t.taps.back().p);
+                wire+=edgeDistance(end,(dir+2)%4,width,height);
+                if((t.dir+turn)%4!=dir)wire+=min(width,height);
+            }
+        }
         int area=width*height;
         double shape=abs(width-ratio*height);
         if(shaped){
@@ -110,7 +125,7 @@ class Floorplanner {
             };
             Point pos{inset.x+coord(xy[i].x,latest[i].x,extent.x,wh[i].x),
                       inset.y+coord(xy[i].y,latest[i].y,extent.y,wh[i].y)};
-            result.poses[i]={pos+clearance[i][s.turn[i]],s.turn[i],0};
+            result.poses[i]={pos+clearance[i][s.turn[i]],s.turn[i],{}};
         }
         return result;
     }
@@ -141,6 +156,7 @@ public:
         map<string,set<int>> adj;
         map<string,int> inlets,outlets;
         set<string> fluids;
+        for(int i=0;i<count;i++)if(!m.banks[i].collection.sources.empty())collectors.push_back(i);
         for(int i=0;i<count;i++)for(auto& t:m.banks[i].tracks){
             adj[t.key].insert(i);
             if(t.dir<0)fluids.insert(t.key);

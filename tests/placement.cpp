@@ -123,6 +123,15 @@ void exercise(const J& hw){
         auto upgraded=run(high);
         check(upgraded.summary.at("targets").at("part")==1.&&upgraded.summary.at("quality_rates").at("part").at("rare")==.005,
               "quality distribution must preserve total delivery");
+        auto split=high;
+        split["sort_qualities"]=true;
+        split["optimization"].update(J{{"islands",1},{"passes",3},{"rounds",0}});
+        auto graded=run(split);
+        J exits=J::object();
+        for(auto& v:graded.layout.at("ports"))if(v.at("role")=="output")
+            exits[fcc::str(v.at("quality"))]=v.at("required_rate");
+        check(graded.summary.at("sorting").at("filters")==2&&exits==upgraded.summary.at("quality_rates").at("part"),
+              "assembler output grades must reach distinct belts at their measured rates");
         auto invalidMix=high;
         invalidMix["modules"][0]["ports"][1]["qualities"]["normal"]=.5;
         bool rejected=false;

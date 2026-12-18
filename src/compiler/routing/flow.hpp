@@ -23,6 +23,14 @@ bool sharedInlet(const FactoryState& s,const Circuit& c){
 // the remaining combined flow. Only use this envelope on deposits followed
 // by withdrawals, never across a mixed belt, side feed or splitter.
 void addDeposit(double (&side)[2],const FactoryState& s,const Tap& tap,int dir){
+    if(tap.sorted>=0){
+        auto& feed=s.assets.at(tap.sorted);
+        auto travel=delta[dir],approach=delta[feed.dir];
+        int cross=travel.x*approach.y-travel.y*approach.x;
+        if(cross>=0)side[0]+=tap.amount;
+        if(cross<=0)side[1]+=tap.amount;
+        return;
+    }
     auto& arm=s.assets.at(tap.arm);
     Point drop=arm.stroke.active()?arm.stroke.bias:delta[arm.dir]*-1;
     Point step=delta[dir];
@@ -180,6 +188,18 @@ Balance solve_static(ProductionView v){
             for(auto& tap:t.taps){
                 if(c.laneSupply&&lanes.pass(s,tap,t.dir)>p.hw.capacity(c.key,c.tier)+eps)
                     throw Blocked("deposit lane capacity",t.group,c.key);
+                if(tap.sorted>=0){
+                    auto& outlet=s.collection.outlets.at(tap.sorted);
+                    require(tap.machine<0&&tap.arm<0&&tap.amount>0&&outlet.key.item==t.key,"invalid sorted supply");
+                    double total=0;
+                    for(auto [machine,q]:outlet.producers){
+                        required.at(machine).at(t.key)-=q;
+                        apply(machine,q,t.group);
+                        total+=q;
+                    }
+                    require(abs(total-tap.amount)<=eps,"incomplete collector flow");
+                    continue;
+                }
                 if(!c.fluid){
                     auto& arm=s.assets.at(tap.arm);
                     double armRate=arm.movingRate(p.hw,t.key,t.tier,c.input>0&&t.mate<0&&tap.amount<0);
@@ -381,9 +401,9 @@ void boundaryTargets(const Problem& p,FactoryState& s,bool scheduled){
         for(auto& c:s.circuits)if((input?c.input:c.output)>0){
             auto rule=p.entry(c.key);
             c.inward=input?rule.dir:p.outDir(c.key);
-            if(input&&c.fluid&&!p.centralized&&p.repeatAxis<0&&!p.entries.contains(c.key)){
+            if(input&&!p.centralized&&p.repeatAxis<0&&!p.entries.contains(c.key)){
                 auto& header=s.tracks.at(c.tracks.front());
-                if(header.entry>=0)c.inward=header.entry;
+                if(header.entry>=0&&header.mate<0)c.inward=header.entry;
             }
             c.through=input&&rule.through;
             edges[input?c.inward:(c.inward+2)%4].push_back(&c);

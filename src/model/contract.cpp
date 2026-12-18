@@ -11,7 +11,7 @@ namespace {
 constexpr int machineLimit=4096;
 constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
     "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
-    "reliability","risk_horizon","planet","stack_multipliers","belt_stacks","material_qualities"};
+    "reliability","risk_horizon","planet","stack_multipliers","belt_stacks","material_qualities","sort_qualities"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
     {"samples",2,2,32},{"workers",2,1,16},{"passes",32,1,512}};
@@ -228,7 +228,7 @@ void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
-             "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers","belt_stacks","material_qualities"},fcc::tr("生产 IR","Production IR"));
+             "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers","belt_stacks","material_qualities","sort_qualities"},fcc::tr("生产 IR","Production IR"));
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
@@ -300,6 +300,12 @@ void validate(const J& ir){
                 fcc::tr("传送带堆叠需要固体物品 ","Belt stacking requires a solid item: ")+key);
             number(height,1,255,fcc::tr("传送带堆叠层数","Belt stack height"));
         }
+    }
+    if(ir.contains("sort_qualities")){
+        ensure(ir.at("sort_qualities").is_boolean(),fcc::tr("按品质分拣须为开关","Separate by quality must be a switch"));
+        if(ir.at("sort_qualities")==true&&ir.at("delivery")!="belt")
+            throw Issue(Outcome::Unsupported,"QUALITY_DELIVERY",
+                fcc::tr("按品质分拣需要传送带交付。","Separating qualities requires belt delivery."));
     }
     if(ir.contains("stack_multipliers")){
         const auto& multipliers=ir.at("stack_multipliers");
@@ -545,8 +551,8 @@ void validate(const J& ir){
     }
     for(auto& k:graded)if(consumed.contains(k)||nets.at(k).at("demand")<=0)
         throw Issue(Outcome::Unsupported,"QUALITY_ROUTING",
-            fcc::tr("升品产物仅支持按各品质合计交付。厂内消耗或回流需明确各品质去向 ",
-                    "Upgraded items can be delivered as a combined output. Internal use or feedback needs routing by quality for ")+k,
+            fcc::tr("升品产物可分品质交付。厂内消耗或回流需明确各品质去向 ",
+                    "Upgraded items can use separate output belts. Internal use or feedback needs routing by quality for ")+k,
             {{"material",k}});
     ensure(launches.size()==arrivals.size()&&ranges::all_of(launches,[&](auto& v){
         return arrivals.contains(v.first)&&nearly(arrivals.at(v.first),v.second);
@@ -640,6 +646,8 @@ void resolveQualities(J& ir){MaterialGrades(ir).assign(ir);}
 J prepareForm(const J& ir,const Catalog& catalog){
     J form=catalog.describe(ir),settings=J::object();
     MaterialGrades(ir).describe(form,ir);
+    for(auto& m:ir.at("modules"))for(auto& pin:m.at("ports"))
+        if(pin.contains("qualities"))form["quality_sorting"]=true;
     // Describe the actual set, including research configurations with
     // non-contiguous rings. "reach" is still the prototype default.
     for(auto& arm:form.at("options").at("arms"))if(arm.contains("vectors")){

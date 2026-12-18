@@ -26,8 +26,9 @@ bool flip(Arrangement& plan,const Mapping& m,int id){
         auto& b=m.banks[i];
         if(id<int(b.tracks.size())){
             auto& t=b.tracks[id];
-            if(t.mate>=0||t.dir<0||t.ordered||id>=32)return false;
-            plan.floor.poses[i].reverse^=1u<<id;
+            if(t.mate>=0||t.dir<0||t.ordered)return false;
+            auto& flips=plan.floor.poses[i].reverse;
+            if(!flips.erase(id))flips.insert(id);
             return true;
         }
         id-=int(b.tracks.size());

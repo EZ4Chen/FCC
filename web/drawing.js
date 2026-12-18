@@ -307,6 +307,7 @@ export class Board{
             tr('一次性注入 · 罐内达到 ','One-time fill · At tank level ')+v.threshold+tr(' 后关泵',' stop pump'))+' · '+label(v.material))
         }
         if(picked.kind==='splitter'){
+          if(e.filter)lines.push(tr('筛选 ','Filter ')+label(e.filter.name)+(e.filter.quality?' · '+label(e.filter.quality):''))
           const flow=this.scene.summary.branch_flows.find(v=>v.splitter===id)
           if(flow)lines.push(tr('流入 ','In ')+rate(flow.incoming)+tr(' · 优先支路 ',' · Priority ')+rate(flow.rate)+tr(' · 继续 ',' · Onward ')+rate(flow.onward))
         }
@@ -659,7 +660,7 @@ export class Board{
       last=target
       const col=p.role==='input'?'#9cddff':p.role==='next'?'#81edd1':'#f9cc80'
       const [x,y]=xy(origin+sign*(side?width/2+12:24),target)
-      const txt=(p.role==='next'?tr('续接 ','Continue '):p.role==='start'?tr('启动 ','Start '):p.role==='input'?tr('进 ','In · '):p.combined?tr('合出 ','Combined '):p.surplus?tr('副产 ','Byproduct '):tr('出 ','Out · '))+label(p.item)
+      const txt=(p.role==='next'?tr('续接 ','Continue '):p.role==='start'?tr('启动 ','Start '):p.role==='input'?tr('进 ','In · '):p.combined?tr('合出 ','Combined '):p.surplus?tr('副产 ','Byproduct '):tr('出 ','Out · '))+label(p.item)+(p.quality?' · '+label(p.quality):'')
       if(this.item&&this.item!==p.item&&!(this.item==='@startup'&&p.role==='start'))this.c.globalAlpha=.35
       this.line([xy(origin,source),xy(origin+sign*5,source),xy(origin+sign*10,target)],col,1.3)
       const height=side?cap(space-1,11,24):24

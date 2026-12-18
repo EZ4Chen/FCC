@@ -33,6 +33,13 @@ map<int,int> freePickups(const Problem& p,const FactoryState& s,const Circuit& c
 void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
     for(auto& c:s.circuits)if(!c.fluid){
         int n=int(c.tracks.size());
+        // A single free-edge feed is already facing its chosen inlet.
+        // Reversing just the pickup would turn the terminal into its own
+        // return path, with no change in the order of consumers.
+        if(n==1){
+            auto& t=s.tracks.at(c.tracks.front());
+            if(t.separateInlet&&t.mate<0&&t.entry==c.inward&&t.dir==t.entry)continue;
+        }
         // The supply DP already chose the required interleaving when the
         // total would overflow a lane. Keep it, including on long chains.
         if(c.input==0||sharedInlet(s,c)){
@@ -166,9 +173,10 @@ void assignPorts(const Problem& p,FactoryState& s){
             // Catalyst return depends on the short path between these
             // pickups. An underground mouth may be much faster than the
             // row, leaving a slow arm no opportunity to recover its seed.
-            segment.enterOnTap=in&&!segment.ordered;
+            bool sideFed=segment.taps.front().sorted>=0;
+            segment.enterOnTap=in&&!segment.ordered&&!sideFed;
             // A single stop cannot be owned by two independent searches.
-            segment.leaveOnTap=!segment.ordered&&out&&(!in||segment.taps.size()>1);
+            segment.leaveOnTap=!sideFed&&!segment.ordered&&out&&(!in||segment.taps.size()>1);
         }
         auto& t=s.tracks[c.tracks.back()];
         if(t.mate<0)continue;

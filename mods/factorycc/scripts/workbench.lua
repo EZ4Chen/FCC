@@ -123,9 +123,27 @@ return Locale.view(function(tr,lang)
       label(parent,tr("物料品质","Material quality"),GOLD,w)
       for key,q in pairs(m.material_qualities) do label(parent,{"",title("item",key)," · ",title("quality",q)},BLUE,w) end
     end
+    if m.sorting then
+      local s=m.sorting
+      label(parent,tr("混带分拣","Mixed belt sorting"),GOLD,w)
+      label(parent,tr("机器 %d  ·  混合带 %d  ·  合流 %d  ·  筛选分流器 %d","Machines %d  ·  Mixed belts %d  ·  Merges %d  ·  Filtered splitters %d"):format(s.machines,s.trunks,s.merges,s.filters),BLUE,w)
+      if s.by_quality then
+        for _,p in ipairs(m.ports) do
+          if p.role=="output" and p.quality then
+            label(parent,{"",title("item",p.item)," · ",title("quality",p.quality),
+              tr("  第 %d 行第 %d 列  %.5g /s","  Row %d, column %d  %.5g /s"):format(p.row,p.column,p.required_rate)},BLUE,w)
+          end
+        end
+      end
+      local b=m.simulation and m.simulation.sorting
+      if b and m.simulation.trials>0 then
+        label(parent,tr("堵塞 %d  ·  恢复 %d  ·  未恢复 %d  ·  最长 %.2f 秒","Blockages %d  ·  Recovered %d  ·  Pending %d  ·  Longest %.2f s"):format(b.blocked,b.recovered,b.pending,b.longest_seconds),DIM,w)
+      end
+    end
     if m.quality_rates then
       label(parent,tr("升品产物","Quality outputs"),GOLD,w)
-      label(parent,tr("目标按各品质合计。各档在同一出口混合交付，以下为每秒期望产量。","The target counts all qualities together. Each outlet mixes grades. The figures below are expected rates per second."),DIM,w)
+      label(parent,m.sorting and m.sorting.by_quality and tr("目标按各品质合计，各档分带交付。以下为每秒期望产量。","Each quality has separate output belts. Rates per second count toward one combined target.") or
+        tr("目标按各品质合计。各档在同一出口混合交付，以下为每秒期望产量。","The target counts all qualities together. Each outlet mixes grades. The figures below are expected rates per second."),DIM,w)
       for key,rates in pairs(m.quality_rates) do
         local line={"",title("item",key)}
         local q=prototypes.quality.normal
