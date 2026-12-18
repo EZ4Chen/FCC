@@ -343,15 +343,20 @@ function Snapshot.capture(packed, force, config)
             snapshot.recipes[name]={name=name,energy=recipe.energy,ingredients=recipe.ingredients,products=products,special_mechanics=special,
               blocked_property=Snapshot.blocked_property(recipe),enabled=force.recipes[name].enabled}
           end
-          for _,list in ipairs{recipe.ingredients,recipe.products} do for _,item in ipairs(list) do
-            if item.type=='item' then snapshot.item_stack_sizes[item.name]=prototypes.item[item.name].stack_size end
-          end end
           local perishable={}
-          local function check_lifetime(id)
-            local ticks=prototypes.item[id].get_spoil_ticks("normal")
-            if ticks>0 then perishable[id]=ticks end
+          local function record_item(id)
+            local item=prototypes.item[id]
+            snapshot.item_stack_sizes[id]=item.stack_size
+            local ticks=item.get_spoil_ticks("normal")
+            if ticks>0 then
+              local result=item.spoil_result
+              perishable[id]={ticks=ticks,result=result and result.name,result_stack=result and result.stack_size,
+                trigger=item.spoil_to_trigger_result~=nil}
+            end
           end
-          for _,v in ipairs(recipe.ingredients) do if v.type=='item' then check_lifetime(v.name) end end
+          for _,list in ipairs{recipe.ingredients,recipe.products} do
+            for _,v in ipairs(list) do if v.type=='item' then record_item(v.name) end end
+          end
           local tower
           if line.beacon and line.beacon.amount and line.beacon.amount~=0 then
             tower=prototypes.entity[line.beacon.proto.name]
@@ -396,7 +401,7 @@ function Snapshot.capture(packed, force, config)
                 for _,category in pairs(item.fuel_categories or {}) do
                   if burner.fuel_categories[category] then
                     fuel={name=id,per_second=peak/(item.fuel_value*burner.effectivity)}
-                    snapshot.item_stack_sizes[id]=item.stack_size;check_lifetime(id)
+                    record_item(id)
                     break
                   end
                 end

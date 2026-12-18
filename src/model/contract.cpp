@@ -210,6 +210,18 @@ void validate(const J& ir){
             ensure(!fluid,"流体不能设置物品堆叠数 "+k);
             number(v.at("stack_size"),1,1000000,"物品堆叠数 "+k);
         }
+        if(v.contains("spoil")){
+            auto& life=v.at("spoil");
+            keys(life,{"ticks","result","result_stack","trigger"},"易腐物料 "+k);
+            ensure(!fluid&&life.at("trigger").is_boolean(),"无效的过期行为 "+k);
+            number(life.at("ticks"),1,INT_MAX,"保质期 "+k);
+            if(life.contains("result")){
+                ensure(!str(life.at("result")).empty()&&life.at("result")!=k,"腐烂去向无效 "+k);
+                number(life.at("result_stack"),1,1000000,"过期产物堆叠数 "+k);
+            }
+            if(life.at("trigger")==true)
+                throw Issue("SPOIL_TRIGGER","物料 "+k+" 过期会触发事件，不能按普通腐烂物清理。");
+        }
         double supply=positive(v.at("supply"),k,true),demand=positive(v.at("demand"),k,true);
         ensure(!supply||!demand,"同一物料不能同时进出厂 "+k);
         if(v.contains("surplus")){
@@ -297,6 +309,14 @@ void validate(const J& ir){
             string k=str(p.at("net")),side=str(p.at("side"));
             ensure(nets.contains(k)&&one(side,{"in","out"})&&pins.emplace(side,k).second,"物料端口错误 "+id+" "+k);
             double q=positive(p.at("amount"),k);
+            if(p.contains("freshness")){
+                auto& rule=p.at("freshness");
+                keys(rule,{"percent_spoiled","always_fresh","reset_freshness_on_craft"},"新鲜度继承 "+k);
+                ensure(side=="out"&&nets.at(k).contains("spoil")&&
+                       positive(rule.value("percent_spoiled",0.),k,true)<1,"产物初始腐烂比例无效 "+k);
+                for(auto field:{"always_fresh","reset_freshness_on_craft"})
+                    if(rule.contains(field))ensure(rule.at(field).is_boolean(),"新鲜度重置规则无效 "+k);
+            }
             if(p.contains("exempt"))ensure(side=="out"&&positive(p.at("exempt"),k,true)<=q,"产能豁免量无效 "+k);
             if(p.contains("variable_amount"))ensure(side=="out"&&p.at("variable_amount")==true,
                                                     "随机产量标记无效 "+k);
@@ -423,6 +443,7 @@ J prepareForm(const J& ir,const Catalog& catalog){
     J consumers=J::object(),supplies=J::object(),targets=J::object(),steps=J::array();
     for(auto& [k,n]:ir.at("nets").items()){
         if(n.at("supply")>0)supplies[k]=n;
+        if(n.contains("spoil"))form["perishable"][k]=n.at("spoil");
         if(n.at("demand")>0)targets[k]=n.at("demand");
         if(n.contains("surplus"))form["surplus"][k]=n.at("surplus");
     }

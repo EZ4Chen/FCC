@@ -262,8 +262,6 @@ struct Reader {
                    recipe+" 机器或品质与采集结果不符");
             if(raw.contains("special_mechanics"))for(auto& s:list(raw.at("special_mechanics")))
                 ensure(s=="probability",recipe+" 含特殊生产机制");
-            if(data.contains("perishable")&&!data.at("perishable").empty())
-                throw Issue("FP_PERISHABLE","暂不支持易腐物料 "+data.at("perishable").begin().key()+"，无法保证过期后的连续供料。");
             if(data.contains("planets")){
                 Names allowed;
                 for(auto& s:list(data.at("planets")))if(!restricted||planets.contains(str(s)))allowed.insert(str(s));
@@ -275,6 +273,27 @@ struct Reader {
             J ports=J::array();
             auto grossIn=pins(ports,raw.at("ingredients"),false,0.);
             auto grossOut=pins(ports,raw.at("products"),true,bonus);
+            if(data.contains("perishable"))for(auto& [id,life]:data.at("perishable").items()){
+                ensure(life.is_object()&&life.contains("ticks"),"缺少易腐物料的过期去向，请重新采集 "+id);
+                ensure(grossIn.contains(id)||grossOut.contains(id)||
+                       (data.contains("fuel")&&data.at("fuel").is_object()&&data.at("fuel").at("name")==id),
+                       "易腐物料不属于本工序 "+id);
+                auto& n=material(id,"item");
+                ensure(!n.contains("spoil")||n.at("spoil")==life,"同一物料的保质期定义不一致 "+id);
+                n["spoil"]=life;
+            }
+            for(auto& product:list(raw.at("products"))){
+                const auto id=str(product.at("name"));
+                J rule=J::object();
+                for(auto field:{"percent_spoiled","always_fresh","reset_freshness_on_craft"})
+                    if(product.contains(field))rule[field]=product.at(field);
+                if(rule.empty())continue;
+                ensure(nets.at(id).contains("spoil"),"缺少易腐产物寿命，请重新采集 "+id);
+                for(auto& pin:ports)if(pin.at("side")=="out"&&pin.at("net")==id){
+                    ensure(!pin.contains("freshness")||pin.at("freshness")==rule,"同名产物的新鲜度规则冲突 "+id);
+                    pin["freshness"]=rule;
+                }
+            }
             if(raw.contains("input_temperature")){
                 ensure(grossIn.size()==1&&kinds.at(grossIn.begin()->first)=="fluid","热力设备进液口不符 "+recipe);
                 temperature(grossIn.begin()->first,raw.at("input_temperature"));
