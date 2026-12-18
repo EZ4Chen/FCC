@@ -231,9 +231,10 @@ local started=false
 script.on_event(defines.events.on_tick,function()
   if not started then
     started=true
-    -- GUI elements survive a save. Server sessions must not.
+    -- A saved window can show a previous build even when the native
+    -- three-part Mod version stayed the same. Recreate it with this client.
     for _,p in pairs(game.players) do
-      if p.gui.screen.fcc_main then open(p) end
+      if p.gui.screen.fcc_main then UI.close(p) open(p) end
     end
   end
   for index,link in pairs(Client.links) do

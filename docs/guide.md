@@ -1,8 +1,10 @@
-# FactoryCC 0.2.6 · Windows x64
+# FactoryCC · Windows x64
 
 FactoryCC 把已求解的 Factory Planner 计划编成可粘贴的 Factorio 蓝图。Windows x64 发行包同时支持 CPU 和可选的 CUDA 加速。把 `FactoryCC.exe` 和 `factorycc.dll` 一起解压到同一文件夹。网页、示例、原版和太空时代设备目录已内置。使用带 Mod 的计划时，优先采用游戏快照中的实测设备数据。
 
-在解压目录中用 PowerShell 运行 `.\FactoryCC.exe --readme` 查看本说明，运行 `.\FactoryCC.exe --licenses` 查看第三方许可。编译时界面显示耗时、试排次数和已完成批次。搜索结束后仍需复核蓝图。
+在解压目录中用 PowerShell 运行 `.\FactoryCC.exe --version` 查看构建号和提交，运行 `.\FactoryCC.exe --readme` 查看本说明，运行 `.\FactoryCC.exe --licenses` 查看第三方许可。编译时界面显示耗时、试排次数和已完成批次。搜索结束后仍需复核蓝图。
+
+**核对内部构建**　解压外层测试包，保留同目录的程序和 DLL。将包内的 `factorycc_<发布号>.zip` 原样放入测试环境的 mods 目录，再重启游戏。相同发布号的内部构建共用这个文件名，切换时请成套替换。模组列表中的标题和程序文件属性都带构建号。游戏中悬停 FCC 标题可看提交，悬停后端状态可同时查看两端构建。出现不匹配时，请退出旧后端并检查 Steam 启动选项指向的程序。使用安装版时从新目录重新安装。
 
 **从旧版升级**　请同时更新本机程序和游戏 Mod，然后打开 FCC 手动导入当前工厂。网页端请重新导出快照。接口流向、保质期、过期去向和插件塔覆盖曲线都来自实际游戏环境。
 
@@ -52,9 +54,9 @@ FactoryCC 把已求解的 Factory Planner 计划编成可粘贴的 Factorio 蓝�
 1. 退出异星工厂和手动打开的 FactoryCC。在解压目录中打开 PowerShell，运行 `.\FactoryCC.exe --install`，确认安装。程序核对 DLL 后将两个文件安装到 `%LOCALAPPDATA%\FactoryCC`。无需管理员权限。
 2. 在安装完成窗口选择「是」，复制整行 Steam 启动选项。需要重新复制时可再次运行安装命令。
 3. 打开 Steam → 库 → 异星工厂 → 属性 → 通用 → 启动选项，粘贴整行。保留程序路径两边的引号和 `%command%`。原先若只有 `--enable-lua-udp 18434`，直接替换整行。其他 Factorio 启动参数放在 `%command%` 后面。
-4. 从 Steam 点「开始游戏」，在游戏的模组管理器中安装并启用 FactoryCC 0.2.6 和 Factory Planner 2.1.19 或更高版本。进入单人存档后，在 Planner 中选好工厂，按 Ctrl + Shift + F 打开 FCC，点击「导入 FP 规划」，再点击「编译蓝图」。
+4. 从 Steam 点「开始游戏」，在游戏的模组管理器中启用同一构建的 FactoryCC 和 Factory Planner 2.1.19 或更高版本。进入单人存档后，在 Planner 中选好工厂，按 Ctrl + Shift + F 打开 FCC，点击「导入 FP 规划」，再点击「编译蓝图」。
 
-启动时只开启本机游戏接口。无需手动打开网页或后端，正常运行没有浏览器和控制台弹窗。退出游戏后，本次启动的后端随之退出。若手动启动的 FactoryCC 已能通过游戏协议握手，启动器会复用它，退出游戏后由原使用者关闭。需要同时打开网页时，可以先开网页再从 Steam 启动，或在游戏运行期间运行 `FactoryCC.exe --web`。
+启动时只开启本机游戏接口。无需手动打开网页或后端，正常运行没有浏览器和控制台弹窗。退出游戏后，本次启动的后端随之退出。若手动启动的 FactoryCC 与启动器构建相同并通过游戏协议握手，启动器会复用它，退出游戏后由原使用者关闭。需要同时打开网页时，可以先开网页再从 Steam 启动，或在游戏运行期间运行 `FactoryCC.exe --web`。
 
 手动启动时，关闭 FactoryCC 控制台的 × 或在控制台按 Ctrl+C 可结束服务。关闭网页标签页或游戏内的 FCC 面板仅关闭界面。后端退出时停止接收任务，搜索在当前试排结束时中止，并结束它启动的独立 FactoryBench 验收进程。请先导出需要保留的结果。
 

@@ -1,25 +1,16 @@
 install(TARGETS FactoryCC fcc_engine RUNTIME DESTINATION . COMPONENT Backend)
 
 # Stage only the distributable mod. No build scripts or test hooks are included.
-set(mod_source "${CMAKE_CURRENT_SOURCE_DIR}/mods/factorycc")
-set(mod_name "factorycc_${PROJECT_VERSION}")
-set(mod_root "${CMAKE_CURRENT_BINARY_DIR}/mod")
-set(mod_zip "${CMAKE_CURRENT_BINARY_DIR}/${mod_name}.zip")
-file(READ "${mod_source}/info.json" info)
-string(JSON mod_version GET "${info}" version)
-if(NOT mod_version VERSION_EQUAL PROJECT_VERSION)
-  message(FATAL_ERROR "The Mod and companion must have the same version")
-endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mod_source}/info.json")
+set(mod_zip "${mod_root}/${mod_name}.zip")
 file(GLOB_RECURSE files CONFIGURE_DEPENDS RELATIVE "${mod_source}"
   "${mod_source}/*.lua" "${mod_source}/*.cfg" "${mod_source}/*.png"
-  "${mod_source}/info.json" "${mod_source}/changelog.txt")
+  "${mod_source}/changelog.txt")
 file(MAKE_DIRECTORY "${mod_root}")
-set(staged_files)
-set(archive_files)
+set(staged_files "${mod_stage}/scripts/build.lua" "${mod_stage}/info.json")
+set(archive_files "${mod_name}/scripts/build.lua" "${mod_name}/info.json")
 foreach(name IN LISTS files)
-  configure_file("${mod_source}/${name}" "${mod_root}/${mod_name}/${name}" COPYONLY)
-  list(APPEND staged_files "${mod_root}/${mod_name}/${name}")
+  configure_file("${mod_source}/${name}" "${mod_stage}/${name}" COPYONLY)
+  list(APPEND staged_files "${mod_stage}/${name}")
   list(APPEND archive_files "${mod_name}/${name}")
 endforeach()
 add_custom_command(OUTPUT "${mod_zip}"
@@ -27,14 +18,24 @@ add_custom_command(OUTPUT "${mod_zip}"
   WORKING_DIRECTORY "${mod_root}"
   DEPENDS ${staged_files} "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
 add_custom_target(factorio_mod ALL DEPENDS "${mod_zip}")
+add_dependencies(factorio_mod fcc_identity)
+
+# Keep the exact pair and its Factorio-compatible zip together even when
+# two revisions share the same public version.
+set(dist "${CMAKE_CURRENT_BINARY_DIR}/dist/$<CONFIG>")
+add_custom_target(fcc_distribution ALL
+  COMMAND "${CMAKE_COMMAND}" "-DIDENTITY=${generated}/build.json" "-DDIST=${dist}"
+          "-DAPP=$<TARGET_FILE:FactoryCC>" "-DENGINE=$<TARGET_FILE:fcc_engine>"
+          "-DMOD=${mod_zip}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Stage.cmake"
+  DEPENDS FactoryCC factorio_mod VERBATIM)
 
 if(FCC_CUDA)
+  install(FILES "${mod_zip}" DESTINATION . COMPONENT Mod)
   set(CPACK_GENERATOR ZIP)
-  # Keep a stable folder name inside the versioned download.
-  set(CPACK_PACKAGE_FILE_NAME "FactoryCC")
-  set(CPACK_ARCHIVE_FILE_NAME "FactoryCC-Backend-${PROJECT_VERSION}-win-x64")
+  # Release artifacts use separate channels. An internal test zip travels
+  # with its Mod and keeps the build name when extracted.
+  set(CPACK_PROJECT_CONFIG_FILE "${generated}/package.cmake")
   set(CPACK_ARCHIVE_COMPONENT_INSTALL ON)
-  set(CPACK_COMPONENTS_ALL Backend)
   set(CPACK_COMPONENTS_GROUPING ALL_COMPONENTS_IN_ONE)
   set(CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY ON)
   include(CPack)

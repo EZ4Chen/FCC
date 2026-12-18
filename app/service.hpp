@@ -1,5 +1,6 @@
 #pragma once
 #include <fcc/compiler.hpp>
+#include <fcc/build.hpp>
 
 namespace fcc {
 J diagnostic(const string& peer,const string& operation,const string& stage,bool cuda,

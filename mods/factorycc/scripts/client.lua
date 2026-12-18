@@ -3,6 +3,7 @@
 local Plan=require("scripts.plan")
 local T=require("scripts.transport")
 local D=require("scripts.diagnostics")
+local Build=require("scripts.build")
 local C={players={},links={}}
 local snapshots={}
 
@@ -43,7 +44,7 @@ end
 function C.export(player,s)
   if game.is_multiplayer() then error("导出编译快照仅支持单人游戏。",0) end
   local data=snapshot(player,s)
-  local path="factorycc/planner-"..data.token..".json"
+  local path="factorycc/planner-"..data.token.."-"..Build.build..".json"
   helpers.write_file(path,helpers.table_to_json(data),false,player.index)
   return "已导出到 script-output/"..path
 end
@@ -56,7 +57,7 @@ function C.connect(player,s)
   end
   require_plan(player,s)
   C.links[player.index]={}
-  request(c,{op="hello",mod_version=script.active_mods.factorycc,game_version=script.active_mods.base})
+  request(c,{op="hello",mod_version=Build.build,game_version=script.active_mods.base})
   -- Capture and encode while hello is in flight. This also gives a paused
   -- game a chance to receive the very first reply on the opening click.
   c.capturing=true
@@ -73,7 +74,7 @@ end
 -- upload a plan, consume a task slot, or replace a pending compile request.
 local function probe(index)
   local c=C.players[index]
-  local l=C.links[index] or {version=c and c.backend,cuda=c and c.cuda}
+  local l=C.links[index] or {build=c and c.backend,cuda=c and c.cuda}
   C.links[index]=l
   if c and (c.pending or c.poll_at) then T.pump(c) return end
   local session=c and c.session or ""
@@ -101,14 +102,14 @@ local function heartbeat(index,event)
   if c and (c.pending or c.poll_at or (c.session or "")~=r.session) then return end
   if not reply.ok then
     l.status=reply.kind=="timeout" and "offline" or "unsupported"
-    l.version=nil
-  elseif type(reply.version)~="string" or type(reply.busy)~="boolean" or
+    l.build=nil
+  elseif type(reply.build or reply.version)~="string" or type(reply.busy)~="boolean" or
       type(reply.cuda)~="boolean" or type(reply.attached)~="boolean" then
-    l.status,l.version="unsupported",nil
+    l.status,l.build="unsupported",nil
   else
-    l.version,l.cuda=reply.version,reply.cuda
-    l.status=reply.busy and "busy" or "online"
-    if c and c.session and not reply.attached then
+    l.build,l.cuda=reply.build or reply.version,reply.cuda
+    l.status=reply.build~=Build.build and "mismatch" or reply.busy and "busy" or "online"
+    if c and c.session and (not reply.attached or l.status=="mismatch") then
       C.players[index]=nil
       return "expired"
     end
@@ -238,6 +239,17 @@ local function finish(player,s,c,p)
     elseif p.kind=="busy" then link.status="busy"
     else link.status="online" end
   end
+  if op=="hello" and p.kind~="timeout" then
+    local backend=p.build or p.version or p.diagnostic and p.diagnostic.backend
+    if type(backend)~="string" then backend=nil end
+    if link then link.build=backend end
+    if p.build~=Build.build and (p.ok or backend or p.kind=="build") then
+      if link then link.status="mismatch" end
+      fail(c,"构建不匹配。后端 "..tostring(backend or "未知").."，Mod "..Build.build..
+        "。请关闭旧后端，使用与 Mod 同一套构建的程序。",p,op)
+      return true
+    end
+  end
   if not p.ok then
     if p.kind=="timeout" then c.retry=pending end
     if p.kind=="session" then
@@ -248,17 +260,16 @@ local function finish(player,s,c,p)
     return true
   end
   if op=="hello" then
-    if link then link.version=p.version end
-    if p.version~=script.active_mods.factorycc or p.page_size~=T.page_size or not p.accepts or not p.guides then
+    if p.page_size~=T.page_size or not p.accepts or not p.guides then
       if link then link.status="unsupported" end
-      error("后端 "..tostring(p.version).." 与 Mod "..script.active_mods.factorycc.." 的协议不匹配。",0)
+      error("后端 "..tostring(p.build).." 与 Mod "..Build.build.." 的协议不匹配。",0)
     end
     c.cuda=false
     for _,guide in ipairs(p.guides) do if guide=="cuda" then c.cuda=true end end
     if link then link.cuda=c.cuda end
     T.bind(c,p.game_port,pending.id)
     c.session=check_id(p.session)
-    c.backend=p.version
+    c.backend=p.build
     c.accepts=p.accepts
     c.guides=p.guides
     require_plan(player,s)

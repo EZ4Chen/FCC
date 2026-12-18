@@ -1,6 +1,7 @@
 #include "emit/blueprint.hpp"
 #include "assessment/variability.hpp"
 #include <fcc/bench.hpp>
+#include <fcc/build.hpp>
 #include <format>
 #include <limits>
 
@@ -177,6 +178,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.design={{"schema","factorycc.synthesis.v1"},{"production",source},{"placement",placement},{"options",J::object()},
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;
+    result.summary["compiler"]=buildInfo();
     if(layout.contains("freshness"))result.summary["freshness"]=layout.at("freshness");
     if(ir.contains("risk_horizon"))
         result.summary["variability"]=assessment::variability(ir,assessment::measuredRoutes(ir,layout));
@@ -342,7 +344,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.code=blueprint(ir,layout);
     stamp["body_area"]=metrics.at("body_area");
     stamp["static"]=move(proof);
-    result.report={{"mode","static"},{"passed",true},{"attempts",J::array({stamp})},{"accepted",sig}};
+    result.report={{"compiler",buildInfo()},{"mode","static"},{"passed",true},{"attempts",J::array({stamp})},{"accepted",sig}};
     result.layout["ir"]=move(ir);
     return result;
 }

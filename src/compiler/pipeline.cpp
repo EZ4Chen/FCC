@@ -137,6 +137,16 @@ Result Compiler::verify(const J& design,const string& mode,const Progress& progr
     const J& placement=decision.at("physical");
     auto result=materialize(ir,hw,placement,invokePhysical(ir,hw,placement,true));
     screen(result,progress);
+    // The author belongs to the document. The assessment always identifies
+    // the running verifier. Neither is part of the physical signature.
+    if(design.contains("compiler")){
+        const auto& author=design.at("compiler");
+        keys(author,{"version","release","build","commit"},"设计构建信息");
+        for(auto key:{"version","release","build","commit"})
+            ensure(author.at(key).is_string()&&author.at(key).get_ref<const string&>().size()<=80,"设计构建信息无效");
+        result.design["compiler"]=author;
+        result.summary["compiler"]=author;
+    }
     ensure(result.design==design,"独立重放的设计与原结果不一致");
     if(mode!="static")measure(result,external,progress,Clock::now()+external.timeout);
     result.report["elapsed_ms"]=elapsed(start);
@@ -345,6 +355,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         if(result.report.at("passed")==true)break;
     }
     if(mode!="static")result.report["attempts"]=move(attempts);
+    result.design["compiler"]=result.summary.at("compiler");
     result.report["elapsed_ms"]=elapsed(phase);
     result.frontier=move(points);
     result.profile=search.at("profile");

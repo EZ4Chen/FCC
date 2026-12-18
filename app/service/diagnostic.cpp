@@ -23,7 +23,7 @@ J diagnostic(const string& peer,const string& operation,const string& stage,bool
     string day=format("{:04}-{:02}-{:02}",now.wYear,now.wMonth,now.wDay);
     J data={{"id","FCC-"+id().substr(0,12)},{"code",code},{"operation",operation},{"stage",stage},
             {"error",text},{"source",peer=="web"?"web":"mod"},{"backend",FCC_VERSION},
-            {"cuda_available",cuda},{"elapsed_ms",ms},
+            {"compiler",buildInfo()},{"cuda_available",cuda},{"elapsed_ms",ms},
             {"utc",format("{}T{:02}:{:02}:{:02}Z",day,now.wHour,now.wMinute,now.wSecond)}};
     if(problem&&!problem->details.empty())context["details"]=problem->details;
     if(!context.empty())data["context"]=move(context);

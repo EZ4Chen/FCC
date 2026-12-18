@@ -12,7 +12,8 @@ bool redirected(DWORD channel){
 // Preserve redirected pipes used by command line tools and tests.
 void desktopConsole(bool open){
     if(redirected(STD_OUTPUT_HANDLE))return;
-    if(!AttachConsole(ATTACH_PARENT_PROCESS)&&open&&!GetConsoleWindow())AllocConsole();
+    if(!AttachConsole(ATTACH_PARENT_PROCESS)&&open&&!GetConsoleWindow()&&AllocConsole())
+        SetConsoleTitleW(L"FactoryCC " FCC_VERSION);
     if(!GetConsoleWindow())return;
     SetConsoleOutputCP(CP_UTF8);
     FILE* f=nullptr;
@@ -39,6 +40,11 @@ int run(int argc,wchar_t** argv){
     wstring path(32768,0);
     path.resize(GetModuleFileNameW(nullptr,path.data(),DWORD(path.size())));
     ServerOptions opts;
+    if(argc==2&&wstring_view(argv[1])==L"--version"){
+        desktopConsole(false);
+        cout<<"FactoryCC " FCC_VERSION "\nBuild " FCC_BUILD "\nCommit " FCC_COMMIT "\n";
+        return 0;
+    }
     if(argc==2&&(wstring_view(argv[1])==L"--licenses"||wstring_view(argv[1])==L"--readme")){
         desktopConsole(false);
         if(wstring_view(argv[1])==L"--readme")cout<<resource(L"FCC_GUIDE_MD");
@@ -93,7 +99,7 @@ int run(int argc,wchar_t** argv){
             desktopConsole(false);
             cout<<"FactoryCC " FCC_VERSION "\n"
                   "  FactoryCC.exe --install [--quiet]\n"
-                  "  FactoryCC.exe --readme | --licenses\n"
+                  "  FactoryCC.exe --version | --readme | --licenses\n"
                   "  FactoryCC.exe [--companion] [--udp 18433] [--launch factorio.exe ...]\n"
                   "  FactoryCC.exe --web [--http 18432] [--udp PORT]\n"
                   "  Options: [--quiet] [--fb FactoryBench-project-root] [--fb-timeout seconds]\n";

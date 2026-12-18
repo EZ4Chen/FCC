@@ -57,6 +57,7 @@ local function report(parent,c,w)
   local heading=label(parent,"综合推荐    "..body_size(m),GOLD,w)
   heading.style.font="heading-1"
   heading.tooltip=F.area_note
+  label(parent,"编译构建    "..m.compiler.build,DIM,w).tooltip=m.compiler.commit
   label(parent,full_size(m).."    机器 "..m.machines.."    实体 "..m.entities,DIM,w)
   label(parent,"主体排除物品入口专用的两个地下带端点和常量运算器，保留电杆等设施。拼接按完整布局计算。",DIM,w)
   quote(parent,m,w)

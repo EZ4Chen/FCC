@@ -1,5 +1,6 @@
 import {Board,label,fmt,sides,rate} from './drawing.js'
 
+const client={version:'@display@',release:'@RELEASE@',build:'@build@',commit:'@commit@'}
 const $=id=>document.getElementById(id)
 const state={session:'',plan:null,source:null,job:null,result:null,view:null,edited:false,busy:false}
 const board=new Board($('canvas'),$('hover'),$('legend'),$('fit'))
@@ -56,7 +57,7 @@ function showError(error,assessment){
     stage:ctx.op==='prepare'?'读取计划文件':'网页操作',code:'web.failed',error:error.message,source:'web',utc:new Date().toISOString()}
   message(d.stage+' · '+d.error)
   const save=action('导出错误报告',()=>{
-    const record={schema:'factorycc.diagnostic.v1',diagnostic:d,settings:ctx.settings,accept:ctx.accept,assessment}
+    const record={schema:'factorycc.diagnostic.v1',diagnostic:d,client,settings:ctx.settings,accept:ctx.accept,assessment}
     const doc=ctx.source
     const data=doc?.schema==='factorycc.diagnostic.v1'?doc.snapshot:doc?.schema==='factorycc.synthesis.v1'?doc.production:doc
     if(data?.planner||data?.schema==='factorycc.production.v1'){
@@ -96,6 +97,12 @@ async function api(op,payload={},id=crypto.randomUUID()){
   const reply=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({v:1,player:1,session:state.session,request:id,body:{op,...payload}})})
   const response=await reply.json()
+  if(op==='hello'&&response.build!==client.build){
+    const backend=response.build||response.version||response.diagnostic?.backend||'未知'
+    const reason='构建不匹配。后端 '+backend+'，网页 '+client.build+'。请刷新网页并检查正在运行的后端。'
+    $('backend').textContent='后端构建不匹配'
+    throw Object.assign(Error(reason),{diagnostic:response.diagnostic&&{...response.diagnostic,error:reason}})
+  }
   if(!response.ok){
     if(response.kind==='session'){
       state.session='';$('backend').textContent='连接已过期 · 刷新后重新导入';$('backend').classList.remove('live')
@@ -549,7 +556,9 @@ function constructionReport(r,nodes){
 function report(){
   const r=state.result.summary,profile=state.view.profile,assessment=state.result.assessment
   const last=assessment.attempts.at(-1),stats=last.static
+  const author=state.view.design.compiler
   const nodes=[node('p',(assessment.passed?'通过 · ':'未通过 · ')+modeName[assessment.mode]+' · '+fmt(assessment.elapsed_ms)+' ms'),
+    node('p','编译构建 '+(author?.build||'未记录')+' · 复核构建 '+assessment.compiler.build,'note'),
     table(['对外输出','目标 / 秒','副产物 / 秒','合计核对 / 秒'],Object.entries(r.targets).map(([name,q])=>{const extra=r.surplus?.[name]||0;return [label(name),fmt(q-extra),fmt(extra),fmt(stats.outputs[name])]})),
     node('p','按装机负载逐台核对配方、燃料、供需与实际供货路径。最大流量残差 '+stats.max_residual.toExponential(2)+'/s。','note')]
   if(r.input_limits)nodes.push(table(['原料','设计用量 / 秒','指定上限 / 秒'],
@@ -727,7 +736,7 @@ async function blueprint(){
 function download(text,ext,name=$('title').textContent){
   const a=node('a')
   const url=URL.createObjectURL(new Blob([text],{type:ext.endsWith('txt')?'text/plain':'application/json'}))
-  a.href=url;a.download=name.replace(/[\\/:*?"<>|]/g,'_')+ext
+  a.href=url;a.download=name.replace(/[\\/:*?"<>|]/g,'_')+'-FCC-'+client.build+ext
   a.click();setTimeout(()=>URL.revokeObjectURL(url),4000)
 }
 function save(){
@@ -792,8 +801,9 @@ window.addEventListener('dragover',e=>{e.preventDefault();if(!state.busy)$('drop
 window.addEventListener('dragleave',e=>{if(!e.relatedTarget)$('drop').hidden=true})
 window.addEventListener('drop',e=>{e.preventDefault();$('drop').hidden=true;if(!state.busy)guard(()=>read(e.dataTransfer.files[0]))})
 guard(async()=>{
-  state.cap=await api('hello',{web_version:'@PROJECT_VERSION@'})
+  state.cap=await api('hello',{web_version:client.build})
   state.session=state.cap.session
   $('backend').textContent='本机服务已连接 · C++ '+state.cap.version;$('backend').classList.add('live')
+  $('backend').title='FactoryCC '+state.cap.build+'\n'+state.cap.commit
   await example()
 })

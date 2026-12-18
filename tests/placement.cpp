@@ -26,6 +26,9 @@ void exercise(const J& hw){
         auto plan=compiler.prepare(ir);
         auto result=compiler.compile(plan,plan.form.at("settings"),"static",progress);
         auto replay=compiler.verify(result.design,"static",progress);
+        const auto& author=result.design.at("compiler");
+        check(author==result.summary.at("compiler")&&author==result.report.at("compiler")&&
+              replay.report.at("compiler")==author&&replay.code==result.code,"compiler identity or blueprint changed on replay");
         check(result.summary.at("sig")==replay.summary.at("sig")&&result.layout==replay.layout,"replay changed a physical commitment");
         check(result.summary.value("simulation",J{})==replay.summary.value("simulation",J{}),
               "event evaluation changed on independent replay");
@@ -41,6 +44,13 @@ void exercise(const J& hw){
     drops[1]["draws"]=J::array({fcc::probability::Draw{1,1,0,0,1,0,.1}.encode()});
     drops[2]["draws"]=J::array({fcc::probability::Draw{1,1,0,0,1,.1,1}.encode()});
     auto result=run(linked);
+    {
+        auto imported=result.design;
+        imported["compiler"]["build"]="other-build";
+        auto review=compiler.verify(imported,"static",progress);
+        check(review.design==imported&&review.code==result.code&&review.summary.at("compiler")==imported.at("compiler")&&
+              review.report.at("compiler")==result.report.at("compiler"),"replay confused the author with the verifier");
+    }
     auto& risk=result.summary.at("variability");
     auto& simulation=result.summary.at("simulation");
     check(simulation.at("trials")==8&&simulation.at("steady")>0&&simulation.at("first_batch_seconds")>0&&

@@ -2,6 +2,7 @@ local Nav=require("scripts.navigation")
 local U={}
 local Bench=require("scripts.workbench")
 local Client=require("scripts.client")
+local Build=require("scripts.build")
 local W=require("scripts.widgets")
 local GOLD,BLUE,GREEN,DIM=W.GOLD,W.BLUE,W.GREEN,W.DIM
 local row,col,fill,label,button=W.row,W.col,W.fill,W.label,W.button
@@ -407,10 +408,11 @@ local function connection(index)
   if game.is_multiplayer() then return "多人只读",DIM,"多人游戏可查看产线，不连接本机编译器。" end
   local link=Client.links[index] or {}
   local c=Client.players[index]
-  local hint="点击重新检测本机后端。只看产线和导出快照无需连接。"
-  if link.status=="unsupported" or (link.version and link.version~=script.active_mods.factorycc) then
-    return "后端版本不匹配",GOLD,"后端 "..(link.version or "未知").."，Mod "..script.active_mods.factorycc.."。请同时更新。\n"..hint
+  local hint="Mod  "..Build.build.."\n后端  "..(link.build or "未连接").."\n点击重新检测本机后端。只看产线和导出快照无需连接。"
+  if link.status=="mismatch" then
+    return "后端构建不匹配",GOLD,"请关闭旧后端，使用与 Mod 同一套构建的程序。\n"..hint
   end
+  if link.status=="unsupported" then return "后端协议不匹配",GOLD,hint end
   if c and (c.pending or c.poll_at) then
     if c.stage then return "后端计算中",BLUE,c.stage end
     if c.pending and c.pending.operation=="hello" then return "后端连接中",BLUE,hint end
@@ -420,7 +422,7 @@ local function connection(index)
     return "后端未响应",{1,0.55,0.45},"请检查本机程序和 Steam 启动选项，手动启动游戏需启用 --enable-lua-udp。\n"..hint
   end
   if link.status=="online" or link.status=="busy" then
-    local suffix=(link.cuda and "CUDA 可用" or "CPU").."  "..(link.version or "")
+    local suffix=link.cuda and "CUDA 可用" or "CPU"
     return (link.status=="busy" and "后端忙碌  " or "后端在线  ")..suffix,link.status=="busy" and GOLD or GREEN,hint
   end
   return game.tick_paused and "暂停中 · 点击检测后端" or "后端检测中",GOLD,hint
@@ -454,7 +456,11 @@ function U.draw(player,s)
     frame=screen.add{type="frame",name="fcc_main",direction="vertical"}
     local head=row(frame)
     head.name="header"
-    local t=head.add{type="label",caption="FactoryCC",style="frame_title"}
+    local revision=Build.build:sub(#Build.release+2)
+    local suffix=Build.version==Build.release and "" or " · 内部构建 "..revision
+    local t=head.add{type="label",caption="FCC "..Build.release..suffix,style="frame_title"}
+    t.style.maximal_width=width-390
+    t.tooltip="FactoryCC "..Build.build.."\n"..Build.commit
     t.drag_target=frame
     local d=head.add{type="empty-widget",style="draggable_space_header"}
     d.style.horizontally_stretchable=true

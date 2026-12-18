@@ -51,9 +51,18 @@ struct Jobs::State {
     explicit State(Compiler b):backend(move(b)){}
     ~State(){if(worker.joinable()){worker.request_stop();worker.join();}}
     J hello(const string& peer,int player,const J& msg){
-        keys(msg,{"op","mod_version","game_version","web_version"},"握手");
-        for(auto key:{"mod_version","web_version"})if(msg.contains(key))
-            ensure(msg.at(key)==FCC_VERSION,"前后端版本不同，请将 FactoryCC 前端和后端一起更新至 " FCC_VERSION "。");
+        // Both clients send the complete build ID, even for a public release.
+        // No session is allocated for a missing ID or the wrong transport.
+        const bool web=peer=="web";
+        if(web)keys(msg,{"op","web_version"},"网页握手");
+        else keys(msg,{"op","mod_version","game_version"},"游戏握手");
+        auto client=msg.value(web?"web_version":"mod_version","");
+        if(client!=FCC_BUILD){
+            if(client.empty()||client.size()>80||client.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz.-")!=string::npos)
+                client="未提供有效构建号";
+            return failed(string("构建不匹配。后端 " FCC_BUILD "，")+(web?"网页 ":"Mod ")+client+
+                (web?"。请刷新网页。":"。请关闭旧后端，使用与 Mod 同一套构建的程序。"),"build");
+        }
         for(auto i=scopes.begin();i!=scopes.end();){
             bool busy=i->second.busy();
             if(!busy&&Clock::now()-i->second.seen>chrono::hours(8))i=scopes.erase(i);
@@ -72,8 +81,10 @@ struct Jobs::State {
         J modes=J::array({"static"}),guides=J::array({"off","cpu"});
         if(backend.hasBench()){modes.push_back("warm");modes.push_back("cold");}
         if(gpu)guides.push_back("cuda");
-        return success({{"version",FCC_VERSION},{"session",session},{"page_size",pageSize},
+        auto response=buildInfo();
+        response.update(J{{"session",session},{"page_size",pageSize},
             {"operations",{"prepare","compile","status","verify","blueprint"}},{"accepts",modes},{"guides",guides}});
+        return success(move(response));
     }
     J submit(Scope& s,const string& sid,const string& request,const J& msg){
         bool verify=msg.at("op")=="verify";
@@ -174,7 +185,9 @@ struct Jobs::State {
         // idle one alive, or disclose another player's job or factory.
         if(op=="health"){
             keys(body,{"op"},"后端状态");
-            return success({{"version",FCC_VERSION},{"busy",bool(active)},{"cuda",gpu},{"attached",attached}});
+            auto response=buildInfo();
+            response.update(J{{"busy",bool(active)},{"cuda",gpu},{"attached",attached}});
+            return success(move(response));
         }
         if(!attached)
             return failed("会话已失效，请重新连接","session");
@@ -254,12 +267,16 @@ J Jobs::call(const string& peer,int player,const string& sid,const string& rid,c
     auto stage=stages.find(op);
     auto explain=[&](const exception& e,const string& kind){
         auto detail=diagnostic(peer,op,stage->second,state->gpu,e,elapsed(start));
-        J r=failed(str(detail.at("error")),kind);r["diagnostic"]=move(detail);return r;
+        J r=failed(str(detail.at("error")),kind);
+        if(op=="hello")r.update(buildInfo());
+        r["diagnostic"]=move(detail);return r;
     };
     try{
         auto r=state->handle(peer,player,sid,rid,body);
-        if(stage!=stages.end()&&!r.at("ok").get<bool>())
-            return explain(Issue(str(r.at("kind")),str(r.at("error"))),str(r.at("kind")));
+        if(stage!=stages.end()&&!r.at("ok").get<bool>()){
+            auto kind=str(r.at("kind"));
+            return explain(Issue(kind=="build"?"BUILD_MISMATCH":kind,str(r.at("error"))),kind);
+        }
         return r;
     }catch(const exception& e){
         if(stage==stages.end())return failed(e.what());

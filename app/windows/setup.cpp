@@ -98,7 +98,7 @@ int install(const fs::path& source,const string& dll,bool silent){
         const auto option=L"\""+(app/L"FactoryCC.exe").native()+L"\" --launch %command%";
         if(!silent){
             auto msg=L"将本机程序安装到\n"+app.native()+
-                     L"\n\n请在游戏的模组管理器中安装 FactoryCC 和 Factory Planner。"
+                     L"\n\n请启用 Factory Planner 和同一构建的 FactoryCC。内部测试请使用随包附带的 Mod。"
                      L"\n不会改动游戏目录和 Steam 设置。\n\n现在安装吗？";
             if(MessageBoxW(nullptr,msg.c_str(),title,MB_YESNO|MB_ICONQUESTION)!=IDYES)return 0;
         }

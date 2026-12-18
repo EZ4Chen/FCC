@@ -26,16 +26,17 @@ class Loopback {
     SOCKET socket_=INVALID_SOCKET;
     map<Endpoint,Transfer> transfers;
     Jobs& jobs;
-    // A busy port alone says nothing about its owner. Use the same handshake
-    // as the Mod and verify the single reply against this request.
-    static bool ready(const sockaddr_in& endpoint){
+    // Identify the service on an occupied port without starting a session
+    // unless the launcher actually intends to reuse it.
+    static bool ready(const sockaddr_in& endpoint,bool allowSharing,string& otherBuild){
         SOCKET s=::socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
         if(s==INVALID_SOCKET)return false;
         struct Close{SOCKET socket;~Close(){closesocket(socket);}} close{s};
         DWORD timeout=700;
         if(setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout))||
            ::connect(s,reinterpret_cast<const sockaddr*>(&endpoint),sizeof(endpoint)))return false;
-        auto rid=id(),data=encode(J{{"op","hello"},{"mod_version",FCC_VERSION}}.dump());
+        J request=allowSharing?J{{"op","hello"},{"mod_version",FCC_BUILD}}:J{{"op","health"}};
+        auto rid=id(),data=encode(request.dump());
         auto wire=J{{"v",protocol},{"player",1},{"session",""},{"request",rid},{"page",1},{"pages",1},
                     {"size",data.size()},{"checksum",checksum(data)},{"data",data}}.dump();
         if(::send(s,wire.data(),int(wire.size()),0)!=int(wire.size()))return false;
@@ -49,6 +50,10 @@ class Loopback {
             auto response=str(reply.at("data"));
             if(reply.at("size")!=response.size()||reply.at("checksum")!=checksum(response))return false;
             auto hello=parse(decode(response));
+            otherBuild=hello.value("build",hello.value("version",""));
+            if(otherBuild.empty()&&hello.contains("diagnostic"))
+                otherBuild=hello.at("diagnostic").value("backend","");
+            if(!allowSharing||hello.value("build","")!=FCC_BUILD)return false;
             const auto& operations=hello.at("operations");
             for(auto op:{"prepare","compile","status","verify","blueprint"})
                 if(find(operations.begin(),operations.end(),op)==operations.end())return false;
@@ -136,7 +141,11 @@ public:
         addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);addr.sin_port=htons(u_short(port));
         if(::bind(socket_,reinterpret_cast<const sockaddr*>(&addr),sizeof(addr))){
             closesocket(socket_);socket_=INVALID_SOCKET;
-            if(allowSharing&&ready(addr))return;
+            string other;
+            if(ready(addr,allowSharing,other))return;
+            if(!other.empty()&&other!=FCC_BUILD)throw runtime_error("端口 "+to_string(port)+" 的后端 "+other+
+                " 与当前程序 " FCC_BUILD " 构建不匹配。请关闭旧后端后重试。");
+            if(other==FCC_BUILD)throw runtime_error("FactoryCC " FCC_BUILD " 已占用游戏通信端口 "+to_string(port));
             throw runtime_error("游戏通信端口已占用 "+to_string(port));
         }
     }

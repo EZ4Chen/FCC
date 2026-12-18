@@ -89,7 +89,7 @@ ctest --preset cpu-dev
 .\build\cpu-dev\bin\Release\FactoryCC.exe --web
 ```
 
-这个预设可以直接编译和复核蓝图，不需要 Python 或 CUDA。生成的 [游戏 Mod](mods/factorycc) 压缩包位于 `build/cpu-dev/`。要构建同时支持 CPU 和 CUDA 的后端，请安装带有 `nvcc` 和 `cuobjdump` 的 CUDA Toolkit。本项目在 CUDA 12.6 上验证过以下步骤。
+这个预设可以直接编译和复核蓝图，不需要 Python 或 CUDA。构建结束会打印配套文件所在的目录 `build/cpu-dev/dist/Release/FactoryCC-<版本标识>/`。请从同一目录取用 `FactoryCC.exe`、`factorycc.dll` 和游戏 Mod 压缩包。要构建同时支持 CPU 和 CUDA 的后端，请安装带有 `nvcc` 和 `cuobjdump` 的 CUDA Toolkit。本项目在 CUDA 12.6 上验证过以下步骤。
 
 ```powershell
 cmake --preset win-x64
@@ -98,7 +98,9 @@ ctest --preset win-x64
 cmake --build --preset win-x64 --target package
 ```
 
-在 `build/win-x64/` 下分别取得 `FactoryCC-Backend-<版本>-win-x64.zip` 和 `factorycc_<版本>.zip`。两种预设使用同一套 C++20 编译器源码。需要了解从生产计划到可重放设计的流程，请看[工程结构](docs/architecture.md)和[操作手册](docs/guide.md)。
+内部测试包位于 `build/win-x64/FactoryCC-<构建号>-win-x64.zip`，包含后端和配套 Mod。正式版的后端包为 `FactoryCC-Backend-<发布号>-win-x64.zip`，Mod 从 `dist/Release/FactoryCC-<发布号>/` 单独取得。游戏要求 Mod 压缩包名保持 `factorycc_<发布号>.zip`，请保留外层目录区分同号构建。
+
+用 `.\FactoryCC.exe --version` 查看完整构建号和提交。游戏内悬停 FCC 标题或连接状态可核对构建号。发现不匹配时，先退出旧后端，再从同一个测试包更新两端。详见[版本与验收](CONTRIBUTING.md#版本与验收)、[工程结构](docs/architecture.md)和[操作手册](docs/guide.md)。
 
 **源码归档**　[下载 0.2.6 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.6.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
 
