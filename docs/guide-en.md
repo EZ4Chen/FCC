@@ -16,7 +16,7 @@ The mod follows each player's Factorio language. The web app follows the browser
 
 Use Factorio 2.1.22 or later in the 2.1 series and Factory Planner 2.1.19 or later. Keep the mod and backend on the **same build**. Several development builds can share a release number. Check `.\FactoryCC.exe --version` and hover over the FCC title or connection status in the game to compare build IDs.
 
-For a development package, copy the included `factorycc_<release>.zip` intact to the game's mods directory. Enable FactoryCC and Factory Planner and restart the game. The backend installer leaves mods, saves and Steam settings untouched.
+For a public release, install the matching [FactoryCC mod](https://mods.factorio.com/mod/factorycc) through Factorio's mod manager. For a development package, copy the included `factorycc_<release>.zip` intact to the game's mods directory. Enable FactoryCC and Factory Planner and restart the game. The backend installer leaves mods, saves and Steam settings untouched.
 
 ### Steam
 

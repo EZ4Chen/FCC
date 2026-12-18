@@ -6,13 +6,13 @@
 
 [下载后端](https://github.com/EZ4Chen/FCC/releases/latest) · [游戏 Mod](https://mods.factorio.com/mod/factorycc) · [从源码构建](#从源码构建) · [工程结构](docs/architecture.md) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
-**[0.2.6 更新说明](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.6)**　新增跨配方共用插件塔、四档信号网络、蒸汽发电和研究点数目标。铀增殖可以边扩产边出货。升级时请同时更新 Mod 和后端，在游戏里重新同步 FP 规划。
+**[0.2.7 更新说明](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.7)**　支持流体设备直连、易腐物流和概率配方的库存评估，扩展了地面工厂的回收、品质和发射规划。升级时请同时更新 Mod 和后端，在游戏里重新同步 FP 规划。
 
-**当前开发版支持中英文自动切换。** 游戏跟随每位玩家的 Factorio 语言，离线网页跟随浏览器，安装器和内置手册跟随 Windows 显示语言。中文环境显示简体中文，其他语言环境显示英文。下方已发布的 0.2.6 仍为中文界面，测试英文请使用同一内部构建的 Mod 和后端。
+**中英文自动切换。** 游戏跟随每位玩家的 Factorio 语言，离线网页跟随浏览器，安装器和内置手册跟随 Windows 显示语言。中文环境显示简体中文，其他语言环境显示英文。
 
 ## 下载后端
 
-[**FactoryCC 0.2.6 · Windows x64 · CPU 和可选 CUDA**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.6/FactoryCC-Backend-0.2.6-win-x64.zip)
+[**FactoryCC 0.2.7 · Windows x64 · CPU 和可选 CUDA**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.7/FactoryCC-Backend-0.2.7-win-x64.zip)
 
 解压后让 **`FactoryCC.exe` 和 `factorycc.dll` 留在同一个文件夹**，请勿混用不同版本的文件。从旧版升级需要退出旧后端。使用 Steam 联动时，请在新目录重新运行 `.\FactoryCC.exe --install`。
 
@@ -61,7 +61,7 @@
 - **插件塔**　在 Factory Planner 中设置 Coverage、塔型和插件。打开「自动优化插件塔覆盖」后，不同配方的机器可以共用塔。选择「重算机数」还可以一起优化塔数和机数。报告分别列出塔数、实际覆盖和用电。
 - **供料与信号**　FP 的规划用量表示达产所需的供料速度。原料上限留空即不限。默认「自动」在多种成品争用物品带时调节分配。还可选「无信号」「最少信号」或「强控制」。
 - **发电与研究**　按接口方向、流体箱和温度选择直连、串联或管道，逐个网络核对供需。电动供煤臂需要启动电力，研究需要选中对应科技。报告对比计划值和实装产能。
-- **地面工厂**　开发版可以按星球条件选择场地。回收机按实际出料口分流，品质产物可以合计交付。火箭组件需在发射井内制造。换热和防冻需要外接热源。详见[地面工厂、回收与发射](docs/guide.md#地面工厂回收与发射)。
+- **地面工厂**　可以按星球条件选择场地。回收机按实际出料口分流，品质产物可以合计交付。火箭组件需在发射井内制造。换热和防冻需要外接热源。详见[地面工厂、回收与发射](docs/guide.md#地面工厂回收与发射)。
 - **易腐物流**　可选填外供物品的新鲜度。农业科技包按有效研究量换算实际件数。请接走过滤清理口的过期物品。虫卵在停电或堵塞时仍可能孵化，停机前请清空。
 - **搜索与评估**　自动搜索可选快速、标准、精细三档。概率配方保留联合产出分布，可指定自动积累首批原料的成功概率。易腐和概率产线另列事件模拟结果，实际达产仍需游戏验收。
 - **副产物**　可选右上角或右下角集中外排，优先保留厂内回用量。厂外必须及时接走剩余物料。
@@ -105,16 +105,16 @@ cmake --build --preset win-x64 --target package
 
 用 `.\FactoryCC.exe --version` 查看完整构建号和提交。游戏内悬停 FCC 标题或连接状态可核对构建号。发现不匹配时，先退出旧后端，再从同一个测试包更新两端。详见[版本与验收](CONTRIBUTING.md#版本与验收)、[工程结构](docs/architecture.md)和[操作手册](docs/guide.md)。
 
-**源码归档**　[下载 0.2.6 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.6.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
+**源码归档**　[下载 0.2.7 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.7.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
 
 ## English quick start
 
-FCC turns a solved Factory Planner plan into a Factorio blueprint. The development build uses your Factorio language in the game, your browser language on the web and your Windows display language in the installer and bundled guide. Chinese locales use Simplified Chinese. Other locales use English.
+FCC turns a solved Factory Planner plan into a Factorio blueprint. FCC uses your Factorio language in the game, your browser language on the web and your Windows display language in the installer and bundled guide. Chinese locales use Simplified Chinese. Other locales use English.
 
-For English support, use the mod and backend from the **same development package**. The public [0.2.6 release](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.6) has a Chinese interface. Check the full build ID with `.\FactoryCC.exe --version` and hover over the FCC title in the game.
+Download the [Windows x64 backend for 0.2.7](https://github.com/EZ4Chen/FCC/releases/download/v0.2.7/FactoryCC-Backend-0.2.7-win-x64.zip). For in-game use, install the matching [FactoryCC mod](https://mods.factorio.com/mod/factorycc) separately. Close the old backend before upgrading. To compare build IDs, run `.\FactoryCC.exe --version` and hover over the FCC title in the game.
 
 - **Offline demo** — Extract the package. Open PowerShell in the extracted folder and run `.\FactoryCC.exe --web`. Click **Compile blueprint** to compile the example and **Copy blueprint** to copy the result.
-- **In game** — Place the bundled `factorycc_<release>.zip` in the mods directory and enable it with Factory Planner. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single-player, select a solved factory, press **Ctrl + Shift + F** and click **Import FP plan**. Use **Sync FP plan** to pull later changes.
+- **In game** — Enable FactoryCC and Factory Planner. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single-player, select a solved factory, press **Ctrl + Shift + F** and click **Import FP plan**. Use **Sync FP plan** to pull later changes.
 - **Help** — Read the [English guide](docs/guide-en.md) or run `.\FactoryCC.exe --readme`. Use `.\FactoryCC.exe --licenses` for third-party notices.
 
 - **Build** — Use Visual Studio 2022, Windows SDK and CMake 3.24+. Run `cmake --preset cpu-dev`, `cmake --build --preset cpu-dev` and `ctest --preset cpu-dev`. The `win-x64` preset also requires the CUDA Toolkit.
