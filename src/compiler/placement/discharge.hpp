@@ -1,10 +1,8 @@
 #pragma once
 
 namespace physical {
-// Furnaces with a direct ejection vector put their entire product stream
-// into the first bin. Each pair of filtered arms removes its own products.
-// The onward inserter excludes completed branches, so a rare byproduct
-// cannot disappear into a later bin without a matching outlet.
+// A furnace can discharge to a bin or retain products for parallel pickup
+// when an inserter occupies the ejection tile. An empty tile spills items.
 inline Bank Mapping::discharge(int id)const{
     const auto& m=p.module(id);
     struct Output {string key;double rate;};
@@ -29,6 +27,118 @@ inline Bank Mapping::discharge(int id)const{
     }
     if(outputs.empty()||!intake||!m.charge.empty()||feeds.split(id))throw Blocked("unsupported automatic discharge",-1,m.key);
     ranges::stable_sort(outputs,greater{},&Output::rate);
+    auto transferFor=[&](int first,int filters){
+        const Hardware::Arm* best=nullptr;
+        for(auto& a:p.hw.arms)if(!a.full&&a.reach==1&&a.filters>=filters){
+            double load=0;
+            for(int j=first;j<int(outputs.size());++j)
+                load+=outputs[j].rate/(p.hw.hand(a,outputs[j].key)*a.swings);
+            if(load<=1+eps&&(!best||tie(a.swings,a.hand)>tie(best->swings,best->hand)))best=&a;
+        }
+        return best;
+    };
+    auto pickup=p.hw.pick(input,intake,1,false,m.filtered.contains(input));
+    int count=max(1,int(ceil(intake/pickup.rate-eps)));
+    if(m.draw.empty()&&(count>m.dimensions.y||(outputs.size()>2&&!transferFor(2,2)))){
+        // A single relay cannot carry this stream. Divide each product
+        // into independent one-lane runs, sized at the actual belt tier.
+        struct Run {string key;double rate;int hands;Hardware::Pick pick;};
+        vector<Run> runs;
+        set<string> waste;
+        for(auto& pin:m.pins)if(auto it=p.perish.find(pin.key);it!=p.perish.end()&&!it->second.result.empty())
+            waste.insert(it->second.result);
+        auto [w,h]=m.dimensions;
+        int slots=2*(w+h)-int(waste.size());
+        for(auto& pin:m.pins){
+            auto& key=pin.key;
+            double q=graph.rate(p,id,key);
+            auto pick=p.hw.pick(key,q,1,false,m.filtered.contains(key));
+            double speed=p.hw.movingRate(*pick.arm,key,q<0?p.maxTier:p.hw.count(),q<0);
+            double limit=q<0?p.hw.capacity(p.maxTier,true):p.hw.lane();
+            if(q>0||(!p.centralized&&!p.entry(key).through))limit=min(limit,2*speed);
+            if(abs(q)>8*limit+eps)throw Blocked("face capacity",-1,key);
+            int n=max(1,int(ceil(abs(q)/limit-eps)));
+            int hands=max(1,int(ceil(abs(q)/(speed*n)-eps)));
+            for(int j=0;j<n;++j)runs.push_back({key,q/n,hands,pick});
+            slots-=n*hands;
+        }
+        // Keep equal runs if there is room. To free a slot for cleanup,
+        // shorten one or more runs and reallocate their exact share.
+        for(auto& pin:m.pins){
+            double rate=graph.rate(p,id,pin.key);
+            if(rate<=0)continue;
+            auto first=ranges::find(runs,pin.key,&Run::key);
+            int n=int(ranges::count(runs,pin.key,&Run::key));
+            if(n==1||first->hands!=2)continue;
+            if(slots<0){
+                double speed=p.hw.movingRate(*first->pick.arm,pin.key,p.hw.count(),false);
+                double limit=min(2*speed,p.hw.lane());
+                if(limit<=speed+eps)continue;
+                int light=min(-slots,int(floor((n*limit-rate)/(limit-speed)+eps)));
+                double total=(n-light)*limit+light*speed;
+                for(int j=0;j<n;++j){
+                    first[j].hands=j<light?1:2;
+                    first[j].rate=rate*(j<light?speed:limit)/total;
+                }
+                slots+=light;
+                continue;
+            }
+            // Only add an outlet when it does not take pickup headroom
+            // from another material (in particular the input belt).
+            if(slots<2||runs.size()>=8||rate<=n*2*first->pick.rate+eps)continue;
+            int spare=slots;
+            for(auto& r:runs)if(r.key!=pin.key&&abs(r.rate)>r.hands*r.pick.rate+eps)--spare;
+            if(spare<2)continue;
+            for(auto it=first;it!=first+n;++it)it->rate=rate/(n+1);
+            runs.push_back(*first);
+            slots-=2;
+        }
+        if(slots<0)throw Blocked("face capacity",-1,m.key);
+        Bank line;
+        Point origin{3,3};
+        line.size={w+6,h+6};
+        line.devices.push_back({id,{origin,0,graph.load[id]}});
+        array<Point,4> start{{{0,-1},{w,0},{w-1,h},{-1,h-1}}};
+        array<int,4> size{w,h,w,h},used{},groups{};
+        ranges::stable_sort(runs,greater{},[](auto& r){return pair{r.hands,abs(r.rate)};});
+        // Each side can have two independent runs pointing outwards.
+        // Pack required hands before spending spare slots on throughput.
+        array<int,8> sides{};
+        auto assign=[&](auto&& self,int j)->bool{
+            if(j==int(runs.size()))return groups[0]>0;
+            int n=runs[j].hands;
+            for(int k=0;k<2;++k)for(int f=0;f<4;f++)if(groups[f]==k&&used[f]+n<=size[f]){
+                sides[j]=f;used[f]+=n;++groups[f];
+                if(self(self,j+1))return true;
+                used[f]-=n;--groups[f];
+            }
+            return false;
+        };
+        if(runs.size()>sides.size()||!assign(assign,0))throw Blocked("face capacity",-1,m.key);
+        groups.fill(0);
+        for(int j=0;j<int(runs.size());++j){
+            auto& run=runs[j];
+            int face=sides[j];
+            if(slots>0&&used[face]<size[face]&&abs(run.rate)>run.hands*run.pick.rate+eps){
+                ++run.hands;++used[face];--slots;
+            }
+            bool intakeRun=run.rate<0;
+            bool reverse=groups[face]++!=0;
+            int direction=(face+(reverse==intakeRun?3:1))%4;
+            auto& t=line.tracks.emplace_back(Track{run.key,-1,direction,0,{}});
+            t.separateInlet=intakeRun&&!p.entry(run.key).through;
+            for(int i=0;i<run.hands;++i){
+                int offset=reverse?size[face]-1-i:i;
+                Point arm=origin+start[face]+delta[(face+1)%4]*offset;
+                t.taps.push_back({id,arm+delta[face],run.rate/run.hands,int(line.assets.size())});
+                line.assets.push_back(Asset::straight(arm,run.pick,(face+(intakeRun?0:2))%4,run.key));
+            }
+            if(!intakeRun)ranges::reverse(t.taps);
+        }
+        if(ranges::find(line.assets,origin+*m.ejection,&Asset::p)==line.assets.end())
+            throw Blocked("face capacity",-1,m.key);
+        return line;
+    }
     int height=2*((int(outputs.size())+1)/2);
     Point origin{4-m.ejection->x,height};
     Bank b;
@@ -36,8 +146,6 @@ inline Bank Mapping::discharge(int id)const{
     b.devices.push_back({id,{origin,0,graph.load[id]}});
     // One continuous feeder along the long side, with as many independent
     // pickups as needed. A deficit loop delivers its gross intake here.
-    auto pickup=p.hw.pick(input,intake,1,false,m.filtered.contains(input));
-    int count=max(1,int(ceil(intake/pickup.rate-eps)));
     if(count>m.dimensions.y||intake>p.hw.capacity(p.maxTier,true)+eps)throw Blocked("inserter capacity",-1,input);
     auto& feed=b.tracks.emplace_back(Track{input,-1,0,0,{}});
     for(int i=0;i<count;++i){
@@ -65,14 +173,7 @@ inline Bank Mapping::discharge(int id)const{
         }
         if(later.empty())continue;
         if(int(later.size()+reserved.size())>p.hw.bufferSlots)throw Blocked("storage bank capacity",-1,m.key);
-        const Hardware::Arm* transfer=nullptr;
-        for(auto& a:p.hw.arms)if(!a.full&&a.reach==1&&a.filters>=int(reserved.size())){
-            double load=0;
-            for(int j=i+2;j<int(outputs.size());++j)
-                load+=outputs[j].rate/(p.hw.hand(a,outputs[j].key)*a.swings);
-            if(load<=1+eps&&(!transfer||a.swings>transfer->swings||
-               (a.swings==transfer->swings&&a.hand>transfer->hand)))transfer=&a;
-        }
+        auto transfer=transferFor(i+2,int(reserved.size()));
         if(!transfer||onward<=0)throw Blocked("inserter capacity",-1,m.key);
         stage.reserved.assign(reserved.begin(),reserved.end());
         stage.relay=int(b.assets.size());

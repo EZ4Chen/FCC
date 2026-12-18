@@ -164,6 +164,23 @@ void exercise(const J& hw){
             }else ++outputs;
         }
         check(boxes==2&&relays==1&&outputs==3,"automatic furnace discharge topology");
+        auto& rapid=split["modules"][0];
+        rapid["crafts"]=1.;
+        rapid["ports"]={pin("feed",-16),pin("a",40),pin("b",24),pin("c",20)};
+        rapid["ports"][1]["qualities"]={{"normal",.95},{"uncommon",.05}};
+        split["nets"]={{"feed",item(16.)},{"a",item(0,40.)},{"b",item(0,24.)},{"c",item(0,20.)}};
+        auto parallel=run(split);
+        int pickups=0;
+        for(auto& e:parallel.layout.at("entities")){
+            check(e.at("name")!="wooden-chest","oversubscribed discharge relay");
+            if(!e.value("use_filters",false))continue;
+            auto& f=e.at("filters").at(0);
+            if(f.at("name")=="a"){
+                check(!f.contains("quality"),"direct pickup rejects graded output");
+                ++pickups;
+            }
+        }
+        check(pickups>=2,"parallel discharge must divide high-rate products");
     }
     {
         auto early=ir;

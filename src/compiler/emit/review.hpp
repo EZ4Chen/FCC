@@ -105,9 +105,16 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     map<Point,int> bins;
     map<int,Point> discharge;
     map<Point,map<string,double>> take;
+    set<int> retained;
     for(int i=0;i<int(s.machines.size());++i)if(auto& outlet=p.module(i).ejection){
         auto& device=s.machines[i];
-        discharge[i]=device.origin+rotateBy(*outlet,device.turn)-corner(p.module(i).dimensions,device.turn);
+        auto q=device.origin+rotateBy(*outlet,device.turn)-corner(p.module(i).dimensions,device.turn);
+        int arm=b.surface.at(b.index(q));
+        if(arm>=0&&p.hw.arm(s.assets[arm].name)){
+            auto& a=s.assets[arm];
+            require(inside(a.pickup(p.hw),i)||inside(a.drop(p.hw),i),"unrelated arm at discharge port");
+            retained.insert(i);
+        }else discharge[i]=q;
     }
     for(auto& stage:s.sorters){
         auto& box=s.assets.at(stage.box);
@@ -122,7 +129,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     }
     require(discharge.empty(),"unconnected automatic outlet");
     if(!bins.empty()){
-        for(auto& t:s.tracks)for(auto& u:t.taps)if(u.arm>=0&&u.machine>=0&&u.amount>0&&p.module(u.machine).ejection)
+        for(auto& t:s.tracks)for(auto& u:t.taps)if(u.arm>=0&&u.machine>=0&&u.amount>0&&p.module(u.machine).ejection&&!retained.contains(u.machine))
             take[s.assets.at(u.arm).pickup(p.hw)][t.key]+=u.amount;
         // Trace every output back from its last filter. Each relay must
         // pass all remaining items and retain exactly the completed ones.
@@ -143,7 +150,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         }
     }
     auto reaches=[&](Point q,int machine,bool output){
-        if(output&&p.module(machine).ejection)return bins.contains(q)&&bins.at(q)==machine;
+        if(output&&p.module(machine).ejection&&!retained.contains(machine))return bins.contains(q)&&bins.at(q)==machine;
         return inside(q,machine);
     };
     set<tuple<string,int,int>> directEdges;
