@@ -34,10 +34,26 @@ local function capture(force)
       diagonal=known('bob-more-inserters-1'),free=known('bob-more-inserters-2'),offset=known('bob-near-inserters')}
   end
   local function loc(v) return {v.x or v[1],v.y or v[2]} end
-  local function put(p,kind,d)
+  local qualities={}
+  for name,q in pairs(prototypes.quality) do
+    if q.level>0 and not q.hidden and force.is_quality_unlocked(name) then qualities[#qualities+1]=name end
+  end
+  table.sort(qualities)
+  -- Each variant carries measured values, not a vanilla quality multiplier.
+  local function put(p,kind,d,measure)
     d.kind=kind
     d.size={p.tile_width,p.tile_height}
+    if measure then
+      for k,v in pairs(measure("normal")) do d[k]=v end
+      if not locked[p.name] and #qualities>0 then
+        d.qualities={}
+        for _,q in ipairs(qualities) do d.qualities[q]=measure(q) end
+      end
+    end
     items[p.name]=d
+  end
+  local function container(p)
+    return function(q) return {slots=p.get_inventory_size(defines.inventory.chest,q),wire=p.get_max_circuit_wire_distance(q)} end
   end
   local function intersect(groups,v)
     local next_groups={}
@@ -66,8 +82,10 @@ local function capture(force)
         put(p,'loader',{speed=p.belt_speed*480})
       end
     elseif p.items_to_place_this and not p.hidden then
-      if (name=='wooden-chest' and k=='container') or (name=='requester-chest' and k=='logistic-container' and p.logistic_mode=='requester') then
-        put(p,'startup-box',{slots=p.get_inventory_size(defines.inventory.chest,'normal'),wire=p.get_max_circuit_wire_distance('normal')})
+      if k=='container' and p.tile_width==1 and p.tile_height==1 and p.get_inventory_size(defines.inventory.chest,'normal') then
+        put(p,'startup-box',{},container(p))
+      elseif name=='requester-chest' and k=='logistic-container' and p.logistic_mode=='requester' then
+        put(p,'startup-box',{},container(p))
       elseif name=='roboport' and k=='roboport' and p.electric_energy_source_prototype and prototypes.item['logistic-robot'] then
         put(p,'roboport',{radius=p.logistic_radius,robots=p.get_inventory_size(defines.inventory.roboport_robot,'normal'),
           watts=p.get_max_energy_usage('normal')*60+p.electric_energy_source_prototype.drain*60})
@@ -80,9 +98,10 @@ local function capture(force)
           end
         end
         if inputs and outputs then
-          put(p,'startup-pump',{inputs=inputs,outputs=outputs,wire=p.get_max_circuit_wire_distance('normal'),
-            per_tick=p.get_pumping_speed('normal'),
-            watts=p.get_max_energy_usage('normal')*60+p.electric_energy_source_prototype.drain*60})
+          put(p,'startup-pump',{inputs=inputs,outputs=outputs},function(q)
+            return {wire=p.get_max_circuit_wire_distance(q),per_tick=p.get_pumping_speed(q),
+              watts=p.get_max_energy_usage(q)*60+p.electric_energy_source_prototype.drain*60}
+          end)
         end
       elseif name=='decider-combinator' and k=='decider-combinator' then
         put(p,'startup-control',{wire=p.get_max_circuit_wire_distance('normal')})
@@ -97,16 +116,19 @@ local function capture(force)
       elseif k=='inserter' and p.electric_energy_source_prototype then
         local research=p.bulk and force.bulk_inserter_capacity_bonus or force.inserter_stack_size_bonus
         put(p,'arm',{pickup=loc(p.inserter_pickup_position),drop=loc(p.inserter_drop_position),
-          rotation=p.get_inserter_rotation_speed('normal'),extension=p.get_inserter_extension_speed('normal'),
           bulk=p.bulk,hand=1+p.inserter_stack_size_bonus+(p.uses_inserter_stack_size_bonus and research or 0),
-          full=p.wait_for_full_hand,vectors=vectors(p),filters=p.filter_count or 0,wire=p.get_max_circuit_wire_distance('normal'),
-          idle_watts=p.electric_energy_source_prototype.drain*60,
-          watts=p.get_max_energy_usage('normal')*60+p.electric_energy_source_prototype.drain*60})
+          full=p.wait_for_full_hand,vectors=vectors(p),filters=p.filter_count or 0,
+          belt_stack=p.inserter_max_belt_stack_size,match_stack=p.grab_less_to_match_belt_stack,
+          idle_watts=p.electric_energy_source_prototype.drain*60},function(q)
+            return {rotation=p.get_inserter_rotation_speed(q),extension=p.get_inserter_extension_speed(q),
+              wire=p.get_max_circuit_wire_distance(q),watts=p.get_max_energy_usage(q)*60+p.electric_energy_source_prototype.drain*60}
+          end)
       elseif k=='electric-pole' then
-        put(p,'pole',{radius=p.get_supply_area_distance('normal'),wire=p.get_max_wire_distance('normal'),
-          connections=p.auto_connect_up_to_n_wires})
+        put(p,'pole',{connections=p.auto_connect_up_to_n_wires},function(q)
+          return {radius=p.get_supply_area_distance(q),wire=p.get_max_wire_distance(q),circuit=p.get_max_circuit_wire_distance(q)}
+        end)
       elseif k=='logistic-container' and p.logistic_mode=='passive-provider' then
-        put(p,'chest',{slots=p.get_inventory_size(defines.inventory.chest,'normal')})
+        put(p,'chest',{},container(p))
       elseif k=='storage-tank' and #p.fluidbox_prototypes==1 then
         local box=p.fluidbox_prototypes[1]
         local ports={}
@@ -118,7 +140,9 @@ local function capture(force)
           ports[#ports+1]={v.positions[1].x,v.positions[1].y,v.direction}
         end
         if supported and categories and #categories>0 then
-          put(p,'tank',{wire=p.get_max_circuit_wire_distance('normal'),volume=box.get_volume('normal'),ports=ports,categories=categories})
+          put(p,'tank',{ports=ports,categories=categories},function(q)
+            return {wire=p.get_max_circuit_wire_distance(q),volume=box.get_volume(q)}
+          end)
         end
       elseif k=='pipe' or k=='pipe-to-ground' then
         local links={}
@@ -139,6 +163,7 @@ local function capture(force)
     if locked[name] then v.locked=true end
     if v.kind=="belt" then v.open_inlet=locked["constant-combinator"] or locked[v.tunnel] end
   end
-  return {schema='factorycc.hardware.v1',mods=script.active_mods,items=items,circuit_reach=reach,locked=locked}
+  return {schema='factorycc.hardware.v1',mods=script.active_mods,items=items,circuit_reach=reach,
+    belt_stack_limit=1+force.belt_stack_size_bonus,locked=locked}
 end
 return capture

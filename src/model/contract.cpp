@@ -10,7 +10,7 @@ namespace {
 constexpr int machineLimit=4096;
 constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
     "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
-    "reliability","risk_horizon","planet"};
+    "reliability","risk_horizon","planet","stack_multipliers"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
     {"samples",2,2,32},{"workers",2,1,16},{"passes",32,1,512}};
@@ -227,7 +227,7 @@ void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
-             "reliability","risk_horizon","grid_import","eligible_planets","heat"},fcc::tr("生产 IR","Production IR"));
+             "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers"},fcc::tr("生产 IR","Production IR"));
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
@@ -291,6 +291,24 @@ void validate(const J& ir){
     }
     ensure(!ir.contains("grid_import")||objectives.contains("custom-electric-power"),fcc::tr("缺少厂内发电工序","Missing on-site generation"));
     const bool grouped=ir.contains("surplus_output");
+    if(ir.contains("stack_multipliers")){
+        const auto& multipliers=ir.at("stack_multipliers");
+        ensure(multipliers.is_object(),fcc::tr("请按物品填写堆叠倍数","Specify stack multipliers by item"));
+        for(auto& [k,factor]:multipliers.items()){
+            ensure(nets.contains(k)&&nets.at(k).contains("stack_size")&&nets.at(k).contains("stack_base"),
+                fcc::tr("缺少物品的每格容量，请重新同步 ","Missing stack size. Sync the plan again: ")+k);
+            const auto& item=nets.at(k);
+            int measured=number(item.at("stack_size"),1,INT_MAX,fcc::tr("游戏每格容量","Game stack limit"));
+            int base=number(item.at("stack_base"),1,INT_MAX,fcc::tr("堆叠基数","Base stack size"));
+            double size=positive(factor,fcc::tr("堆叠倍数 ","Stack multiplier: ")+k)*base;
+            if(!isfinite(size)||size>measured+1.e-8)throw Issue(Outcome::Infeasible,"STACK_LIMIT",
+                localizedFormat("{} 每格 {} × {} 超过游戏实测上限 {}，请减小倍数或留空使用实测值。",
+                    "{} requests {} × {} items per slot, above the game limit of {}. Reduce the multiplier or leave it blank.",
+                    k,base,factor.get<double>(),measured),{{"item",k},{"base",base},{"multiplier",factor},{"measured",measured}});
+            ensure(size>=1&&abs(size-round(size))<=1.e-8,
+                fcc::tr("每格容量必须为正整数 ","Items per slot must be a positive integer: ")+k);
+        }
+    }
     if(grouped)ensure(one(str(ir.at("surplus_output")),{"top-right","bottom-right"}),fcc::tr("副产物出口位置无效","Invalid byproduct outlet position"));
     for(auto& [k,v]:nets.items()){
         bool fluid=v.at("kind")=="fluid";
@@ -301,7 +319,8 @@ void validate(const J& ir){
              fcc::tr("温度管网与流体原型不符 ","Temperature network does not match the fluid prototype: ")+k);
         if(v.contains("stack_size")){
             ensure(!fluid,fcc::tr("流体不能设置物品堆叠数 ","Fluids cannot have an item stack size: ")+k);
-            number(v.at("stack_size"),1,1000000,fcc::tr("物品堆叠数 ","Item stack size: ")+k);
+            number(v.at("stack_size"),1,INT_MAX,fcc::tr("物品堆叠数 ","Item stack size: ")+k);
+            if(v.contains("stack_base"))number(v.at("stack_base"),1,INT_MAX,fcc::tr("堆叠基数 ","Base stack size: ")+k);
         }
         if(v.contains("spoil")){
             auto& life=v.at("spoil");
@@ -670,6 +689,7 @@ J prepareForm(const J& ir,const Catalog& catalog){
     for(auto& [k,n]:ir.at("nets").items()){
         if(n.at("supply")>0)supplies[k]=n;
         if(n.contains("spoil"))form["perishable"][k]=n.at("spoil");
+        if(n.contains("stack_base"))form["stacks"][k]={{"base",n.at("stack_base")},{"measured",n.at("stack_size")}};
         if(n.at("demand")>0)targets[k]=n.at("demand");
         if(n.contains("surplus"))form["surplus"][k]=n.at("surplus");
     }

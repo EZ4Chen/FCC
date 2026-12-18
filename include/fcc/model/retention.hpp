@@ -8,6 +8,19 @@
 #include <string>
 
 namespace retention {
+// stack_size is the actual prototype limit. A player may budget fewer
+// items per slot without changing recipe quantities or the game's limit.
+inline int slotSize(const nlohmann::json& ir,const std::string& key){
+    const auto& net=ir.at("nets").at(key);
+    if(ir.contains("stack_multipliers")&&ir.at("stack_multipliers").contains(key)){
+        double perSlot=net.at("stack_base").get<double>()*ir.at("stack_multipliers").at(key).get<double>();
+        if(!std::isfinite(perSlot)||perSlot<1||perSlot>net.at("stack_size").get<double>()+1.e-8||
+           std::abs(perSlot-std::round(perSlot))>1.e-8)
+            throw std::invalid_argument(fcc::tr("无效的每格物品数量 ","Invalid items per slot: ")+key);
+        return int(std::round(perSlot));
+    }
+    return net.value("stack_size",0);
+}
 enum class Port { none, incoming, returned, recycle, internal, dispatch };
 struct Rule {
     bool fluid=false,exported=false,returned=false,deficit=false;
@@ -89,7 +102,7 @@ inline Rules derive(const nlohmann::json& ir,const Loops& loops){
         if(!r.exported&&(r.fluid||!r.returned||(!r.deficit&&r.local==0&&r.fresh==0))){
             it=rules.erase(it);continue;
         }
-        r.stack=n.value("stack_size",0);
+        r.stack=slotSize(ir,k);
         r.delivery=n.at("demand");
         // Reserve one additional, indivisible lot past the working
         // inventory. Pump delay and simultaneous picks are added later.

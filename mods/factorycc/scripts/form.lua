@@ -71,6 +71,9 @@ return Locale.view(function(tr,lang)
     end
     c.rules=f.input_rules or {}
     c.limits={}
+    c.stacks={}
+    for k,q in pairs(f.stack_multipliers or {}) do c.stacks[k]=tostring(q) end
+    c.show_stacks=next(c.stacks)~=nil
     c.freshness={}
     c.reliability=f.reliability and tostring(f.reliability*100)
     c.horizon=f.risk_horizon and tostring(f.risk_horizon)
@@ -266,6 +269,21 @@ return Locale.view(function(tr,lang)
       end
     end
     label(parent,edge_hint(c.rules),W.DIM,w).name="edge_hint"
+    if c.form.stacks then
+      parent.add{type="checkbox",caption=tr("物品每格堆叠数","Items per inventory slot"),state=c.show_stacks,tags={cc="show_stacks"}}
+      if c.show_stacks then
+        label(parent,tr("留空使用实测值。倍数作用于所示基数，模组独有物品以实测值为基数。皮带层数另计。","Blank uses the measured limit. Multipliers use the base shown. Mod-only items use their measured size as the base. Belt layers are separate."),W.DIM,w)
+        for _,k in ipairs(keys(c.form.stacks)) do
+          local info=c.form.stacks[k]
+          local r=field(parent,title("item",k))
+          label(r,info.base.." × ",W.DIM)
+          local box=r.add{type="textfield",numeric=true,allow_decimal=true,allow_negative=false,
+            text=c.stacks[k] or "",tags={cc="stack_multiplier",key=k},tooltip=tr("每格堆叠倍数，留空自动","Slot multiplier, blank for automatic")}
+          box.style.width=74
+          label(r,tr("上限 ","Max ")..info.measured,W.DIM)
+        end
+      end
+    end
   end
   local function description(v,adjustable)
     if v.kind=="belt" then return number(v.speed)..tr("/s  ·  地下跨度 ","/s  ·  Span ")..v.span..(v.splitter and tr("  ·  可分流","  ·  Can split") or "") end
@@ -395,6 +413,8 @@ return Locale.view(function(tr,lang)
     elseif a=="single" then c.devices[k]={[value]=true}
     elseif a=="limit" then f.limit=tonumber(e.text)
     elseif a=="input_limit" then c.limits[k]=e.text~="" and e.text or nil
+    elseif a=="show_stacks" then c.show_stacks=e.state refresh=true
+    elseif a=="stack_multiplier" then c.stacks[k]=e.text~="" and e.text or nil
     elseif a=="freshness" then c.freshness[k]=e.text~="" and e.text or nil
     elseif a=="reliability" then c.reliability=e.text
     elseif a=="horizon" then c.horizon=e.text
@@ -466,6 +486,16 @@ return Locale.view(function(tr,lang)
       local seconds=tonumber(c.horizon)
       if not seconds or seconds<1 or seconds>86400 or seconds%1~=0 then error(tr("库存评估时长须为 1 到 86400 秒的整数。","Enter an assessment duration of 1 to 86400 whole seconds."),0) end
       out.risk_horizon=seconds
+    end
+    for k,text in pairs(c.stacks) do
+      local v=tonumber(text)
+      local info=c.form.stacks[k]
+      local n=v and v*info.base
+      if not n or n<1 or n>info.measured+1e-8 or math.abs(n-math.floor(n+0.5))>1e-8 then
+        error(k..tr(" 每格数量须为正整数，游戏上限为 "," requires a whole number of items per slot, up to ")..info.measured,0)
+      end
+      out.stack_multipliers=out.stack_multipliers or {}
+      out.stack_multipliers[k]=v
     end
     for k,text in pairs(c.freshness) do
       local value=tonumber(text)

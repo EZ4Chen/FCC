@@ -121,6 +121,13 @@ Plan Compiler::prepare(const J& snapshot)const{
     if(report)ensure(snapshot.contains("snapshot")&&(snapshot.at("snapshot").contains("evaluated")||
                       snapshot.at("snapshot").value("schema","")=="factorycc.production.v1"),fcc::tr("这份诊断报告不含可重放的生产计划。请查看错误阶段和原因。","This diagnostic report has no production plan to replay. See the failed stage and reason."));
     auto ir=lower(report?snapshot.at("snapshot"):snapshot);
+    // A multiplier refers to the unmodified prototype. Never multiply
+    // a large stack already supplied by a mod a second time.
+    auto& reference=(ir.at("mods").contains("space-age")?catalog.expansion:catalog.base).at("item_stack_sizes");
+    for(auto& [key,n]:ir.at("nets").items())if(n.contains("stack_size")){
+        string name=n.value("prototype",key);
+        n["stack_base"]=reference.contains(name)?reference.at(name):n.at("stack_size");
+    }
     validate(ir);
     if(report&&snapshot.contains("settings"))ir=fcc::apply(ir,snapshot.at("settings"));
     J form=prepareForm(ir,catalog);

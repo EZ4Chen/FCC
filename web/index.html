@@ -84,6 +84,11 @@
           <p data-en="Planned rates are for reference. Inlets for the same material share one limit per second. Leave blank for unlimited supply. Through belts count only local use." class="note">规划用量仅供参考。同种原料的所有入口共用每秒上限，留空不限。贯通带只计本厂取用量。</p>
           <div id="edges"></div>
           <p id="edgeHint" class="note"></p>
+          <details id="stackPanel" hidden>
+            <summary data-en="Items per inventory slot">物品每格堆叠数</summary>
+            <p class="note" data-en="Leave blank to use the game limit. Each multiplier applies to the base size shown. For mod-only items the reference is their measured size. Values must give a whole number up to the limit. Belt layers are set separately.">留空使用游戏实测值。倍数按所示基数计算，模组独有物品以实测值为基数。每格数量须为正整数，不能超过实测上限。皮带层数另计。</p>
+            <div id="stackRows"></div>
+          </details>
           <div id="reservePanel" hidden><hr><label data-en="Inventory feedback" class="check"><input id="reserve" type="checkbox">库存反馈</label>
             <p data-en="Reserve fluid for specific steps. Selected steps consume only the excess above the reserve. This mode fixes the machine list." class="note">为指定工序保留液体。只允许勾选的工序消耗高于保留线的余量。此模式固定设备清单。</p>
             <div id="reserveRows"></div>

@@ -1028,6 +1028,30 @@ void equipment(const J& hw){
 int main(){
     try{
         auto example=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON"));
+        {
+            auto mod=example;
+            mod["item_stack_sizes"]["iron-plate"]=2000;
+            auto plan=Compiler({}).prepare(mod);
+            auto settings=plan.form.at("settings");
+            ensure(plan.form.at("stacks").at("iron-plate").at("base")==100&&
+                   retention::slotSize(plan.source,"iron-plate")==2000,"lost stack-size mod");
+            for(double m:{20.,10.,.5}){
+                settings["stack_multipliers"]={{"iron-plate",m}};
+                auto revised=fcc::apply(plan.source,settings);
+                ensure(retention::slotSize(revised,"iron-plate")==100*m&&
+                       revised.at("nets")==plan.source.at("nets"),"multiplier changed prototype, targets or compounded");
+                auto again=Compiler({}).prepare(revised);
+                ensure(retention::slotSize(again.source,"iron-plate")==100*m,"stack multiplier applied twice");
+            }
+            settings["stack_multipliers"]["iron-plate"]=21;
+            try{
+                fcc::apply(plan.source,settings);
+                throw runtime_error("accepted fictitious inventory capacity");
+            }catch(const Issue& e){
+                ensure(e.outcome==Outcome::Infeasible&&e.code=="STACK_LIMIT"&&e.details.at("measured")==2000,
+                       "missing measured stack limit");
+            }
+        }
         auto qualityTarget=example;
         qualityTarget["planner"]["products"][0]["quality_proto"]={{"name","rare"}};
         try{

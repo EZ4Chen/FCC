@@ -423,6 +423,7 @@ function Snapshot.capture(packed, force, tr, config)
             local ticks=item.get_spoil_ticks("normal")
             if ticks>0 then
               local result=item.spoil_result
+              if result then snapshot.item_stack_sizes[result.name]=result.stack_size end
               local expiry=item.spoil_to_trigger_result
               perishable[id]={ticks=ticks,result=result and result.name,result_stack=result and result.stack_size,
                 trigger=expiry~=nil,hatch=hatch_result(expiry)}

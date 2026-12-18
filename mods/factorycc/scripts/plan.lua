@@ -229,7 +229,7 @@ end
 local Snapshot=require("scripts.snapshot")
 function P.context(player,g)
   local force=player.force
-  local signature={force.index,force.inserter_stack_size_bonus,force.bulk_inserter_capacity_bonus,
+  local signature={force.index,force.inserter_stack_size_bonus,force.bulk_inserter_capacity_bonus,force.belt_stack_size_bonus,
     force.laboratory_speed_modifier,force.laboratory_productivity_bonus,
     storage.research_epoch and storage.research_epoch[force.index] or 0}
   if script.active_mods.bobinserters then

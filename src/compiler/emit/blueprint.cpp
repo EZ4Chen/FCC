@@ -248,6 +248,8 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;
     result.summary["compiler"]=buildInfo();
+    for(auto& [k,n]:ir.at("nets").items())if(n.contains("stack_size"))
+        result.summary["stacks"][k]={{"measured",n.at("stack_size")},{"planned",retention::slotSize(ir,k)}};
     if(layout.contains("freshness"))result.summary["freshness"]=layout.at("freshness");
     if(layout.contains("heat"))result.summary["heat"]=layout.at("heat");
     if(ir.contains("risk_horizon"))

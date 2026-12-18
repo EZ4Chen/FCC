@@ -195,6 +195,17 @@ function showInputs(plan,s){
       $('edges').append(field)
     }
   }
+  $('stackPanel').hidden=!plan.stacks
+  $('stackPanel').open=!!s.stack_multipliers
+  $('stackRows').replaceChildren()
+  for(const [item,info] of Object.entries(plan.stacks||{})){
+    const field=numeric(label(item)+tr(' · 基数 ',' · Base ')+info.base+tr(' × 倍数',' × multiplier'),0,info.measured/info.base,'stack-'+item)
+    const input=field.lastChild
+    input.dataset.stack=item;input.required=false;input.step='any'
+    input.placeholder=tr('自动 · 每格 ','Auto · per slot ')+info.measured
+    input.value=s.stack_multipliers?.[item]??''
+    $('stackRows').append(field)
+  }
   $('reserve').checked=!!s.reserves?.length
   $('reservePanel').hidden=!keys(plan.consumers).length
   $('reserveRows').replaceChildren()
@@ -369,6 +380,16 @@ function settings(){
     fresh.push([el.dataset.fresh,el.valueAsNumber/100])
   }
   if(fresh.length)f.freshness=Object.fromEntries(fresh)
+  const stacks=[]
+  for(const el of $('stackRows').querySelectorAll('input'))if(el.value!==''||el.validity.badInput){
+    const key=el.dataset.stack,{base,measured}=state.plan.stacks[key],size=el.valueAsNumber*base
+    if(!(size>=1&&size<=measured+1e-8&&Math.abs(size-Math.round(size))<=1e-8)){
+      openTab('inputs');$('stackPanel').open=true;el.focus()
+      throw Error(label(key)+tr(' 每格数量须为正整数，游戏上限为 ',' requires a whole number of items per slot, up to ')+measured)
+    }
+    stacks.push([key,el.valueAsNumber])
+  }
+  if(stacks.length)f.stack_multipliers=Object.fromEntries(stacks)
   if($('reserve').checked){
     f.reserves=[]
     for(const row of $('reserveRows').children){

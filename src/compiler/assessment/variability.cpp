@@ -1,4 +1,5 @@
 #include "assessment/variability.hpp"
+#include <fcc/model/retention.hpp>
 
 namespace fcc::assessment {
 Routes measuredRoutes(const J& ir,const J& layout){
@@ -28,7 +29,7 @@ Routes measuredRoutes(const J& ir,const J& layout){
     for(auto& box:layout.at("stock")){
         auto k=str(box.at("item"));
         auto& entity=layout.at("entities").at(box.at("entity_id").get<int>()-1);
-        routes.at(k).boxes+=entity.at("bar").get<double>()*ir.at("nets").at(k).at("stack_size").get<double>();
+        routes.at(k).boxes+=entity.at("bar").get<double>()*retention::slotSize(ir,k);
     }
     return routes;
 }
