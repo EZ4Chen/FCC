@@ -291,7 +291,7 @@ local function native_process(tr,line,proto,quality)
       end
       launch.ingredients[2]={type="item",name=payload,amount=1}
       launch.products=item.rocket_launch_products
-      launch.landing={name=pad.name,type=pad.type,size={pad.tile_width,pad.tile_height},payload=payload}
+      launch.landing={name=pad.name,type=pad.type,size={pad.tile_width,pad.tile_height},grid=pad.build_grid_size,payload=payload}
     end
     return launch
   end

@@ -383,6 +383,7 @@ void validate(const J& ir){
         }
         if(type=="cargo-landing-pad"){
             auto& pad=m.at("landing");
+            number(pad.at("grid"),1,INT_MAX,fcc::tr("着陆平台建造网格","Landing pad build grid"));
             ensure(pad.at("type")==type&&pad.at("name")==m.at("machine")&&pad.at("size")==m.at("size")&&
                    count==1&&arrivals.empty()&&!m.contains("fuel")&&m.at("upgrades").empty()&&m.at("watts")==0&&
                    !m.at("ports").empty()&&ranges::all_of(m.at("ports"),[](auto& pin){return pin.at("side")=="out";}),

@@ -121,8 +121,14 @@ string blueprint(const J& ir,const J& layout){
     // Mods can change a vanilla furnace into a recipe-selectable assembler.
     // Use the installed prototype per line, including for modded furnaces.
     set<string> automatic;
+    string pad;
+    int grid=1;
     for(auto& m:ir.at("modules")){
         auto name=str(m.at("machine"));
+        if(m.contains("landing")){
+            pad=str(m.at("id"));
+            grid=m.at("landing").at("grid");
+        }
         if(m.contains("machine_type")?m.at("machine_type")!="assembling-machine":
            one(name,{"electric-furnace","steel-furnace","stone-furnace","recycler"}))
             automatic.insert(str(m.at("id")));
@@ -130,6 +136,15 @@ string blueprint(const J& ir,const J& layout){
     size_t index=0;
     for(auto& row:layout.at("machines")){
         if(automatic.contains(str(row.at(0))))entities.at(index).erase("recipe");
+        // Factorio snaps the pad on import. Shift the whole blueprint by
+        // the same integral offset so its adjacent arms stay adjacent.
+        if(grid>1&&row.at(0)==pad)for(auto axis:{"x","y"}){
+            auto offset=-int(floor(entities.at(index).at("position").at(axis).get<double>()))%grid;
+            if(offset)for(auto& e:entities){
+                auto& x=e.at("position").at(axis);
+                x=x.get<double>()+offset;
+            }
+        }
         ++index;
     }
     string name=str(ir.at("name"));

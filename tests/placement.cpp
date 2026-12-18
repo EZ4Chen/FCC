@@ -125,13 +125,22 @@ void exercise(const J& hw){
         auto pad=op("launch",1,.002,1.,J::array({pin("science",1000)}));
         pad.update(J{{"machine","cargo-landing-pad"},{"machine_type","cargo-landing-pad"},{"size",{8,8}},
                      {"electric",false},{"watts",0},{"landing",{{"type","cargo-landing-pad"},{"size",{8,8}},
-                     {"name","cargo-landing-pad"},{"payload","satellite"}}}});
+                     {"name","cargo-landing-pad"},{"grid",2},{"payload","satellite"}}}});
         silo["modules"]={machine,pad};
         silo["nets"]["satellite"]=item(.002);
         silo["nets"]["science"]=item(0.,2.);
         auto launch=run(silo);
         check(launch.layout.at("entities").at(0).at("launch_to_orbit_automatically")==true&&
               !launch.layout.at("entities").at(1).contains("recipe"),"rocket delivery must land at the pad");
+        auto placed=J::parse(fcc::decode(launch.code.substr(1))).at("blueprint").at("entities");
+        for(auto axis:{"x","y"}){
+            auto position=[&](const J& e){return e.at("position").at(axis).get<double>();};
+            double origin=position(placed.at(1));
+            check(std::fmod(origin,2.)==0,"landing pad not aligned to its build grid");
+            auto& original=launch.layout.at("entities");
+            for(size_t j=0;j<placed.size();++j)
+                check(position(placed[j])-origin==position(original[j])-position(original[1]),"pad snap moved adjacent transport");
+        }
         silo["modules"][1]["crafts"]=.003;
         silo["nets"]["science"]["demand"]=3.;
         bool rejected=false;
