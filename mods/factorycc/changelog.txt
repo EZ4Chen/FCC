@@ -10,14 +10,20 @@ Date: 2026-12-18
     - 易腐产线计入加工、运输和等待时间，支持过滤清理和按需供料。农业科技包按新鲜度换算维持研究目标所需的供应量。
     - 概率配方保留单批联产关系，可指定启动成功概率。易腐和概率产线增加事件模拟，用于估计断料、积压和恢复情况。
     - 地面工厂按星球和科技筛选设备，支持回收分流、换热与防冻接入、井内制造火箭组件和末端混合品质交付。
+    - 多产物配方可在机旁分流，也可分组或集中分拣。机列、合流点和筛选段可以分别排布。成品可按品质分带交付，报告列出出口位置和期望产率。
+    - 可选择中转箱、缓冲箱和设备品质。每格容量采用游戏实测值，允许在上限内设置倍率。传送带堆叠层数和机械臂抓取量分别核算。
     - English and Simplified Chinese are selected automatically. Each player can use their own Factorio language.
     - Fluid machines can connect directly or in series. Each network is checked separately. Power reports distinguish installed capacity, internal demand and net export.
     - Perishable plans account for time in transit and storage. Agricultural science pack demand scales with freshness to preserve the research target.
     - Set a startup confidence target for random outputs. Event simulation estimates shortages, stock buildup and recovery for random and perishable production.
     - Ground layouts account for planet and technology constraints, recycling, heat connections, in-silo rocket parts and mixed-quality final outputs.
+    - FCC compares local, grouped and shared sorting for multiple products. Machine rows and filter sections can move independently. Separate final belts by quality to see each outlet and its expected rate.
+    - Choose transfer and buffer chests and equipment quality. Slot capacity uses the measured item limit. Set a multiplier up to that limit. Belt stacking and inserter hand size are calculated separately.
   Changes:
     - 自动搜索提供快速、标准、精细三档，在总预算内根据首轮结果调整试排。报告区分规划不可行、暂不支持、预算内未找到方案和编译错误。
     - Mod 与后端核对完整构建号。悬停游戏内 FCC 标题和连接状态可查看版本，后端可运行 FactoryCC.exe --version。
+    - 推荐布局时综合考虑面积、用料采集工时和外形偏差。玩家指定的面积上限仍然有效。
+    - Layout selection considers area, material gathering time and shape together. The specified area limit still applies.
     - Automatic search adjusts trials within the selected budget. Reports distinguish infeasible plans, unsupported requests, exhausted searches and compiler errors.
     - The mod and backend check the full build ID. Hover over the FCC title or connection status and compare it with FactoryCC.exe --version.
   Bugfixes:
