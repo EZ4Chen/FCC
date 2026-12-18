@@ -62,7 +62,7 @@ int exportStack(const Problem& p,const FactoryState& s,const Track& t,const Tap&
     int hand=p.hw.hand(a,t.key);
     for(int n=1;n<hand&&n<=255;++n){
         if(a.bulk&&p.hw.movingRate(a,t.key,t.tier,false,n)+eps<peak)continue;
-        if(arm.stroke.rate(a,n)+eps>=peak&&n+eps>=peak*(period+(burst+n-1)/p.hw.capacity(t.tier)))return n;
+        if(arm.stroke.rate(a,n)+eps>=peak&&n+eps>=peak*(period+(burst+n-1)/p.hw.capacity(t.key,t.tier)))return n;
     }
     return 0;
 }
@@ -120,7 +120,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
             auto& arm=s.assets[u.arm];
             // Only slow an unshared arm whose peak demand at nameplate speed
             // remains well below a single-item swing rate.
-            if(u.buffer<0&&!arm.stroke.active()&&p.hw.at(arm.name).reach==1&&!p.hw.at(arm.name).bulk&&s.tracks[id].mate<0&&
+            if(u.buffer<0&&!p.hw.at(arm.name).full&&!arm.stroke.active()&&p.hw.at(arm.name).reach==1&&!p.hw.at(arm.name).bulk&&s.tracks[id].mate<0&&
                peakRate(p,s,u)<=.45+eps){
                 auto cheaper=p.hw.pick(c.key,peakRate(p,s,u),1,true,u.machine>=0&&p.module(u.machine).filtered.contains(c.key));
                 int saving=p.hw.at(arm.name).weight-cheaper.arm->weight;
@@ -154,8 +154,8 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
         int portTier=c.tier;
         if(exporting&&!c.opposedOutput&&c.tracks.size()==1&&!c.path.empty()){
             auto& last=s.assets.at(c.path.back());
-            int grade=p.hw.tier(c.output);
-            if(grade<c.tier&&abs(p.hw.capacity(grade)-c.output)<=eps&&
+            int grade=p.hw.tier(c.key,c.output);
+            if(grade<c.tier&&abs(p.hw.capacity(c.key,grade)-c.output)<=eps&&
                last.p==c.boundary&&!last.kind&&!last.branchSide&&!taps.contains(last.p)&&
                ranges::all_of(s.tracks.at(c.tracks.front()).taps,[&](const Tap& u){
                    return u.machine>=0&&u.buffer<0&&!p.module(u.machine).stochastic.contains(c.key)&&
@@ -167,8 +167,8 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
             for(int i=0;i<int(path.size());i++){
                 int id=path[i];auto& a=s.assets[id];
                 if(a.branchSide){load-=taps.at(a.p);continue;}
-                int grade=sources?c.tier:clamp(p.hw.tier(load*1.07),1,beltGrade(p,a));
-                if(c.laneSupply)grade=p.hw.tier(laneLoads.at(a.p));
+                int grade=sources?c.tier:clamp(p.hw.tier(c.key,load*1.07),1,beltGrade(p,a));
+                if(c.laneSupply)grade=p.hw.tier(c.key,laneLoads.at(a.p));
                 if(auto it=taps.find(a.p);it!=taps.end()){
                     if(it->second<0)--sources;
                     else load-=it->second;

@@ -131,7 +131,7 @@ struct Netlist {
                 if(total<sink.count)continue;
                 // Even a narrow stream needs no belt when every producer and
                 // consumer can be matched one-to-one with no other consumer.
-                if(need<=p.hw.lane()+eps&&(total!=sink.count||consumers.at(x.key)!=sink.count))continue;
+                if(need<=p.hw.lane(x.key)+eps&&(total!=sink.count||consumers.at(x.key)!=sink.count))continue;
                 int left=sink.count;
                 for(auto& a:src){a.n=sink.count*a.m->count/total;left-=a.n;}
                 stable_sort(src.begin(),src.end(),[&](auto& a,auto& b){
@@ -467,7 +467,7 @@ struct Mapping {
                     int n=min({depth,p.limit,int(row.devices.size())-begin});
                     for(int j=1;j<n;++j)if(choice.cuts.contains(row.devices[begin+j]))n=j;
                     for(auto& pin:m.pins){
-                        double cap=pin.fluid?fluidPortRate:p.hw.capacity(p.maxTier,true);
+                        double cap=pin.fluid?fluidPortRate:p.hw.capacity(pin.key,p.maxTier,true);
                         double rate=abs(graph.rate(p,row.devices[begin],pin.key));
                         if(rate*n>cap+eps)n=max(1,int((cap+eps)/rate));
                     }
@@ -524,7 +524,7 @@ struct Mapping {
                         }
                         continue;
                     }
-                    double limit=p.boundary.at(x.key)>0?p.hw.capacity(p.maxTier,true):p.hw.lane();
+                    double limit=p.boundary.at(x.key)>0?p.hw.capacity(x.key,p.maxTier,true):p.hw.lane(x.key);
                     double peak=0,sum=0;
                     for(int i:ids){
                         double q=abs(graph.rate(p,i,x.key));
@@ -748,7 +748,7 @@ struct Mapping {
         bool cleanup=p.perish.contains(key)&&!p.perish.at(key).result.empty();
         int pitch=ports.size()==4?6:ports.size()==3?(cleanup?5:4):3;
         b.size={7+pitch*(count-1),7};
-        bool singleLane=ranges::all_of(ports,[&](auto& entry){return abs(entry.second)<=p.hw.lane()+eps;});
+        bool singleLane=ranges::all_of(ports,[&](auto& entry){return abs(entry.second)<=p.hw.lane(key)+eps;});
         map<retention::Port,int> rails;
         for(int i=0;i<count;++i){
             Point center{3+pitch*i,3};
@@ -768,7 +768,7 @@ struct Mapping {
                 // A single-lane bank can use two continuous rails. On a
                 // two-lane bank leave both approaches reversible by station.
                 Tap tap{-1,center+axis*2,q,id,-1,box};
-                if(singleLane&&d%2==0&&flow<=p.hw.capacity(1)+eps){
+                if(singleLane&&d%2==0&&flow<=p.hw.capacity(key,1)+eps){
                     auto [it,added]=rails.emplace(role,int(b.tracks.size()));
                     if(!added){b.tracks[it->second].taps.push_back(tap);continue;}
                 }
@@ -823,7 +823,7 @@ struct Mapping {
                 for(auto& t:b.tracks){
                     reuse+=a.sum.contains(t.key);
                     a.peak[t.key]=max(a.peak[t.key],-t.rate());
-                    double cap=p.hw.capacity(1,p.boundary.at(t.key)>0);
+                    double cap=p.hw.capacity(t.key,1,p.boundary.at(t.key)>0);
                     if((a.sum[t.key]-=t.rate())>cap+eps)legal=false;
                 }
                 if(!legal||a.sum.size()>3||ranges::any_of(a.peak,[&](auto& v){return v.second>min(4.8,p.hw.limit(1,v.first))+eps;})||
@@ -896,7 +896,7 @@ struct Mapping {
                 (p.hw.chestSide>1||graph.consumers.contains(key)||p.outgoing(key)>0)){
             double q=-p.storage(key);
             int side=p.hw.chestSide;
-            int count=max(1,int(ceil(-q/p.hw.lane()-eps)));
+            int count=max(1,int(ceil(-q/p.hw.lane(key)-eps)));
             for(int j=0;j<count;++j){
                 Bank b;
                 int n=max(1,int(ceil(-q/(count*min(4.8,p.hw.limit(1,key)))-eps)));
@@ -932,7 +932,7 @@ struct Mapping {
                 double q=-graph.rate(p,i,pin.key);
                 need+=q;peak=max(peak,q);
             }
-            double cap=p.boundary.at(pin.key)>0?p.hw.capacity(p.maxTier,true):p.hw.lane();
+            double cap=p.boundary.at(pin.key)>0?p.hw.capacity(pin.key,p.maxTier,true):p.hw.lane(pin.key);
             if(need>0&&need<=cap+eps&&peak<=2.5+eps&&inner.size()<2)inner.push_back(pin.key);
             else outer.push_back(pin.key);
         }
@@ -1148,7 +1148,7 @@ struct Mapping {
                     if(rate<=eps)continue;
                 }
             }
-            double limit=p.boundary.at(key)>0?p.hw.capacity(p.maxTier,true):p.hw.lane();
+            double limit=p.boundary.at(key)>0?p.hw.capacity(key,p.maxTier,true):p.hw.lane(key);
             bool terminal=abs(p.boundary.at(key)+rate)<=eps&&!p.entry(key).through&&!p.retention.contains(key);
             if(!terminal&&!p.localFuel.contains(key)&&graph.carried.contains(key)&&graph.carried.at(key)>(balanced?1.:2.)*limit+eps)limit/=2;
             const auto& cuts=feeds.get(id,key);
@@ -1543,7 +1543,7 @@ struct Mapping {
             auto terminal=[&](const string& k){
                 if(graph.rate(p,ids[first],k)>=0||p.entry(k).through||p.outgoing(k)>0||p.retention.contains(k)||feeds.counts.contains(k))return false;
                 if(graph.consumers.at(k)==n)return true;
-                if(graph.carried.contains(k)&&graph.carried.at(k)>p.hw.lane()+eps)return false;
+                if(graph.carried.contains(k)&&graph.carried.at(k)>p.hw.lane(k)+eps)return false;
                 for(auto& bank:banks)for(auto& t:bank.tracks)if(t.key==k&&t.mate>=0)return false;
                 return true;
             };
@@ -1601,7 +1601,7 @@ struct Mapping {
         if(n==1&&row.via.empty()&&z>=3&&feeds.split(ids[first]))return cell(ids[first],solids);
         if(n==1&&row.via.empty()&&liquids>=2&&z>=3&&solids.size()>4)return cell(ids[first],solids);
         if(n==1&&liquids==1&&z>=3&&(solids.size()>=4||(!solids.empty()&&
-           (abs(graph.rate(p,ids[first],solids.front()))>min(p.hw.lane()/2,4.8*z)+eps||
+           (abs(graph.rate(p,ids[first],solids.front()))>min(p.hw.lane(solids.front())/2,4.8*z)+eps||
             (solids.size()>1&&abs(graph.rate(p,ids[first],solids[1]))>p.hw.limit(2,solids[1])+eps)))))
             return cell(ids[first],solids);
         if(n==1&&!liquids&&row.via.empty()&&z>=3&&

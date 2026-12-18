@@ -65,6 +65,36 @@ void exercise(const J& hw){
             op("split",4,1.,4.,{pin("feed",-1),pin("seed",.1,.1),pin("salt",.9,.9)}),
             op("convert",6,.3,20.,{pin("seed",-6),pin("seed",7),pin("salt",-5),pin("salt",2)})}}};
     {
+        auto layered=ir;
+        layered["modules"]=J::array({op("part",1,1.,1.,{pin("feed",-1),pin("part",1)})});
+        layered["nets"]={{"feed",item(1.)},{"part",item(0,1.)}};
+        layered["belt_stacks"]={{"feed",4},{"part",3}};
+        auto fails=[&](const char* code){
+            try{run(layered);}catch(const fcc::Issue& e){return e.code==code;}
+            return false;
+        };
+        layered["hardware"]["belt_stack_limit"]=1;
+        check(fails("BELT_STACK_LIMIT"),"unresearched belt stacking accepted");
+        layered["hardware"]["belt_stack_limit"]=4;
+        check(fails("BELT_STACK_INSERTER"),"ordinary arm credited with stacked output");
+        auto& items=layered["hardware"]["items"];
+        items["stack-inserter"]=items.at("bulk-inserter");
+        items["stack-inserter"].update(J{{"belt_stack",4},{"full",true},{"hand",16},{"match_stack",true}});
+        layered["allowed_devices"]={{"arms",{"fast-inserter","stack-inserter"}},{"belts",{"transport-belt"}}};
+        auto built=run(layered);
+        bool inlet=false,drop=false;
+        for(auto& v:built.layout.at("ports"))if(v.at("role")=="input"){
+            inlet=v.at("capacity")==60&&v.at("stack_height")==4&&v.at("rate")==15;
+        }
+        for(auto& e:built.layout.at("entities"))if(e.at("name")=="stack-inserter")
+            drop|=e.at("override_stack_size")==3;
+        check(inlet&&drop,"belt stack contract or physical deposit missing");
+        layered["belt_stacks"].erase("part");
+        auto ordinary=run(layered);
+        for(auto& v:ordinary.layout.at("ports"))if(v.at("role")=="output")
+            check(v.at("capacity")==15&&!v.contains("stack_height"),"stacked inlet changed ordinary output density");
+    }
+    {
         auto high=ir;
         high["modules"]=J::array({op("part",1,1.,1.,{pin("feed",-1),pin("part",1)})});
         high["modules"][0]["quality"]="rare";

@@ -20,14 +20,15 @@ struct BeltSpan {
             for(size_t i=0;i<path.size();++i){
                 auto& a=s.assets.at(path[i]);
                 int tier=a.branchSide?p.hw.splitters.at(a.name):p.hw.grades.at(a.name);
-                double rate=p.hw.capacity(tier,true);
+                double rate=p.hw.capacity(c.key,tier,true);
                 speed=min(speed,rate);
                 current.tier=tier;
                 positions[a.p]=current;
                 int tiles=i+1==path.size()?1:max(1,distance(a.p,s.assets.at(path[i+1]).p));
-                current.seconds+=tiles*8/rate;
-                current.slots+=tiles*8;
-                slots+=tiles*8;
+                double carried=tiles*8.*p.hw.layers(c.key);
+                current.seconds+=carried/rate;
+                current.slots+=carried;
+                slots+=carried;
             }
             return current;
         };

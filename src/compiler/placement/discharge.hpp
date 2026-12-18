@@ -21,7 +21,7 @@ inline Bank Mapping::discharge(int id){
         q+=back;
         if(q<=eps)continue;
         auto arm=p.hw.pick(key,q,1,false,true);
-        int count=max(1,int(ceil(q/min(arm.rate,p.hw.lane())-eps)));
+        int count=max(1,int(ceil(q/min(arm.rate,p.hw.lane(key))-eps)));
         if(count>32)throw Blocked("inserter capacity",-1,key);
         for(int j=0;j<count;++j)outputs.push_back({key,q/count});
     }
@@ -48,7 +48,7 @@ inline Bank Mapping::discharge(int id){
             staged=stageTransfers(id,keys);
             if(staged)modes.push_back("staged");
         }
-        if(count<=2*m.dimensions.y&&intake<=p.hw.capacity(p.maxTier,true)+eps&&
+        if(count<=2*m.dimensions.y&&intake<=p.hw.capacity(input,p.maxTier,true)+eps&&
            (outputs.size()<=2||transferFor(2,0)))modes.push_back("sorter");
     }
     if(m.draw.empty()||!m.freshness.empty())modes.push_back("parallel");
@@ -69,7 +69,7 @@ inline Bank Mapping::discharge(int id){
             auto pick=p.hw.pick(key,q,1,false,m.filtered.contains(key));
             bool external=q<0&&!p.retention.contains(key)&&p.boundary.at(key)>0;
             double speed=p.hw.movingRate(*pick.arm,key,external?p.maxTier:p.hw.count(),external);
-            double limit=external?p.hw.capacity(p.maxTier,true):p.hw.lane();
+            double limit=external?p.hw.capacity(key,p.maxTier,true):p.hw.lane(key);
             if(q>0||(!p.centralized&&!p.entry(key).through))limit=min(limit,2*speed);
             if(abs(q)>8*limit+eps)throw Blocked("face capacity",-1,key);
             int n=max(1,int(ceil(abs(q)/limit-eps)));
@@ -95,7 +95,7 @@ inline Bank Mapping::discharge(int id){
             if(n==1||first->hands!=2)continue;
             if(slots<0){
                 double speed=p.hw.movingRate(*first->pick.arm,pin.key,p.hw.count(),false);
-                double limit=min(2*speed,p.hw.lane());
+                double limit=min(2*speed,p.hw.lane(pin.key));
                 if(limit<=speed+eps)continue;
                 int light=min(-slots,int(floor((n*limit-rate)/(limit-speed)+eps)));
                 double total=(n-light)*limit+light*speed;

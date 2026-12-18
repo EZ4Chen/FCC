@@ -33,7 +33,7 @@ vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
             double peak=0;
             for(int id:row.devices)peak=max(peak,abs(graph.rate(p,id,x.key)));
             double capacity=x.fluid?fluidPortRate:p.boundary.at(x.key)>0?
-                p.hw.capacity(p.maxTier,true):p.hw.lane();
+                p.hw.capacity(x.key,p.maxTier,true):p.hw.lane(x.key);
             if(!x.fluid&&graph.carried.contains(x.key)&&graph.carried.at(x.key)>
                (choice.balanced?1.:2.)*capacity+eps)capacity/=2;
             if(peak*side.length>capacity+eps)side.length=int((capacity+eps)/peak);

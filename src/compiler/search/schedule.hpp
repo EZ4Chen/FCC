@@ -38,7 +38,7 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
         if(c.input==0||sharedInlet(s,c)){
             double q=c.input;
             for(int id:c.tracks)if(s.tracks[id].rate()>0)q+=s.tracks[id].rate();
-            double capacity=p.hw.capacity(c.tier)*(c.laneSupply?2.:1.);
+            double capacity=p.hw.capacity(c.key,c.tier)*(c.laneSupply?2.:1.);
             if(q>(c.through?c.input:capacity)+eps)continue;
         }
         auto savings=freePickups(p,s,c);
@@ -142,7 +142,7 @@ void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
         }
         for(int i:{0,1})filled[i]+=side[i];
     }
-    if(max(filled[0],filled[1])>p.hw.lane()+eps)throw Blocked("deposit lane capacity",-1,c.key);
+    if(max(filled[0],filled[1])>p.hw.lane(c.key)+eps)throw Blocked("deposit lane capacity",-1,c.key);
 }
 void assignPorts(const Problem& p,FactoryState& s){
     for(auto& c:s.circuits)if(!c.fluid){
@@ -155,7 +155,7 @@ void assignPorts(const Problem& p,FactoryState& s){
             }
             // Routing can turn at a tap. Reserve the possible merged
             // lane here, then size each tile from its installed direction.
-            c.tier=p.hw.tier(max(load.peak,min(combined,p.hw.lane())));
+            c.tier=p.hw.tier(c.key,max(load.peak,min(combined,p.hw.lane(c.key))));
             if(c.tier>p.hw.count())throw Blocked("deposit lane capacity",-1,c.key);
             for(int id:c.tracks)s.tracks[id].tier=c.tier;
         }

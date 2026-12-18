@@ -660,7 +660,7 @@ struct Reader {
                 doc["nets"][key]["stack_size"]=size;
         for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_tier","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
                     "regulation","signals","reserves","input_limits","optimize_beacons","optimization","freshness",
-                    "reliability","risk_horizon","stack_multipliers"})if(snap.contains(k))doc[k]=snap.at(k);
+                    "reliability","risk_horizon","stack_multipliers","belt_stacks"})if(snap.contains(k))doc[k]=snap.at(k);
         return doc;
     }
 };

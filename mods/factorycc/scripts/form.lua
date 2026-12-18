@@ -80,7 +80,9 @@ return Locale.view(function(tr,lang)
     c.limits={}
     c.stacks={}
     for k,q in pairs(f.stack_multipliers or {}) do c.stacks[k]=tostring(q) end
-    c.show_stacks=next(c.stacks)~=nil
+    c.layers={}
+    for k,q in pairs(f.belt_stacks or {}) do c.layers[k]=tostring(q) end
+    c.show_stacks=next(c.stacks)~=nil or next(c.layers)~=nil
     c.freshness={}
     c.reliability=f.reliability and tostring(f.reliability*100)
     c.horizon=f.risk_horizon and tostring(f.risk_horizon)
@@ -277,9 +279,13 @@ return Locale.view(function(tr,lang)
     end
     label(parent,edge_hint(c.rules),W.DIM,w).name="edge_hint"
     if c.form.stacks then
-      parent.add{type="checkbox",caption=tr("物品每格堆叠数","Items per inventory slot"),state=c.show_stacks,tags={cc="show_stacks"}}
+      parent.add{type="checkbox",caption=tr("物品堆叠与传送带层数","Inventory and belt stacks"),state=c.show_stacks,tags={cc="show_stacks"}}
       if c.show_stacks then
         label(parent,tr("留空使用实测值。倍数作用于所示基数，模组独有物品以实测值为基数。皮带层数另计。","Blank uses the measured limit. Multipliers use the base shown. Mod-only items use their measured size as the base. Belt layers are separate."),W.DIM,w)
+        local cap=c.form.belt_stack_limit or 1
+        if cap>1 then
+          label(parent,tr("带上默认单层。入口须按所填层数供料，厂内放料须允许使用堆叠机械臂。","Belts default to one layer. Supply the specified layers at the inlet. Internal deposits require an enabled stack inserter."),W.DIM,w)
+        end
         for _,k in ipairs(keys(c.form.stacks)) do
           local info=c.form.stacks[k]
           local r=field(parent,title("item",k))
@@ -288,6 +294,11 @@ return Locale.view(function(tr,lang)
             text=c.stacks[k] or "",tags={cc="stack_multiplier",key=k},tooltip=tr("每格堆叠倍数，留空自动","Slot multiplier, blank for automatic")}
           box.style.width=74
           label(r,tr("上限 ","Max ")..info.measured,W.DIM)
+          if cap>1 then
+            label(r,tr("带上层数 1–","Belt layers 1–")..cap,W.DIM)
+            r.add{type="textfield",numeric=true,allow_decimal=false,allow_negative=false,
+              text=c.layers[k] or "",tags={cc="belt_layers",key=k},tooltip=tr("留空为单层","Blank means one layer")}.style.width=52
+          end
         end
       end
     end
@@ -297,7 +308,7 @@ return Locale.view(function(tr,lang)
     if v.kind=="pole" then return v.size[1].." × "..v.size[2]..tr("  ·  供电半径 ","  ·  Supply radius ")..v.radius..tr("  ·  线长 ","  ·  Wire reach ")..v.wire end
     if v.kind=="arm" then
       local reach=adjustable and v.adjustment and tr("可达 ","Reach ")..v.adjustment or tr("固定 ","Fixed ")..W.count(v.reach," 格","tile")
-      return reach..tr("  ·  抓取 ","  ·  Hand ")..v.hand.."  ·  "..number(v.rotation*21600)..tr("°/秒  ·  ","°/s  ·  ")..number(v.watts/1000).." kW"..(v.full and tr("  ·  满手再转运","  ·  Waits for a full hand") or "")
+      return reach..tr("  ·  抓取 ","  ·  Hand ")..v.hand.."  ·  "..number(v.rotation*21600)..tr("°/秒  ·  ","°/s  ·  ")..number(v.watts/1000).." kW"..(v.full and tr("  ·  满手再转运","  ·  Waits for a full hand") or "")..((v.belt_stack or 1)>1 and tr("  ·  带上层数 ","  ·  Belt layers ")..v.belt_stack or "")
     end
     if v.kind=="pipe-to-ground" then return tr("地下跨度 ","Underground span ")..v.span end
     if v.kind=="tank" then return tr("容量 ","Capacity ")..number(v.volume)..tr("  ·  信号线长 ","  ·  Circuit reach ")..v.wire end
@@ -426,6 +437,7 @@ return Locale.view(function(tr,lang)
     elseif a=="limit" then f.limit=tonumber(e.text)
     elseif a=="input_limit" then c.limits[k]=e.text~="" and e.text or nil
     elseif a=="show_stacks" then c.show_stacks=e.state refresh=true
+    elseif a=="belt_layers" then c.layers[k]=e.text~="" and e.text or nil
     elseif a=="stack_multiplier" then c.stacks[k]=e.text~="" and e.text or nil
     elseif a=="freshness" then c.freshness[k]=e.text~="" and e.text or nil
     elseif a=="reliability" then c.reliability=e.text
@@ -498,6 +510,17 @@ return Locale.view(function(tr,lang)
       local seconds=tonumber(c.horizon)
       if not seconds or seconds<1 or seconds>86400 or seconds%1~=0 then error(tr("库存评估时长须为 1 到 86400 秒的整数。","Enter an assessment duration of 1 to 86400 whole seconds."),0) end
       out.risk_horizon=seconds
+    end
+    for k,text in pairs(c.layers) do
+      local v=tonumber(text)
+      local cap=c.form.belt_stack_limit or 1
+      if not v or v<1 or v>cap or v%1~=0 then
+        error(k..tr(" 的带上层数须为整数，范围 1–"," requires whole belt layers in the range 1–")..cap,0)
+      end
+      if v>1 then
+        out.belt_stacks=out.belt_stacks or {}
+        out.belt_stacks[k]=v
+      end
     end
     for k,text in pairs(c.stacks) do
       local v=tonumber(text)

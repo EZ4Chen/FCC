@@ -13,14 +13,14 @@ inline optional<Bank> Mapping::stageTransfers(int id,const vector<string>& keys)
     struct Lane {string key;double q;Hardware::Pick pick;};
     vector<Lane> boxes,plain;
     int hands=0;
-    double capacity=p.hw.capacity(p.maxTier,true);
     for(auto& k:keys){
+        double capacity=p.hw.capacity(k,p.maxTier,true);
         double q=graph.rate(p,id,k);
         if(!q||(p.perish.contains(k)&&!m.maturation)||p.retention.contains(k)||p.entry(k).through||
            abs(q+p.boundary.at(k))>eps)return {};
         auto arm=p.hw.pick(k,q,1,false,m.filtered.contains(k));
         double belt=p.hw.movingRate(*arm.arm,k,q<0?p.maxTier:p.hw.count(),q<0);
-        double lane=q<0?capacity:p.hw.lane();
+        double lane=q<0?capacity:p.hw.lane(k);
         int runs=max(1,int(ceil(abs(q)/min(2*belt,lane)-eps)));
         hands+=runs*int(ceil(abs(q)/(runs*belt)-eps));
         if(radial?abs(q)<=arm.rate+eps:q>=-capacity-eps){

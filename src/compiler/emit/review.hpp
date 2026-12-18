@@ -324,8 +324,8 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     lanes[bias.y<0]+=u.amount;
                 }
                 double peak=max(lanes[0],lanes[1]);
-                require(peak<=p.hw.capacity(c.tier)+eps,"collector lane overload");
-                if(load)load->peak=max(load->peak,peak/p.hw.capacity(c.tier));
+                require(peak<=p.hw.capacity(c.key,c.tier)+eps,"collector lane overload");
+                if(load)load->peak=max(load->peak,peak/p.hw.capacity(c.key,c.tier));
             }
             map<int,double> transfers;
             for(int t:c.tracks)for(auto& u:s.tracks.at(t).taps)transfers[at(u.p)]+=u.amount;
@@ -349,7 +349,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             auto laneLoads=c.laneSupply?installedLaneLoads(p,s,c):map<Point,double>{};
             auto directed=[&](const vector<int>& path,double flow,double output,bool through){
                 // Local shipments exclude spare capacity sent to the next copy.
-                double transit=through?max(0.,p.hw.capacity(c.tier,true)-c.input):0.;
+                double transit=through?max(0.,p.hw.capacity(c.key,c.tier,true)-c.input):0.;
                 bool mixed=false;
                 for(int i=0;i<int(path.size());++i){
                     if(path[i]==junction)mixed=true;
@@ -360,7 +360,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     if(through)require(partner<0&&tier>=c.tier,"through belt narrows before next copy");
                     double nextFlow=flow;
                     if(auto j=transfers.find(path[i]);j!=transfers.end())nextFlow+=j->second;
-                    double capacity=p.hw.capacity(tier,(c.input>0&&!mixed)||c.opposedOutput);
+                    double capacity=p.hw.capacity(c.key,tier,(c.input>0&&!mixed)||c.opposedOutput);
                     double used=max(flow,nextFlow)+transit;
                     if(c.laneSupply)used=laneLoads.at(a.p);
                     require(min(flow,nextFlow)>=-eps&&used<=capacity+eps,"insufficient belt capacity");
@@ -409,6 +409,12 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             require(!s.assets.at(q).branchSide&&
                     (branches.contains(t)?leaf.contains(q)&&leaf.at(q)==t:!leaf.contains(q)),
                     "pickup outside assigned supply branch");
+            if(!c.fluid&&tap.amount>0&&p.hw.layers(c.key)>1){
+                auto& drop=s.assets.at(tap.arm);
+                const auto& type=p.hw.at(drop.name);
+                require(type.full&&drop.stack==p.hw.layers(c.key)&&type.beltStack>=drop.stack&&
+                        p.hw.hand(type,c.key)>=drop.stack,"belt stack without a capable inserter");
+            }
             if(tap.chest>=0){
                 require(!c.fluid&&index[q]>previous&&tap.machine<0,"unreachable collection point");
                 previous=index[q];inspectChest(tap,c.key);continue;
@@ -437,7 +443,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             double needed=m.hits>=0?peakRate(p,s,tap):abs(tap.amount);
             if(needed>a.movingRate(p.hw,c.key,beltGrade(p,s.assets.at(q)),c.input>0&&s.tracks[t].mate<0&&tap.amount<0)+eps)
                 throw Blocked("inserter capacity",-1,c.key);
-            if(p.hw.at(a.name).full){
+            if(p.hw.at(a.name).full&&tap.amount<0){
                 auto pin=ranges::find(mod.pins,c.key,&Pin::key);
                 require(tap.amount<0&&s.tracks[t].mate<0&&!s.tracks[t].ordered&&c.input>0&&a.stack>1&&
                         pin!=mod.pins.end()&&pin->amount<0&&
@@ -640,7 +646,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         J branches=J::array();
         map<Point,double> transfers;
         double required=s.inletRate(p,c);
-        double supply=c.through?p.hw.capacity(c.tier,true):required;
+        double supply=c.through?p.hw.capacity(c.key,c.tier,true):required;
         if(!c.branches.empty())for(int id:c.tracks)
             for(auto& u:s.tracks.at(id).taps)transfers[u.p]+=s.researchRate(p,c.key,u.machine,u.amount);
         auto addId=[&](int i){path.push_back(i+first);ids[s.assets[i].p]=i+first;};
@@ -665,6 +671,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,s.researchRate(p,c.key,t.machine,t.amount)});
         }
         paths.push_back({{"key",c.key},{"tier",c.tier},{"assets",move(path)},{"taps",move(taps)}});
+        if(!c.fluid&&p.hw.layers(c.key)>1)paths.back()["stack_height"]=p.hw.layers(c.key);
         if(dynamic&&!c.fluid)paths.back()["transport"]=BeltSpan(p,s,c).describe(p,s,c);
         if(!branches.empty())paths.back()["branches"]=move(branches);
         if(c.input||c.output){
@@ -684,7 +691,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                 }else port["surface_inlet"]=true;
                 if(c.through){
                     int end=c.path.back()+first;
-                    double speed=p.hw.capacity(c.tier,true);
+                    double speed=p.hw.capacity(c.key,c.tier,true);
                     int64_t copies=int64_t(floor((speed+1e-8)/required));
                     port["continuation"]={{"entity_id",to_string(end)},{"edge",edgeName[(c.inward+2)%4]},
                         {"position",entities.at(end-1).at("position")},{"capacity",speed},
@@ -697,6 +704,8 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                 if(p.fluidTemperatures.contains(c.key))port["temperature"]=p.fluidTemperatures.at(c.key);
             }
             else{auto& kit=p.hw.belts.at(c.tier);
+                if(p.hw.layers(c.key)>1)port["stack_height"]=p.hw.layers(c.key);
+                port["capacity"]=p.hw.capacity(c.key,c.tier,true);
                 port["loader"]=kit.loader;port["rate"]=floor(kit.loaderSpeed)==kit.loaderSpeed?J(int(kit.loaderSpeed)):J(kit.loaderSpeed);}
             ports.push_back(port);
             for(auto q:c.parallel){

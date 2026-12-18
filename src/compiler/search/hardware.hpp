@@ -43,6 +43,7 @@ struct Hardware {
         bool full=false,diagonal=false,free=false,offset=false;
         int spans=0;
         double wire=0;
+        int beltStack=1;
         bool accepts(int x,int y)const{
             x=abs(x);y=abs(y);
             int r=max(x,y);
@@ -84,6 +85,11 @@ struct Hardware {
     // Only caps below an available hand can change the physical search.
     map<string,int> stackCaps;
     map<string,int> slotSizes;
+    map<string,int> beltStacks;
+    int layers(const string& key)const{
+        auto it=beltStacks.find(key);
+        return it==beltStacks.end()?1:it->second;
+    }
     int stackCap(const string& key)const{
         auto it=stackCaps.find(key);
         return it==stackCaps.end()?INT_MAX:it->second;
@@ -96,7 +102,7 @@ struct Hardware {
     double movingRate(const Arm& a,const string& key,int grade,bool intake,int stack=0,double upstream=0)const{
         int n=min(stack?stack:a.hand,stackCap(key));
         if(!a.bulk||a.full||a.reach!=1||n<4)return min(a.rate,n*a.swings);
-        double stream=capacity(grade,intake)-upstream;
+        double stream=capacity(key,grade,intake)-upstream;
         if(stream<=0)return 0;
         double ticks=2*ceil(.5/a.rotation-1.e-9)+ceil(60.*(intake?n:n-2)/stream-1.e-9);
         return min(n*a.swings,60.*n/ticks);
@@ -179,6 +185,7 @@ struct Hardware {
     }
     Hardware(const J& data,const J& production):construction(production){
         auto& nets=production.at("nets");
+        if(production.contains("belt_stacks"))beltStacks=production.at("belt_stacks");
         auto unit=[&](const J& v){
             string name=v.at("kind")=="startup-pump"?"pump":v.at("name").get<string>();
             if(v.contains("quality"))variants[name]={v.at("prototype"),v.at("quality")};
@@ -215,6 +222,7 @@ struct Hardware {
             double spin=v.at("rotation"),extend=v.at("extension");
             Arm a{unit(v),v.at("reach"),v.at("weight"),v.at("filters"),0,v.at("watts"),
                   60*spin,v.at("hand"),v.at("bulk"),spin,extend,v.at("full")};
+            a.beltStack=v.value("belt_stack",1);
             a.wire=v.value("wire",0.);
             if(v.contains("vectors")){
                 auto& vec=v.at("vectors");
@@ -309,10 +317,14 @@ struct Hardware {
         channels.padding=max({14,channels.reach+2,pipeReach+4});
     }
     int count()const{return channels.layers;}
-    double capacity(int grade,bool both=false)const{return belts.at(grade).speed*(both?1.:.5);}
-    double lane()const{return capacity(count());}
-    int tier(double rate,bool both=false)const{
-        for(int i=1;i<=count();++i)if(rate<=capacity(i,both)+1e-8)return i;
+    // Speed is physical belt travel. Stacks multiply the density of
+    // this material only, including on a lane shared with another item.
+    double capacity(const string& key,int grade,bool both=false)const{
+        return belts.at(grade).speed*layers(key)*(both?1.:.5);
+    }
+    double lane(const string& key)const{return capacity(key,count());}
+    int tier(const string& key,double rate,bool both=false)const{
+        for(int i=1;i<=count();++i)if(rate<=capacity(key,i,both)+1e-8)return i;
         return count()+1;
     }
     const Arm* arm(const string& name)const{

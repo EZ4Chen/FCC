@@ -93,6 +93,8 @@ void annotate(J& layout,Language target){
     };
     for(auto& port:layout.at("ports"))if(port.contains("marker_id")){
         string note=localizedFormat("计划输入 {:.3f}/s","Planned input {:.3f}/s",port.at("required_rate").get<double>());
+        if(port.contains("stack_height"))note+=localizedFormat(" · 入口堆叠 {} 层"," · Supply {} layers per belt stack",
+            port.at("stack_height").get<int>());
         if(port.contains("continuation")){
             auto& c=port.at("continuation");
             note+=localizedFormat(" · 贯通 {:.3f}/s · 理论共 {} 座"," · Through belt {:.3f}/s · Up to {} factories",
@@ -250,6 +252,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.summary["compiler"]=buildInfo();
     for(auto& [k,n]:ir.at("nets").items())if(n.contains("stack_size"))
         result.summary["stacks"][k]={{"measured",n.at("stack_size")},{"planned",retention::slotSize(ir,k)}};
+    if(ir.contains("belt_stacks"))result.summary["belt_stacks"]=ir.at("belt_stacks");
     if(layout.contains("freshness"))result.summary["freshness"]=layout.at("freshness");
     if(layout.contains("heat"))result.summary["heat"]=layout.at("heat");
     if(ir.contains("risk_horizon"))
@@ -424,8 +427,6 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     map<pair<string,string>,vector<double>> groups;
     for(auto& p:result.summary["ports"])if(p.at("role")=="input"&&p.contains("loader")){
         location(p,stoi(str(p.at("entity_id"))));
-        auto& name=layout.at("entities").at(stoi(str(p.at("entity_id")))-1).at("name");
-        for(auto& kit:hardware.at("belts"))if(kit.at("tunnel")==name)p["capacity"]=kit.at("speed");
         if(ir.value("input_layout","distributed")=="centralized"){
             double q=p.at("required_rate");
             ensure(q<=p.at("capacity").get<double>()+1.e-6,fcc::tr("取料量超过入口带速","Pickup rate exceeds inlet belt speed"));

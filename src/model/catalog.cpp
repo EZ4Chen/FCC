@@ -332,6 +332,25 @@ J Catalog::resolve(const J& ir,const J& groups)const{
         return a.at("full")==false&&(a.at("reach")==1||(a.contains("vectors")&&a.at("vectors").at("short")==true));
     }),fcc::tr("请至少选择一种无需满手且能取放相邻格的机械臂","Select an inserter that can move items between adjacent tiles without waiting for a full hand"));
     int tier=ir.value("input_tier",0);
+    if(ir.contains("belt_stacks"))for(auto& [key,h]:ir.at("belt_stacks").items()){
+        int layers=h,unlocked=catalog.value("belt_stack_limit",1);
+        if(layers>unlocked)throw Issue(Outcome::Infeasible,"BELT_STACK_LIMIT",
+            fcc::localizedFormat("{} 要求传送带堆叠 {} 层，当前科技上限为 {} 层。",
+                "{} requests {} layers on belts. Current research allows {}.",key,layers,unlocked),
+            {{"item",key},{"requested",layers},{"limit",unlocked}});
+        if(layers==1)continue;
+        bool produced=ranges::any_of(ir.at("modules"),[&](const J& m){
+            return ranges::any_of(m.at("ports"),[&](const J& pin){return pin.at("net")==key&&pin.at("side")=="out";});
+        });
+        if(!produced)continue;
+        int size=ir.at("nets").at(key).value("stack_size",0);
+        if(size<layers||!ranges::any_of(result.at("arms"),[&](const J& a){
+            return a.at("full")==true&&a.value("belt_stack",1)>=layers&&a.at("hand")>=layers;
+        }))throw Issue(Outcome::Infeasible,"BELT_STACK_INSERTER",
+            fcc::localizedFormat("{} 需要能一次抓取并放下 {} 层的堆叠机械臂，请检查物品堆叠上限和允许的设备。",
+                "{} needs an inserter able to pick up and drop {} layers. Check the item stack limit and enabled inserters.",key,layers),
+            {{"item",key},{"requested",layers},{"stack_size",size}});
+    }
     ensure(!tier||result.at("belts").at(0).at("speed")<=15*tier+1.e-6,fcc::tr("原料带速与允许设备冲突","Input belt speed conflicts with the allowed equipment"));
     return result;
 }

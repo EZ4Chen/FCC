@@ -360,7 +360,7 @@ return Locale.view(function(tr,lang)
           local side=port.edge=="left" or port.edge=="right"
           text=text..(side and tr(" 第 %d 行"," · row %d") or tr(" 第 %d 列"," · column %d")):format(side and port.row or port.column)
         end
-        local rate=port.capacity and tr("    单带 ","    Belt ")..number(port.capacity).." /s" or tr("    管道","    Pipe")
+        local rate=port.capacity and tr("    单带 ","    Belt ")..number(port.capacity).." /s"..(port.stack_height and tr("（"," (")..port.stack_height..tr(" 层）"," layers)") or "") or tr("    管道","    Pipe")
         local measured=port.measured_rate and tr("    实测 ","    Measured ")..number(port.measured_rate).." /s" or ""
         label(parent,{"",title(port.material_type or "item",port.item,port.temperature),"    ",text,tr("    本座计划 ","    Local plan "),number(port.required_rate)," /s",out and "" or rate,measured},BLUE,w)
         if out then

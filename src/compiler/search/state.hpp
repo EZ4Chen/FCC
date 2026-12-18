@@ -324,7 +324,7 @@ struct Problem {
         limit=ir.at("limit");
         maxTier=hw.count();
         int input=ir.value("input_tier",0);
-        if(input)while(maxTier&&hw.capacity(maxTier,true)>input*15.+eps)--maxTier;
+        if(input)while(maxTier&&hw.belts.at(maxTier).speed>input*15.+eps)--maxTier;
         require(maxTier>0,"input rate incompatible with allowed belt kits");
         require(!inventory||!hw.chest.empty(),"missing inventory device");
         auto corner=ir.value("surplus_output",string{});
@@ -614,7 +614,7 @@ struct Problem {
             if(signalMode!="none"&&m.size>=2&&r.returned&&!r.deficit&&r.exported&&!r.fill&&
                !r.fresh&&!r.local&&r.minimum>0&&r.minimum<=4&&!m.stochastic.contains(m.fuel)&&
                loops.at(m.fuel).producers.size()==1&&loops.at(m.fuel).withdrawals.size()==1&&
-               r.feed<=hw.capacity(1)+eps&&(!inventory||hw.chestSide==1)&&!hw.circuitReach.empty())
+               r.feed<=hw.capacity(m.fuel,1)+eps&&(!inventory||hw.chestSide==1)&&!hw.circuitReach.empty())
                 localFuel.insert(retention.extract(m.fuel));
         }
         for(auto& [key,rule]:retention)if(rule.fluid){

@@ -83,7 +83,7 @@ void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
                         int id=src.devices[start+j];
                         if(item)solid-=graph.rate(p,id,item->key);
                         if(cross)liquid-=graph.fluidRate(p,id,*cross);
-                        if(j&&(solid>p.hw.capacity(p.maxTier,true)+eps||liquid>fluidPortRate+eps||
+                        if(j&&((item&&solid>p.hw.capacity(item->key,p.maxTier,true)+eps)||liquid>fluidPortRate+eps||
                                choice.cuts.contains(id)||choice.cuts.contains(dst.devices[(start+j)*stages])))n=j;
                     }
                     SupplySpacing spaces(p.hw,pitch,n,choice.powerPrototype);

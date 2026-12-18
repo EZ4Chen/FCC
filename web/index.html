@@ -85,8 +85,9 @@
           <div id="edges"></div>
           <p id="edgeHint" class="note"></p>
           <details id="stackPanel" hidden>
-            <summary data-en="Items per inventory slot">物品每格堆叠数</summary>
+            <summary data-en="Inventory and belt stacks">物品堆叠与传送带层数</summary>
             <p class="note" data-en="Leave blank to use the game limit. Each multiplier applies to the base size shown. For mod-only items the reference is their measured size. Values must give a whole number up to the limit. Belt layers are set separately.">留空使用游戏实测值。倍数按所示基数计算，模组独有物品以实测值为基数。每格数量须为正整数，不能超过实测上限。皮带层数另计。</p>
+            <p id="layerNote" class="note" data-en="Belts default to one layer. Supply the specified number of layers at the inlet. Internal deposits require an enabled stack inserter.">带上默认单层。入口须按所填层数供料，厂内放料须允许使用堆叠机械臂。</p>
             <div id="stackRows"></div>
           </details>
           <div id="reservePanel" hidden><hr><label data-en="Inventory feedback" class="check"><input id="reserve" type="checkbox">库存反馈</label>

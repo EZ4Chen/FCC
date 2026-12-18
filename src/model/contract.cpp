@@ -10,7 +10,7 @@ namespace {
 constexpr int machineLimit=4096;
 constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
     "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
-    "reliability","risk_horizon","planet","stack_multipliers"};
+    "reliability","risk_horizon","planet","stack_multipliers","belt_stacks"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
     {"samples",2,2,32},{"workers",2,1,16},{"passes",32,1,512}};
@@ -227,7 +227,7 @@ void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
-             "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers"},fcc::tr("生产 IR","Production IR"));
+             "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers","belt_stacks"},fcc::tr("生产 IR","Production IR"));
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
@@ -291,6 +291,15 @@ void validate(const J& ir){
     }
     ensure(!ir.contains("grid_import")||objectives.contains("custom-electric-power"),fcc::tr("缺少厂内发电工序","Missing on-site generation"));
     const bool grouped=ir.contains("surplus_output");
+    if(ir.contains("belt_stacks")){
+        const auto& heights=ir.at("belt_stacks");
+        ensure(heights.is_object(),fcc::tr("请按物品填写传送带堆叠层数","Specify belt stack heights by item"));
+        for(auto& [key,height]:heights.items()){
+            ensure(nets.contains(key)&&nets.at(key).at("kind")=="item",
+                fcc::tr("传送带堆叠需要固体物品 ","Belt stacking requires a solid item: ")+key);
+            number(height,1,255,fcc::tr("传送带堆叠层数","Belt stack height"));
+        }
+    }
     if(ir.contains("stack_multipliers")){
         const auto& multipliers=ir.at("stack_multipliers");
         ensure(multipliers.is_object(),fcc::tr("请按物品填写堆叠倍数","Specify stack multipliers by item"));

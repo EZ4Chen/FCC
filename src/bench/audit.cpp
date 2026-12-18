@@ -279,8 +279,22 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
     map<int,int> mouths;
     map<int,double> inletDemand;
     set<int> transfers;
+    auto layers=ir.value("belt_stacks",J::object());
     for(auto& path:layout.at("paths")){
         auto& ids=path.at("assets");
+        if(path.at("tier")>0){
+            auto key=str(path.at("key"));
+            int height=layers.value(key,1);
+            ensure(height==path.value("stack_height",1),fcc::tr("实装带上层数不符 ","Installed belt layers differ for ")+key);
+            if(height>1)for(auto& u:path.at("taps"))if(u.at(3)>0){
+                auto& arm=entities.at(u.at(2).get<int>()-1);
+                ensure(arm.value("override_stack_size",0)==height&&ranges::any_of(profile.at("arms"),[&](const J& a){
+                    return a.value("prototype",str(a.at("name")))==str(arm.at("name"))&&
+                           a.value("quality","normal")==arm.value("quality","normal")&&
+                           a.at("full")==true&&a.value("belt_stack",1)>=height&&a.at("hand")>=height;
+                }),fcc::tr("实际落带机械臂无法完成堆叠 ","Installed inserter cannot stack ")+key);
+            }
+        }
         if(path.contains("direct")){
             auto& d=path.at("direct");
             ensure(ids.size()==1&&transfers.insert(ids[0].get<int>()).second&&d.at(0)!=d.at(1)&&
@@ -295,6 +309,11 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
     for(auto& port:layout.at("ports"))if(port.at("role")=="input"&&port.contains("loader")){
         int id=stoi(str(port.at("entity_id"))),end=mouths.at(id);
         auto& a=entities.at(id-1);auto& b=entities.at(end-1);
+        int layersIn=layers.value(port.value("net",str(port.at("item"))),1);
+        ensure(port.value("stack_height",1)==layersIn&&ranges::any_of(profile.at("belts"),[&](const J& belt){
+            return (belt.at("name")==a.at("name")||belt.at("tunnel")==a.at("name"))&&
+                   nearly(belt.at("speed").get<double>()*layersIn,port.at("capacity"));
+        }),fcc::tr("入口层数与实装带速不符 ","Inlet layers and installed belt speed do not match for ")+str(port.at("item")));
         ensure(nearly(inletDemand.at(id),port.at("required_rate")),fcc::tr("入口与实际取料点的供需不符 ","Inlet supply differs from demand at pickup points: ")+str(port.at("item")));
         if(port.value("surface_inlet",false)){
             ensure(!port.contains("marker_id")&&!a.contains("type")&&!b.contains("type")&&a.at("name")==b.at("name")&&

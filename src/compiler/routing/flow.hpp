@@ -65,7 +65,7 @@ map<Point,double> installedLaneLoads(const Problem& p,const FactoryState& s,cons
         }
     }
     require(ports.empty()&&abs(lane.remaining-c.output)<=eps,"missing lane tap");
-    if(lane.peak>p.hw.capacity(c.tier)+eps)throw Blocked("deposit lane capacity",-1,c.key);
+    if(lane.peak>p.hw.capacity(c.key,c.tier)+eps)throw Blocked("deposit lane capacity",-1,c.key);
     return loads;
 }
 Balance solve_static(ProductionView v){
@@ -109,7 +109,7 @@ Balance solve_static(ProductionView v){
     }
     for(auto& c:s.circuits){
         boundary.at(c.key)-=c.input-c.output;
-        double cap=p.hw.capacity(c.tier,(c.input>0&&!sharedInlet(s,c))||c.opposedOutput||c.laneSupply);
+        double cap=p.hw.capacity(c.key,c.tier,(c.input>0&&!sharedInlet(s,c))||c.opposedOutput||c.laneSupply);
         LaneSupply lanes;
         if(c.fluid){
             // A connected pipe is a shared volume. The ordering used by the
@@ -167,7 +167,7 @@ Balance solve_static(ProductionView v){
             // A loader supplies two lanes up to the T. After the join this
             // material owns only one lane, at the grade of the shared belt.
             if(t.mate>=0){
-                cap=p.hw.capacity(t.tier);
+                cap=p.hw.capacity(c.key,t.tier);
                 if(level>cap+eps)throw Blocked("mixed lane capacity",t.group,c.key);
                 result.peak=max(result.peak,level/cap);
             }
@@ -178,7 +178,7 @@ Balance solve_static(ProductionView v){
                 returns.at(t.taps[0].machine).at(t.key)+=t.taps[1].amount;
             }
             for(auto& tap:t.taps){
-                if(c.laneSupply&&lanes.pass(s,tap,t.dir)>p.hw.capacity(c.tier)+eps)
+                if(c.laneSupply&&lanes.pass(s,tap,t.dir)>p.hw.capacity(c.key,c.tier)+eps)
                     throw Blocked("deposit lane capacity",t.group,c.key);
                 if(!c.fluid){
                     auto& arm=s.assets.at(tap.arm);
@@ -439,7 +439,37 @@ void boundaryTargets(const Problem& p,FactoryState& s,bool scheduled){
         }
     }
 }
+// Physical layers are guaranteed by each producer, including a chest
+// unloading onto a second belt. A direct hand-off never enters this set.
+void stackDeposits(const Problem& p,FactoryState& s){
+    if(p.hw.beltStacks.empty())return;
+    for(auto& t:s.tracks){
+        int height=p.hw.layers(t.key);
+        if(height==1)continue;
+        for(auto& tap:t.taps)if(tap.amount>0){
+            auto& asset=s.assets.at(tap.arm);
+            const auto& old=p.hw.at(asset.name);
+            // Primed returns must never wait for the rest of a hand.
+            if(t.ordered||p.localFuel.contains(t.key))throw Blocked("stacked return requires full hand",t.group,t.key);
+            const Hardware::Arm* best=nullptr;
+            bool filter=tap.machine>=0&&p.module(tap.machine).filtered.contains(t.key);
+            double rate=abs(tap.amount);
+            for(auto& a:p.hw.arms){
+                if(!a.full||a.beltStack<height||p.hw.hand(a,t.key)<height||(filter&&!a.filters)||
+                   (!asset.stroke.active()&&old.reach!=a.reach)||!asset.stroke.legal(a,asset.dir)||
+                   asset.stroke.rate(a,height)+eps<rate)continue;
+                if(!best||tie(a.weight,a.name)<tie(best->weight,best->name))best=&a;
+            }
+            if(!best)throw Blocked("stack inserter capacity",t.group,t.key);
+            // An exact override also allows a four-layer arm to produce
+            // two- or three-layer stacks without a partial final drop.
+            asset.name=best->name;
+            asset.stack=height;
+        }
+    }
+}
 void allocate(const Problem& p,FactoryState& s,int variant){
+    stackDeposits(p,s);
     map<string,vector<int>> nets;
     for(int j=0;j<int(s.tracks.size());++j)nets[s.tracks[j].key].push_back(j);
     for(auto& [k,ids]:nets){
@@ -454,10 +484,10 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 // The net rate is zero but the entire returned batch crosses
                 // a single lane. Never publish the no-such-grade sentinel.
                 double rate=t.taps.front().amount;
-                int grade=p.hw.tier(rate);
+                int grade=p.hw.tier(k,rate);
                 if(grade>p.hw.count()){
                     Blocked blocked("catalyst lane capacity",t.group,k);
-                    blocked.requiredRate=rate;blocked.availableRate=p.hw.lane();
+                    blocked.requiredRate=rate;blocked.availableRate=p.hw.lane(k);
                     throw blocked;
                 }
                 t.tier=grade;
@@ -499,10 +529,10 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 double input=role==Port::incoming?max(0.,boundary):0.;
                 double output=role==Port::dispatch?max(0.,-boundary):0.;
                 int maxTier=input?p.maxTier:p.hw.count();
-                bool lanes=!input&&!output&&abs(q)>p.hw.capacity(1)+eps&&
+                bool lanes=!input&&!output&&abs(q)>p.hw.capacity(k,1)+eps&&
                     ranges::count_if(path,[&](int id){return s.tracks[id].rate()>0;})>1;
-                if(abs(q)>p.hw.capacity(maxTier,input>0||lanes)+eps)throw Blocked("inventory belt capacity",-1,k);
-                int tier=min(maxTier,p.hw.tier(abs(q)*(lanes?1.:1.07),input>0||lanes));
+                if(abs(q)>p.hw.capacity(k,maxTier,input>0||lanes)+eps)throw Blocked("inventory belt capacity",-1,k);
+                int tier=min(maxTier,p.hw.tier(k,abs(q)*(lanes?1.:1.07),input>0||lanes));
                 for(int id:path)s.tracks[id].tier=tier;
                 s.circuits.push_back({k,false,tier,move(path),input,output,{},{}});
                 s.circuits.back().laneSupply=lanes;
@@ -554,13 +584,13 @@ void allocate(const Problem& p,FactoryState& s,int variant){
         bool paired=ranges::any_of(dst,[&](int i){return s.tracks[i].mate>=0;});
         if(paired&&boundary>0&&p.entry(k).through)throw Blocked("mixed terminal cannot continue",-1,k);
         bool both=boundary>0&&!paired&&src.empty();
-        double cap=p.hw.capacity(maxTier,both);
+        double cap=p.hw.capacity(k,maxTier,both);
         auto emit=[&](vector<int> tracks,double input,double output){
             double peak=input,total=input;
             for(int i:tracks)for(auto& tap:s.tracks[i].taps){
                 total+=tap.amount;peak=max(peak,total);
             }
-            int tier=min(maxTier,p.hw.tier(peak*1.07,both));
+            int tier=min(maxTier,p.hw.tier(k,peak*1.07,both));
             for(int i:tracks)for(auto& tap:s.tracks[i].taps)if(tap.arm>=0){
                 auto& arm=s.assets[tap.arm];
                 // Several independent pickups sustain a single fast chest
@@ -579,14 +609,14 @@ void allocate(const Problem& p,FactoryState& s,int variant){
            !p.feeds.contains(k)&&!paired&&ranges::none_of(ids,[&](int id){return s.tracks[id].ordered;})){
             double total=0;
             for(int id:src)total+=s.tracks[id].rate();
-            int whole=p.hw.tier(total*1.07);
+            int whole=p.hw.tier(k,total*1.07);
             double a=0,b=0,best=total;
             size_t cutA=0,cutB=0,j=0;
             for(size_t i=1;i<src.size();++i){
                 a+=s.tracks[src[i-1]].rate();
                 while(j<dst.size()&&b<a-eps)b-=s.tracks[dst[j++]].rate();
                 double peak=max(a,total-a);
-                if(j<dst.size()&&abs(a-b)<eps&&peak<best&&peak<=cap+eps&&p.hw.tier(peak*1.07)<whole){
+                if(j<dst.size()&&abs(a-b)<eps&&peak<best&&peak<=cap+eps&&p.hw.tier(k,peak*1.07)<whole){
                     cutA=i;cutB=j;best=peak;
                 }
             }

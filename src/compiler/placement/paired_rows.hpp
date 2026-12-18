@@ -37,22 +37,27 @@ struct PairedRows {
         }
         for(auto& a:last.pins)if(a.amount>0)product=a.key;
         if(shared.empty()||primary.empty()||product.empty())return;
+        if(routed()&&!direct&&p.boundary.at(primary)/p.hw.layers(primary)<p.boundary.at(shared)/p.hw.layers(shared))
+            swap(primary,shared);
         double peak=0;
-        for(auto& a:first.pins)if(a.amount<0)peak=max(peak,-a.amount*first.crafts);
+        int level=1;
+        for(auto& a:first.pins)if(a.amount<0){
+            peak=max(peak,-a.amount*first.crafts);
+            level=max(level,p.hw.tier(a.key,-a.amount*first.crafts,true));
+        }
         double produced=-p.boundary.at(product);
-        outletTier=p.hw.tier(produced,true);
+        outletTier=p.hw.tier(product,produced,true);
         if(produced<=0||outletTier>p.hw.count())return;
-        double cap=p.hw.capacity(p.maxTier,true);
+        double cap=p.hw.capacity(primary,p.maxTier,true);
         if(routed()){
-            if(!direct&&p.boundary.at(primary)<p.boundary.at(shared))swap(primary,shared);
             double q=p.boundary.at(primary);
-            if(q<=0||q>2*cap+eps||p.boundary.at(shared)<=0||p.boundary.at(shared)>cap+eps)return;
+            if(q<=0||q>2*cap+eps||p.boundary.at(shared)<=0||p.boundary.at(shared)>p.hw.capacity(shared,p.maxTier,true)+eps)return;
             wrapPrimary=q<=cap+eps;
-            inletTier=p.hw.tier(wrapPrimary?q:q/2,true);
+            inletTier=p.hw.tier(primary,wrapPrimary?q:q/2,true);
         }else{
-            inletTier=p.hw.tier(peak,true);
-            if(inletTier>p.hw.count()||peak>2*cap+eps||peak/n>1.6)return;
-            if(direct&&-graph.rate(p,row.devices.front(),shared)*n>p.hw.capacity(1,true)+eps)return;
+            inletTier=level;
+            if(inletTier>p.hw.count()||peak/n>1.6)return;
+            if(direct&&-graph.rate(p,row.devices.front(),shared)*n>p.hw.capacity(shared,1,true)+eps)return;
         }
         pairs=n/2;
     }
@@ -102,7 +107,7 @@ struct PairedRows {
             auto& t=s.tracks[ids.front()];
             double q=0;
             for(int id:ids)q-=s.tracks[id].rate();
-            int level=p.hw.tier(q,true);
+            int level=p.hw.tier(t.key,q,true);
             level=t.key==primary?min(p.maxTier,t.tier):min({level,p.maxTier,t.tier});
             if(level>p.maxTier)throw Blocked("boundary belt capacity",-1,t.key);
             auto& c=s.circuits.emplace_back(Circuit{t.key,false,level,move(ids),q,0,start,{}});
@@ -114,7 +119,7 @@ struct PairedRows {
             return c;
         };
         int collector=track(product,outletTier,1);
-        int sharedTier=assigned?p.hw.tier(p.boundary.at(shared),true):1;
+        int sharedTier=assigned?p.hw.tier(shared,p.boundary.at(shared),true):1;
         int fuel=direct?track(shared,sharedTier,assigned?3:1):-1;
         int center=(direct?(assigned?10:8):(assigned?6:5))+pad;
         int middle=center+(assigned?-1:1);
@@ -182,6 +187,7 @@ struct PairedRows {
             auto& path=s.circuits[first].path;
             second.path.insert(second.path.end(),path.begin()+3,path.end());
         }
+        stackDeposits(p,s);
         auto laneOrder=[](const Tap& a){return a.p.x;};
         if(direct)ranges::sort(s.tracks[fuel].taps,{},laneOrder);
         if(assigned){
@@ -191,7 +197,7 @@ struct PairedRows {
                 auto& t=s.tracks[ids.front()];
                 double q=0;
                 for(int id:ids)q-=s.tracks[id].rate();
-                int level=p.hw.tier(q,true);
+                int level=p.hw.tier(t.key,q,true);
                 if(level>p.maxTier)throw Blocked("boundary belt capacity",-1,t.key);
                 s.circuits.push_back({t.key,false,level,move(ids),q,0,{},{}});
             };

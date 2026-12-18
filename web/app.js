@@ -196,7 +196,8 @@ function showInputs(plan,s){
     }
   }
   $('stackPanel').hidden=!plan.stacks
-  $('stackPanel').open=!!s.stack_multipliers
+  $('stackPanel').open=!!s.stack_multipliers||!!s.belt_stacks
+  $('layerNote').hidden=!(plan.belt_stack_limit>1)
   $('stackRows').replaceChildren()
   for(const [item,info] of Object.entries(plan.stacks||{})){
     const field=numeric(label(item)+tr(' · 基数 ',' · Base ')+info.base+tr(' × 倍数',' × multiplier'),0,info.measured/info.base,'stack-'+item)
@@ -205,6 +206,13 @@ function showInputs(plan,s){
     input.placeholder=tr('自动 · 每格 ','Auto · per slot ')+info.measured
     input.value=s.stack_multipliers?.[item]??''
     $('stackRows').append(field)
+    if(plan.belt_stack_limit>1){
+      const row=numeric(label(item)+tr(' · 带上层数，上限 ',' · Belt layers, max ')+plan.belt_stack_limit,1,plan.belt_stack_limit,'layers-'+item)
+      const layers=row.lastChild
+      layers.dataset.layers=item;layers.required=false;layers.step=1;layers.placeholder='1'
+      layers.value=s.belt_stacks?.[item]??''
+      $('stackRows').append(row)
+    }
   }
   $('reserve').checked=!!s.reserves?.length
   $('reservePanel').hidden=!keys(plan.consumers).length
@@ -223,7 +231,7 @@ function describe(v){
   if(v.kind==='belt')return fmt(v.speed)+tr('/s · 地下跨度 ','/s · Span ')+v.span+(v.splitter?tr(' · 可分流',' · Can split'):'')
   if(v.kind==='arm'){
     const reach=$('adjustable').checked&&v.adjustment?tr('可达 ','Reach ')+v.adjustment:tr('固定 ','Fixed ')+count(v.reach,' 格','tile')
-    return reach+tr(' · 抓取 ',' · Hand ')+v.hand+' · '+fmt(v.rotation*21600)+tr('°/秒 · ','°/s · ')+fmt(v.watts/1000)+' kW'+(v.full?tr(' · 满手再转运',' · Waits for a full hand'):'')
+    return reach+tr(' · 抓取 ',' · Hand ')+v.hand+' · '+fmt(v.rotation*21600)+tr('°/秒 · ','°/s · ')+fmt(v.watts/1000)+' kW'+(v.full?tr(' · 满手再转运',' · Waits for a full hand'):'')+(v.belt_stack>1?tr(' · 带上层数 ',' · Belt layers ')+v.belt_stack:'')
   }
   if(v.kind==='pole')return tr('覆盖半径 ','Supply radius ')+v.radius+tr(' · 线长 ',' · Wire reach ')+v.wire+' · '+count(v.connections,' 个接头','connection')
   if(v.kind==='startup-pump')return fmt(v.per_tick*60)+'/s · '+fmt(v.watts/1000)+' kW'
@@ -382,8 +390,18 @@ function settings(){
     fresh.push([el.dataset.fresh,el.valueAsNumber/100])
   }
   if(fresh.length)f.freshness=Object.fromEntries(fresh)
+  const layers=[]
+  for(const el of $('stackRows').querySelectorAll('[data-layers]'))if(el.value!==''||el.validity.badInput){
+    const n=el.valueAsNumber,max=state.plan.belt_stack_limit
+    if(!(Number.isInteger(n)&&n>=1&&n<=max)){
+      openTab('inputs');$('stackPanel').open=true;el.focus()
+      throw Error(label(el.dataset.layers)+tr(' 的带上层数须为整数，范围 1–',' requires whole belt layers in the range 1–')+max)
+    }
+    if(n>1)layers.push([el.dataset.layers,n])
+  }
+  if(layers.length)f.belt_stacks=Object.fromEntries(layers)
   const stacks=[]
-  for(const el of $('stackRows').querySelectorAll('input'))if(el.value!==''||el.validity.badInput){
+  for(const el of $('stackRows').querySelectorAll('[data-stack]'))if(el.value!==''||el.validity.badInput){
     const key=el.dataset.stack,{base,measured}=state.plan.stacks[key],size=el.valueAsNumber*base
     if(!(size>=1&&size<=measured+1e-8&&Math.abs(size-Math.round(size))<=1e-8)){
       openTab('inputs');$('stackPanel').open=true;el.focus()
@@ -736,7 +754,7 @@ function report(){
     ?tr(' · 第 '+v.row+' 行',' · row '+v.row)
     :tr(' · 第 '+v.column+' 列',' · column '+v.column))
   if(ports.length)nodes.push(node('h3',tr('原料入口','Material inlets')),table([tr('原料','Input'),tr('进料边','Entry side'),tr('计划 / 秒','Planned / s'),...(metered?[tr('实测 / 秒','Measured / s')]:[]),tr('单带运量','Belt capacity'),tr('续接','Continuation')],
-    ports.map(v=>[label(v.net??v.item),side(v),fmt(v.required_rate),...(metered?[v.measured_rate!=null?fmt(v.measured_rate):'—']:[]),v.capacity?fmt(v.capacity):tr('管道','Pipe'),
+    ports.map(v=>[label(v.net??v.item),side(v),fmt(v.required_rate),...(metered?[v.measured_rate!=null?fmt(v.measured_rate):'—']:[]),v.capacity?fmt(v.capacity)+(v.stack_height?tr('（',' (')+v.stack_height+tr(' 层）',' layers)'):''):tr('管道','Pipe'),
       v.continuation?sides[v.continuation.edge]+tr('出 · ',' out · ')+v.continuation.copies+tr(' 座',' copies'):'—'])))
   if(r.adjustable_arms)nodes.push(node('p',tr('可调机械臂 ','Adjustable inserters: ')+r.adjustable_arms+tr(' 只，转角 ≤90° 的有 ',', of which ≤90°: ')+r.arms_le_90+tr(' 只，其中 ≤45° 的有 ',', including ≤45°: ')+r.arms_le_45+tr(' 只。','.')))
   if(r.direct_transfers){

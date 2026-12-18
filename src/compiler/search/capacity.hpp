@@ -93,7 +93,7 @@ int sizeRow(const Hardware& hw,J& row,const J& nets,int index){
         // Multiple independent arms fit on a large open face. Leave a
         // physical slot for the secondary feeder and for any crossed pipe.
         if(width>=4&&liquids&&i==0&&rates.size()<=2)
-            limit=min(hw.lane(),min(4.8,hw.limit(1,key))*(width-1));
+            limit=min(hw.lane(key),min(4.8,hw.limit(1,key))*(width-1));
         if(limit>0)floorCount=max(floorCount,int(ceil(rate/limit-1e-9)));
     }
     double speed=row.at("speed");
@@ -318,7 +318,7 @@ bool sizeMachines(J& production,const Hardware& hw,const Equipment& choice,Machi
             auto debit=[&](const J& pin){
                 string input=pin.at("net");
                 double q=pin.at("amount");
-                if(dry&&q*crafts>hw.lane()+eps&&q*crafts>direct[input].rate)
+                if(dry&&q*crafts>hw.lane(input)+eps&&q*crafts>direct[input].rate)
                     direct[input]={q*crafts,row.at("count"),row.at("size").at(0)};
                 need.at(input)+=q*crafts;
                 pending.at(input)-=count;

@@ -37,7 +37,6 @@ struct InletPlan {
     // redistribute work across recipes, direct connections or metered rows.
     static void loadTails(const Problem& p,const vector<bool>& mapped,vector<double>& load){
         if(!p.centralized||p.quota)return;
-        double capacity=p.hw.capacity(p.maxTier,true);
         for(auto& m:p.modules){
             if(m.count<2||!m.draw.empty()||!m.charge.empty()||
                find(mapped.begin()+m.first,mapped.begin()+m.first+m.count,true)!=mapped.begin()+m.first+m.count)continue;
@@ -47,6 +46,7 @@ struct InletPlan {
                 input=&x;
             }
             if(!input||p.retention.contains(input->key))continue;
+            double capacity=p.hw.capacity(input->key,p.maxTier,true);
             double total=p.boundary.at(input->key);
             if(total<=capacity+eps||abs(total+input->amount*m.crafts)>eps)continue;
             int ports=int(ceil((total-eps)/capacity)),groups=gcd(m.count,ports),width=m.count/groups;
@@ -60,10 +60,9 @@ struct InletPlan {
               const string& material={},const vector<int>& priority={}){
         require(material.empty()==priority.empty()&&(p.centralized||priority.empty()),"invalid inlet grouping");
         if(!p.centralized)return;
-        double cap=p.hw.capacity(p.maxTier,true);
         map<string,vector<pair<int,double>>> jobs;
         for(int id:order)for(auto& x:p.module(id).pins){
-            if(x.fluid||x.amount>=0||p.boundary.at(x.key)<=cap+eps||p.retention.contains(x.key))continue;
+            if(x.fluid||x.amount>=0||p.boundary.at(x.key)<=p.hw.capacity(x.key,p.maxTier,true)+eps||p.retention.contains(x.key))continue;
             jobs[x.key].emplace_back(id,-x.amount*load[id]);
         }
         if(!priority.empty()){
@@ -82,6 +81,7 @@ struct InletPlan {
         if(jobs.empty())return;
         shares.resize(load.size());
         for(auto& [key,items]:jobs){
+            double cap=p.hw.capacity(key,p.maxTier,true);
             double amount=p.boundary.at(key);
             int n=int(ceil((amount-eps)/cap));
             counts[key]=n;

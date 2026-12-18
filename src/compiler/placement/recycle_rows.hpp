@@ -65,7 +65,7 @@ optional<Bank> Mapping::recycleRow(const Row& row,int first,int n,bool narrow)co
             t.taps.push_back({id,a+Point{sign*reach,0},lot*d.load,int(b.assets.size())});
             b.assets.push_back(Asset::straight(a,pick,dir,key));
         }
-        if(abs(t.rate())>p.hw.lane()+eps)return {};
+        if(abs(t.rate())>p.hw.lane(t.key)+eps)return {};
     }
     // Either end can be the final pickup after chain ordering. Emit
     // just the chosen end once the direction of every belt is known.

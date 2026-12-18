@@ -150,10 +150,10 @@ public:
         // Reserve access on the physical edges, and include *both* fixed
         // borders of every pass-through in the wire-length estimate.
         array<int,4> space{1,1,1,1},mouths{};
-        double capacity=m.p.hw.capacity(m.p.maxTier,true);
         if(m.p.entries.empty())space[1]=3;
         if(!m.p.inventory)space[(m.p.productDir()+2)%4]=3;
         for(auto& [key,terminals]:adj){
+            double capacity=m.p.hw.capacity(key,m.p.maxTier,true);
             double flow=m.p.boundary.at(key);
             int edge=flow>0?-1:m.p.outgoing(key)>0?1:0;
             int side=0;
@@ -183,7 +183,7 @@ public:
                 if(m.p.surplus.contains(key)||outlets.contains(key)){
                     if(m.p.surplus.contains(key))side|=8|(m.p.topSurplus?4:1);
                     bool pipe=fluids.contains(key);
-                    int n=max(1,int(ceil((m.p.outgoing(key)-eps)/(pipe?fluidPortRate:m.p.hw.lane()))));
+                    int n=max(1,int(ceil((m.p.outgoing(key)-eps)/(pipe?fluidPortRate:m.p.hw.lane(key)))));
                     mouths[d]+=pipe?2*n:max(n,outlets[key]);
                 }
             }
