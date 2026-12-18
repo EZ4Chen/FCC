@@ -1,3 +1,4 @@
+#include <fcc/language.hpp>
 #include "service.hpp"
 #include <windows.h>
 #include <format>
@@ -11,7 +12,7 @@ J diagnostic(const string& peer,const string& operation,const string& stage,bool
     auto problem=dynamic_cast<const Issue*>(&error);
     auto syntax=dynamic_cast<const J::parse_error*>(&error);
     string text=error.what();
-    if(syntax)text=format("JSON 格式有误，请检查第 {} 字节附近的内容。",syntax->byte);
+    if(syntax)text=fcc::localizedFormat("JSON 格式有误，请检查第 {} 字节附近的内容。","Invalid JSON. Check the content near byte {}.",syntax->byte);
     if(text.size()>2048){
         size_t end=2048;
         while(end&&(static_cast<unsigned char>(text[end])&0xc0)==0x80)--end;

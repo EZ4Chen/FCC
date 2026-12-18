@@ -13,6 +13,12 @@ foreach(name IN LISTS files)
   list(APPEND staged_files "${mod_stage}/${name}")
   list(APPEND archive_files "${mod_name}/${name}")
 endforeach()
+# Factorio resolves native strings by the full locale, unlike our Lua views.
+# Both Chinese locales use the same Simplified Chinese catalog.
+set(zh_tw "locale/zh-TW/fcc.cfg")
+configure_file("${mod_source}/locale/zh-CN/fcc.cfg" "${mod_stage}/${zh_tw}" COPYONLY)
+list(APPEND staged_files "${mod_stage}/${zh_tw}")
+list(APPEND archive_files "${mod_name}/${zh_tw}")
 add_custom_command(OUTPUT "${mod_zip}"
   COMMAND "${CMAKE_COMMAND}" -E tar cf "${mod_zip}" --format=zip -- ${archive_files}
   WORKING_DIRECTORY "${mod_root}"

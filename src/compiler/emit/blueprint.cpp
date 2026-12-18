@@ -1,3 +1,4 @@
+#include <fcc/language.hpp>
 #include "emit/blueprint.hpp"
 #include "assessment/variability.hpp"
 #include <fcc/bench.hpp>
@@ -16,18 +17,18 @@ J realized(const J& ir,const J& reply){
     installed["nets"]=reply.at("nets");
     installed["fixed_machines"]=true;
     validate(installed);
-    ensure(installed.at("nets").size()==ir.at("nets").size(),"设备选择改变了物料集合");
+    ensure(installed.at("nets").size()==ir.at("nets").size(),fcc::tr("设备选择改变了物料集合","Equipment selection changed the set of materials"));
     for(auto& [k,n]:ir.at("nets").items()){
         auto curr=installed.at("nets").at(k);
-        ensure((curr.at("supply")==0)==(n.at("supply")==0),"设备选择改变原料来源 "+k);
+        ensure((curr.at("supply")==0)==(n.at("supply")==0),fcc::tr("设备选择改变原料来源 ","Equipment selection changed the input source for ")+k);
         curr["supply"]=n.at("supply");
-        ensure(curr==n,"设备选择改变交付目标 "+k);
+        ensure(curr==n,fcc::tr("设备选择改变交付目标 ","Equipment selection changed the delivery target for ")+k);
     }
     map<string,const J*> original;
     for(auto& m:ir.at("modules"))original.emplace(str(m.at("id")),&m);
     for(auto& m:installed.at("modules")){
         auto keys=m.value("sources",J::array({m.at("id")}));
-        ensure(keys.is_array()&&!keys.empty()&&keys.front()==m.at("id"),"设备选择缺少工序来源");
+        ensure(keys.is_array()&&!keys.empty()&&keys.front()==m.at("id"),fcc::tr("设备选择缺少工序来源","Equipment selection is missing the original step"));
         for(auto& k:keys){
             const auto& src=*original.at(str(k));
             auto matches=[&](const J& candidate){
@@ -48,24 +49,24 @@ J realized(const J& ir,const J& reply){
             if(src.contains("equipment"))for(auto& v:src.at("equipment"))permitted|=matches(v);
             ensure(permitted&&src.at("recipe")==m.at("recipe")&&src.at("cycle")==m.at("cycle")&&
                    src.value("service",J(nullptr))==m.value("service",J(nullptr))&&
-                   src.value("fuel",J(nullptr))==m.value("fuel",J(nullptr)),"工序或设备超出可选清单 "+str(k));
+                   src.value("fuel",J(nullptr))==m.value("fuel",J(nullptr)),fcc::tr("工序或设备超出可选清单 ","Step or equipment is outside the allowed list: ")+str(k));
             auto expected=src.at("ports");
             for(auto& pin:expected)if(pin.at("side")=="out"){
                 double exempt=pin.value("exempt",0.);
                 pin["amount"]=exempt+(pin.at("amount").get<double>()-exempt)*(1.+m.at("bonus").get<double>())/
                                (1.+src.at("bonus").get<double>());
             }
-            ensure(expected.size()==m.at("ports").size(),"设备选择改变了工序接口");
+            ensure(expected.size()==m.at("ports").size(),fcc::tr("设备选择改变了工序接口","Equipment selection changed a step's ports"));
             for(size_t i=0;i<expected.size();++i){
                 auto pin=m.at("ports").at(i);
-                ensure(nearly(pin.at("amount"),expected.at(i).at("amount")),"产能计价与插件效果不符");
+                ensure(nearly(pin.at("amount"),expected.at(i).at("amount")),fcc::tr("产能计价与插件效果不符","Throughput estimate does not match module effects"));
                 pin["amount"]=expected.at(i).at("amount");
-                ensure(pin==expected.at(i),"设备选择改变物料类型");
+                ensure(pin==expected.at(i),fcc::tr("设备选择改变物料类型","Equipment selection changed a material type"));
             }
             original.erase(str(k));
         }
     }
-    ensure(original.empty(),"设备选择遗漏原有工序");
+    ensure(original.empty(),fcc::tr("设备选择遗漏原有工序","Equipment selection omitted an original step"));
     return installed;
 }
 J boundary(const J& ir,const string& key){
@@ -81,6 +82,39 @@ J wires(const J& layout,bool copper){
     if(layout.contains("freshness_wires"))append("freshness_wires");
     if(copper)append("copper");
     return result;
+}
+// A synthesis.v1 signature covers complete entities, including the original
+// Chinese marker text. Render user-facing labels only after signing.
+constexpr Language designLanguage=Language::Chinese;
+void annotate(J& layout,Language target){
+    LanguageScope locale(target);
+    auto mark=[&](int id,string text){
+        layout.at("entities").at(id-1)["player_description"]=move(text);
+    };
+    for(auto& port:layout.at("ports"))if(port.contains("marker_id")){
+        string note=localizedFormat("计划输入 {:.3f}/s","Planned input {:.3f}/s",port.at("required_rate").get<double>());
+        if(port.contains("continuation")){
+            auto& c=port.at("continuation");
+            note+=localizedFormat(" · 贯通 {:.3f}/s · 理论共 {} 座"," · Through belt {:.3f}/s · Up to {} factories",
+                                  c.at("capacity").get<double>(),c.at("copies").get<int64_t>());
+        }
+        mark(port.at("marker_id"),move(note));
+    }
+    auto& network=layout.at("startup_network");
+    if(!network.is_null())mark(network.at("marker"),
+        tr("启动时将标记的物品放入相邻供货箱，在机器人指令平台放入 1 架物流机器人",
+           "Place the marked items in the adjacent provider chest and one logistic robot in the roboport at startup."));
+    for(auto& charge:layout.at("startup")){
+        if(charge.at("kind")=="fluid")
+            mark(charge.at("marker"),localizedFormat(
+                "持续供入启动液 {}，储罐达到 {} 后停泵并断开外源。标记值仅计罐内库存。",
+                "Feed {} until the tank reaches {}. Stop the pump and disconnect the external supply. The mark counts only fluid in the tank.",
+                str(charge.at("material")),charge.at("threshold").get<int>()));
+        else if(charge.at("mode")=="manual")
+            mark(charge.at("indicator"),localizedFormat(
+                "启动时向相邻木箱放入 {} × {}，只放一次","Add {} × {} to the adjacent wooden chest once at startup.",
+                str(charge.at("material")),charge.at("count").get<int>()));
+    }
 }
 string blueprint(const J& ir,const J& layout){
     auto entities=layout.at("entities");
@@ -163,15 +197,16 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
             auto& supply=ir.at("nets").at(k).at("supply");
             supply=supply.get<double>()+extra;
             ensure(nearly(extra,lab.at("required_rate").get<double>()-lab.at("equivalent_rate").get<double>()),
-                   "农业科技包供给与有效研究量不符 "+k);
+                   fcc::tr("农业科技包供给与有效研究量不符 ","Agricultural science supply does not match effective research: ")+k);
         }
         validate(ir);
     }
     auto proof=audit(ir,hardware,layout,metrics);
     auto signal=wires(layout,false);
     const auto mode=ir.value("signals","auto");
-    ensure(mode!="none"||signal.empty(),"无信号模式出现了信号线");
-    ensure(mode!="minimal"||metrics.at("signal_links")==signal.size(),"复核的信号连线数量与选型不符");
+    ensure(mode!="none"||signal.empty(),fcc::tr("无信号模式出现了信号线","Circuit wires found in a layout with circuits disabled"));
+    ensure(mode!="minimal"||metrics.at("signal_links")==signal.size(),fcc::tr("复核的信号连线数量与选型不符","Verified circuit wire count does not match the chosen design"));
+    annotate(layout,designLanguage);
     string sig=signal.empty()?digest(layout.at("entities")):digest(J::array({layout.at("entities"),signal}));
     J stamp={{"sig",sig},{"area",metrics.at("area")},{"bill",metrics.at("bill")}};
     J placement={{"physical",decision}};
@@ -185,7 +220,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.summary["signals"]={{"mode",mode},{"links",signal.size()}};
     if(ir.contains("objectives"))result.summary["services"]=proof.at("services");
     auto construction=economy::Book(ir).describe(layout.at("entities"),beacons::joint(source)?0:layout.at("machines").size());
-    ensure(construction.at("variable_us")==metrics.at("variable_us"),"蓝图建造工时与搜索结果不一致");
+    ensure(construction.at("variable_us")==metrics.at("variable_us"),fcc::tr("蓝图建造工时与搜索结果不一致","Blueprint construction time differs from the search result"));
     result.summary["construction"]=move(construction);
     result.summary["rated_power"]=rating(ir,hardware,layout,proof.at("beacons"));
     if(!proof.at("beacons").is_null()){
@@ -233,20 +268,20 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
             int lane=horizontal?w-x:top?y-1:h-y;
             ensure(port.at("position")==layout.at("entities").at(id-1).at("position")&&
                    (horizontal?y==(top?1:h):x==w)&&port.at("edge")==(horizontal?(top?"top":"bottom"):"right")&&
-                   lanes.emplace(lane,k).second,"副产物出口位置不符 "+k);
+                   lanes.emplace(lane,k).second,fcc::tr("副产物出口位置不符 ","Incorrect byproduct outlet position for ")+k);
             rates[k]+=port.at("required_rate").get<double>();
             port["surplus"]=true;
             if(ir.at("delivery")=="belt"&&net.at("demand")>net.at("surplus"))port["combined"]=true;
         }
         for(auto& [k,n]:ir.at("nets").items())if(n.contains("surplus"))
-            ensure(nearly(rates[k],n.at(ir.at("delivery")=="belt"?"demand":"surplus").get<double>()),"副产物外排流量不符 "+k);
+            ensure(nearly(rates[k],n.at(ir.at("delivery")=="belt"?"demand":"surplus").get<double>()),fcc::tr("副产物外排流量不符 ","Incorrect byproduct discharge rate for ")+k);
         set<string> groups;
         int previous=0;
         string last;
         bool pipe=false;
         for(auto& [lane,k]:lanes){
             bool fluid=ir.at("nets").at(k).at("kind")=="fluid";
-            ensure(lane==previous+1+int(pipe&&fluid)&&(k==last||groups.insert(k).second),"副产物出口未按物料集中 "+k);
+            ensure(lane==previous+1+int(pipe&&fluid)&&(k==last||groups.insert(k).second),fcc::tr("副产物出口未按物料集中 ","Byproduct outlets are not grouped by material: ")+k);
             previous=lane;last=k;pipe=fluid;
         }
     }
@@ -256,7 +291,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         auto key=str(rule.at("material"));
         if(!ir.at("accumulation").contains(key))continue;
         auto& fill=ir.at("accumulation").at(key);
-        ensure(rule.at("stop_at")>=fill.at("required"),"启动缓冲不足 "+key);
+        ensure(rule.at("stop_at")>=fill.at("required"),fcc::tr("启动缓冲不足 ","Insufficient startup buffer for ")+key);
         rule["accumulation"]=fill;
     }
     for(auto& u:result.summary["startup"]){
@@ -270,7 +305,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
                 auto& rules=result.summary.at("retention");
                 auto gate=ranges::find_if(rules,[&](const J& r){return r.at("material")==blocked.at("stock");});
                 ensure(gate!=rules.end()&&gate->contains("stop_at")&&!gate->at("upstream").empty(),
-                       "启动供料与库存控制不一致");
+                       fcc::tr("启动供料与库存控制不一致","Startup supply disagrees with inventory control"));
                 blocked["stop_at"]=gate->at("stop_at");
             }
         }
@@ -280,7 +315,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         location(net,net.at("provider"));
         auto& devices=hardware.at("startup");
         auto it=find_if(devices.begin(),devices.end(),[](auto& item){return item.at("kind")=="roboport";});
-        ensure(it!=devices.end(),"启动网络缺少机器人指令平台原型");
+        ensure(it!=devices.end(),fcc::tr("启动网络缺少机器人指令平台原型","Startup network lacks a roboport prototype"));
         auto& hub=*it;
         net["radius"]=hub.at("radius");
         net["side"]=hub.at("size").at(0);
@@ -330,17 +365,18 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         for(auto& kit:hardware.at("belts"))if(kit.at("tunnel")==name)p["capacity"]=kit.at("speed");
         if(ir.value("input_layout","distributed")=="centralized"){
             double q=p.at("required_rate");
-            ensure(q<=p.at("capacity").get<double>()+1.e-6,"取料量超过入口带速");
+            ensure(q<=p.at("capacity").get<double>()+1.e-6,fcc::tr("取料量超过入口带速","Pickup rate exceeds inlet belt speed"));
             groups[{str(p.at("item")),str(p.at("edge"))}].push_back(q);
         }
     }
     for(auto& [key,ports]:groups)if(ports.size()>1){
         double target=ir.at("nets").at(key.first).at("supply").get<double>()/ports.size(),error=0;
         for(double q:ports)error=max(error,abs(q-target));
-        ensure(error<=1.e-6,"同料集中入口未均分 "+key.first);
+        ensure(error<=1.e-6,fcc::tr("同料集中入口未均分 ","Uneven split across grouped inlets for ")+key.first);
         result.summary["input_balance"].push_back({{"material",key.first},{"edge",key.second},
             {"count",ports.size()},{"per_port",target},{"max_deviation",error}});
     }
+    if(language!=designLanguage)annotate(layout,language);
     result.code=blueprint(ir,layout);
     stamp["body_area"]=metrics.at("body_area");
     stamp["static"]=move(proof);

@@ -1,3 +1,4 @@
+local Locale=require("scripts.locale")
 -- Only a view of the solved Planner data. Net IDs identify materials, not routes.
 local P={}
 local function name(x) return x and x.proto and x.proto.name end
@@ -49,8 +50,8 @@ local function returns(line,temperatures,material)
   end
 end
 
-function P.parse(factory)
-  if not factory or not factory.top_floor then error("请先在 Factory Planner 选择并求解工厂。",0) end
+function P.parse(factory,tr)
+  if not factory or not factory.top_floor then error(tr("请先在 Factory Planner 选择并求解工厂。","Select and solve a factory in Factory Planner first."),0) end
   local g={name=type(factory.name)=="string" and factory.name or "Factory Planner",lines={},nets={},
     devices=0,equivalent=0,skipped=0,other=0}
   local index={}
@@ -60,7 +61,7 @@ function P.parse(factory)
     -- Planner models power, pollution etc. as synthetic entity products.
     local service=kind=="entity" and n and (n=="custom-electric-power" or n:match("^custom%-research%-%d+$"))
     if not service and kind~="item" and kind~="fluid" then g.other=g.other+1 return end
-    if not n or not valid(v.amount) then error("物料流量无效，请在 Factory Planner 中重新求解。",0) end
+    if not n or not valid(v.amount) then error(tr("物料流量无效，请在 Factory Planner 中重新求解。","Invalid material rate. Solve the factory again in Factory Planner."),0) end
     -- Planner qualifies exported fluid names by temperature. Recipe
     -- ingredients keep the base name and specify it on the recipe instead.
     if kind=="fluid" and not prototypes.fluid[n] then
@@ -95,7 +96,7 @@ function P.parse(factory)
       else
         local m=l.machine
         if not (name(l.recipe) and name(m) and valid(m.amount)) then
-          error("工序 "..here.." 缺少配方、设备或求解结果，请检查 Factory Planner。",0)
+          error(tr("工序 ","Step ")..here..tr(" 缺少配方、设备或求解结果，请检查 Factory Planner。"," is missing a recipe, machine or solution. Check Factory Planner."),0)
         end
         if m.amount==0 then g.skipped=g.skipped+1
         else
@@ -110,22 +111,22 @@ function P.parse(factory)
           g.devices=g.devices+line.count
           g.equivalent=g.equivalent+line.amount
           local temperatures=l.recipe.temperatures or {}
-          for _,v in ipairs(l.ingredients or {}) do port(line,v,"inputs","原料",temperatures[name(v)]) end
+          for _,v in ipairs(l.ingredients or {}) do port(line,v,"inputs","ingredient",temperatures[name(v)]) end
           -- Planner stores fuel separately after subtracting it from the line inputs.
           if m.fuel and name(m.fuel) and valid(m.fuel.amount) and m.fuel.amount>0 then
             local key=name(m.fuel)
             local fluid=prototypes.fluid[key] or m.fuel.temperature~=nil
-            port(line,{proto={name=key,category=fluid and "fluid" or "item"},amount=m.fuel.amount},"inputs","燃料",m.fuel.temperature)
+            port(line,{proto={name=key,category=fluid and "fluid" or "item"},amount=m.fuel.amount},"inputs","fuel",m.fuel.temperature)
           end
-          for _,v in ipairs(l.products or {}) do port(line,v,"outputs","产物") end
-          for _,v in ipairs(l.byproducts or {}) do port(line,v,"outputs","副产物") end
+          for _,v in ipairs(l.products or {}) do port(line,v,"outputs","product") end
+          for _,v in ipairs(l.byproducts or {}) do port(line,v,"outputs","byproduct") end
           returns(line,temperatures,material)
         end
       end
     end
   end
   visit(factory.top_floor,"floor")
-  if #g.lines==0 then error("未找到运行中的工序。请先在 Factory Planner 添加配方并完成求解。",0) end
+  if #g.lines==0 then error(tr("未找到运行中的工序。请先在 Factory Planner 添加配方并完成求解。","No active steps. Add recipes in Factory Planner and solve the factory first."),0) end
   -- External ports belong to the whole factory, not each nested floor.
   -- "amount" on a product is what the solver delivers, not its requested rate.
   g.boundaries={}
@@ -211,7 +212,8 @@ local function strip_annotations(floor)
   end
 end
 function P.read(player,s)
-  if not (remote.interfaces["fp-interface"] or {}).export_current_factory then error("未找到 Factory Planner 导出接口。",0) end
+  local tr=Locale.text(player)
+  if not (remote.interfaces["fp-interface"] or {}).export_current_factory then error(tr("未找到 Factory Planner 导出接口。","Factory Planner export interface not found."),0) end
   local packed=remote.call("fp-interface","export_current_factory",player.index)
   if packed then
     packed.notes,packed.blueprint_strings=nil,nil
@@ -220,7 +222,7 @@ function P.read(player,s)
   if packed and s and s.g and same(s.packed,packed) then
     return s.g,s.packed,P.context(player,s.g)
   end
-  local graph=P.parse(packed)
+  local graph=P.parse(packed,tr)
   return graph,packed,P.context(player,graph)
 end
 -- Invalidate cached snapshots when the force's construction recipes change.
@@ -243,10 +245,11 @@ function P.context(player,g)
   return table.concat(signature,"/")
 end
 function P.capture(player,s)
-  local snap=Snapshot.capture(s.packed,player.force)
+  local tr=Locale.text(player)
+  local snap=Snapshot.capture(s.packed,player.force,tr)
   local count=0
   for _ in pairs(snap.evaluated) do count=count+1 end
-  local mismatch="采集工序与当前工厂不一致，请检查 Factory Planner 的求解结果。"
+  local mismatch=tr("采集工序与当前工厂不一致，请检查 Factory Planner 的求解结果。","Captured steps differ from the factory. Check the Factory Planner solution.")
   if count~=#s.g.lines then error(mismatch,0) end
   for _,l in ipairs(s.g.lines) do
     local evaluated=snap.evaluated[l.path]

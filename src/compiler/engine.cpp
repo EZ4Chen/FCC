@@ -1,3 +1,4 @@
+#include <fcc/language.hpp>
 #include <cstring>
 #include <memory>
 #include <deque>
@@ -123,7 +124,8 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
         }
     };
     mutex lock;
-    auto work=[&](){
+    auto work=[&,lang=fcc::language](){
+        fcc::LanguageScope locale(lang);
 #ifdef FCC_CUDA
         // One owner per worker, including on cancellation and exception.
         guide::CudaWorkspace gpu;
@@ -371,6 +373,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
 }
 // Each message owns its IR, search state, CUDA workspaces and verification.
 J dispatch(J request,SearchObserver observer){
+    fcc::LanguageScope locale(fcc::clientLanguage(request.value("locale","")));
     auto& production=request.at("production");
     bool resize=!production.value("fixed_machines",true);
     require(!resize||!production.contains("reserves"),"fluid reserves require fixed machines");

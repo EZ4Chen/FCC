@@ -1,46 +1,67 @@
+import {locale,tr} from './locale.js'
 const names={
-  'lab':'研究中心','biolab':'生物研究中心',
-  'impostor-electricity':'蒸汽发电','custom-electric-power':'发电功率','steam-engine':'蒸汽机','boiler':'锅炉',
-  'iron-plate':'铁板','iron-ore':'铁矿石','steel-plate':'钢材','copper-plate':'铜板','copper-ore':'铜矿石','iron-gear-wheel':'铁齿轮',
-  'iron-stick':'铁棒','copper-cable':'铜线','coal':'煤','stone':'石矿','stone-brick':'石砖','transport-belt':'传送带',
-  'fast-transport-belt':'高速传送带','express-transport-belt':'极速传送带','turbo-transport-belt':'超速传送带',
-  'splitter':'分流器','fast-splitter':'高速分流器','express-splitter':'极速分流器','turbo-splitter':'超速分流器',
-  'underground-belt':'地下传送带','fast-underground-belt':'高速地下传送带','express-underground-belt':'极速地下传送带',
-  'inserter':'机械臂','fast-inserter':'快速机械臂','burner-inserter':'热能机械臂','long-handed-inserter':'长臂机械臂',
-  'bulk-inserter':'集装机械臂','stack-inserter':'堆叠机械臂','electronic-circuit':'电子电路','advanced-circuit':'高级电路',
-  'processing-unit':'处理器','small-electric-pole':'小型电线杆','medium-electric-pole':'中型电线杆','big-electric-pole':'大型电线杆',
-  'substation':'变电站','constant-combinator':'常量运算器','arithmetic-combinator':'算术运算器','decider-combinator':'判断运算器','pump':'泵','roboport':'机器人指令平台','wooden-chest':'木箱','requester-chest':'申请箱','storage-tank':'储罐',
-  'pipe':'管道','pipe-to-ground':'地下管道','passive-provider-chest':'被动供货箱','chemical-plant':'化工厂',
-  'assembling-machine-1':'组装机 1 型','assembling-machine-2':'组装机 2 型','assembling-machine-3':'组装机 3 型',
-  'steel-furnace':'钢炉','electric-furnace':'电炉','stone-furnace':'石炉','foundry':'铸造厂','oil-refinery':'炼油厂',
-  'advanced-oil-processing':'高等原油处理','heavy-oil-cracking':'重油裂解','light-oil-cracking':'轻油裂解',
-  'crude-oil':'原油','water':'水','heavy-oil':'重油','light-oil':'轻油','petroleum-gas':'石油气','steam':'蒸汽',
-  'sulfuric-acid':'硫酸','sulfur':'硫','plastic-bar':'塑料','lubricant':'润滑油','concrete':'混凝土',
-  'automation-science-pack':'自动化科技包','logistic-science-pack':'物流科技包','military-science-pack':'军备科技包',
-  'chemical-science-pack':'化工科技包','production-science-pack':'生产科技包','utility-science-pack':'效能科技包',
-  'space-science-pack':'太空科技包','molten-iron':'铁水','molten-copper':'铜水','wood':'木材','uranium-238':'铀 238',
-  'kr-chlorine':'氯气','kr-biomass':'生物质','kr-oxygen':'氧气','kr-hydrogen':'氢气','kr-mineral-water':'矿物质水',
-  'kr-lithium':'锂','kr-lithium-chloride':'氯化锂','kr-hydrogen-chloride':'氯化氢','kr-bio-lab':'生物实验室',
-  'kr-imersium-plate':'紫晶板','kr-rare-metals':'稀有金属','kr-blank-tech-card':'空白科技卡','kr-basic-tech-card':'基础科技卡',
-  'kr-advanced-tech-card':'高级科技卡','kr-matter-tech-card':'物质科技卡','kr-space-research-data':'太空研究数据',
-  'kr-biter-research-data':'虫群研究数据','kr-matter-research-data':'物质研究数据','kr-steel-pipe':'钢制管道',
-  'kr-steel-pipe-to-ground':'钢制地下管道','kr-advanced-transport-belt':'高级传送带','kr-superior-transport-belt':'超级传送带',
-  nauvis:'新地星',vulcanus:'火神星',fulgora:'雷神星',gleba:'句芒星'
+  'agricultural-science-pack':tr('农业科技包','Agricultural science pack'),
+  'metallurgic-science-pack':tr('冶金科技包','Metallurgic science pack'),
+  'electromagnetic-science-pack':tr('电磁科技包','Electromagnetic science pack'),
+  'cryogenic-science-pack':tr('低温科技包','Cryogenic science pack'),
+  'promethium-science-pack':tr('钷素科技包','Promethium science pack'),
+  'uranium-235':tr('铀 235','Uranium-235'),'uranium-ore':tr('铀矿石','Uranium ore'),
+  'uranium-processing':tr('铀矿处理','Uranium processing'),
+  'kovarex-enrichment-process':tr('铀增殖处理','Kovarex enrichment process'),
+  'centrifuge':tr('离心机','Centrifuge'),'steam-turbine':tr('汽轮机','Steam turbine'),
+  'iron-bacteria':tr('铁细菌','Iron bacteria'),'copper-bacteria':tr('铜细菌','Copper bacteria'),
+  'nutrients':tr('营养素','Nutrients'),'spoilage':tr('腐烂物','Spoilage'),
+  'nutrients-from-spoilage':tr('腐烂物制作营养素','Nutrients from spoilage'),
+  'biochamber':tr('生物室','Biochamber'),'turbo-underground-belt':tr('超速地下传送带','Turbo underground belt'),
+  'aquilo':tr('玄冥星','Aquilo'),
+  'lab':tr('研究中心','Lab'),'biolab':tr('生物研究中心','Biolab'),
+  'impostor-electricity':tr('蒸汽发电','Steam power'),'custom-electric-power':tr('发电功率','Power output'),'steam-engine':tr('蒸汽机','Steam engine'),'boiler':tr('锅炉','Boiler'),
+  'iron-plate':tr('铁板','Iron plate'),'iron-ore':tr('铁矿石','Iron ore'),'steel-plate':tr('钢材','Steel plate'),'copper-plate':tr('铜板','Copper plate'),'copper-ore':tr('铜矿石','Copper ore'),'iron-gear-wheel':tr('铁齿轮','Iron gear wheel'),
+  'iron-stick':tr('铁棒','Iron stick'),'copper-cable':tr('铜线','Copper cable'),'coal':tr('煤','Coal'),'stone':tr('石矿','Stone'),'stone-brick':tr('石砖','Stone brick'),'transport-belt':tr('传送带','Transport belt'),
+  'fast-transport-belt':tr('高速传送带','Fast transport belt'),'express-transport-belt':tr('极速传送带','Express transport belt'),'turbo-transport-belt':tr('超速传送带','Turbo transport belt'),
+  'splitter':tr('分流器','Splitter'),'fast-splitter':tr('高速分流器','Fast splitter'),'express-splitter':tr('极速分流器','Express splitter'),'turbo-splitter':tr('超速分流器','Turbo splitter'),
+  'underground-belt':tr('地下传送带','Underground belt'),'fast-underground-belt':tr('高速地下传送带','Fast underground belt'),'express-underground-belt':tr('极速地下传送带','Express underground belt'),
+  'inserter':tr('机械臂','Inserters'),'fast-inserter':tr('快速机械臂','Fast inserter'),'burner-inserter':tr('热能机械臂','Burner inserter'),'long-handed-inserter':tr('长臂机械臂','Long-handed inserter'),
+  'bulk-inserter':tr('集装机械臂','Bulk inserter'),'stack-inserter':tr('堆叠机械臂','Stack inserter'),'electronic-circuit':tr('电子电路','Electronic circuit'),'advanced-circuit':tr('高级电路','Advanced circuit'),
+  'processing-unit':tr('处理器','Processing unit'),'small-electric-pole':tr('小型电线杆','Small electric pole'),'medium-electric-pole':tr('中型电线杆','Medium electric pole'),'big-electric-pole':tr('大型电线杆','Big electric pole'),
+  'substation':tr('变电站','Substation'),'constant-combinator':tr('常量运算器','Constant combinator'),'arithmetic-combinator':tr('算术运算器','Arithmetic combinator'),'decider-combinator':tr('判断运算器','Decider combinator'),'pump':tr('泵','Pump'),'roboport':tr('机器人指令平台','Roboport'),'wooden-chest':tr('木箱','Wooden chest'),'requester-chest':tr('申请箱','Requester chest'),'storage-tank':tr('储罐','Storage tank'),
+  'pipe':tr('管道','Pipe'),'pipe-to-ground':tr('地下管道','Pipes to ground'),'passive-provider-chest':tr('被动供货箱','Passive provider chest'),'chemical-plant':tr('化工厂','Chemical plant'),
+  'assembling-machine-1':tr('组装机 1 型','Assembling machine 1'),'assembling-machine-2':tr('组装机 2 型','Assembling machine 2'),'assembling-machine-3':tr('组装机 3 型','Assembling machine 3'),
+  'steel-furnace':tr('钢炉','Steel furnace'),'electric-furnace':tr('电炉','Electric furnace'),'stone-furnace':tr('石炉','Stone furnace'),'foundry':tr('铸造厂','Foundry'),'oil-refinery':tr('炼油厂','Oil refinery'),
+  'advanced-oil-processing':tr('高等原油处理','Advanced oil processing'),'heavy-oil-cracking':tr('重油裂解','Heavy oil cracking'),'light-oil-cracking':tr('轻油裂解','Light oil cracking'),
+  'crude-oil':tr('原油','Crude oil'),'water':tr('水','Water'),'heavy-oil':tr('重油','Heavy oil'),'light-oil':tr('轻油','Light oil'),'petroleum-gas':tr('石油气','Petroleum gas'),'steam':tr('蒸汽','Steam'),
+  'sulfuric-acid':tr('硫酸','Sulfuric acid'),'sulfur':tr('硫','Sulfur'),'plastic-bar':tr('塑料','Plastic bar'),'lubricant':tr('润滑油','Lubricant'),'concrete':tr('混凝土','Concrete'),
+  'automation-science-pack':tr('自动化科技包','Automation science pack'),'logistic-science-pack':tr('物流科技包','Logistic science pack'),'military-science-pack':tr('军备科技包','Military science pack'),
+  'chemical-science-pack':tr('化工科技包','Chemical science pack'),'production-science-pack':tr('生产科技包','Production science pack'),'utility-science-pack':tr('效能科技包','Utility science pack'),
+  'space-science-pack':tr('太空科技包','Space science pack'),'molten-iron':tr('铁水','Molten iron'),'molten-copper':tr('铜水','Molten copper'),'wood':tr('木材','Wood'),'uranium-238':tr('铀 238','Uranium-238'),
+  'kr-chlorine':tr('氯气','Chlorine'),'kr-biomass':tr('生物质','Biomass'),'kr-oxygen':tr('氧气','Oxygen'),'kr-hydrogen':tr('氢气','Hydrogen'),'kr-mineral-water':tr('矿物质水','Mineral water'),
+  'kr-lithium':tr('锂','Lithium'),'kr-lithium-chloride':tr('氯化锂','Lithium chloride'),'kr-hydrogen-chloride':tr('氯化氢','Hydrogen chloride'),'kr-bio-lab':tr('生物实验室','Bio lab'),
+  'kr-imersium-plate':tr('紫晶板','Imersium plate'),'kr-rare-metals':tr('稀有金属','Rare metals'),'kr-blank-tech-card':tr('空白科技卡','Blank tech card'),'kr-basic-tech-card':tr('基础科技卡','Basic tech card'),
+  'kr-advanced-tech-card':tr('高级科技卡','Advanced tech card'),'kr-matter-tech-card':tr('物质科技卡','Matter tech card'),'kr-space-research-data':tr('太空研究数据','Space research data'),
+  'kr-biter-research-data':tr('虫群研究数据','Biter research data'),'kr-matter-research-data':tr('物质研究数据','Matter research data'),'kr-steel-pipe':tr('钢制管道','Steel pipe'),
+  'kr-steel-pipe-to-ground':tr('钢制地下管道','Steel pipe to ground'),'kr-advanced-transport-belt':tr('高级传送带','Advanced transport belt'),'kr-superior-transport-belt':tr('超级传送带','Superior transport belt'),
+  nauvis:tr('新地星','Nauvis'),vulcanus:tr('火神星','Vulcanus'),fulgora:tr('雷神星','Fulgora'),gleba:tr('句芒星','Gleba')
 }
-export const sides={left:'左',right:'右',top:'上',bottom:'下'}
+export const sides={left:tr('左','Left'),right:tr('右','Right'),top:tr('上','Top'),bottom:tr('下','Bottom')}
 export function label(name){
   if(Object.hasOwn(names,name))return names[name]
-  if(String(name).startsWith('impostor-boil-'))return '锅炉产汽'
-  if(String(name).startsWith('impostor-research-'))return '科技研究'
+  const module=/^(speed|productivity|efficiency|quality)-module(?:-([23]))?$/.exec(name)
+  if(module){
+    const type={speed:tr('速度','Speed'),productivity:tr('产能','Productivity'),efficiency:tr('节能','Efficiency'),quality:tr('品质','Quality')}
+    return type[module[1]]+tr('插件',' module')+(module[2]?' '+module[2]:'')
+  }
+  if(String(name).startsWith('impostor-boil-'))return tr('锅炉产汽','Steam production')
+  if(String(name).startsWith('impostor-research-'))return tr('科技研究','Research')
   const match=/^custom-research-(\d+)$/.exec(name)
-  return match?'研究点（基础周期 '+fmt(+match[1]/60)+' 秒）':String(name)
+  return match?tr('研究点（基础周期 ','Research points (base cycle ')+fmt(+match[1]/60)+tr(' 秒）',' s)'):String(name)
 }
-export const fmt=n=>new Intl.NumberFormat('zh-CN',{maximumFractionDigits:4}).format(n)
+const numbers=new Intl.NumberFormat(locale,{maximumFractionDigits:4})
+export const fmt=n=>numbers.format(n)
 const palette={machine:'#56cdb7',beacon:'#d9a2ff',belt:'#ecc265',splitter:'#ff87a5',tunnel:'#b39df5',arm:'#f59e64',
   pipe:'#74bef8','pipe-to-ground':'#a4d6ff',tank:'#64b1da',pump:'#73bafd',pole:'#dbebf3',roboport:'#ffd575',chest:'#fc8181',signal:'#bfa5ff'}
 const angle=d=>d*Math.PI/8
 const cap=(x,lo,hi)=>Math.min(hi,Math.max(lo,x))
-export const rate=(q,k)=>k==='custom-electric-power'?fmt(q/1e6)+' MW':fmt(q)+(k?.startsWith('custom-research-')?' 点/s':'/s')
+export const rate=(q,k)=>k==='custom-electric-power'?fmt(q/1e6)+' MW':fmt(q)+(k?.startsWith('custom-research-')?tr(' 点/s',' pts/s'):'/s')
 const textStyle='"Segoe UI","Microsoft YaHei UI",sans-serif'
 const noKey=()=>new Set()
 function nodesOf(p){
@@ -65,7 +86,7 @@ function nodesOf(p){
     for(const [i,[key,v]] of list.entries()){
       const flow=rate(src?v.supply:v,key)
       const extra=p.surplus?.[key]||0
-      const role=src?'外部原料':extra===0?'目标输出':extra===v?'副产物':'目标与副产物'
+      const role=src?tr('外部原料','External input'):extra===0?tr('目标输出','Target output'):extra===v?tr('副产物','Byproduct'):tr('目标与副产物','Target and byproduct')
       card(src?'input':'output',role,label(key),flow,
         src?0:sceneW-222,top+i*pitch,src?[]:[key],src?[key]:[],flow)
     }
@@ -76,11 +97,11 @@ function nodesOf(p){
     const feed=m.ports.filter(v=>v.side==='in'),products=m.ports.filter(v=>v.side==='out')
     if(m.fuel)feed.push(m.fuel)
     if(m.service)products.push({net:m.service.key,amount:m.service.amount})
-    const notes=[label(m.machine)+' × '+m.count+' · '+fmt(m.crafts)+' 次/s']
-    for(const v of feed)notes.push('取用 '+label(v.net)+'  '+rate(v.amount*m.crafts))
-    for(const v of products)notes.push('产出 '+label(v.net)+'  '+rate(v.amount*m.crafts,v.net))
+    const notes=[label(m.machine)+' × '+m.count+' · '+fmt(m.crafts)+tr(' 次/s',' crafts/s')]
+    for(const v of feed)notes.push(tr('取用 ','Consumes ')+label(v.net)+'  '+rate(v.amount*m.crafts))
+    for(const v of products)notes.push(tr('产出 ','Produces ')+label(v.net)+'  '+rate(v.amount*m.crafts,v.net))
     for(const v of m.upgrades)notes.push(label(v.name)+' × '+v.count+' · '+v.quality)
-    card('step','工序 '+String(m.ordinal).padStart(2,'0'),label(m.recipe),label(m.machine)+'  × '+m.count,
+    card('step',tr('工序 ','Step ')+String(m.ordinal).padStart(2,'0'),label(m.recipe),label(m.machine)+'  × '+m.count,
       (x+1)*322,(sceneH-stepsH)/2+y*204,feed.map(v=>v.net),products.map(v=>v.net),notes.join('\n'))
   })
   terminal(false,targets)
@@ -180,7 +201,7 @@ export class Board{
   graph(p){
     this.mode='graph';this.plan=p;this.focus=null
     this.scene=nodesOf(p)
-    this.key([['#83c8f8','外部供料'],['#6ee1c1','生产工序'],['#ffcf7b','外部输出'],['#6e92a6','可能的供需关系']])
+    this.key([['#83c8f8',tr('外部供料','External supply')],['#6ee1c1',tr('生产工序','Production steps')],['#ffcf7b',tr('外部输出','External output')],['#6e92a6',tr('可能的供需关系','Possible dependencies')]])
     this.fit()
   }
   physical(p,layout,summary){
@@ -250,8 +271,8 @@ export class Board{
     }
     this.scene={layout,summary,l,t,entities,hit,w:layout.width,h:layout.height}
     const used=new Set(entities.map(e=>e.kind))
-    const marks=Object.entries({machine:'生产设备',beacon:'插件塔',belt:'传送带',splitter:'分流器',tunnel:'地下带',arm:'机械臂',pipe:'管道','pipe-to-ground':'地下管',tank:'储罐',pump:'泵',chest:'箱子',roboport:'机器人平台',pole:'电杆',signal:'信号'}).filter(([k])=>used.has(k)).map(([k,v])=>[palette[k],v])
-    if(summary.body_area<summary.area)marks.push(['#70ead0','主体边界'])
+    const marks=Object.entries({machine:tr('生产设备','Machines'),beacon:tr('插件塔','Beacon'),belt:tr('传送带','Transport belt'),splitter:tr('分流器','Splitter'),tunnel:tr('地下带','Underground belt'),arm:tr('机械臂','Inserters'),pipe:tr('管道','Pipe'),'pipe-to-ground':tr('地下管','Pipe to ground'),tank:tr('储罐','Storage tank'),pump:tr('泵','Pump'),chest:tr('箱子','Chest'),roboport:tr('机器人平台','Roboport'),pole:tr('电杆','Pole'),signal:tr('信号','Circuit')}).filter(([k])=>used.has(k)).map(([k,v])=>[palette[k],v])
+    if(summary.body_area<summary.area)marks.push(['#70ead0',tr('主体边界','Main boundary')])
     this.key(marks)
     this.fit()
   }
@@ -274,37 +295,37 @@ export class Board{
         const {e,m,row,id,keys}=picked
         const lines=[label(e.name)+'  #'+id]
         if(e.player_description)lines.push(e.player_description)
-        if(e.pickup_position)lines.push('取料 ('+e.pickup_position.map(fmt).join(', ')+') → 放料 ('+e.drop_position.map(fmt).join(', ')+')')
+        if(e.pickup_position)lines.push(tr('取料 (','Pickup (')+e.pickup_position.map(fmt).join(', ')+tr(') → 放料 (',') → Drop (')+e.drop_position.map(fmt).join(', ')+')')
         if(picked.startup&&!e.player_description){
           const v=picked.startup
-          lines.push((v.kind==='item'?(v.mode==='request'?'启动申请':'手动投料')+' · '+v.count+' 件':
-            '一次性注入 · 罐内达到 '+v.threshold+' 后关泵')+' · '+label(v.material))
+          lines.push((v.kind==='item'?(v.mode==='request'?tr('启动申请','Startup request'):tr('手动投料','Manual charge'))+' · '+v.count+tr(' 件',' items'):
+            tr('一次性注入 · 罐内达到 ','One-time fill · At tank level ')+v.threshold+tr(' 后关泵',' stop pump'))+' · '+label(v.material))
         }
         if(picked.kind==='splitter'){
           const flow=this.scene.summary.branch_flows.find(v=>v.splitter===id)
-          if(flow)lines.push('流入 '+rate(flow.incoming)+' · 优先支路 '+rate(flow.rate)+' · 继续 '+rate(flow.onward))
+          if(flow)lines.push(tr('流入 ','In ')+rate(flow.incoming)+tr(' · 优先支路 ',' · Priority ')+rate(flow.rate)+tr(' · 继续 ',' · Onward ')+rate(flow.onward))
         }
         if(picked.kind==='beacon'){
-          lines.push('影响 '+picked.links.length+' 台机器 · '+fmt(picked.spec.watts/1000)+' kW · '+e.quality)
+          lines.push(tr('影响 ','Covers ')+picked.links.length+tr(' 台机器 · ',' machines · ')+fmt(picked.spec.watts/1000)+' kW · '+e.quality)
           for(const r of e.items||[])lines.push(label(r.id.name)+' × '+r.items.in_inventory.length+' · '+r.id.quality)
         }
         if(picked.m?.beacon){
           const sample=picked.m.beacon.profile?.find(v=>v.count===picked.links.length)
-          lines.push('受 '+picked.links.length+' 座插件塔影响 · 制造速度 '+fmt(sample?.speed??picked.m.speed))
+          lines.push(tr('受 ','Affected by ')+picked.links.length+tr(' 座插件塔影响 · 制造速度 ',' beacons · Crafting speed ')+fmt(sample?.speed??picked.m.speed))
         }
-        if(picked.kind==='roboport')lines.push('物流覆盖半径 '+picked.spec.radius+' 格')
-        if(picked.kind==='pole')lines.push('覆盖半径 '+picked.spec.radius+' · 线长 '+picked.spec.wire)
+        if(picked.kind==='roboport')lines.push(tr('物流覆盖半径 ','Logistics radius ')+picked.spec.radius+tr(' 格',' tiles'))
+        if(picked.kind==='pole')lines.push(tr('覆盖半径 ','Supply radius ')+picked.spec.radius+tr(' · 线长 ',' · Wire reach ')+picked.spec.wire)
         if(picked.kind==='tank'){
           const rule=this.scene.summary.reserves.find(r=>r.reader===id)
-          if(rule)lines.push(label(rule.fluid)+' > '+fmt(rule.minimum)+' 时启用关联工序')
+          if(rule)lines.push(label(rule.fluid)+' > '+fmt(rule.minimum)+tr(' 时启用关联工序',' enables linked steps'))
         }
         if(m){
-          lines.push(label(m.recipe)+' · '+fmt(row[2])+' 次/s')
+          lines.push(label(m.recipe)+' · '+fmt(row[2])+tr(' 次/s',' crafts/s'))
           for(const v of m.upgrades)lines.push(label(v.name)+' × '+v.count+' · '+v.quality)
         }
-        if(e.output_priority)lines.push('优先输出 · '+sides[e.output_priority]+'侧')
-        if(keys.size)lines.push([...keys].map(label).join('、'))
-        lines.push('位置  '+e.position.x+' , '+e.position.y)
+        if(e.output_priority)lines.push(tr('优先输出 · ','Output priority · ')+sides[e.output_priority]+tr('侧',' side'))
+        if(keys.size)lines.push([...keys].map(label).join(tr('、',', ')))
+        lines.push(tr('位置  ','Position  ')+e.position.x+' , '+e.position.y)
         info=lines.join('\n')
       }
     }
@@ -349,7 +370,7 @@ export class Board{
       for(let x=this.x%step;x<this.w;x+=step)this.line([[x,0],[x,this.h]],'#1a3341')
       for(let y=this.y%step;y<this.h;y+=step)this.line([[0,y],[this.w,y]],'#1a3341')
     }
-    this.fitLabel.textContent=this.toFit?'适应画布':Math.round(s/this.scale*100)+'%'
+    this.fitLabel.textContent=this.toFit?tr('适应画布','Fit'):Math.round(s/this.scale*100)+'%'
     c.save();c.translate(this.x,this.y);c.scale(s,s)
     if(graph)this.drawGraph()
     else this.drawLayout()
@@ -598,10 +619,10 @@ export class Board{
         if(x>=0&&x<=this.w&&y>=0&&y<=this.h)notes.push({x,y,txt})
       }
       if(net){
-        note(net.provider,'集中供货箱')
-        note(net.roboports[0],'物流机器人 × '+net.robots)
+        note(net.provider,tr('集中供货箱','Provider chest'))
+        note(net.roboports[0],tr('物流机器人 × ','Logistic robots × ')+net.robots)
       }
-      for(const v of summary.startup)if(v.box)note(v.box,v.mode==='request'?'申请箱':label(v.material)+' × '+v.count+' · 木箱')
+      for(const v of summary.startup)if(v.box)note(v.box,v.mode==='request'?tr('申请箱','Requester chest'):label(v.material)+' × '+v.count+tr(' · 木箱',' · Wooden chest'))
       const top=this.w<640?114:82
       if(notes.length*30>this.h-top-60)return
       notes.sort((a,b)=>a.y-b.y)
@@ -633,7 +654,7 @@ export class Board{
       last=target
       const col=p.role==='input'?'#9cddff':p.role==='next'?'#81edd1':'#f9cc80'
       const [x,y]=xy(origin+sign*(side?width/2+12:24),target)
-      const txt=(p.role==='next'?'续接 ':p.role==='start'?'启动 ':p.role==='input'?'进 ':p.combined?'合出 ':p.surplus?'副产 ':'出 ')+label(p.item)
+      const txt=(p.role==='next'?tr('续接 ','Continue '):p.role==='start'?tr('启动 ','Start '):p.role==='input'?tr('进 ','In · '):p.combined?tr('合出 ','Combined '):p.surplus?tr('副产 ','Byproduct '):tr('出 ','Out · '))+label(p.item)
       if(this.item&&this.item!==p.item&&!(this.item==='@startup'&&p.role==='start'))this.c.globalAlpha=.35
       this.line([xy(origin,source),xy(origin+sign*5,source),xy(origin+sign*10,target)],col,1.3)
       const height=side?cap(space-1,11,24):24

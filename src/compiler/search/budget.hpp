@@ -1,4 +1,5 @@
 #pragma once
+#include <fcc/language.hpp>
 
 namespace physical {
 int trials(const Batch& b){
@@ -15,7 +16,7 @@ struct Allocation {
     J rounds=J::array();
     string reason;
     explicit Allocation(const Settings& c):cfg(c),limits(c.islands,c.passes),
-        reason(c.budget?"按规模、分组自由度和约束分配首轮":"按指定参数分配"){}
+        reason(c.budget?fcc::tr("按规模、分组自由度和约束分配首轮","Allocated the first round by scale, grouping options and constraints"):fcc::tr("按指定参数分配","Using the specified search parameters")){}
     void observe(int gen,const vector<Batch>& history,vector<FitWorkspace>& cache,Duration elapsed){
         int quota=accumulate(limits.begin(),limits.end(),0);
         if(!quota)return;
@@ -51,28 +52,28 @@ struct Allocation {
         bool same=closed==cfg.islands&&ranges::all_of(best,[&](auto v){return v==*winner;});
         bool easy=valid*2>=attempts&&!ranges::any_of(near,[](int n){return n>0;});
         if(!available||(cfg.feedback&&same&&easy&&gen>0&&!improved)){
-            row["stop"]=available?"多个起点收敛且本轮无改善":"预算用尽";
+            row["stop"]=available?fcc::tr("多个起点收敛且本轮无改善","Several starts converged with no improvement this round"):fcc::tr("预算用尽","Budget exhausted");
             return;
         }
         for(int i=0;i<cfg.islands;++i)limits[i]=cap/cfg.islands+int(i<cap%cfg.islands);
-        reason="继续检验分组与布线";
+        reason=fcc::tr("继续检验分组与布线","Continue testing groups and routes");
         if(!cfg.feedback)return;
         int priority=-1;
         if(ranges::max(near)>0){
             priority=int(ranges::max_element(near)-near.begin());
-            reason="优先补足已通过部分复核的分支样本";
+            reason=fcc::tr("优先补足已通过部分复核的分支样本","Prioritize samples for branches that passed some checks");
         }else if(!closed&&ranges::max(routed)>0){
             priority=int(ranges::max_element(routed)-routed.begin());
-            reason="加深已接近布通的起点";
+            reason=fcc::tr("加深已接近布通的起点","Deepen the search around nearly routed layouts");
         }else if(closed>1&&!same){
             int other=int(ranges::max_element(best)-best.begin());
             for(int i=other;i<jobs;i+=cfg.islands)cache[i].restart=true;
-            reason="起点结果有差异，保留优胜布局并从新分组探索";
+            reason=fcc::tr("起点结果有差异，保留优胜布局并从新分组探索","Starts produced different results. Keep the best layout and explore new groups");
         }else if(!closed&&!failures.empty()){
-            reason="本轮没有通过的布局，重新选择分组和朝向";
+            reason=fcc::tr("本轮没有通过的布局，重新选择分组和朝向","No layout passed this round. Try new groups and orientations");
         }else if(improved&&closed){
             priority=int(winner-best.begin());
-            reason="优先细化本轮有改善的布局";
+            reason=fcc::tr("优先细化本轮有改善的布局","Refine layouts that improved this round");
         }
         // Keep a complete independent sample set on every other island.
         if(priority>=0)for(int i=0;i<cfg.islands;++i)if(i!=priority){

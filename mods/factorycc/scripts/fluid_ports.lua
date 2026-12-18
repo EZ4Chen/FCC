@@ -1,5 +1,5 @@
 local edges={{0,-1},{1,0},{0,1},{-1,0}}
-local function socket(entity,box,port)
+local function socket(entity,box,port,tr)
   local turn=entity.direction/4
   local x=port.position.x-entity.position.x
   local y=port.position.y-entity.position.y
@@ -14,10 +14,10 @@ local function socket(entity,box,port)
       end
     end
   end
-  error("无法匹配流体接口 "..entity.name.." "..x.."/"..y)
+  error(tr("无法匹配流体接口 ","Cannot match fluid port on ")..entity.name.." "..x.."/"..y)
 end
 
-return function(entity,ports,recipe)
+return function(entity,ports,recipe,tr)
   local direction=entity.direction
   local w,h=entity.prototype.tile_width,entity.prototype.tile_height
   if direction==4 or direction==12 then w,h=h,w end
@@ -26,7 +26,7 @@ return function(entity,ports,recipe)
     local filter=entity.get_fluid_filter(i)
     for _,port in ipairs(entity.get_fluid_box_pipe_connections(i)) do
       if port.connection_type=='normal' then
-        local groups,role=socket(entity,box,port)
+        local groups,role=socket(entity,box,port,tr)
         local target=port.target_position
         local lo,hi
         if role~='output' then

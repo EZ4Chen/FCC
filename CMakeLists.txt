@@ -72,10 +72,10 @@ set(web "${CMAKE_CURRENT_SOURCE_DIR}/web")
 set(data "${CMAKE_CURRENT_SOURCE_DIR}/resources/prototypes")
 configure_file(LICENSE "${CMAKE_CURRENT_BINARY_DIR}/COPYING" COPYONLY)
 set(assets
-  "${web}/index.html" "${generated}/app.js" "${web}/drawing.js"
+  "${web}/index.html" "${generated}/app.js" "${web}/drawing.js" "${web}/locale.js"
   "${web}/style.css" "${web}/example.json"
   "${data}/hardware-base.json" "${data}/hardware-space-age.json"
-  "${CMAKE_CURRENT_SOURCE_DIR}/docs/guide.md"
+  "${CMAKE_CURRENT_SOURCE_DIR}/docs/guide.md" "${CMAKE_CURRENT_SOURCE_DIR}/docs/guide-en.md"
   "${CMAKE_CURRENT_BINARY_DIR}/COPYING"
   "${deps}/LICENSE-httplib" "${deps}/LICENSE-json" "${z}/LICENSE")
 if(FCC_CUDA)

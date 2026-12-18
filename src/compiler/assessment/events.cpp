@@ -1,3 +1,4 @@
+#include <fcc/language.hpp>
 #include "assessment/events.hpp"
 #include <fcc/model/freshness.hpp>
 #include <deque>
@@ -392,7 +393,7 @@ struct Trial {
             // Consume simultaneous arrivals before issuing new recipes.
             do{
                 if(++events>budget){truncated=true;return;}
-                if(!(events%4096)&&stop.stop_requested())throw runtime_error("编译已取消");
+                if(!(events%4096)&&stop.stop_requested())throw runtime_error(fcc::tr("编译已取消","Compilation cancelled"));
                 auto e=pending.top();pending.pop();handle(e);
             }while(!pending.empty()&&pending.top().at<=now+eps);
             for(auto& w:workers)begin(w);
@@ -469,7 +470,7 @@ J simulate(const J& ir,const J& layout,const Routes& routes,stop_token stop){
     // The finite budget is deterministic. Never count a truncated sample
     // as a pass, failure, or completed observation of the chosen horizon.
     for(int i=0;i<m.runs;++i){
-        if(stop.stop_requested())throw runtime_error("编译已取消");
+        if(stop.stop_requested())throw runtime_error(fcc::tr("编译已取消","Compilation cancelled"));
         Trial t(m,i,stop);
         t.advance(m,3000000-events);
         events+=t.events;

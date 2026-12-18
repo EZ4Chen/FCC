@@ -1,4 +1,5 @@
 #pragma once
+#include <fcc/language.hpp>
 #include <nlohmann/json.hpp>
 #include <fcc/model/retention.hpp>
 #include <algorithm>
@@ -59,12 +60,12 @@ inline bool nearly(double x,double y,double rel=1e-7){
     return abs(x-y)<=max(1.e-6,rel*max(abs(x),abs(y)));
 }
 inline int number(const J& n,int lo,int hi,const string& name){
-    ensure(n.is_number_integer()&&n.get<double>()>=lo&&n.get<double>()<=hi,"数值超出范围 "+name);
+    ensure(n.is_number_integer()&&n.get<double>()>=lo&&n.get<double>()<=hi,fcc::tr("数值超出范围 ","Value out of range: ")+name);
     return n.get<int>();
 }
 inline void keys(const J& v,initializer_list<string_view> fields,const string& where){
-    ensure(v.is_object(),where+" 需要 JSON 对象");
-    for(auto& [key,_]:v.items())ensure(one(key,fields),where+" 不支持字段 "+key);
+    ensure(v.is_object(),where+fcc::tr(" 需要 JSON 对象"," must be a JSON object"));
+    for(auto& [key,_]:v.items())ensure(one(key,fields),where+fcc::tr(" 不支持字段 "," does not support field ")+key);
 }
 string readFile(const fs::path& path);
 string_view resource(const wchar_t* name);

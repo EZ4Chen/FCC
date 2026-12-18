@@ -1,14 +1,16 @@
+local Locale=require("scripts.locale")
 -- Keep the failed revision in memory until the user asks to export it.
 -- Selection and transport state never enter the report.
 local Build=require("scripts.build")
 local D={last={}}
 local serial=0
-local stages={read="读取当前工厂",capture="采集机器与配方",prepare="导入计划",hello="连接后端",
-  compile="编译蓝图",verify="复核蓝图",status="读取编译进度",blueprint="交付蓝图",form="检查编译设置"}
 
 function D.record(index,op,reason,detail,snapshot,request,assessment)
+  local tr=Locale.text(index)
   if game.is_multiplayer() then return end
   serial=serial+1
+  local stages={read=tr("读取当前工厂","Reading current factory"),capture=tr("采集机器与配方","Capturing machines and recipes"),prepare=tr("导入计划","Importing plan"),hello=tr("连接后端","Connecting to backend"),
+    compile=tr("编译蓝图","Compiling blueprint"),verify=tr("复核蓝图","Verifying blueprint"),status=tr("读取编译进度","Reading compilation progress"),blueprint=tr("交付蓝图","Delivering blueprint"),form=tr("检查编译设置","Checking compiler settings")}
   local d=detail or {id="FCC-M-"..game.ticks_played.."-"..serial,source="mod",operation=op,
     stage=stages[op] or op,code="mod."..op,error=tostring(reason)}
   local r={schema="factorycc.diagnostic.v1",diagnostic=d,mods=script.active_mods,client=Build,
@@ -28,7 +30,8 @@ local function clear_notes(floor)
   end
 end
 function D.export(index)
-  local report=assert(D.last[index],"没有可导出的错误报告。")
+  local tr=Locale.text(index)
+  local report=assert(D.last[index],tr("没有可导出的错误报告。","There is no error report to export."))
   local copy=helpers.json_to_table(helpers.table_to_json(report))
   local snap=copy.snapshot
   if snap then
@@ -38,9 +41,9 @@ function D.export(index)
     if factory.top_floor then clear_notes(factory.top_floor) end
   end
   local tag=copy.diagnostic.id
-  assert(type(tag)=="string" and tag:match("^FCC%-[%w%-]+$") and #tag<=64,"诊断编号无效。")
+  assert(type(tag)=="string" and tag:match("^FCC%-[%w%-]+$") and #tag<=64,tr("诊断编号无效。","Invalid diagnostic ID."))
   local path="factorycc/reports/"..tag.."-"..Build.build..".json"
   helpers.write_file(path,helpers.table_to_json(copy),false,index)
-  return "已保存到 script-output/"..path
+  return tr("已保存到 script-output/","Saved to script-output/")..path
 end
 return D

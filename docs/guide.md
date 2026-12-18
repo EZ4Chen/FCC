@@ -1,5 +1,7 @@
 # FactoryCC · Windows x64
 
+**界面语言**　游戏跟随每位玩家的 Factorio 语言，离线网页跟随浏览器，安装器和本说明跟随 Windows 显示语言。中文环境显示简体中文，其他语言环境显示英文。更改浏览器首选语言后重新加载网页即可。蓝图的入口和启动说明按生成时的语言写入。换语言后重新导入保存的物理设计会生成相应语言的说明，原有物理签名保持不变。
+
 FactoryCC 把已求解的 Factory Planner 计划编成可粘贴的 Factorio 蓝图。Windows x64 发行包同时支持 CPU 和可选的 CUDA 加速。把 `FactoryCC.exe` 和 `factorycc.dll` 一起解压到同一文件夹。网页、示例、原版和太空时代设备目录已内置。使用带 Mod 的计划时，优先采用游戏快照中的实测设备数据。
 
 在解压目录中用 PowerShell 运行 `.\FactoryCC.exe --version` 查看构建号和提交，运行 `.\FactoryCC.exe --readme` 查看本说明，运行 `.\FactoryCC.exe --licenses` 查看第三方许可。编译时界面显示耗时、试排次数和已完成批次。搜索结束后仍需复核蓝图。

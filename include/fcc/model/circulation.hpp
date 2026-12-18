@@ -1,4 +1,5 @@
 #pragma once
+#include <fcc/language.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
@@ -31,7 +32,7 @@ inline Loops circulation(const nlohmann::json& ir){
         row.id=m.at("id");
         row.count=m.at("count");
         row.crafts=m.at("crafts");
-        if(row.count<=0||!(row.crafts>0))throw invalid_argument("回路缺少有效的生产负载");
+        if(row.count<=0||!(row.crafts>0))throw invalid_argument(fcc::tr("回路缺少有效的生产负载","The loop has no effective production load"));
         for(auto& p:m.at("ports")){
             int k=id.at(p.at("net").get<string>());
             if(p.at("side")=="out")row.out.push_back(k);
@@ -83,7 +84,7 @@ inline Loops circulation(const nlohmann::json& ir){
                 seconds[c]+=row.count/row.crafts;
                 ++count[c];
             }
-            if(!(batch>0&&batch<=1.e9))throw invalid_argument("回路单批用量超出范围 "+row.id);
+            if(!(batch>0&&batch<=1.e9))throw invalid_argument(fcc::tr("回路单批用量超出范围 ","Batch size out of range for loop material ")+row.id);
             loops[u].withdrawals.emplace(row.id,max(1,int(ceil(batch-1.e-9))));
             loops[u].rate+=row.crafts*batch;
             wave[u]+=batch*row.count;
@@ -92,7 +93,7 @@ inline Loops circulation(const nlohmann::json& ir){
     }
     Loops result;
     auto rounded=[](double x){
-        if(!(x>0&&x<=1.e9))throw invalid_argument("回路库存超出可计量范围");
+        if(!(x>0&&x<=1.e9))throw invalid_argument(fcc::tr("回路库存超出可计量范围","Loop inventory exceeds the supported range"));
         return max(1,int(ceil(x-1.e-9)));
     };
     for(auto& [key,u]:id)if(loops[u].rate>0){

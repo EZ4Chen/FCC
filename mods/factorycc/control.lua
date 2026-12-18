@@ -1,3 +1,4 @@
+local Locale=require("scripts.locale")
 local Nav=require("scripts.navigation")
 local Plan=require("scripts.plan")
 local UI=require("scripts.ui")
@@ -43,7 +44,7 @@ local function refresh(player,s)
   return true
 end
 local function redraw(player,s)
-  UI.draw(player,s)
+  UI[Locale.code(player)].draw(player,s)
   -- A paused first handshake may already have a reply by the time this
   -- screen is ready. Read the socket once, including after reopening it.
   if s.tab==4 then Client.wake(player.index) end
@@ -55,18 +56,23 @@ local function open(player)
   Client.monitor(player.index)
 end
 local function toggle(player)
-  if player.gui.screen.fcc_main then UI.close(player)
+  if player.gui.screen.fcc_main then UI[Locale.code(player)].close(player)
   else open(player) end
 end
 local function setup(player)
+  -- Rebuild the derived graph from the saved import, without syncing FP.
+  -- Saved display labels must never be reused as material role IDs.
+  local s=storage.views and storage.views[player.index]
+  if s and s.packed then s.g=Plan.parse(s.packed,Locale.text(player)) end
   if not player.gui.top.fcc_toggle then
-    local b=player.gui.top.add{type="button",name="fcc_toggle",caption="FCC",tooltip="FactoryCC · 工厂产线图  [Control + Shift + F]",tags={fcc="toggle"}}
+    local b=player.gui.top.add{type="button",name="fcc_toggle",caption="FCC",tags={fcc="toggle"}}
     b.style.width=62
   end
+  player.gui.top.fcc_toggle.tooltip={"fcc.toggle"}
 end
 local function init()
   storage.views={}
-  for _,p in pairs(game.players) do UI.close(p) setup(p) end
+  for _,p in pairs(game.players) do UI[Locale.code(p)].close(p) setup(p) end
 end
 local function click(event)
   local e=event.element
@@ -80,7 +86,7 @@ local function click(event)
   end
   if event.button==defines.mouse_button_type.right then return end
   if a=="toggle" then toggle(player) return end
-  if a=="close" then UI.close(player) return end
+  if a=="close" then UI[Locale.code(player)].close(player) return end
   local s=state(player)
   if a=="diagnostic" then
     local ok,msg=pcall(Diagnostics.export,player.index)
@@ -89,7 +95,7 @@ local function click(event)
   end
   if a=="health" then
     Client.monitor(player.index,nil,true)
-    UI.status(player)
+    UI[Locale.code(player)].status(player)
     return
   end
   -- Only this button imports Planner data. Every other action operates
@@ -100,23 +106,23 @@ local function click(event)
   end
   if a=="export" then
     local ok,msg=pcall(Client.export,player,s)
-    if not ok then Diagnostics.record(player.index,"capture",msg,nil,{planner=s.packed,mods=script.active_mods}) UI.status(player) end
+    if not ok then Diagnostics.record(player.index,"capture",msg,nil,{planner=s.packed,mods=script.active_mods}) UI[Locale.code(player)].status(player) end
     player.print("FactoryCC  "..tostring(msg),{game_state=false,color=ok and {0.58,0.92,0.64} or {1,0.55,0.45}})
     return
   end
   if a:sub(1,3)=="cc_" then
-    local ok,err=pcall(Bench.act,player,s,a,id)
+    local ok,err=pcall(Bench[Locale.code(player)].act,player,s,a,id)
     if not ok then Client.error(Client.players[player.index],err) end
     redraw(player,s)
     return
   end
   if a=="smaller" or a=="larger" or a=="fit" or a=="reset" then
     Nav.zoom(s,a)
-    UI.draw(player,s)
+    UI[Locale.code(player)].draw(player,s)
     return
   elseif a=="pan" then
     s.pan=not s.pan
-    UI.draw(player,s)
+    UI[Locale.code(player)].draw(player,s)
     return
   elseif a=="west" or a=="east" or a=="north" or a=="south" then
     local dx=a=="west" and -1 or a=="east" and 1 or 0
@@ -157,7 +163,7 @@ local function click(event)
   elseif a=="rate" then s.minute=not s.minute
   else return end
   if s.tab==4 and s.packed then
-    local ok,err=pcall(Bench.act,player,s,"cc_open")
+    local ok,err=pcall(Bench[Locale.code(player)].act,player,s,"cc_open")
     if not ok then Client.error(Client.players[player.index],err) end
   end
   redraw(player,s)
@@ -172,6 +178,10 @@ script.on_event({defines.events.on_research_finished,defines.events.on_research_
   storage.research_epoch[force]=(storage.research_epoch[force] or 0)+1
 end)
 script.on_event({defines.events.on_player_created,defines.events.on_player_joined_game},function(e) setup(game.get_player(e.player_index)) end)
+script.on_event(defines.events.on_player_locale_changed,function(e)
+  local p=game.get_player(e.player_index)
+  if p.gui.screen.fcc_main then UI[Locale.code(p)].draw(p,state(p)) end
+end)
 script.on_event(defines.events.on_player_removed,function(e)
   Client.drop(e.player_index)
   Client.links[e.player_index]=nil
@@ -179,15 +189,22 @@ script.on_event(defines.events.on_player_removed,function(e)
   storage.views[e.player_index]=nil
 end)
 script.on_event("fcc-open",function(e) toggle(game.get_player(e.player_index)) end)
-commands.add_command("fcc","打开 FactoryCC 产线图",function(e) if e.player_index then toggle(game.get_player(e.player_index)) end end)
+commands.add_command("fcc",{"fcc.open"},function(e) if e.player_index then toggle(game.get_player(e.player_index)) end end)
 script.on_event("fcc-pan-start",Nav.start)
 script.on_event(defines.events.on_gui_click,click)
 script.on_event(defines.events.on_gui_closed,function(e)
-  if e.element and e.element.valid and e.element.name=="fcc_main" then UI.close(game.get_player(e.player_index)) end
+  if e.element and e.element.valid and e.element.name=="fcc_main" then
+    local p=game.get_player(e.player_index)
+    UI[Locale.code(p)].close(p)
+  end
 end)
 script.on_event({defines.events.on_player_display_resolution_changed,defines.events.on_player_display_scale_changed},function(e)
   local p=game.get_player(e.player_index)
-  if p.gui.screen.fcc_main then UI.close(p) UI.draw(p,state(p)) end
+  if p.gui.screen.fcc_main then
+    local ui=UI[Locale.code(p)]
+    ui.close(p)
+    ui.draw(p,state(p))
+  end
 end)
 
 local function changed(e)
@@ -196,7 +213,7 @@ local function changed(e)
   local player=game.get_player(e.player_index)
   local c=Client.players[e.player_index]
   if not c or not c.form or Client.busy(c) then return end
-  if Form.change(c,element) then UI.draw(player,state(player)) end
+  if Form[Locale.code(player)].change(c,element) then UI[Locale.code(player)].draw(player,state(player)) end
 end
 script.on_event({defines.events.on_gui_checked_state_changed,defines.events.on_gui_selection_state_changed,
   defines.events.on_gui_text_changed},changed)
@@ -206,12 +223,12 @@ local function advance(index,c,event)
   local s=state(p)
   local ok,action=pcall(Client.advance,p,s,c,event)
   if not ok then Client.error(c,action) action=true end
-  if action=="delivered" then UI.close(p)
+  if action=="delivered" then UI[Locale.code(p)].close(p)
   elseif s.tab==4 and p.gui.screen.fcc_main then
-    if action and action~="progress" then UI.draw(p,s)
-    elseif action=="progress" or game.ticks_played%15==0 then Bench.progress(p.gui.screen.fcc_main,c) end
+    if action and action~="progress" then UI[Locale.code(p)].draw(p,s)
+    elseif action=="progress" or game.ticks_played%15==0 then Bench[Locale.code(p)].progress(p.gui.screen.fcc_main,c) end
   end
-  if action then UI.status(p) end
+  if action then UI[Locale.code(p)].status(p) end
 end
 local function monitor(index,event)
   local action=Client.monitor(index,event)
@@ -219,8 +236,8 @@ local function monitor(index,event)
   local player=game.get_player(index)
   if not player or not player.gui.screen.fcc_main then return end
   local s=state(player)
-  if action=="expired" and s.tab==4 then UI.draw(player,s)
-  else UI.status(player) end
+  if action=="expired" and s.tab==4 then UI[Locale.code(player)].draw(player,s)
+  else UI[Locale.code(player)].status(player) end
 end
 script.on_event(defines.events.on_udp_packet_received,function(e)
   monitor(e.player_index,e)
@@ -234,7 +251,7 @@ script.on_event(defines.events.on_tick,function()
     -- A saved window can show a previous build even when the native
     -- three-part Mod version stayed the same. Recreate it with this client.
     for _,p in pairs(game.players) do
-      if p.gui.screen.fcc_main then UI.close(p) open(p) end
+      if p.gui.screen.fcc_main then UI[Locale.code(p)].close(p) open(p) end
     end
   end
   for index,link in pairs(Client.links) do
@@ -247,6 +264,6 @@ end)
 -- This heartbeat only checks the local backend. It never exports a plan.
 script.on_nth_tick(360,function()
   for _,p in pairs(game.connected_players) do
-    if p.gui.screen.fcc_main and Client.monitor(p.index,nil,true) then UI.status(p) end
+    if p.gui.screen.fcc_main and Client.monitor(p.index,nil,true) then UI[Locale.code(p)].status(p) end
   end
 end)

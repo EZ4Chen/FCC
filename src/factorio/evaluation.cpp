@@ -1,3 +1,4 @@
+#include <fcc/language.hpp>
 #include <fcc/factorio.hpp>
 #include <windows.h>
 
@@ -54,7 +55,7 @@ J measurementLayout(const Result& result){
             if(group.contains("sources")){
                 auto& samples=row.at("exposure");
                 auto reading=ranges::find_if(samples,[&](const J& v){return v.at("sources")==group.at("sources");});
-                ensure(reading!=samples.end(),"送测机组缺少组合实测数据 "+key);
+                ensure(reading!=samples.end(),fcc::tr("送测机组缺少组合实测数据 ","Missing measurements for tested machine group: ")+key);
                 line["speed"]=reading->at("speed");
                 line["watts"]=reading->at("watts");
                 line.erase("beacon");
@@ -68,7 +69,7 @@ J measurementLayout(const Result& result){
                 if(b.at("count")!=hits){
                     auto& profile=b.at("profile");
                     auto reading=ranges::find_if(profile,[&](const J& v){return v.at("count")==hits;});
-                    ensure(reading!=profile.end(),"送测机组缺少实际覆盖读数 "+key);
+                    ensure(reading!=profile.end(),fcc::tr("送测机组缺少实际覆盖读数 ","Missing actual beacon coverage for tested group: ")+key);
                     b["count"]=hits;
                     line["speed"]=reading->at("speed");line["watts"]=reading->at("watts");
                 }
@@ -77,7 +78,7 @@ J measurementLayout(const Result& result){
             double load=0;
             for(auto& entity:group.at("entities")){
                 auto& m=machines.at(entity.get<size_t>()-1);
-                ensure(m.at(0)==key,"送测机器与原工序不符 "+key);
+                ensure(m.at(0)==key,fcc::tr("送测机器与原工序不符 ","Tested machine differs from original step: ")+key);
                 m[0]=line.at("id");m[1]=n++;
                 load+=m.at(2).get<double>();
             }
@@ -85,7 +86,7 @@ J measurementLayout(const Result& result){
             installed.push_back(move(line));
             total+=n;work+=load;
         }
-        ensure(total==row.at("count")&&nearly(work,row.at("crafts")),"送测机组与原计划不符 "+key);
+        ensure(total==row.at("count")&&nearly(work,row.at("crafts")),fcc::tr("送测机组与原计划不符 ","Tested group differs from original plan: ")+key);
     }
     rows=move(installed);
     validate(ir);
@@ -94,15 +95,15 @@ J measurementLayout(const Result& result){
 // Only an explicitly configured, separate FactoryBench installation runs
 // games. No request supplies an executable, command line or filesystem path.
 J Evaluation::run(const Result& result,const Progress& progress,Clock::time_point deadline)const{
-    ensure(available(),"未配置 FactoryBench");
+    ensure(available(),fcc::tr("未配置 FactoryBench","FactoryBench is not configured"));
     auto expired=[&]{
-        return Issue("FB_TIMEOUT","FactoryBench 验收超过 "+to_string(timeout.count())+" 秒，已停止本次验收。",
+        return Issue("FB_TIMEOUT",fcc::tr("FactoryBench 验收超过 ","FactoryBench stopped after exceeding the time limit of ")+to_string(timeout.count())+fcc::tr(" 秒，已停止本次验收。"," seconds."),
                      {{"timeout_seconds",timeout.count()}});
     };
-    ensure(!progress.stop.stop_requested(),"验收中止");
+    ensure(!progress.stop.stop_requested(),fcc::tr("验收中止","Acceptance cancelled"));
     if(Clock::now()>=deadline)throw expired();
     auto folder=fs::temp_directory_path()/("factorycc-"+id());
-    ensure(fs::create_directory(folder),"无法创建独立验收目录");
+    ensure(fs::create_directory(folder),fcc::tr("无法创建独立验收目录","Could not create an isolated test directory"));
     struct Temp{
         fs::path path;
         ~Temp(){
@@ -115,8 +116,8 @@ J Evaluation::run(const Result& result,const Progress& progress,Clock::time_poin
               {"metrics",result.metrics},{"code",result.code}}.dump());
     auto python=root/L".venv/Scripts/python.exe";
     wstring cmd=L"python.exe -X utf8 -B -m FactoryCC tool measure_closed \""+folder.wstring()+L"\"";
-    progress.stage(result.layout.at("startup").empty()?"FactoryBench 独立地图热启动 · 三个完整窗口":
-             "FactoryBench 独立地图冷启动 · 检查一次性投料与三个完整窗口");
+    progress.stage(result.layout.at("startup").empty()?fcc::tr("FactoryBench 独立地图热启动 · 三个完整窗口","FactoryBench isolated map · warm start · three full windows"):
+             fcc::tr("FactoryBench 独立地图冷启动 · 检查一次性投料与三个完整窗口","FactoryBench isolated map · cold start · check initial charge and three full windows"));
     // Only the evaluation subprocess tree belongs to this job. The player's
     // game and any separately started companion are never assigned to it.
     struct Handle{
@@ -126,32 +127,32 @@ J Evaluation::run(const Result& result,const Progress& progress,Clock::time_poin
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
     policy.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if(!group.h||!SetInformationJobObject(group.h,JobObjectExtendedLimitInformation,&policy,sizeof(policy)))
-        throw runtime_error("无法建立独立的 FactoryBench 验收进程组");
+        throw runtime_error(fcc::tr("无法建立独立的 FactoryBench 验收进程组","Could not create an isolated FactoryBench process group"));
     STARTUPINFOW info{};info.cb=sizeof(info);
     PROCESS_INFORMATION child{};
     ensure(CreateProcessW(python.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,
-           nullptr,root.c_str(),&info,&child)!=FALSE,"无法启动 FactoryBench");
+           nullptr,root.c_str(),&info,&child)!=FALSE,fcc::tr("无法启动 FactoryBench","Could not start FactoryBench"));
     Handle process{child.hProcess},thread{child.hThread};
     if(!AssignProcessToJobObject(group.h,process.h)){
         TerminateProcess(process.h,1);
-        throw runtime_error("无法管理 FactoryBench 验收进程");
+        throw runtime_error(fcc::tr("无法管理 FactoryBench 验收进程","Could not manage the FactoryBench process"));
     }
-    ensure(ResumeThread(thread.h)!=DWORD(-1),"无法运行 FactoryBench");
+    ensure(ResumeThread(thread.h)!=DWORD(-1),fcc::tr("无法运行 FactoryBench","Could not run FactoryBench"));
     stop_callback cancel(progress.stop,[&]{TerminateJobObject(group.h,1);});
     auto left=chrono::ceil<chrono::milliseconds>(deadline-Clock::now()).count();
     auto wait=left>0?WaitForSingleObject(process.h,DWORD(left)):WAIT_TIMEOUT;
     if(wait==WAIT_TIMEOUT){
         ensure(TerminateJobObject(group.h,1)&&WaitForSingleObject(process.h,3000)==WAIT_OBJECT_0,
-               "FactoryBench 验收超时，未能确认验收进程已退出");
+               fcc::tr("FactoryBench 验收超时，未能确认验收进程已退出","FactoryBench timed out. Could not confirm that the test process exited"));
         throw expired();
     }
-    ensure(wait==WAIT_OBJECT_0&&!progress.stop.stop_requested(),"验收中止");
+    ensure(wait==WAIT_OBJECT_0&&!progress.stop.stop_requested(),fcc::tr("验收中止","Acceptance cancelled"));
     DWORD status=0;
-    ensure(GetExitCodeProcess(process.h,&status)!=FALSE,"无法读取 FactoryBench 退出状态");
-    ensure(fs::is_regular_file(folder/"report.json"),"FactoryBench 未提供验收报告");
+    ensure(GetExitCodeProcess(process.h,&status)!=FALSE,fcc::tr("无法读取 FactoryBench 退出状态","Could not read FactoryBench exit status"));
+    ensure(fs::is_regular_file(folder/"report.json"),fcc::tr("FactoryBench 未提供验收报告","FactoryBench returned no acceptance report"));
     auto report=parse(readFile(folder/"report.json"));
     if(report.contains("error"))throw runtime_error(str(report.at("error")));
-    ensure(status==0,"FactoryBench 异常退出");
+    ensure(status==0,fcc::tr("FactoryBench 异常退出","FactoryBench exited unexpectedly"));
     return report;
 }
 }

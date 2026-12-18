@@ -51,13 +51,13 @@ local function locations(recipe,entity,surface,tower)
   return names
 end
 
-local function install_modules(entity,plan)
+local function install_modules(tr,entity,plan)
   local modules={}
   for _,m in ipairs(plan.module_set and plan.module_set.modules or {}) do
     local item={name=m.proto.name,count=m.amount,quality=m.quality_proto and m.quality_proto.name or "normal"}
     local inv=entity.get_module_inventory()
     if not inv or inv.insert(item)~=item.count then
-      error(entity.name.." 未接受计划插件 "..item.name.." × "..item.count,0)
+      error(entity.name..tr(" 未接受计划插件 "," rejected planned module ")..item.name.." × "..item.count,0)
     end
     modules[#modules+1]=item
   end
@@ -74,7 +74,7 @@ end
 -- FP's amount is the number affecting EACH machine. amount_per_machine
 -- is an estimate for electricity accounting. Measure the actual combination
 -- on this disposable surface so game profiles and quality apply exactly once.
-local function measure_beacons(machine,plan,proto,recipe,research,record,alternates)
+local function measure_beacons(tr,machine,plan,proto,recipe,research,record,alternates)
   local placed={}
   if not proto then return nil,placed end
   local n=plan.amount
@@ -84,7 +84,7 @@ local function measure_beacons(machine,plan,proto,recipe,research,record,alterna
   local w,h=machine.prototype.tile_width,machine.prototype.tile_height
   if n%1~=0 or n<1 or n>256 or side~=proto.tile_height or not proto.electric_energy_source_prototype
     or radius%1~=0 or radius<1 or radius>64 then
-    error("无法按网格验证插件塔 "..proto.name.." 的范围、供电或数量。",0)
+    error(tr("无法按网格验证插件塔 ","Cannot verify beacon ")..proto.name..tr(" 的范围、供电或数量。"," range, power or count on the grid."),0)
   end
   -- Measure a discrete response curve in the actual mod set. Speed is
   -- not linear in tower count. Keep the requested reading as an anchor.
@@ -112,14 +112,14 @@ local function measure_beacons(machine,plan,proto,recipe,research,record,alterna
       for j=1,#placed-1 do
         local t=placed[j]
         t.get_module_inventory().clear()
-        install_modules(t,alt.plan)
+        install_modules(tr,t,alt.plan)
         local sample=reading()
         if sample then alt.record(sample,j) end
       end
       for j=1,#placed-1 do
         local t=placed[j]
         t.get_module_inventory().clear()
-        install_modules(t,plan)
+        install_modules(tr,t,plan)
       end
     end
   end
@@ -128,8 +128,8 @@ local function measure_beacons(machine,plan,proto,recipe,research,record,alterna
     if #placed>=limit or (x+side>0 and x<w and y+side>0 and y<h) then return end
     local t=machine.surface.create_entity{name=proto.name,quality=quality,force=machine.force,
         position={x+side/2,y+side/2}}
-    if not t then error("无法测量插件塔 "..proto.name,0) end
-    modules=install_modules(t,plan)
+    if not t then error(tr("无法测量插件塔 ","Cannot measure beacon ")..proto.name,0) end
+    modules=install_modules(tr,t,plan)
     placed[#placed+1]=t
     measure()
   end
@@ -153,7 +153,7 @@ local function measure_beacons(machine,plan,proto,recipe,research,record,alterna
   end
   while #placed>n do table.remove(placed).destroy() end
   if #placed~=n or machine.beacons_count~=n or #machine.get_beacons()~=n then
-    error(machine.name.." 计划每台受 "..n.." 座 "..proto.name.." 影响，实测仅有 "..machine.beacons_count.." 座生效。请核对范围和接收限制。",0)
+    error(machine.name..tr(" 计划每台受 "," expects ")..n..tr(" 座 "," × ")..proto.name..tr(" 影响，实测仅有 "," per machine. Only ")..machine.beacons_count..tr(" 座生效。请核对范围和接收限制。"," were effective. Check range and receiver limits."),0)
   end
   local inv=placed[1].get_module_inventory()
   return {amount=n,quality=quality,radius=radius,profile=source and profile or nil,watts=proto.get_max_energy_usage(quality)*60,
@@ -163,7 +163,7 @@ end
 
 -- Use only configurations actually specified somewhere in this plan.
 -- An explicit zero is different from a line with no tower requirement.
-local function fields(floor)
+local function fields(tr,floor)
   local sources,by_line,seen={},{},{}
   local function scan(f,path)
     for i,line in ipairs(f.lines or {}) do
@@ -212,11 +212,11 @@ local function fields(floor)
       for j,a in ipairs(sources) do
         local proto=prototypes.entity[a.plan.proto.name]
         if proto and not Snapshot.blocked_property(proto,machine.surface) then
-          measure_beacons(machine,a.plan,proto,recipe,research,record(a),mixtures(a,j+1))
+          measure_beacons(tr,machine,a.plan,proto,recipe,research,record(a),mixtures(a,j+1))
         end
       end
     end
-    local spec,towers=measure_beacons(machine,line.beacon,tower,recipe,research,nil,
+    local spec,towers=measure_beacons(tr,machine,line.beacon,tower,recipe,research,nil,
       electric and own and mixtures(own,1) or nil)
     return spec,towers,#readings>0 and readings or nil
   end
@@ -224,18 +224,18 @@ end
 
 -- A Planner research recipe is a group of technologies of equal duration
 -- accepted by the lab. A pack costing multiple units is part of the key.
-local function research_process(line,proto)
+local function research_process(tr,line,proto)
   local packs,allowed={},{}
   for _,id in pairs(proto.lab_inputs) do packs[#packs+1]=id;allowed[id]=true end
   table.sort(packs)
   local prefix="impostor-research-"..table.concat(packs,"-").."-"
   local name=line.recipe.proto.name
   local ticks=tonumber(name:sub(#prefix+1):match("^%d+"))
-  if name:sub(1,#prefix)~=prefix or not ticks or ticks<=0 then error("研究中心与科技包类别不匹配 "..name,0) end
+  if name:sub(1,#prefix)~=prefix or not ticks or ticks<=0 then error(tr("研究中心与科技包类别不匹配 ","Lab and science pack categories do not match: ")..name,0) end
   local selected,amounts={},{}
   for _,v in ipairs(line.ingredients or {}) do
     local id=v.proto.name
-    if not allowed[id] then error(proto.name.." 不能使用科技包 "..id,0) end
+    if not allowed[id] then error(proto.name..tr(" 不能使用科技包 "," cannot use science pack ")..id,0) end
     selected[id]=true
   end
   for _,tech in pairs(prototypes.get_technology_filtered{{filter="hidden",invert=true}}) do
@@ -255,19 +255,19 @@ local function research_process(line,proto)
   local ingredients={}
   for _,id in ipairs(packs) do
     if selected[id] then
-      if not amounts[id] then error("没有使用所选科技包和研究周期的科技 "..id,0) end
+      if not amounts[id] then error(tr("没有使用所选科技包和研究周期的科技 ","No technology uses the selected packs and research cycle: ")..id,0) end
       local p=prototypes.item[id]
       local capacity=p.get_durability("normal") or p.science_capacity*prototypes.quality.normal.science_capacity_multiplier
       ingredients[#ingredients+1]={type="item",name=id,amount=amounts[id]*proto.science_pack_drain_rate_percent/(100*capacity)}
     end
   end
-  if #ingredients==0 then error("缺少研究所需的科技包",0) end
+  if #ingredients==0 then error(tr("缺少研究所需的科技包","Missing required science packs"),0) end
   return {energy=ticks/60,ingredients=ingredients,products={},service={key="custom-research-"..ticks,amount=1}}
 end
 
 -- FP's thermal operations run on real fluid boxes. The unit of work is
 -- one unit of incoming fluid. Power is energy per unit multiplied by flow.
-local function native_process(line,proto,quality)
+local function native_process(tr,line,proto,quality)
   local name=line.recipe.proto.name
   if proto.type=="container" then
     local key=name:match("^impostor%-spoiling%-(.+)$")
@@ -275,13 +275,13 @@ local function native_process(line,proto,quality)
     local result=item and item.spoil_result
     local ticks=item and item.get_spoil_ticks("normal")
     if not result or not ticks or ticks<=0 or item.spoil_to_trigger_result then
-      error("此物料无法在容器中安全转化 "..name,0)
+      error(tr("此物料无法在容器中安全转化 ","Unsafe conversion in a container: ")..name,0)
     end
     local slots=proto.get_inventory_size(defines.inventory.chest,quality)
     return {energy=ticks/(60*item.stack_size),speed=slots,ingredients={{type="item",name=key,amount=1}},
       products={{type="item",name=result.name,amount=1}}}
   end
-  if proto.type=="lab" and name:match("^impostor%-research%-") then return research_process(line,proto) end
+  if proto.type=="lab" and name:match("^impostor%-research%-") then return research_process(tr,line,proto) end
   if proto.type=="boiler" and name:match("^impostor%-boil%-") then
     local input,output
     for _,box in pairs(proto.fluidbox_prototypes) do
@@ -289,14 +289,14 @@ local function native_process(line,proto,quality)
       elseif box.production_type=="input" or box.production_type=="input-output" then input=box.filter end
     end
     if not (input and output and proto.boiler_mode=="output-to-separate-pipe" and proto.burner_prototype) then
-      error("锅炉需要独立的进液口、出汽口和固体燃料 "..proto.name,0)
+      error(tr("锅炉需要独立的进液口、出汽口和固体燃料 ","Boiler needs independent water and steam ports and solid fuel: ")..proto.name,0)
     end
     local goal=math.min(proto.target_temperature,output.max_temperature)
     local lo=math.max(proto.minimum_input_temperature or -math.huge,input.default_temperature)
     local hi=math.min(proto.maximum_input_temperature or math.huge,input.max_temperature,goal)
     local t=(line.recipe.temperatures or {})[input.name] or input.default_temperature
     if name~=table.concat({"impostor-boil",input.name,lo,hi,output.name,goal},"-") or t<lo or t>hi or t>=goal then
-      error("锅炉的液体或温度与计划不符 "..name,0)
+      error(tr("锅炉的液体或温度与计划不符 ","Boiler fluid or temperature differs from the plan: ")..name,0)
     end
     return {energy=1,ingredients={{type="fluid",name=input.name,amount=1}},
       products={{type="fluid",name=output.name,amount=input.heat_capacity/output.heat_capacity,temperature=goal}},
@@ -307,12 +307,12 @@ local function native_process(line,proto,quality)
     local fluid=fuel and prototypes.fluid[fuel.proto.name]
     local t=fuel and fuel.temperature
     if not fluid or proto.burns_fluid or not t or t<=fluid.default_temperature or t>fluid.max_temperature then
-      error("发电机需要指定温度的热流体 "..proto.name,0)
+      error(tr("发电机需要指定温度的热流体 ","Generator needs hot fluid at the specified temperature: ")..proto.name,0)
     end
     local joules=fluid.heat_capacity*(math.min(t,proto.maximum_temperature)-fluid.default_temperature)*proto.effectivity
     local flow=proto.get_fluid_usage_per_tick(quality)*60
     local watts=proto.get_max_energy_production(quality)*60
-    if joules<=0 or flow<=0 or watts<=0 then error("发电机热功率无效 "..proto.name,0) end
+    if joules<=0 or flow<=0 or watts<=0 then error(tr("发电机热功率无效 ","Invalid generator heat output: ")..proto.name,0) end
     local power=math.min(watts,flow*joules)
     if proto.scale_fluid_usage then flow=power/joules end
     return {energy=1,ingredients={{type="fluid",name=fluid.name,amount=1}},products={},
@@ -320,8 +320,8 @@ local function native_process(line,proto,quality)
   end
 end
 
-function Snapshot.capture(packed, force, config)
-  if not packed or not packed.top_floor then error("请先选中并求解 Factory Planner 工厂。",0) end
+function Snapshot.capture(packed, force, tr, config)
+  if not packed or not packed.top_floor then error(tr("请先选中并求解 Factory Planner 工厂。","Select and solve a Factory Planner factory first."),0) end
   config=config or {}; storage.task_sequence=(storage.task_sequence or 0)+1
   local token=tostring(game.tick).."-"..force.index.."-"..storage.task_sequence
   local snapshot={schema_version=1,token=token,planner=packed,mods=script.active_mods,recipes={},evaluated={},fluids={},rules={},item_stack_sizes={}}
@@ -331,7 +331,7 @@ function Snapshot.capture(packed, force, config)
   local ok,err=pcall(function()
     prepare_surface(surface)
     for name,p in pairs(prototypes.fluid) do snapshot.fluids[name]={default_temperature=p.default_temperature,max_temperature=p.max_temperature} end
-    local measure=fields(packed.top_floor)
+    local measure=fields(tr,packed.top_floor)
     local function walk(floor,path)
       for index,line in ipairs(floor.lines or {}) do
         local here=path.."/"..(index-1)
@@ -340,10 +340,10 @@ function Snapshot.capture(packed, force, config)
           local name=line.recipe.proto.name
           local quality=line.machine.quality_proto and line.machine.quality_proto.name or "normal"
           local proto=prototypes.entity[line.machine.proto.name]
-          if not proto then error("设备原型已失效 "..line.machine.proto.name,0) end
-          local operation=native_process(line,proto,quality)
+          if not proto then error(tr("设备原型已失效 ","Machine prototype unavailable: ")..line.machine.proto.name,0) end
+          local operation=native_process(tr,line,proto,quality)
           local recipe=operation or prototypes.recipe[name]
-          if not recipe then error("配方原型已失效："..name,0) end
+          if not recipe then error(tr("配方原型已失效：","Recipe prototype unavailable: ")..name,0) end
           local special={}
           local products={}
           for _,p in ipairs(recipe.products) do
@@ -372,34 +372,34 @@ function Snapshot.capture(packed, force, config)
           local tower
           if line.beacon and line.beacon.amount and line.beacon.amount~=0 then
             tower=prototypes.entity[line.beacon.proto.name]
-            if not tower or tower.type~="beacon" then error("插件塔原型已失效 "..line.beacon.proto.name,0) end
+            if not tower or tower.type~="beacon" then error(tr("插件塔原型已失效 ","Beacon prototype unavailable: ")..line.beacon.proto.name,0) end
           end
           local planets=locations(recipe,proto,surface,tower)
           local machine=surface.create_entity{name=proto.name,position={0.5*proto.tile_width,0.5*proto.tile_height},quality=quality,force=force}
-          if not machine then error("无法评估计划机器："..proto.name,0) end
+          if not machine then error(tr("无法评估计划机器：","Cannot evaluate planned machine: ")..proto.name,0) end
           -- Electric furnaces select the recipe from their input at runtime.
           local lab=proto.type=="lab"
           local passive=operation and not lab
           if operation then
-            if passive and tower then error("此设备不接受插件塔 "..proto.name,0) end
+            if passive and tower then error(tr("此设备不接受插件塔 ","This machine rejects beacons: ")..proto.name,0) end
           elseif machine.type~='furnace' then
             machine.set_recipe(name)
-            if not machine.get_recipe() then error("计划机器不接受配方："..name,0) end
+            if not machine.get_recipe() then error(tr("计划机器不接受配方：","Planned machine rejects recipe: ")..name,0) end
           else
             local compatible=false
             for _,category in pairs(recipe.categories) do
               if proto.crafting_categories[category] then compatible=true end
             end
-            if not compatible then error("计划熔炉不接受配方："..name,0) end
+            if not compatible then error(tr("计划熔炉不接受配方：","Planned furnace rejects recipe: ")..name,0) end
           end
-          local modules=install_modules(machine,line.machine)
+          local modules=install_modules(tr,machine,line.machine)
           local beacon,towers,exposure=nil,{},nil
           local research=not operation and force.recipes[name].productivity_bonus or 0
           if not passive then beacon,towers,exposure=measure(machine,line,here,tower,recipe,research) end
           local ports={}
           for _,direction in ipairs(operation and {0} or {0,4,8,12}) do
             machine.direction=direction
-            capture_ports(machine,ports,recipe)
+            capture_ports(machine,ports,recipe,tr)
           end
           local effects=machine.effects or {}; local consumption=effects.consumption or 0
           local peak=proto.type=="container" and 0 or proto.get_max_energy_usage(quality)*60*math.max(0.2,1+consumption)
@@ -420,7 +420,7 @@ function Snapshot.capture(packed, force, config)
               end
               if fuel then break end
             end
-            if wanted and not fuel then error('不兼容的燃料或需要排灰 '..wanted,0) end
+            if wanted and not fuel then error(tr('不兼容的燃料或需要排灰 ',"Incompatible fuel or ash removal required: ")..wanted,0) end
           end
           local drain=proto.electric_energy_source_prototype and proto.electric_energy_source_prototype.drain*60 or 0
           -- Entity productivity covers the machine and its modules. Research

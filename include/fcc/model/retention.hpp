@@ -1,4 +1,5 @@
 #pragma once
+#include <fcc/language.hpp>
 #include <fcc/model/circulation.hpp>
 #include <algorithm>
 #include <cmath>
@@ -64,7 +65,7 @@ inline Rules derive(const nlohmann::json& ir,const Loops& loops){
                 bool fluid=ir.at("nets").at(key).at("kind")=="fluid";
                 double batch=(fluid?take:std::ceil(take-1.e-9))*m.at("count").get<int>();
                 first[key]+=batch;
-                if(!(first[key]>=0&&first[key]<=1.e9))throw std::invalid_argument("首批投料超出可计量范围 "+key);
+                if(!(first[key]>=0&&first[key]<=1.e9))throw std::invalid_argument(fcc::tr("首批投料超出可计量范围 ","Initial charge exceeds the supported range for ")+key);
                 r.first=std::max(1,int(std::ceil(first[key]-1.e-9)));
                 if(draws){
                     r.returned=true;
@@ -124,11 +125,11 @@ inline int cutoff(const std::string& key,const Loop& loop,double volume,double s
     double target=std::max(std::ceil(volume/4),double(loop.working))+loop.lot;
     if(auto it=rules.find(key);it!=rules.end()){
         if(it->second.minimum<floor)
-            throw std::invalid_argument("回路外排保留量至少需要 "+std::to_string(floor)+" "+key);
+            throw std::invalid_argument(fcc::tr("回路外排保留量至少需要 ","Minimum reserve before draining the loop: ")+std::to_string(floor)+" "+key);
         target=std::min(target,double(it->second.minimum));
     }
     if(!(target<=2.e9&&target+loop.working+std::ceil(4*stroke)<volume))
-        throw std::invalid_argument("启动液和回流余量超过储罐容量 "+key);
+        throw std::invalid_argument(fcc::tr("启动液和回流余量超过储罐容量 ","Starter fluid and return reserve exceed tank capacity for ")+key);
     return int(target);
 }
 inline bool uses(const Rules& rules,bool fluid){

@@ -1,5 +1,15 @@
 execute_process(COMMAND "${APP}" --readme OUTPUT_VARIABLE guide ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
-file(READ "${ROOT}/docs/guide.md" expected)
+# Shell UI culture can differ from the user's Windows display language.
+execute_process(COMMAND powershell.exe -NoProfile -NonInteractive -Command [=[
+  Add-Type -Name Locale -Namespace Fcc -MemberDefinition '[DllImport("kernel32.dll")] public static extern ushort GetUserDefaultUILanguage();'
+  [Globalization.CultureInfo]::GetCultureInfo([int][Fcc.Locale]::GetUserDefaultUILanguage()).TwoLetterISOLanguageName
+]=]
+  OUTPUT_VARIABLE lang OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+if(lang STREQUAL "zh")
+  file(READ "${ROOT}/docs/guide.md" expected)
+else()
+  file(READ "${ROOT}/docs/guide-en.md" expected)
+endif()
 if(NOT guide STREQUAL expected)
   message(FATAL_ERROR "The embedded guide is out of date")
 endif()

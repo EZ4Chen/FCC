@@ -1,3 +1,4 @@
+local Locale=require("scripts.locale")
 -- Session state is private to this running instance. Only the imported
 -- Planner table and its graph belong to the player's persistent view.
 local Plan=require("scripts.plan")
@@ -26,11 +27,12 @@ local function fail(c,message,response,op)
   c.stage=nil
 end
 local function require_plan(player,s)
+  local tr=Locale.text(player)
   if not s.packed or s.context~=Plan.context(player,s.g) then
     local c=C.players[player.index]
     if c then c.result,c.retry,c.form=nil,nil,nil end
     s.context=nil
-    error("阵营或科技已变化，请点击「同步 FP 规划」并重新编译。",0)
+    error(tr("阵营或科技已变化，请点击「同步 FP 规划」并重新编译。","Your force or technology changed. Click Sync FP plan and compile again."),0)
   end
 end
 
@@ -42,17 +44,19 @@ local function snapshot(player,s)
   return snapshots[player.index]
 end
 function C.export(player,s)
-  if game.is_multiplayer() then error("导出编译快照仅支持单人游戏。",0) end
+  local tr=Locale.text(player)
+  if game.is_multiplayer() then error(tr("导出编译快照仅支持单人游戏。","Compilation snapshots can only be exported in single-player."),0) end
   local data=snapshot(player,s)
   local path="factorycc/planner-"..data.token.."-"..Build.build..".json"
   helpers.write_file(path,helpers.table_to_json(data),false,player.index)
-  return "已导出到 script-output/"..path
+  return tr("已导出到 script-output/","Exported to script-output/")..path
 end
 function C.connect(player,s)
+  local tr=Locale.text(player)
   local c={index=player.index}
   C.players[player.index]=c
   if game.is_multiplayer() then
-    c.error="本机编译仅适用于单人游戏。可继续浏览产线图。"
+    c.error=tr("本机编译仅适用于单人游戏。可继续浏览产线图。","Local compilation requires single-player. You can still browse the production graph.")
     return
   end
   require_plan(player,s)
@@ -134,15 +138,17 @@ function C.busy(c)
 end
 
 local function check_cursor(player)
-  if not player.is_cursor_empty() then error("请先收起光标中的物品，再拿取蓝图。",0) end
+  local tr=Locale.text(player)
+  if not player.is_cursor_empty() then error(tr("请先收起光标中的物品，再拿取蓝图。","Clear your cursor before taking the blueprint."),0) end
 end
 local function deliver(player,code)
+  local tr=Locale.text(player)
   check_cursor(player)
   local temp=game.create_inventory(1)
   local ok,err=pcall(function()
     local slot=temp[1]
     if slot.import_stack(code)~=0 or not slot.valid_for_read or not slot.is_blueprint or not slot.is_blueprint_setup() then
-      error("蓝图导入失败或缺少原型，请核对游戏版本和 Mod。",0)
+      error(tr("蓝图导入失败或缺少原型，请核对游戏版本和 Mod。","Blueprint import failed or a prototype is missing. Check the game version and mods."),0)
     end
     player.add_to_clipboard(slot)
     player.activate_paste()
@@ -154,6 +160,7 @@ function C.deliverable(c)
   return c.result and c.result.assessment.passed and not c.result.rechecking
 end
 function C.submit(player,s,c,request_body)
+  local tr=Locale.text(player)
   if C.busy(c) or not c.form then return end
   require_plan(player,s)
   local op=request_body.op
@@ -163,7 +170,7 @@ function C.submit(player,s,c,request_body)
     if not c.result then return end
     request_body.result_id=c.result.result_id
     if op=="blueprint" then
-      if not C.deliverable(c) then error("请在复核通过后取图。",0) end
+      if not C.deliverable(c) then error(tr("请在复核通过后取图。","Wait for verification to pass before taking the blueprint."),0) end
       check_cursor(player)
     end
   end
@@ -180,12 +187,13 @@ function C.resume(player,s,c)
   T.resume(c.pending)
 end
 
-local function check_id(id)
-  if type(id)~="string" or id=="" then error("本机编译服务返回了无效标识。",0) end
+local function check_id(tr,id)
+  if type(id)~="string" or id=="" then error(tr("本机编译服务返回了无效标识。","The local compiler returned an invalid ID."),0) end
   return id
 end
 local function status(c,p)
-  if p.job_id~=c.job_id then error("编译任务标识不一致。",0) end
+  local tr=Locale.text(c.index)
+  if p.job_id~=c.job_id then error(tr("编译任务标识不一致。","Compilation job ID mismatch."),0) end
   if p.state=="running" then
     c.stage=p.stage
     c.progress=p.progress
@@ -196,30 +204,30 @@ local function status(c,p)
   c.poll_at=nil
   c.stage=nil
   if p.state=="failed" then
-    fail(c,p.error or "编译任务失败。",p,c.submitting.op)
+    fail(c,p.error or tr("编译任务失败。","Compilation failed."),p,c.submitting.op)
     return true
   end
   local summary=p.summary
   local assessment=p.assessment
   if p.state~="done" or not summary or not summary.sig or not assessment or not assessment.attempts then
-    error("缺少编译结果或验收记录。",0)
+    error(tr("缺少编译结果或验收记录。","Missing compilation result or acceptance record."),0)
   end
-  check_id(p.result_id)
+  check_id(tr,p.result_id)
   if c.submitting.op=="verify" and
      (p.result_id~=c.result.result_id or summary.sig~=c.result.summary.sig) then
-    error("复核对象与当前蓝图不符。",0)
+    error(tr("复核对象与当前蓝图不符。","Verification refers to another blueprint."),0)
   end
   local last=assessment.attempts[#assessment.attempts]
   if assessment.mode~=c.submitting.accept or not last or last.sig~=summary.sig
       or (assessment.passed and assessment.accepted~=summary.sig) then
-    error("验收记录与当前蓝图不符。",0)
+    error(tr("验收记录与当前蓝图不符。","The acceptance record refers to another blueprint."),0)
   end
   if c.submitting.op=="compile" then
     c.delivery=c.submitting.settings.delivery
     c.last_compile=c.submitting
   end
   if not assessment.passed then
-    D.record(c.index,c.submitting.op,"验收未通过",p.diagnostic,snapshots[c.index],
+    D.record(c.index,c.submitting.op,tr("验收未通过","Acceptance failed"),p.diagnostic,snapshots[c.index],
       {settings=c.last_compile and c.last_compile.settings,accept=c.submitting.accept},assessment)
   else D.last[c.index]=nil end
   c.result=p
@@ -229,6 +237,7 @@ local function status(c,p)
 end
 
 local function finish(player,s,c,p)
+  local tr=Locale.text(player)
   local pending=c.pending
   local op=pending.operation
   c.pending=nil
@@ -245,8 +254,8 @@ local function finish(player,s,c,p)
     if link then link.build=backend end
     if p.build~=Build.build and (p.ok or backend or p.kind=="build") then
       if link then link.status="mismatch" end
-      fail(c,"构建不匹配。后端 "..tostring(backend or "未知").."，Mod "..Build.build..
-        "。请关闭旧后端，使用与 Mod 同一套构建的程序。",p,op)
+      fail(c,tr("构建不匹配。后端 ","Build mismatch. Backend ")..tostring(backend or tr("未知","unknown"))..tr("，Mod ",", mod ")..Build.build..
+        tr("。请关闭旧后端，使用与 Mod 同一套构建的程序。",". Close the old backend and start the one packaged with this mod."),p,op)
       return true
     end
   end
@@ -256,19 +265,19 @@ local function finish(player,s,c,p)
       c.form=nil
       c.result=nil
     end
-    fail(c,p.error or "本机编译服务拒绝了请求。",p,op)
+    fail(c,p.error or tr("本机编译服务拒绝了请求。","The local compiler rejected the request."),p,op)
     return true
   end
   if op=="hello" then
     if p.page_size~=T.page_size or not p.accepts or not p.guides then
       if link then link.status="unsupported" end
-      error("后端 "..tostring(p.build).." 与 Mod "..Build.build.." 的协议不匹配。",0)
+      error(tr("后端 ","Backend ")..tostring(p.build)..tr(" 与 Mod "," and mod ")..Build.build..tr(" 的协议不匹配。"," use different protocols."),0)
     end
     c.cuda=false
     for _,guide in ipairs(p.guides) do if guide=="cuda" then c.cuda=true end end
     if link then link.cuda=c.cuda end
     T.bind(c,p.game_port,pending.id)
-    c.session=check_id(p.session)
+    c.session=check_id(tr,p.session)
     c.backend=p.build
     c.accepts=p.accepts
     c.guides=p.guides
@@ -276,16 +285,16 @@ local function finish(player,s,c,p)
     c.pending=T.begin(c.session,c.prepared)
     c.prepared=nil
   elseif op=="prepare" then
-    check_id(p.snapshot_id)
+    check_id(tr,p.snapshot_id)
     if not (p.options and p.settings and p.supplies and p.defaults and p.graph) then
-      error("编译设置不完整，请同步更新本机后端和 Mod。",0)
+      error(tr("编译设置不完整，请同步更新本机后端和 Mod。","Incomplete settings. Update the backend and mod together."),0)
     end
     c.form=p
     c.tab="layout"
     c.accept="static"
   elseif op=="compile" or op=="verify" then
-    c.job_id=check_id(p.job_id)
-    c.stage="等待编译服务"
+    c.job_id=check_id(tr,p.job_id)
+    c.stage=tr("等待编译服务","Waiting for compiler")
     c.progress=nil
     c.elapsed=0
     c.poll_at=game.ticks_played+1
@@ -293,7 +302,7 @@ local function finish(player,s,c,p)
   elseif op=="status" then
     return status(c,p)
   elseif op=="blueprint" then
-    if p.result_id~=c.result.result_id or type(p.code)~="string" then error("蓝图与所选结果不符。",0) end
+    if p.result_id~=c.result.result_id or type(p.code)~="string" then error(tr("蓝图与所选结果不符。","The blueprint does not match the selected result."),0) end
     if s.tab~=4 or not player.gui.screen.fcc_main then return false end
     -- Importing a new plan drops the old client and download. Also
     -- reject a changed research/force context while this one was in flight.

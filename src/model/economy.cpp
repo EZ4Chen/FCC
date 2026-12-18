@@ -1,3 +1,4 @@
+#include <fcc/language.hpp>
 #include <fcc/economy.hpp>
 #include <cmath>
 #include <numeric>
@@ -11,12 +12,12 @@ namespace {
 using Amounts=map<string,double>;
 void check(bool yes,const char* why){if(!yes)throw invalid_argument(why);}
 Amounts amounts(const Json& items){
-    check(items.is_object()||items.empty(),"采集配方的物流清单无效");
+    check(items.is_object()||items.empty(),fcc::tr("采集配方的物流清单无效","Invalid material list in an acquisition recipe"));
     Amounts rows;
     for(auto& [name,v]:items.items()){
         const double q=v.get<double>();
         check((name.starts_with("item/")||name.starts_with("fluid/"))&&name.size()<=1024&&
-              isfinite(q)&&q>0&&q<=1e12,"采集配方的物料或数量无效");
+              isfinite(q)&&q>0&&q<=1e12,fcc::tr("采集配方的物料或数量无效","Invalid material or quantity in an acquisition recipe"));
         rows.emplace(name,q);
     }
     return rows;
@@ -77,10 +78,10 @@ class Program {
                 double q=rhs[k]/row(k)[j];
                 if(i<0||q<ratio||(q==ratio&&basic[k]<basic[i])){i=k;ratio=q;}
             }
-            check(i>=0,"采集配方无法满足建造清单");
+            check(i>=0,fcc::tr("采集配方无法满足建造清单","Acquisition recipes cannot satisfy the construction list"));
             pivot(i,j);
         }
-        throw invalid_argument("采集工时求解未收敛");
+        throw invalid_argument(fcc::tr("采集工时求解未收敛","Acquisition time solver did not converge"));
     }
 public:
     Program(const vector<Process>& processes,const map<string,vector<int>>& makers,const Amounts& demand){
@@ -102,7 +103,7 @@ public:
                 for(auto& [key,_]:p.in)add(key);
             }
         }
-        check(keys.size()<=4096&&rows.size()*keys.size()<=(4u<<20),"建造配方关联矩阵超过求解范围");
+        check(keys.size()<=4096&&rows.size()*keys.size()<=(4u<<20),fcc::tr("建造配方关联矩阵超过求解范围","Construction recipe matrix exceeds solver limits"));
         n=int(keys.size());m=int(rows.size());
         basic.resize(m);freeId.resize(n);
         iota(basic.begin(),basic.end(),n);
@@ -146,11 +147,11 @@ public:
             double cost=p->seconds,value=0;
             for(auto& [key,q]:p->in)cost+=prices[products.at(key)]*q;
             for(auto& [key,q]:p->out)if(auto it=products.find(key);it!=products.end())value+=prices[it->second]*q;
-            check(value<=cost+1e-7*(1+cost),"建造配方影子价格复核失败");
+            check(value<=cost+1e-7*(1+cost),fcc::tr("建造配方影子价格复核失败","Construction recipe shadow prices failed verification"));
         }
-        for(int j=0;j<n;++j)check(net[j]>=-1e-7*(1+scale[j]),"建造清单物料平衡复核失败");
+        for(int j=0;j<n;++j)check(net[j]>=-1e-7*(1+scale[j]),fcc::tr("建造清单物料平衡复核失败","Construction list material balance failed verification"));
         check(isfinite(result.seconds)&&result.seconds>=0&&result.seconds<9e9&&
-              abs(dual-result.seconds)<=1e-7*(1+result.seconds),"采集工时最优性复核失败");
+              abs(dual-result.seconds)<=1e-7*(1+result.seconds),fcc::tr("采集工时最优性复核失败","Acquisition time failed optimality verification"));
         return result;
     }
 };
@@ -183,10 +184,10 @@ struct Book::Catalog {
         if(!captured)return;
         auto& doc=ir.at("construction");
         check(doc.is_object()&&doc.at("placing").is_object()&&doc.at("processes").is_object()&&
-            doc.at("processes").size()<=65536,"游戏建造数据无效");
+            doc.at("processes").size()<=65536,fcc::tr("游戏建造数据无效","Invalid in-game construction data"));
         for(auto& [key,v]:doc.at("placing").items()){
             auto count=v.at("count").get<double>();
-            check(count>=1&&count<=1000000&&floor(count)==count,"建造物品数量无效");
+            check(count>=1&&count<=1000000&&floor(count)==count,fcc::tr("建造物品数量无效","Invalid construction item count"));
             placing.emplace(key,pair{v.at("name").get<string>(),int(count)});
         }
         for(auto& [id,p]:doc.at("processes").items()){
@@ -194,7 +195,7 @@ struct Book::Catalog {
             auto seconds=p.value("seconds",0.);
             auto in=amounts(p.at("inputs")),out=amounts(p.at("outputs"));
             check(isfinite(seconds)&&seconds>=0&&seconds<=1e9&&(seconds>0||!in.empty()),
-                  "采集工时或配方输入无效");
+                  fcc::tr("采集工时或配方输入无效","Invalid acquisition time or recipe input"));
             if(!out.empty())processes.push_back({id,p.value("device",""),move(in),move(out),seconds});
         }
         // Mineable and pumpable local resources are the accounting
@@ -252,7 +253,7 @@ struct Book::Catalog {
 Book::Book(const Json& ir):data(make_shared<Catalog>(ir)){}
 Effort Book::evaluate(const Bill& bill)const{return data->quote(bill,false).effort;}
 Json Book::describe(const Json& entities,size_t fixed)const{
-    check(entities.is_array()&&fixed<=entities.size(),"蓝图设备清单无效");
+    check(entities.is_array()&&fixed<=entities.size(),fcc::tr("蓝图设备清单无效","Invalid blueprint equipment list"));
     Bill all,variable;
     for(size_t i=0;i<entities.size();++i){
         auto& entity=entities.at(i);
@@ -281,7 +282,7 @@ Json Balance::report(int a,const Effort& work)const{
             {"cost_loss",priced()?Json(double(work.us-cost)/cost):Json(nullptr)},{"max_loss",loss}};
 }
 Selection select(const vector<Candidate>& options){
-    check(!options.empty(),"没有可供比较的完整布局");
+    check(!options.empty(),fcc::tr("没有可供比较的完整布局","No complete layouts to compare"));
     Selection result;
     vector<size_t> order(options.size());
     iota(order.begin(),order.end(),0);

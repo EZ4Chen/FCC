@@ -1,3 +1,4 @@
+local Locale=require("scripts.locale")
 -- A single outstanding page per request. All session and transfer data is
 -- runtime-local, so loading a save cannot resume an obsolete server session.
 local T={version=1,port=18433,page_size=3584}
@@ -21,7 +22,11 @@ local function transmit(r)
   r.attempts=r.attempts+1
 end
 local function send(r)
+  local tr=Locale.text(r.player)
   local wire={v=T.version,player=r.player,session=r.session,request=r.id}
+  -- Keep discovery and the build handshake independent of UI settings.
+  -- Once connected, even a rejected upload page needs the player's locale.
+  if r.session~="" then wire.locale=r.locale end
   if r.download then
     wire.pull=r.download.next
   else
@@ -33,12 +38,13 @@ local function send(r)
     wire.data=r.payload:sub(first,first+T.page_size-1)
   end
   r.wire=helpers.table_to_json(wire)
-  assert(#r.wire<=4096,"本机通信页过长")
+  assert(#r.wire<=4096,tr("本机通信页过长","Local communication page is too large"))
   r.attempts=0
   transmit(r)
 end
 local probe_id=0
 function T.stage(index,body)
+  local tr=Locale.text(index)
   local id
   if body.op=="health" then
     probe_id=probe_id+1
@@ -48,10 +54,10 @@ function T.stage(index,body)
     id=game.tick.."-"..index.."-"..storage.cc_request
   end
   local raw=helpers.table_to_json(body)
-  if #raw>64*1024*1024 then error("请求超出本机编译服务的传输上限。",0) end
+  if #raw>64*1024*1024 then error(tr("请求超出本机编译服务的传输上限。","Request exceeds the local compiler's transfer limit."),0) end
   local payload=helpers.encode_string(raw)
-  if not payload or #payload>MAX_BYTES then error("请求超出本机编译服务的传输上限。",0) end
-  return {id=id,player=index,
+  if not payload or #payload>MAX_BYTES then error(tr("请求超出本机编译服务的传输上限。","Request exceeds the local compiler's transfer limit."),0) end
+  return {id=id,player=index,locale=Locale.code(index),
     operation=body.op,payload=payload,checksum=checksum(payload),page=1,pages=math.ceil(#payload/T.page_size)}
 end
 function T.begin(session,r)
@@ -67,8 +73,9 @@ end
 -- One loopback datagram schedules the next input frame, never a synchronous
 -- wait. The UDP server learned this socket from recvfrom during hello.
 function T.bind(c,port,id)
+  local tr=Locale.text(c.index)
   if type(port)~="number" or port%1~=0 or port<1 or port>65535 or port==T.port then
-    error("无法确认游戏接收端口，请检查本机后端版本。",0)
+    error(tr("无法确认游戏接收端口，请检查本机后端版本。","Cannot confirm the game's listening port. Check the backend version."),0)
   end
   c.game_port=port
   c.frame_message=helpers.table_to_json({factorycc_frame=id})
@@ -83,23 +90,25 @@ function T.pump(c)
   helpers.recv_udp(c.index)
 end
 function T.poll(r)
+  local tr=Locale.text(r.player)
   if game.ticks_played>=r.deadline then
     if r.attempts>=ATTEMPTS then
-      return {ok=false,kind="timeout",error="未连接本机编译服务。请检查 Steam 启动选项并重启游戏，或检查手动启动的后端和 Lua UDP。"}
+      return {ok=false,kind="timeout",error=tr("未连接本机编译服务。请检查 Steam 启动选项并重启游戏，或检查手动启动的后端和 Lua UDP。","Local compiler not connected. Check Steam launch options and restart the game, or check the manually started backend and Lua UDP.")}
     end
     transmit(r)
   end
 end
 
-local function invalid()
-  return {ok=false,kind="protocol",error="本机编译服务的响应不完整或校验失败。"}
+local function invalid(r)
+  local tr=Locale.text(r.player)
+  return {ok=false,kind="protocol",error=tr("本机编译服务的响应不完整或校验失败。","The local compiler response is incomplete or failed its checksum.")}
 end
 function T.receive(r,event)
   if event.source_port~=T.port or event.player_index~=r.player or #event.payload>4096 then return end
   local p=helpers.json_to_table(event.payload)
   if type(p)~="table" or p.request~=r.id or p.player~=r.player or p.session~=r.session then return end
   if p.error then return {ok=false,kind=p.kind,error=p.error} end
-  if p.v~=T.version then return invalid() end
+  if p.v~=T.version then return invalid(r) end
   if p.ack then
     if not r.download and r.page<r.pages and p.ack==r.page then
       r.page=r.page+1
@@ -111,14 +120,14 @@ function T.receive(r,event)
   if type(p.size)~="number" or p.size<=0 or p.size>MAX_BYTES
     or p.pages~=math.ceil(p.size/T.page_size) or type(p.data)~="string"
     or #p.data~=math.min(T.page_size,p.size-(p.page-1)*T.page_size)
-    or type(p.checksum)~="number" then return invalid() end
+    or type(p.checksum)~="number" then return invalid(r) end
   local d=r.download
   if not d then
     d={next=1,size=p.size,checksum=p.checksum,parts={}}
     r.download=d
     r.payload=nil
   end
-  if d.size~=p.size or d.checksum~=p.checksum then return invalid() end
+  if d.size~=p.size or d.checksum~=p.checksum then return invalid(r) end
   d.parts[p.page]=p.data
   if p.page<p.pages then
     d.next=p.page+1
@@ -126,10 +135,10 @@ function T.receive(r,event)
     return
   end
   local encoded=table.concat(d.parts)
-  if #encoded~=d.size or checksum(encoded)~=d.checksum then return invalid() end
+  if #encoded~=d.size or checksum(encoded)~=d.checksum then return invalid(r) end
   local raw=helpers.decode_string(encoded)
   local body=raw and #raw<=64*1024*1024 and helpers.json_to_table(raw)
-  if type(body)~="table" or type(body.ok)~="boolean" then return invalid() end
+  if type(body)~="table" or type(body.ok)~="boolean" then return invalid(r) end
   return body
 end
 return T

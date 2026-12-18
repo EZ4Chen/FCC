@@ -1,4 +1,5 @@
 #include <fcc/compiler.hpp>
+#include <fcc/language.hpp>
 #include <fcc/model/freshness.hpp>
 #include <fcc/model/probability.hpp>
 #include <iostream>
@@ -18,6 +19,30 @@ J pin(const char* key,double q,double probability=1.){
     J v={{"net",key},{"side",q<0?"in":"out"},{"amount",std::abs(q)}};
     if(probability<1)v["probability"]=probability;
     return v;
+}
+void localization(const J& example){
+    fcc::Compiler compiler({});
+    fcc::Progress progress{[](auto){},[](bool,int){},{}};
+    auto compile=[&](fcc::Language lang){
+        fcc::LanguageScope locale(lang);
+        auto plan=compiler.prepare(example);
+        return compiler.compile(plan,plan.form.at("settings"),"static",progress);
+    };
+    auto zh=compile(fcc::Language::Chinese),en=compile(fcc::Language::English);
+    check(zh.design==en.design&&zh.metrics==en.metrics,"language changed the physical design");
+    auto reason=[](const auto& r){
+        return r.profile.at("allocation").at("rounds").at(0).at("reason");
+    };
+    check(reason(zh)!=reason(en),"physical worker ignored the request language");
+    int markers=0;
+    for(auto& e:en.layout.at("entities"))if(e.contains("player_description")){
+        check(fcc::str(e.at("player_description")).starts_with("Planned input "),"untranslated input marker");
+        ++markers;
+    }
+    check(markers>0&&zh.code!=en.code,"exported blueprint lacks localized notes");
+    fcc::LanguageScope english(fcc::Language::English);
+    auto replay=compiler.verify(zh.design,"static",progress);
+    check(replay.code==en.code&&replay.layout==en.layout,"cross-language replay changed the blueprint");
 }
 void exercise(const J& hw){
     fcc::Compiler compiler({});
@@ -519,6 +544,8 @@ void exercise(const J& hw){
 }
 int main(){
     try{
-        exercise(J::parse(fcc::resource(L"FCC_EXAMPLE_JSON")).at("hardware"));
+        auto example=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON"));
+        localization(example);
+        exercise(example.at("hardware"));
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

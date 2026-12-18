@@ -563,8 +563,6 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                 if(c.fluid)signal["type"]="fluid";
                 J section={{"index",1},{"filters",J::array({signal})}};
                 label["control_behavior"]["sections"]["sections"]=J::array({section});
-                ostringstream note;
-                note<<"计划输入 "<<fixed<<setprecision(3)<<required<<"/s";
                 if(c.through){
                     int end=c.path.back()+first;
                     double speed=p.hw.capacity(c.tier,true);
@@ -572,9 +570,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                     port["continuation"]={{"entity_id",to_string(end)},{"edge",edgeName[(c.inward+2)%4]},
                         {"position",entities.at(end-1).at("position")},{"capacity",speed},
                         {"remaining",max(0.,speed-required)},{"copies",copies}};
-                    note<<" · 贯通 "<<speed<<"/s · 理论共 "<<copies<<" 座";
                 }
-                label["player_description"]=note.str();
             }
             if(c.fluid){port["material_type"]="fluid";port["rate"]=fluidPortRate;}
             else{auto& kit=p.hw.belts.at(c.tier);

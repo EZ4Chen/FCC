@@ -2,11 +2,13 @@
 
 把 [Factory Planner](https://mods.factorio.com/mod/factoryplanner) 已经算好的生产计划变成可以粘贴的《异星工厂》蓝图。FCC 根据配方、设备、插件和目标产量安排机器，铺设传送带与管道，布置电杆，再检查连接与供需。你可以先在离线网页试用示例，也可以在单人游戏里直接拿取蓝图。
 
-**Windows x64** · **Factorio 2.1.22+（2.1 系列）** · **Factory Planner 2.1.19+** · **中文界面**
+**Windows x64** · **Factorio 2.1.22+（2.1 系列）** · **Factory Planner 2.1.19+** · **中文 / English**
 
 [下载后端](https://github.com/EZ4Chen/FCC/releases/latest) · [游戏 Mod](https://mods.factorio.com/mod/factorycc) · [从源码构建](#从源码构建) · [工程结构](docs/architecture.md) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
 **[0.2.6 更新说明](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.6)**　新增跨配方共用插件塔、四档信号网络、蒸汽发电和研究点数目标。铀增殖可以边扩产边出货。升级时请同时更新 Mod 和后端，在游戏里重新同步 FP 规划。
+
+**当前开发版支持中英文自动切换。** 游戏跟随每位玩家的 Factorio 语言，离线网页跟随浏览器，安装器和内置手册跟随 Windows 显示语言。中文环境显示简体中文，其他语言环境显示英文。下方已发布的 0.2.6 仍为中文界面，测试英文请使用同一内部构建的 Mod 和后端。
 
 ## 下载后端
 
@@ -106,11 +108,13 @@ cmake --build --preset win-x64 --target package
 
 ## English quick start
 
-FCC turns a solved Factory Planner plan into a Factorio blueprint. The current interface is in Chinese. One Windows x64 download supports CPU and optional CUDA. GPU guidance appears only if the device and driver can load the kernel. Use the [0.2.6 backend](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.6) with FactoryCC 0.2.6 from the [Factorio Mod Portal](https://mods.factorio.com/mod/factorycc). The Mod source is in [mods/factorycc](mods/factorycc).
+FCC turns a solved Factory Planner plan into a Factorio blueprint. The development build uses your Factorio language in the game, your browser language on the web and your Windows display language in the installer and bundled guide. Chinese locales use Simplified Chinese. Other locales use English.
 
-- **Offline demo** — Extract both files together. Open PowerShell in that directory and run `.\FactoryCC.exe --web`. Click **编译蓝图** to compile the bundled example and **复制蓝图** to copy the result.
-- **In game** — Enable Factory Planner and the matching FactoryCC mod from the Factorio Mod Portal. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single player, select a solved factory, press **Ctrl + Shift + F** and click **导入 FP 规划**. Use **同步 FP 规划** to pull later changes.
-- **Help** — Use `.\FactoryCC.exe --readme` for the bundled manual and `.\FactoryCC.exe --licenses` for third-party notices.
+For English support, use the mod and backend from the **same development package**. The public [0.2.6 release](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.6) has a Chinese interface. Check the full build ID with `.\FactoryCC.exe --version` and hover over the FCC title in the game.
+
+- **Offline demo** — Extract the package. Open PowerShell in the extracted folder and run `.\FactoryCC.exe --web`. Click **Compile blueprint** to compile the example and **Copy blueprint** to copy the result.
+- **In game** — Place the bundled `factorycc_<release>.zip` in the mods directory and enable it with Factory Planner. Run `.\FactoryCC.exe --install` and paste the generated line into Steam launch options. In single-player, select a solved factory, press **Ctrl + Shift + F** and click **Import FP plan**. Use **Sync FP plan** to pull later changes.
+- **Help** — Read the [English guide](docs/guide-en.md) or run `.\FactoryCC.exe --readme`. Use `.\FactoryCC.exe --licenses` for third-party notices.
 
 - **Build** — Use Visual Studio 2022, Windows SDK and CMake 3.24+. Run `cmake --preset cpu-dev`, `cmake --build --preset cpu-dev` and `ctest --preset cpu-dev`. The `win-x64` preset also requires the CUDA Toolkit.
 

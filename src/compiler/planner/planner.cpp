@@ -1,3 +1,4 @@
+#include <fcc/language.hpp>
 #include <fcc/compiler.hpp>
 #include <fcc/model/probability.hpp>
 #include <fcc/model/rates.hpp>
@@ -11,7 +12,7 @@ using Rates=map<string,double>;
 using Names=set<string>;
 double amount(const J& value,const string& field,bool zero=false){
     ensure(value.is_number()&&value.get<double>()>=0&&(zero||value!=0)&&isfinite(value.get<double>()),
-           "无效的产量、设备参数或配方用量 "+field);
+           fcc::tr("无效的产量、设备参数或配方用量 ","Invalid output, machine parameters or recipe quantity: ")+field);
     return value.get<double>();
 }
 void check(const Rates& planned,const Rates& computed,const string& where){
@@ -20,29 +21,29 @@ void check(const Rates& planned,const Rates& computed,const string& where){
     for(auto& [k,value]:all){
         double actual=computed.contains(k)?computed.at(k):0.;
         if(!nearly(value,actual,1.e-5))
-            throw invalid_argument(format("{} 供需不符 {}，Planner {:.8g}/秒，按配方和生产力计算 {:.8g}/秒。请核对科技、插件与计划设置后重新导入。",where,k,value,actual));
+            throw invalid_argument(fcc::localizedFormat("{} 供需不符 {}，Planner {:.8g}/秒，按配方和生产力计算 {:.8g}/秒。请核对科技、插件与计划设置后重新导入。","{} has a supply mismatch for {}. Planner reports {:.8g}/s, while the recipe and productivity give {:.8g}/s. Check research, modules and plan settings, then import again.",where,k,value,actual));
     }
 }
 probability::Draw outputDraw(const J& p,const string& key){
     probability::Draw d;
     d.ignored=amount(p.value("ignored_by_productivity",0.),key,true);
     d.extra=amount(p.value("extra_count_fraction",0.),key,true);
-    ensure(d.extra<1.,"无效的额外产出比例 "+key);
+    ensure(d.extra<1.,fcc::tr("无效的额外产出比例 ","Invalid extra output ratio: ")+key);
     if(p.contains("amount")){
-        ensure(!p.contains("amount_min")&&!p.contains("amount_max"),"产量同时声明了定值和范围 "+key);
+        ensure(!p.contains("amount_min")&&!p.contains("amount_max"),fcc::tr("产量同时声明了定值和范围 ","Output specifies both a fixed amount and a range: ")+key);
         d.low=d.high=amount(p.at("amount"),key,true);
-        ensure(d.high+d.extra>0,"产量必须大于零 "+key);
+        ensure(d.high+d.extra>0,fcc::tr("产量必须大于零 ","Output must be positive: ")+key);
     }else{
-        ensure(p.contains("amount_min")&&p.contains("amount_max"),"缺少产量或完整的产量范围 "+key);
+        ensure(p.contains("amount_min")&&p.contains("amount_max"),fcc::tr("缺少产量或完整的产量范围 ","Missing output amount or complete range: ")+key);
         d.low=amount(p.at("amount_min"),key,true);d.high=amount(p.at("amount_max"),key,true);
-        ensure(d.low<=d.high&&d.high>0&&floor(d.low)==d.low&&floor(d.high)==d.high,"无效的整数产量范围 "+key);
+        ensure(d.low<=d.high&&d.high>0&&floor(d.low)==d.low&&floor(d.high)==d.high,fcc::tr("无效的整数产量范围 ","Invalid integer output range: ")+key);
     }
     return d;
 }
 // Factorio emits an empty Lua table as {}. Only interpret that shape as an
 // empty sequence where the Planner schema explicitly declares a list.
 const J& list(const J& v){
-    ensure(v.is_array()||(v.is_object()&&v.empty()),"预期有序列表");
+    ensure(v.is_array()||(v.is_object()&&v.empty()),fcc::tr("预期有序列表","Expected an ordered list"));
     return v;
 }
 string quality(const J& v){
@@ -60,8 +61,8 @@ J modules(const J& machine,const J& measured,const string& key){
     const auto& prototype=measured.at("prototype");
     if(prototype.contains("blueprint_modules"))for(auto& part:list(prototype.at("blueprint_modules")))
         got[{str(part.at("name")),part.value("quality","normal")}]+=number(part.at("count"),1,65535,key);
-    ensure(got==want,key+" 计划插件与机器实测不符");
-    if(!want.empty())ensure(measured.contains("module_slots")&&measured.contains("module_inventory"),key+" 缺少实测插件槽信息");
+    ensure(got==want,key+fcc::tr(" 计划插件与机器实测不符"," has different modules than measured"));
+    if(!want.empty())ensure(measured.contains("module_slots")&&measured.contains("module_inventory"),key+fcc::tr(" 缺少实测插件槽信息"," lacks measured module slot data"));
     for(auto& p:result)p["count"]=want.at({str(p.at("name")),str(p.at("quality"))});
     return result;
 }
@@ -80,7 +81,7 @@ struct Reader {
     explicit Reader(const J& snapshot):snap(snapshot){}
     J& material(const string& key,const string& kind){
         ensure(!key.empty()&&one(kind,{"fluid","item"})&&kinds.emplace(key,kind).first->second==kind,
-               "物料类型不一致 "+key);
+               fcc::tr("物料类型不一致 ","Inconsistent material type: ")+key);
         if(!nets.contains(key))nets[key]={{"kind",kind},{"supply",0},{"demand",0}};
         return nets.at(key);
     }
@@ -93,9 +94,9 @@ struct Reader {
     void temperature(const string& k,double t){
         auto& net=material(k,"fluid");
         if(auto p=fluid(k))ensure(t>=p->at("default_temperature").get<double>()-1e-6&&
-            t<=p->at("max_temperature").get<double>()+1e-6,"流体温度超过原型范围 "+k);
+            t<=p->at("max_temperature").get<double>()+1e-6,fcc::tr("流体温度超过原型范围 ","Fluid temperature exceeds prototype range: ")+k);
         ensure(isfinite(t)&&(!net.contains("temperature")||nearly(net.at("temperature"),t)),
-               "同一管网不能混用多个温度 "+k);
+               fcc::tr("同一管网不能混用多个温度 ","A single fluid network cannot mix temperatures: ")+k);
         net["temperature"]=t;
     }
     string fluidName(const string& name){
@@ -105,7 +106,7 @@ struct Reader {
         double t=0;
         auto end=name.data()+name.size();
         auto [ptr,ec]=from_chars(name.data()+at+1,end,t);
-        ensure(!key.empty()&&ptr==end&&ec==errc()&&fluid(key),"无法识别 Planner 流体或温度 "+name);
+        ensure(!key.empty()&&ptr==end&&ec==errc()&&fluid(key),fcc::tr("无法识别 Planner 流体或温度 ","Unknown Planner fluid or temperature: ")+name);
         temperature(key,t);
         return key;
     }
@@ -119,7 +120,7 @@ struct Reader {
                 if(field!="ingredients")r[key]+=amount(v.at("amount"),key,boundary);
                 continue;
             }
-            ensure(quality(v)=="normal","物料品质不支持 "+key);
+            ensure(quality(v)=="normal",fcc::tr("物料品质不支持 ","Unsupported material quality: ")+key);
             double value=amount(v.at("amount"),key,boundary);
             if(!value)continue;
             if(kind=="fluid")key=fluidName(key);
@@ -141,7 +142,7 @@ struct Reader {
         if(plan.contains(field))for(auto& row:list(plan.at(field))){
             if(directed){
                 auto role=str(row.at("category"));
-                ensure(one(role,{"product","ingredient"}),"FP 工厂目标方向无效");
+                ensure(one(role,{"product","ingredient"}),fcc::tr("FP 工厂目标方向无效","Invalid FP factory target direction"));
                 if(role=="ingredient"||!row.value("active",true))continue;
             }
             auto& proto=row.at("proto");
@@ -151,19 +152,19 @@ struct Reader {
             if(row.contains("amount")&&row.at("amount")!=0){
                 double solved=amount(row.at("amount"),key);
                 if(directed&&(!outputs.contains(key)||!nearly(outputs.at(key),solved,1.e-5)))
-                    throw Issue("FP_FLOW_MISMATCH","FP 目标与顶层求解产量不一致 "+key+"，请重新求解。",
+                    throw Issue("FP_FLOW_MISMATCH",fcc::tr("FP 目标与顶层求解产量不一致 ","FP target differs from the top-level solution for ")+key+fcc::tr("，请重新求解。",". Solve the plan again."),
                                 {{"material",key},{"item",solved},{"output",outputs.contains(key)?outputs.at(key):0.}});
                 goals[key]=solved;
                 continue;
             }
             auto d=row.value("definition",J::object());
             if(d.value("amount",0.)>0||d.value("belt_count",0.)>0)
-                throw Issue("FP_UNSOLVED_TARGET","目标 "+key+" 已设置，但 FP 的求解产量为零或缺失。请检查产线是否启用并重新求解。",
+                throw Issue("FP_UNSOLVED_TARGET",fcc::tr("目标 ","Target ")+key+fcc::tr(" 已设置，但 FP 的求解产量为零或缺失。请检查产线是否启用并重新求解。"," is set, but the solved FP rate is zero or missing. Check that the line is enabled and solve again."),
                             {{"material",key},{"requested",d.value("amount",0.)},{"belts",d.value("belt_count",0.)},{"solved",0}});
             zero=key;
         }
         if(!virtualGoal.empty())
-            throw Issue("FP_VIRTUAL_TARGET","缺少目标 "+virtualGoal+" 对应的可实测生产设备。",{{"material",virtualGoal}});
+            throw Issue("FP_VIRTUAL_TARGET",fcc::tr("缺少目标 ","Missing equipment for target ")+virtualGoal+fcc::tr(" 对应的可实测生产设备。"," that can be measured in the game."),{{"material",virtualGoal}});
         if(directed){
             for(auto& v:list(floor.at("products"))){
                 auto& proto=v.at("proto");
@@ -171,7 +172,7 @@ struct Reader {
                 if(proto.value("category","")=="fluid")k=fluidName(k);
                 if(!goals.contains(k)||!v.contains("target_amount"))continue;
                 double q=amount(v.at("target_amount"),k,true);
-                ensure(q<=outputs.at(k)+1.e-6,"FP 目标分配超过实际产量 "+k);
+                ensure(q<=outputs.at(k)+1.e-6,fcc::tr("FP 目标分配超过实际产量 ","FP target allocation exceeds actual production: ")+k);
                 goals.at(k)=min(q,outputs.at(k));
             }
         }else{
@@ -187,8 +188,8 @@ struct Reader {
             if(q-target>1.e-7)nets.at(k)["surplus"]=q-target;
         }
         if(outputs.empty()){
-            if(!zero.empty())throw Issue("FP_ZERO_TARGET","目标 "+zero+" 的产量为零。请在 FP 中填写大于零的目标产量并求解。",{{"material",zero}});
-            throw Issue("FP_NO_TARGET","FP 未导出成品或可交付的副产物。请检查当前工厂顶部的产品列表并重新求解。");
+            if(!zero.empty())throw Issue("FP_ZERO_TARGET",fcc::tr("目标 ","Target ")+zero+fcc::tr(" 的产量为零。请在 FP 中填写大于零的目标产量并求解。"," has zero output. Enter a positive target in FP and solve again."),{{"material",zero}});
+            throw Issue("FP_NO_TARGET",fcc::tr("FP 未导出成品或可交付的副产物。请检查当前工厂顶部的产品列表并重新求解。","FP exported no products or deliverable byproducts. Check the product list at the top of the factory and solve again."));
         }
         for(auto& [k,_]:objectives)outputs.erase(k);
         return outputs;
@@ -204,15 +205,15 @@ struct Reader {
             draw.independent=p.value("independent_probability",p.value("probability",1.));
             double probability=draw.independent;
             ensure(probability>0&&probability<=1&&
-                   (!p.contains("probability")||p.at("probability")==probability),"无效的独立产出概率 "+key);
+                   (!p.contains("probability")||p.at("probability")==probability),fcc::tr("无效的独立产出概率 ","Invalid independent output probability: ")+key);
             if(p.contains("shared_probability")&&!p.at("shared_probability").empty()){
                 auto& bounds=p.at("shared_probability");
                 double lo=bounds.at("min"),hi=bounds.at("max");
-                ensure(lo>=0&&lo<hi&&hi<=1,"无效的共享概率区间 "+key);
+                ensure(lo>=0&&lo<hi&&hi<=1,fcc::tr("无效的共享概率区间 ","Invalid shared probability interval: ")+key);
                 draw.begin=lo;draw.end=hi;
                 probability=draw.chance();
             }
-            ensure(output||probability==1.,"原料消耗不能声明概率 "+key);
+            ensure(output||probability==1.,fcc::tr("原料消耗不能声明概率 ","Ingredients cannot specify a probability: ")+key);
             if(kind=="fluid"){
                 if(p.contains("temperature"))temperature(key,p.at("temperature"));
                 else if(output&&fluid(key))temperature(key,fluid(key)->at("default_temperature"));
@@ -262,30 +263,30 @@ struct Reader {
             const auto& raw=data.contains("operation")?data.at("operation"):snap.at("recipes").at(recipe);
             bool towers=row.contains("beacon")&&!row.at("beacon").is_null()&&row.at("beacon").value("amount",0.)!=0;
             if(towers!=data.contains("beacon"))
-                throw Issue("BEACON_CAPTURE",recipe+" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。",{{"line",key}});
+                throw Issue("BEACON_CAPTURE",recipe+fcc::tr(" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。"," lacks beacon measurements matching the plan. Export a new snapshot with the current mod."),{{"line",key}});
             ensure(proto.at("name")==machine.at("proto").at("name")&&quality(machine)=="normal"&&
                    !data.value("quality_probability",0.)&&proto.at("name")!="recycler",
-                   recipe+" 机器或品质与采集结果不符");
+                   recipe+fcc::tr(" 机器或品质与采集结果不符"," has a different machine or quality from the snapshot"));
             if(raw.contains("special_mechanics"))for(auto& s:list(raw.at("special_mechanics")))
-                ensure(s=="probability",recipe+" 含特殊生产机制");
+                ensure(s=="probability",recipe+fcc::tr(" 含特殊生产机制"," uses a special production mechanic"));
             if(data.contains("planets")){
                 Names allowed;
                 for(auto& s:list(data.at("planets")))if(!restricted||planets.contains(str(s)))allowed.insert(str(s));
-                ensure(!allowed.empty(),recipe+" 与其他工序没有共同适用星球");
+                ensure(!allowed.empty(),recipe+fcc::tr(" 与其他工序没有共同适用星球"," shares no eligible planet with the other steps"));
                 planets=move(allowed);restricted=true;
-            }else ensure(!raw.contains("blocked_property")||raw.at("blocked_property").empty(),recipe+" 缺少适用星球数据");
+            }else ensure(!raw.contains("blocked_property")||raw.at("blocked_property").empty(),recipe+fcc::tr(" 缺少适用星球数据"," lacks eligible planet data"));
             double bonus=data.value("productivity_bonus",0.);
-            ensure(bonus>=0,"产能加成无效 "+recipe);
+            ensure(bonus>=0,fcc::tr("产能加成无效 ","Invalid productivity bonus: ")+recipe);
             J ports=J::array();
             auto grossIn=pins(ports,raw.at("ingredients"),false,0.);
             auto grossOut=pins(ports,raw.at("products"),true,bonus);
             if(data.contains("perishable"))for(auto& [id,life]:data.at("perishable").items()){
-                ensure(life.is_object()&&life.contains("ticks"),"缺少易腐物料的过期去向，请重新采集 "+id);
+                ensure(life.is_object()&&life.contains("ticks"),fcc::tr("缺少易腐物料的过期去向，请重新采集 ","Missing expiry outcome. Capture a new snapshot for ")+id);
                 ensure(grossIn.contains(id)||grossOut.contains(id)||
                        (data.contains("fuel")&&data.at("fuel").is_object()&&data.at("fuel").at("name")==id),
-                       "易腐物料不属于本工序 "+id);
+                       fcc::tr("易腐物料不属于本工序 ","Perishable material does not belong to this step: ")+id);
                 auto& n=material(id,"item");
-                ensure(!n.contains("spoil")||n.at("spoil")==life,"同一物料的保质期定义不一致 "+id);
+                ensure(!n.contains("spoil")||n.at("spoil")==life,fcc::tr("同一物料的保质期定义不一致 ","Conflicting shelf lives for ")+id);
                 n["spoil"]=life;
             }
             for(auto& product:list(raw.at("products"))){
@@ -294,19 +295,19 @@ struct Reader {
                 for(auto field:{"percent_spoiled","always_fresh","reset_freshness_on_craft"})
                     if(product.contains(field))rule[field]=product.at(field);
                 if(rule.empty())continue;
-                ensure(nets.at(id).contains("spoil"),"缺少易腐产物寿命，请重新采集 "+id);
+                ensure(nets.at(id).contains("spoil"),fcc::tr("缺少易腐产物寿命，请重新采集 ","Missing shelf life. Capture a new snapshot for ")+id);
                 for(auto& pin:ports)if(pin.at("side")=="out"&&pin.at("net")==id){
-                    ensure(!pin.contains("freshness")||pin.at("freshness")==rule,"同名产物的新鲜度规则冲突 "+id);
+                    ensure(!pin.contains("freshness")||pin.at("freshness")==rule,fcc::tr("同名产物的新鲜度规则冲突 ","Conflicting freshness rules for product ")+id);
                     pin["freshness"]=rule;
                 }
             }
             if(raw.contains("input_temperature")){
-                ensure(grossIn.size()==1&&kinds.at(grossIn.begin()->first)=="fluid","热力设备进液口不符 "+recipe);
+                ensure(grossIn.size()==1&&kinds.at(grossIn.begin()->first)=="fluid",fcc::tr("热力设备进液口不符 ","Thermal equipment inlet mismatch: ")+recipe);
                 temperature(grossIn.begin()->first,raw.at("input_temperature"));
             }
             if(row.at("recipe").contains("temperatures")){
                 for(auto& [k,t]:row.at("recipe").at("temperatures").items()){
-                    ensure(grossIn.contains(k)&&kinds.at(k)=="fluid"&&t.is_number(),recipe+" 输入温度与配方不符 "+k);
+                    ensure(grossIn.contains(k)&&kinds.at(k)=="fluid"&&t.is_number(),recipe+fcc::tr(" 输入温度与配方不符 "," has an input temperature outside the recipe range for ")+k);
                     temperature(k,t.get<double>());
                 }
             }
@@ -329,7 +330,7 @@ struct Reader {
                 auto& fuel=machine.at("fuel");
                 auto k=str(fuel.at("proto").at("name"));
                 ensure(grossIn.contains(k)&&nearly(fuel.at("temperature"),raw.at("input_temperature")),
-                       recipe+" 发电介质或温度与实测不符");
+                       recipe+fcc::tr(" 发电介质或温度与实测不符"," uses a different working fluid or temperature than measured"));
                 ingredients[k]+=amount(fuel.at("amount"),k);
             }
             double crafts;
@@ -337,16 +338,16 @@ struct Reader {
                 auto& goal=raw.at("service");
                 auto k=str(goal.at("key"));
                 ensure(grossOut.empty()&&serviceKey(k)&&objectives.contains(k)&&products.contains(k),
-                       recipe+" 缺少对应的交付目标 "+k);
+                       recipe+fcc::tr(" 缺少对应的交付目标 "," lacks a matching delivery target for ")+k);
                 out[k]=amount(goal.at("amount"),k)*(1+bonus);
                 crafts=products.at(k)/out.at(k);
             }else if(grossOut.empty()){
                 // A disposal recipe has no product to set its throughput.
                 // Use the solved intake, then check every port as usual.
-                ensure(!in.empty()&&ingredients.contains(in.begin()->first),recipe+" 缺少处理量");
+                ensure(!in.empty()&&ingredients.contains(in.begin()->first),recipe+fcc::tr(" 缺少处理量"," has no throughput"));
                 crafts=ingredients.at(in.begin()->first)/in.begin()->second;
             }else{
-                ensure(!first.empty()&&products.contains(first),recipe+" 缺少有效产物");
+                ensure(!first.empty()&&products.contains(first),recipe+fcc::tr(" 缺少有效产物"," has no valid product"));
                 crafts=products.at(first)/out.at(first);
             }
             Operation op;
@@ -355,7 +356,7 @@ struct Reader {
             check(products,out,recipe);check(ingredients,in,recipe);
             double cycle=amount(raw.at("energy"),recipe),speed=amount(data.at("crafting_speed"),recipe);
             double requested=amount(machine.at("amount"),key);
-            ensure(requested<=4096,"机器数量超出物理编译器上限 "+key);
+            ensure(requested<=4096,fcc::tr("机器数量超出物理编译器上限 ","Machine count exceeds the physical compiler limit: ")+key);
             J m={{"id",key},{"machine",proto.at("name")},{"recipe",recipe},{"count",fcc::rates::required(requested,1.)},
                  {"crafts",crafts},{"cycle",cycle},{"speed",speed},{"bonus",bonus},
                  {"watts",data.value("peak_power_watts",300000.)+proto.value("idle_power_watts",0.)},
@@ -373,18 +374,18 @@ struct Reader {
                 auto& tower=measured.at("prototype");
                 ensure(tower.at("type")=="beacon"&&tower.at("name")==plan.at("proto").at("name")&&
                        measured.at("quality")==quality(plan)&&measured.at("amount")==plan.at("amount"),
-                       recipe+" 插件塔型号、品质或覆盖数量与实测不符");
+                       recipe+fcc::tr(" 插件塔型号、品质或覆盖数量与实测不符"," has a different beacon type, quality or coverage than measured"));
                 m["beacon"]={{"name",tower.at("name")},{"quality",quality(plan)},{"count",measured.at("amount")},
                     {"size",{tower.at("width"),tower.at("height")}},{"radius",measured.at("radius")},
                     {"watts",measured.at("watts")},{"inventory",measured.at("module_inventory")},
-                    {"module_slots",measured.at("module_slots")},{"upgrades",modules(plan,measured,recipe+" 插件塔")}};
+                    {"module_slots",measured.at("module_slots")},{"upgrades",modules(plan,measured,recipe+fcc::tr(" 插件塔"," beacon"))}};
                 // Only equivalent yields can share a planned work budget.
                 // A different burner cost would also change the material IR.
                 if(measured.contains("profile")&&proto.at("electric")==true&&
                    (!data.contains("fuel")||data.at("fuel").is_null())){
                     auto& curve=m["beacon"]["profile"]=J::array();
                     const auto& readings=measured.at("profile");
-                    ensure(readings.is_array()&&readings.size()<=257,"插件塔测量数据无效 "+key);
+                    ensure(readings.is_array()&&readings.size()<=257,fcc::tr("插件塔测量数据无效 ","Invalid beacon measurements: ")+key);
                     for(auto& v:readings)if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==0)
                         curve.push_back({{"count",v.at("count")},{"speed",v.at("speed")},{"watts",v.at("watts")}});
                 }
@@ -401,7 +402,7 @@ struct Reader {
                 string k=str(fuel.at("name"));
                 double q=amount(fuel.at("per_second"),recipe)*crafts*cycle/speed;
                 auto& cfg=machine.at("fuel");
-                ensure(cfg.at("proto").at("name")==k&&nearly(q,amount(cfg.at("amount"),k),1.e-5),recipe+" 燃料与实测能耗不符");
+                ensure(cfg.at("proto").at("name")==k&&nearly(q,amount(cfg.at("amount"),k),1.e-5),recipe+fcc::tr(" 燃料与实测能耗不符"," has fuel consumption inconsistent with measured power"));
                 m["fuel"]={{"net",k},{"amount",q/crafts}};
                 material(k,"item");op.needs.insert(k);
             }
@@ -421,7 +422,7 @@ struct Reader {
         for(auto& [k,q]:outputs)nets.at(k)["demand"]=q;
         for(auto& [k,n]:nets.items())if(n.contains("minimum_temperature")||n.contains("maximum_temperature")){
             ensure(n.contains("temperature")&&n.at("temperature").get<double>()>=n.value("minimum_temperature",-1e100)-1e-6&&
-                   n.at("temperature").get<double>()<=n.value("maximum_temperature",1e100)+1e-6,"实际温度不符合配方 "+k);
+                   n.at("temperature").get<double>()<=n.value("maximum_temperature",1e100)+1e-6,fcc::tr("实际温度不符合配方 ","Actual temperature falls outside the recipe range: ")+k);
         }
         J rows=J::array();
         // Keep same-floor ordering within each topological layer. Cyclic fluid
@@ -429,7 +430,7 @@ struct Reader {
         while(!operations.empty()){
             Names pending;
             for(auto& op:operations)for(auto& k:op.produces){
-                ensure(!inputs.contains(k),"暂不支持同一中间品与外部输入混供 "+k);
+                ensure(!inputs.contains(k),fcc::tr("暂不支持同一中间品与外部输入混供 ","Mixing internal and external supply is unsupported for ")+k);
                 pending.insert(k);
             }
             vector<Operation> blocked;
@@ -456,7 +457,7 @@ struct Reader {
         }
         auto planet=snap.value("planet","auto");
         if(planet=="auto")planet=restricted&&!planets.contains("nauvis")?*planets.begin():"nauvis";
-        ensure((!restricted||planets.contains(planet))&&(planet=="nauvis"||snap.at("mods").contains("space-age")),"星球不满足工序要求");
+        ensure((!restricted||planets.contains(planet))&&(planet=="nauvis"||snap.at("mods").contains("space-age")),fcc::tr("星球不满足工序要求","Planet does not meet the step requirements"));
         J doc={{"schema","factorycc.production.v1"},{"name",plan.value("name","")},{"planet",planet},
                {"mods",snap.at("mods")},{"nets",move(nets)},{"modules",move(rows)}};
         if(!objectives.empty())doc["objectives"]=objectives;
@@ -644,7 +645,7 @@ static J startingCharges(const J& ir,J& accumulation){
     };
     auto full=resolve();
     for(size_t i=0;i<rows.size();++i)if(full[i])
-        throw invalid_argument("回路缺少能持续供料的上游工序 "+rows[i].id);
+        throw invalid_argument(fcc::tr("回路缺少能持续供料的上游工序 ","The loop lacks a continuous upstream supply of ")+rows[i].id);
     ranges::sort(order,greater{});
     for(auto& [_,cost,key]:order){
         seeds.erase(key);
@@ -685,7 +686,7 @@ static J startingCharges(const J& ir,J& accumulation){
                 double chance=source.rolls.at(key);
                 double amount=source.units.at(key);
                 double perRoll=source.units.at(stock);
-                ensure(amount>=1-1.e-9&&perRoll>=1-1.e-9,"概率启动单次产出无效 "+key);
+                ensure(amount>=1-1.e-9&&perRoll>=1-1.e-9,fcc::tr("概率启动单次产出无效 ","Invalid per-craft output for probabilistic startup: ")+key);
                 auto& fill=accumulation[stock];
                 fill={{"material",key},{"batch",lot},{"chance",chance},{"per_roll",ceil(perRoll-1.e-9)},
                       {"successes",max(1,int(ceil(lot/amount-1.e-9)))}};
@@ -710,7 +711,7 @@ static J startingCharges(const J& ir,J& accumulation){
             auto& op=rows[i];
             double batches=op.makes.contains(key)?1.:ceil(double(loop.working+loop.lot)/loop.wave);
             double units=ceil(op.needs.at(key)*batches-1.e-9);
-            ensure(units>=1&&units<=65535,"初始投料量超出范围 "+key);
+            ensure(units>=1&&units<=65535,fcc::tr("初始投料量超出范围 ","Initial charge out of range: ")+key);
             J charge={{"kind","item"},{"line",op.id},{"count",int(units)},{"machines",op.count}};
             if(op.count>1&&op.guaranteed[key]>op.needs.at(key)+1.e-8&&
                ranges::all_of(op.needs,[&](auto& e){return e.first==key||ready.contains(e.first);}))
@@ -721,17 +722,17 @@ static J startingCharges(const J& ir,J& accumulation){
     return charges;
 }
 J lower(const J& snapshot){
-    ensure(snapshot.is_object()&&!snapshot.contains("stock"),"请选择连续生产计划或生产 IR");
+    ensure(snapshot.is_object()&&!snapshot.contains("stock"),fcc::tr("请选择连续生产计划或生产 IR","Choose a continuous production plan or production IR"));
     J ir;
     if(snapshot.contains("schema")){
-        ensure(snapshot.at("schema")=="factorycc.production.v1","需要生产 IR 或 Planner 快照");
+        ensure(snapshot.at("schema")=="factorycc.production.v1",fcc::tr("需要生产 IR 或 Planner 快照","Expected production IR or a Planner snapshot"));
         ir=snapshot;
     }else{
         ensure(snapshot.contains("planner")&&snapshot.contains("recipes")&&snapshot.contains("evaluated"),
-               "请导入包含配方和实测设备的 Planner 快照，或 FactoryCC 生产 IR");
+               fcc::tr("请导入包含配方和实测设备的 Planner 快照，或 FactoryCC 生产 IR","Import a Planner snapshot containing recipes and measured equipment, or FactoryCC production IR"));
         ir=Reader(snapshot).read();
     }
-    ensure(snapshot.value("logistics","auto")=="auto","不支持固定物流网络");
+    ensure(snapshot.value("logistics","auto")=="auto",fcc::tr("不支持固定物流网络","Fixed logistics networks are unsupported"));
     if(!ir.contains("space"))ir["space"]="free";
     if(!ir.contains("search"))ir["search"]="joint";
     if(!ir.contains("logistics"))ir["logistics"]="auto";
@@ -743,12 +744,12 @@ J lower(const J& snapshot){
         if(ranges::any_of(m.at("ports"),probability::randomPin)){ir["risk_horizon"]=3600;break;}
     J accumulation=J::object();
     auto charges=startingCharges(ir,accumulation);
-    if(ir.contains("accumulation"))ensure(ir.at("accumulation")==accumulation,"启动缓冲与生产闭环不符");
+    if(ir.contains("accumulation"))ensure(ir.at("accumulation")==accumulation,fcc::tr("启动缓冲与生产闭环不符","Startup buffer does not match the production loop"));
     if(!accumulation.empty()){
         ir["reliability"]=probability::reliability(ir);
         ir["accumulation"]=move(accumulation);
     }
-    if(ir.contains("startup"))ensure(ir.at("startup")==charges,"启动投料与生产闭环不符");
+    if(ir.contains("startup"))ensure(ir.at("startup")==charges,fcc::tr("启动投料与生产闭环不符","Initial charge does not match the production loop"));
     if(!charges.empty()){
         ir["startup"]=charges;
         ir["startup_mode"]=snapshot.value("startup_mode","manual");

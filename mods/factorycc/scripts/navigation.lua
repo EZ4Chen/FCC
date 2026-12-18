@@ -56,7 +56,7 @@ function N.move(player,s,dx,dy)
   pad.style.left_margin=-s.x
   pad.style.top_margin=-s.y
   s.first,s.grab=nil,nil
-  frame.body.pan_status.caption="右键拖动后松开，或右键点取起点和终点"
+  frame.body.pan_status.caption={"fcc.pan"}
 end
 function N.start(event)
   local s=storage.views and storage.views[event.player_index]
@@ -82,7 +82,7 @@ function N.finish(player,s,event)
     N.move(player,s,(s.first.x-p.x)/scale,(s.first.y-p.y)/scale)
   else
     s.first={x=p.x,y=p.y}
-    frame.body.pan_status.caption="已选起点，再右键点击落点可移动产线图"
+    frame.body.pan_status.caption={"fcc.pan-end"}
   end
 end
 return N

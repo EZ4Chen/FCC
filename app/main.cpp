@@ -1,3 +1,4 @@
+#include <fcc/language.hpp>
 #include "service.hpp"
 #include <windows.h>
 #include <cstdio>
@@ -28,12 +29,12 @@ void failure(const char* error){
     int len=MultiByteToWideChar(CP_UTF8,0,error,-1,nullptr,0);
     wstring message(size_t(len),0);
     MultiByteToWideChar(CP_UTF8,0,error,-1,message.data(),len);
-    MessageBoxW(nullptr,message.c_str(),L"FactoryCC · 启动失败",MB_ICONERROR|MB_OK);
+    MessageBoxW(nullptr,message.c_str(),fcc::tr(L"FactoryCC · 启动失败",L"FactoryCC · Startup failed"),MB_ICONERROR|MB_OK);
 }
 int port(const wstring& text){
-    ensure(!text.empty()&&text.find_first_not_of(L"0123456789")==wstring::npos,"端口无效");
+    ensure(!text.empty()&&text.find_first_not_of(L"0123456789")==wstring::npos,fcc::tr("端口无效","Invalid port"));
     int value=stoi(text);
-    ensure(value>0&&value<=65535,"端口无效");
+    ensure(value>0&&value<=65535,fcc::tr("端口无效","Invalid port"));
     return value;
 }
 int run(int argc,wchar_t** argv){
@@ -47,7 +48,7 @@ int run(int argc,wchar_t** argv){
     }
     if(argc==2&&(wstring_view(argv[1])==L"--licenses"||wstring_view(argv[1])==L"--readme")){
         desktopConsole(false);
-        if(wstring_view(argv[1])==L"--readme")cout<<resource(L"FCC_GUIDE_MD");
+        if(wstring_view(argv[1])==L"--readme")cout<<resource(tr(L"FCC_GUIDE_MD",L"FCC_GUIDE_EN_MD"));
         else{
             cout<<"FactoryCC (FCC) - GPL-3.0-only\nhttps://github.com/EZ4Chen/FCC\n"
                 <<resource(L"FCC_COPYING")<<"\ncpp-httplib\n"<<resource(L"FCC_LICENSE_HTTPLIB")<<"\nnlohmann/json\n"
@@ -61,11 +62,11 @@ int run(int argc,wchar_t** argv){
     // Delay-load the compiler only after verifying the exact DLL paired at build time.
     {
         auto engine=fs::path(path).parent_path()/L"factorycc.dll";
-        ensure(fs::is_regular_file(engine),"请将 factorycc.dll 与 FactoryCC.exe 解压到同一个目录");
+        ensure(fs::is_regular_file(engine),fcc::tr("请将 factorycc.dll 与 FactoryCC.exe 解压到同一个目录","Extract factorycc.dll and FactoryCC.exe into the same folder"));
         auto dll=readFile(engine);
-        ensure(sha256(dll)==resource(L"FCC_ENGINE_HASH"),"factorycc.dll 校验失败，请重新解压同一发行包");
+        ensure(sha256(dll)==resource(L"FCC_ENGINE_HASH"),fcc::tr("factorycc.dll 校验失败，请重新解压同一发行包","Could not verify factorycc.dll. Extract both files from the same package again"));
         if(argc>=2&&wstring_view(argv[1])==L"--install"){
-            ensure(argc==2||(argc==3&&wstring_view(argv[2])==L"--quiet"),"用法 FactoryCC.exe --install [--quiet]");
+            ensure(argc==2||(argc==3&&wstring_view(argv[2])==L"--quiet"),fcc::tr("用法 FactoryCC.exe --install [--quiet]","Usage: FactoryCC.exe --install [--quiet]"));
             if(argc==3)desktopConsole(false);
             return install(path,dll,argc==3);
         }
@@ -74,7 +75,7 @@ int run(int argc,wchar_t** argv){
     Evaluation fb{};
     for(int i=1;i<argc;++i){
         auto arg=wstring_view(argv[i]);
-        auto value=[&]() -> wstring {ensure(i+1<argc,"参数缺少值");return argv[++i];};
+        auto value=[&]() -> wstring {ensure(i+1<argc,fcc::tr("参数缺少值","Missing argument value"));return argv[++i];};
         if(arg==L"--quiet")opts.quiet=true;
         else if(arg==L"--web")web=true;
         else if(arg==L"--companion")companion=true;
@@ -82,17 +83,17 @@ int run(int argc,wchar_t** argv){
         else if(arg==L"--udp")opts.udpPort=port(value());
         else if(arg==L"--fb"){
             fb.root=fs::absolute(value());
-            ensure(fb.available(),"找不到指明的 FactoryBench 工作环境");
+            ensure(fb.available(),fcc::tr("找不到指明的 FactoryBench 工作环境","The specified FactoryBench workspace was not found"));
         }else if(arg==L"--fb-timeout"){
             auto text=value();
             ensure(!text.empty()&&text.size()<=7&&text.find_first_not_of(L"0123456789")==wstring::npos,
-                   "验收时限需要填写正整数秒数");
+                   fcc::tr("验收时限需要填写正整数秒数","Enter a positive whole number of seconds for the acceptance test"));
             auto seconds=stoul(text);
-            ensure(seconds>0&&seconds<=MAXDWORD/1000,"验收时限超过允许范围");
+            ensure(seconds>0&&seconds<=MAXDWORD/1000,fcc::tr("验收时限超过允许范围","Acceptance test time limit is out of range"));
             fb.timeout=chrono::seconds(seconds);
         }else if(arg==L"--launch"){
-            ensure(i+1<argc,"请在 --launch 后提供 Factorio 程序与游戏参数");
-            ensure(wstring_view(argv[i+1])!=L"%command%","请把启动选项粘贴到 Steam 的异星工厂属性中，由 Steam 展开 %command%");
+            ensure(i+1<argc,fcc::tr("请在 --launch 后提供 Factorio 程序与游戏参数","Specify the Factorio executable and game arguments after --launch"));
+            ensure(wstring_view(argv[i+1])!=L"%command%",fcc::tr("请把启动选项粘贴到 Steam 的异星工厂属性中，由 Steam 展开 %command%","Paste the launch options into Factorio's properties in Steam so Steam can expand %command%"));
             opts.quiet=true;
             for(++i;i<argc;++i)opts.game.emplace_back(argv[i]);
         }else if(arg==L"--help"){
@@ -104,13 +105,13 @@ int run(int argc,wchar_t** argv){
                   "  FactoryCC.exe --web [--http 18432] [--udp PORT]\n"
                   "  Options: [--quiet] [--fb FactoryBench-project-root] [--fb-timeout seconds]\n";
             return 0;
-        }else throw invalid_argument("未知参数，请用 --help 查看");
+        }else throw invalid_argument(fcc::tr("未知参数，请用 --help 查看","Unknown argument. Use --help to see available options"));
     }
     if(web){
-        ensure(!companion&&opts.game.empty(),"--web 不能与 --companion 或 --launch 同时使用");
+        ensure(!companion&&opts.game.empty(),fcc::tr("--web 不能与 --companion 或 --launch 同时使用","--web cannot be combined with --companion or --launch"));
         if(!opts.httpPort)opts.httpPort=18432;
     }else{
-        ensure(!opts.httpPort,"--http 仅用于指定网页端口，请同时提供 --web");
+        ensure(!opts.httpPort,fcc::tr("--http 仅用于指定网页端口，请同时提供 --web","--http sets the web port. Specify --web as well"));
         if(!opts.udpPort)opts.udpPort=18433;
     }
     if(!opts.quiet)desktopConsole(true);
@@ -160,6 +161,8 @@ void readyBanner(const ServerOptions& opts,bool cuda){
 }
 }
 int wmain(int argc,wchar_t** argv){
+    fcc::LanguageScope locale(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE
+        ?fcc::Language::Chinese:fcc::Language::English);
     try{return fcc::run(argc,argv);}
     catch(const std::exception& e){fcc::failure(e.what());return 1;}
 }

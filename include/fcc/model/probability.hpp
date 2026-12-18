@@ -1,4 +1,5 @@
 #pragma once
+#include <fcc/language.hpp>
 #include <fcc/model.hpp>
 
 namespace fcc::probability {
@@ -18,14 +19,14 @@ struct Draw {
                 {"independent",independent},{"from",begin},{"to",end}};
     }
     static Draw read(const J& v){
-        keys(v,{"min","max","extra","ignored","independent","from","to"},"随机产出");
+        keys(v,{"min","max","extra","ignored","independent","from","to"},fcc::tr("随机产出","Random output"));
         Draw d{v.at("min"),v.at("max"),v.at("extra"),v.at("ignored"),
                v.at("independent"),v.at("from"),v.at("to")};
         ensure(d.high>=d.low&&d.low>=0&&d.high+d.extra>0&&isfinite(d.high)&&
                (d.low==d.high||(floor(d.low)==d.low&&floor(d.high)==d.high))&&
                d.extra>=0&&d.extra<1&&d.ignored>=0&&isfinite(d.ignored)&&
                d.independent>0&&d.independent<=1&&d.begin>=0&&d.end<=1&&d.end>d.begin,
-               "随机产出范围或概率无效");
+               fcc::tr("随机产出范围或概率无效","Invalid random output range or probability"));
         return d;
     }
     // Conditional on both probability tests passing. A uniform integer
@@ -59,11 +60,11 @@ inline vector<Draw> distribution(const J& pin,double bonus){
     vector<Draw> out;
     if(pin.contains("draws")){
         auto& rolls=pin.at("draws");
-        ensure(rolls.is_array()&&!rolls.empty(),"缺少单次产出分布");
+        ensure(rolls.is_array()&&!rolls.empty(),fcc::tr("缺少单次产出分布","Missing per-craft output distribution"));
         for(auto& v:rolls)out.push_back(Draw::read(v));
     }else{
         // A production IR may declare a single independent fixed lot.
-        ensure(!pin.value("variable_amount",false),"随机数量必须提供完整产出分布 "+str(pin.at("net")));
+        ensure(!pin.value("variable_amount",false),fcc::tr("随机数量必须提供完整产出分布 ","Random quantities need a complete output distribution for ")+str(pin.at("net")));
         double p=pin.value("probability",1.),exempt=pin.value("exempt",0.)/p;
         double lot=exempt+(pin.at("amount").get<double>()/p-exempt)/(1.+bonus);
         out.push_back({lot,lot,0.,exempt,p});
@@ -83,13 +84,13 @@ inline void validate(const J& pin,double bonus){
     ensure(same(base+bonus*productive,pin.at("amount"))&&
            same(max(0.,base-productive),pin.value("exempt",0.))&&
            same(draws.size()==1?draws.front().chance():1.,pin.value("probability",1.))&&
-           variable==pin.value("variable_amount",false),"单次分布与量化产量或概率不符 "+str(pin.at("net")));
+           variable==pin.value("variable_amount",false),fcc::tr("单次分布与量化产量或概率不符 ","Per-craft distribution disagrees with planned output or probability for ")+str(pin.at("net")));
 }
 
 constexpr double standard=.99999;
 inline double reliability(const J& ir){
     auto target=ir.value("reliability",standard);
-    ensure(target>0&&target<1,"冷启动成功概率必须大于 0 且小于 100%");
+    ensure(target>0&&target<1,fcc::tr("冷启动成功概率必须大于 0 且小于 100%","Cold start probability must be greater than 0 and less than 100%"));
     return target;
 }
 // Exact binomial tail. Sum away from the mode to avoid underflow, using
@@ -110,9 +111,9 @@ inline double success(int n,int lots,double p){
     return clamp(upper?sum:1.-sum,0.,1.);
 }
 inline int startupRolls(int lots,double p,double target){
-    ensure(lots>0&&p>0&&p<1&&target>0&&target<1,"概率启动参数无效");
+    ensure(lots>0&&p>0&&p<1&&target>0&&target<1,fcc::tr("概率启动参数无效","Invalid parameters for a probabilistic start"));
     int lo=lots-1,hi=1000000000;
-    ensure(success(hi,lots,p)>=target,"概率启动所需缓冲超过可计量范围");
+    ensure(success(hi,lots,p)>=target,fcc::tr("概率启动所需缓冲超过可计量范围","Required startup buffer exceeds the supported range"));
     while(lo+1<hi){
         int mid=lo+(hi-lo)/2;
         if(success(mid,lots,p)>=target)hi=mid;else lo=mid;
@@ -124,7 +125,7 @@ inline void sizeBuffer(J& fill,double target){
     double chance=fill.at("chance");
     int n=startupRolls(lots,chance,target);
     double space=n*fill.at("per_roll").get<double>();
-    ensure(space>=1&&space<=1.e9,"概率启动缓冲过大");
+    ensure(space>=1&&space<=1.e9,fcc::tr("概率启动缓冲过大","The startup buffer for random outputs is too large"));
     fill["rolls"]=n;
     fill["required"]=int(space);
     fill["target"]=target;

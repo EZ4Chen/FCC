@@ -1,4 +1,5 @@
 #pragma once
+#include <fcc/language.hpp>
 #include "search/arrangement.hpp"
 
 namespace physical {
@@ -279,7 +280,8 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
             return;
         }
         struct Attempt {J event;optional<Group> feasible,tree;};
-        auto evaluate=[&](int tier,int phase){
+        auto evaluate=[&,lang=fcc::language](int tier,int phase){
+            fcc::LanguageScope locale(lang);
             int id=version+phase+1;
             J e={{"phase","screened"},{"request",spaced?"space paired rows":"paired rows"},{"version",id}};
             Trial trial;

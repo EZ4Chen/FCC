@@ -115,18 +115,16 @@ J emitNetwork(const FactoryState& s,J& entities,int first){
         {"count",n},{"quality","normal"},{"comparator","="}});
     auto& tag=entities.at(first+s.providerMark-1);
     tag["control_behavior"]["sections"]["sections"]=J::array({J{{"index",1},{"filters",move(filters)}}});
-    tag["player_description"]="启动时将标记的物品放入相邻供货箱，在机器人指令平台放入 1 架物流机器人";
     return {{"provider",s.provider+first},{"marker",s.providerMark+first},
             {"roboports",move(ports)},{"robots",1}};
 }
 
 J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wires){
     J startup=J::array();
-    auto mark=[&](int id,J item,int count,const string& note){
+    auto mark=[&](int id,J item,int count){
         item.update(J{{"index",1},{"count",count},{"comparator","="},{"quality","normal"}});
         auto& tag=entities.at(first+id-1);
         tag["control_behavior"]["sections"]["sections"]=J::array({J{{"index",1},{"filters",J::array({item})}}});
-        tag["player_description"]=note;
     };
     auto connect=[&](int a,int x,int b,int y){wires.push_back({a+first,x,b+first,y});};
     const J a={{"type","virtual"},{"name","signal-A"}},b={{"type","virtual"},{"name","signal-B"}};
@@ -138,7 +136,7 @@ J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wi
         J filter={{"index",1},{"name",c.key},{"quality","normal"},{"comparator","="}};
         arm["use_filters"]=true;arm["filters"]=J::array({filter});
         if(!p.requester){
-            mark(c.indicator,item,c.count,"启动时向相邻木箱放入 "+c.key+" × "+to_string(c.count)+"，只放一次");
+            mark(c.indicator,item,c.count);
         }else{
             // A is the number of rising edges of the held item. Hold mode
             // retains a pickup across loss of power. B is present only once
@@ -165,7 +163,7 @@ J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wi
     }
     for(auto& c:s.fills){
         J fluid={{"type","fluid"},{"name",c.key}};
-        mark(c.marker,fluid,c.threshold,"持续供入启动液 "+c.key+"，储罐达到 "+to_string(c.threshold)+" 后停泵并断开外源。标记值仅计罐内库存。");
+        mark(c.marker,fluid,c.threshold);
         // A latches after the tank crosses the threshold. B enables the
         // pump only after the controller is present and before it latches.
         J conditions=J::array({
