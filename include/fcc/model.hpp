@@ -55,7 +55,9 @@ inline int researchTicks(string_view name){
     auto [p,ec]=from_chars(name.data()+prefix.size(),end,ticks);
     return p==end&&ec==errc()&&ticks>0?ticks:0;
 }
-inline bool serviceKey(string_view key){return key=="custom-electric-power"||researchTicks(key)>0;}
+inline bool serviceKey(string_view key){
+    return key=="custom-electric-power"||researchTicks(key)>0||key=="custom-silo-part"||key=="custom-silo-rocket";
+}
 inline double plannedPowerLoad(const J& ir){
     double watts=0;
     for(const auto& m:ir.at("modules"))watts+=m.value("fp_watts",0.);

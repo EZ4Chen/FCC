@@ -32,14 +32,14 @@ void checkModules(const J& m,const string& key){
 }
 void machine(const J& m,const string& key,bool burner){
     auto type=m.value("machine_type","assembling-machine");
-    ensure(!str(m.at("machine")).empty()&&one(type,{"assembling-machine","furnace","generator","boiler","lab","container"}),
+    ensure(!str(m.at("machine")).empty()&&one(type,{"assembling-machine","furnace","generator","boiler","lab","container","rocket-silo"}),
            fcc::tr("无效的机器类型 ","Invalid machine type: ")+key);
     if(m.contains("electric"))ensure(m.at("electric").is_boolean()&&m.at("electric")==(!burner&&type!="container"),fcc::tr("能源与燃料不符 ","Energy source and fuel disagree: ")+key);
     ensure(burner||!one(str(m.at("machine")),{"steel-furnace","stone-furnace"}),fcc::tr("燃烧炉缺少燃料 ","Burner has no fuel: ")+key);
     auto& size=m.at("size");
     ensure(size.is_array()&&size.size()==2,fcc::tr("设备尺寸无效 ","Invalid equipment dimensions: ")+key);
-    number(size.at(0),type=="container"?1:2,7,key);
-    number(size.at(1),type=="container"?1:2,7,key);
+    for(auto& side:size)number(side,type=="container"?1:2,type=="rocket-silo"?9:7,key);
+    ensure(m.contains("silo")==bool(type=="rocket-silo"),fcc::tr("发射井工序缺少实测参数 ","Mismatched rocket silo parameters: ")+key);
     bool thermal=one(type,{"boiler","generator"});
     if(m.contains("ejection")){
         const auto& at=m.at("ejection");
@@ -341,7 +341,7 @@ void validate(const J& ir){
                    n.at("spoil").value("result","")==str(ports[1].at("net"))&&
                    nearly(cycle*n.at("stack_size").get<double>()*60,n.at("spoil").at("ticks")),fcc::tr("容器转化与过期结果不符 ","Container conversion does not match the expiry result: ")+id);
         }
-        ensure(m.contains("service")==one(type,{"generator","lab"}),fcc::tr("设备与交付方式不匹配 ","Equipment does not match the delivery method: ")+id);
+        ensure(m.contains("service")==one(type,{"generator","lab","rocket-silo"}),fcc::tr("设备与交付方式不匹配 ","Equipment does not match the delivery method: ")+id);
         if(m.contains("service")){
             auto& v=m.at("service");
             auto key=str(v.at("key"));
@@ -349,7 +349,14 @@ void validate(const J& ir){
             if(type=="generator")ensure(key=="custom-electric-power"&&m.at("recipe")=="impostor-electricity"&&
                    m.at("ports").is_array()&&m.at("ports").size()==1&&m.at("ports")[0].at("side")=="in"&&
                    nets.at(str(m.at("ports")[0].at("net"))).at("kind")=="fluid",fcc::tr("无效的蒸汽发电工序 ","Invalid steam power step: ")+id);
-            else{
+            else if(type=="rocket-silo"){
+                auto& spec=m.at("silo");
+                ensure(key=="custom-silo-part"&&m.at("recipe")==spec.at("recipe")&&
+                       !nets.contains(str(spec.at("part")))&&spec.at("required")>0&&spec.at("capacity")>=spec.at("required")&&
+                       m.value("electric",false)&&nearly(v.at("amount"),1.+m.at("bonus").get<double>())&&
+                       ranges::all_of(m.at("ports"),[](auto& pin){return pin.at("side")=="in";}),
+                       fcc::tr("火箭组件不能作为外部物料搬运 ","Rocket parts cannot cross the silo boundary: ")+id);
+            }else{
                 int ticks=researchTicks(key);
                 ensure(ticks&&nearly(cycle*60,ticks)&&nearly(v.at("amount"),1.+m.at("bonus").get<double>())&&
                        m.value("electric",false)&&str(m.at("recipe")).starts_with("impostor-research-")&&

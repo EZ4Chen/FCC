@@ -433,13 +433,22 @@ function Snapshot.capture(packed, force, tr, config)
           local productivity=passive and 0 or machine.productivity_bonus+research
           local speed=passive and operation.speed or working_speed(machine)
           local eject=proto.type=="furnace" and proto.vector_to_place_result
+          local silo
+          if proto.type=="rocket-silo" then
+            local fixed=proto.fixed_recipe
+            if not fixed or #fixed.products~=1 or fixed.products[1].type~="item" then
+              error(tr("发射井缺少固定的组件配方 ","The silo needs a fixed parts recipe: ")..proto.name,0)
+            end
+            silo={part=fixed.products[1].name,recipe=fixed.name,required=proto.rocket_parts_required,
+              capacity=proto.rocket_parts_storage_cap,platforms=proto.launch_to_space_platforms}
+          end
           snapshot.evaluated[here]={operation=operation,beacon=beacon,exposure=exposure,perishable=perishable,fuel=fuel,crafting_speed=speed,
             productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),research_bonus=research,
             quality_probability=math.max(0,effects.quality or 0),planets=planets,module_slots=proto.module_inventory_size,
             module_inventory=lab and defines.inventory.lab_modules or defines.inventory.crafter_modules,
             peak_power_watts=peak,joules_per_craft=peak*recipe.energy/speed,
             prototype={name=proto.name,type=proto.type,width=proto.tile_width,height=proto.tile_height,idle_power_watts=drain,
-              ejection=eject and {math.floor(proto.tile_width/2+eject[1]),math.floor(proto.tile_height/2+eject[2])} or nil,
+              silo=silo,ejection=eject and {math.floor(proto.tile_width/2+eject[1]),math.floor(proto.tile_height/2+eject[2])} or nil,
               fluid_ports=ports,blueprint_modules=modules,electric=proto.electric_energy_source_prototype~=nil}}
           for _,t in ipairs(towers) do t.destroy() end
           machine.destroy()

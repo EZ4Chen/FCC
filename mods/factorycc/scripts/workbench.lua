@@ -247,6 +247,8 @@ return Locale.view(function(tr,lang)
           label(parent,{"",tr("按计划供料，长期供电至少缺少 ","At the planned feed rate, sustained operation is short by at least "),W.service_rate(k,v.minimum_shortfall),
             tr("，尚未计机械臂动作。不能保证持续达产。"," before inserter motion. Sustained delivery is unverified.")},GOLD,w)
         end
+      elseif k=="custom-silo-part" or k=="custom-silo-rocket" then
+        label(parent,tr("组件在井内装配，装满后须发射才能继续生产。这里显示的是装配能力。","Parts stay in the silo. Launch the rocket to resume production once full. Rates describe assembly capacity."),GOLD,w)
       elseif k:match("^custom%-research%-") then
         label(parent,tr("请选择相应研究周期和科技包的科技。研究点随研究进度交付，实际耗包取决于当前科技。","Select a technology with matching research time and packs. Research points accrue as research progresses. Actual pack use depends on the technology."),DIM,w)
       end

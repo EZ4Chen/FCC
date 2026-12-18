@@ -590,6 +590,7 @@ function report(){
   if(r.services){
     nodes.push(table([tr('设备交付','Machine delivery'),tr('计划','Planned'),tr('实装额定','Installed rating')],Object.entries(r.services).map(([k,v])=>[label(k),rate(v.planned,k),rate(v.installed,k)])))
     const grid=r.services['custom-electric-power']
+    if(r.services['custom-silo-part']||r.services['custom-silo-rocket'])nodes.push(node('p',tr('组件在井内装配，装满后须发射才能继续生产。这里显示的是装配能力。','Parts stay in the silo. Launch the rocket to resume production once full. Rates describe assembly capacity.'),'note'))
     if(grid)nodes.push(table([tr('FP 总发电','FP generation'),tr('自用','On-site load'),tr('外购','Grid import'),tr('净外送','Net export'),tr('额定余量','Rated margin')],
       [[grid.gross,grid.internal,grid.import,grid.planned,grid.rated_margin].map(q=>rate(q,'custom-electric-power'))]),
       node('p',tr('额定余量已扣除已知设备和物流负载及净外送目标。FP 未计入新增物流耗电。机械臂需要启动供电，持续净输出取决于燃料、蒸汽和负载。','Rated margin deducts known machine and logistics loads and net export. FP excludes added logistics. Inserters need startup power. Sustained net export depends on fuel, steam and load.'),'note'))

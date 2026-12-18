@@ -430,6 +430,7 @@ struct Reader {
                  {"machine_type",proto.value("type","assembling-machine")},{"electric",proto.at("electric")},{"ports",move(ports)}};
             if(data.contains("module_slots"))m["module_slots"]=data.at("module_slots");
             if(proto.contains("ejection"))m["ejection"]=proto.at("ejection");
+            if(proto.contains("silo"))m["silo"]=proto.at("silo");
             if(proto.value("idle_power_watts",0.)>0)m["idle_watts"]=proto.at("idle_power_watts");
             if(double draw=utility(row,"ingredients","custom-electric-power");draw>0)m["fp_watts"]=draw;
             for(auto key:{"custom-pollution","custom-spores"}){
@@ -481,12 +482,33 @@ struct Reader {
             op.module=move(m);operations.push_back(move(op));
         }
     }
+    // Parts remain in the silo. They have no pickup point, external
+    // supply belt or delivery chest, even when FP lists an item target.
+    void silos(const Rates& inputs,Rates& outputs){
+        for(auto& op:operations)if(op.module.contains("silo")){
+            auto& m=op.module;
+            auto& spec=m.at("silo");
+            auto part=str(spec.at("part"));
+            ensure(m.at("recipe")==spec.at("recipe")&&!inputs.contains(part)&&outputs.contains(part),
+                   fcc::tr("火箭组件只能在本井内制造和使用。","Rocket parts must be made and used in the same silo."));
+            auto& pins=m.at("ports");
+            auto pin=ranges::find_if(pins,[&](auto& p){return p.at("side")=="out"&&p.at("net")==part;});
+            ensure(pin!=pins.end()&&!probability::randomPin(*pin),fcc::tr("发射井缺少确定的组件产量","Missing deterministic rocket part yield"));
+            m["service"]={{"key","custom-silo-part"},{"amount",pin->at("amount")}};
+            pins.erase(pin);
+            objectives["custom-silo-part"]=outputs.at(part);
+            op.produces.erase(part);
+            nets.erase(part);
+        }
+        if(objectives.contains("custom-silo-part"))erase_if(outputs,[&](auto& kv){return !nets.contains(kv.first);});
+    }
     J read(){
         auto& plan=snap.at("planner");auto& floor=plan.at("top_floor");
         indexTemperatures(floor,"floor");
         auto inputs=rates(floor,"ingredients",true);
         auto outputs=deliveries(plan,floor,inputs);
         visit(floor,"floor");
+        silos(inputs,outputs);
         Names ready;
         for(auto& [k,q]:inputs){
             if(kinds.at(k)=="fluid"&&fluid(k)&&!nets.at(k).contains("temperature"))temperature(k,fluid(k)->at("default_temperature"));

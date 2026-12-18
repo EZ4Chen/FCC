@@ -79,6 +79,19 @@ void exercise(const J& hw){
         check(rejected,"unchecked consumption target");
     }
     {
+        auto silo=ir;
+        auto machine=op("rocket-part",1,.1,3.,{pin("blue",-1),pin("fuel",-1),pin("frame",-1)});
+        machine.update(J{{"machine","rocket-silo"},{"machine_type","rocket-silo"},{"size",{9,9}},
+            {"silo",{{"part","rocket-part"},{"recipe","rocket-part"},{"required",50},{"capacity",50},{"platforms",true}}},
+            {"service",{{"key","custom-silo-part"},{"amount",1.}}}});
+        silo["modules"]=J::array({machine});
+        silo["objectives"]={{"custom-silo-part",.1}};
+        silo["nets"]={{"blue",item(.1)},{"fuel",item(.1)},{"frame",item(.1)}};
+        auto result=run(silo);
+        check(result.layout.at("ports").size()==3&&result.summary.at("services").at("custom-silo-part").at("planned")==.1,
+              "silo parts must remain in the machine");
+    }
+    {
         auto split=ir;
         auto machine=op("recycle",1,.5,1.,{pin("feed",-1),pin("a",1),pin("b",1),pin("c",1)});
         machine.update(J{{"machine","recycler"},{"machine_type","furnace"},{"size",{2,4}},{"ejection",{0,-1}}});

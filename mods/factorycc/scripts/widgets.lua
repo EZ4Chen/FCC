@@ -53,6 +53,8 @@ return Locale.view(function(tr)
       end
     end
     if kind=="entity" and n=="custom-electric-power" then return tr("发电功率","Power output") end
+    if kind=="entity" and n=="custom-silo-part" then return tr("井内火箭组件","Rocket parts in silo") end
+    if kind=="entity" and n=="custom-silo-rocket" then return tr("井内整箭","Ready rockets") end
     if kind=="entity" and n:match("^custom%-research%-%d+$") then
       return tr("研究点（基础周期 ","Research points (base cycle ")..number(tonumber(n:match("%d+$"))/60)..tr(" 秒）"," s)")
     end

@@ -344,10 +344,10 @@ struct Problem {
             m.thermal=kind=="boiler"||kind=="generator";
             m.maturation=kind=="container";
             if(v.contains("ejection"))m.ejection=Point{v.at("ejection")[0],v.at("ejection")[1]};
-            if(m.maturation||m.ejection)m.single=true;
+            if(m.maturation||m.ejection||kind=="rocket-silo")m.single=true;
             m.crafts=v.at("crafts");m.cap=v.at("speed").get<double>()/v.at("cycle").get<double>();
             require(m.count>0&&m.count<=4096-int(owner.size()),"machine budget exceeded");
-            require(min(m.dimensions.x,m.dimensions.y)>=(m.maturation?1:2)&&m.size<=7&&(m.thermal||m.ejection||m.dimensions.x==m.dimensions.y),
+            require(min(m.dimensions.x,m.dimensions.y)>=(m.maturation?1:2)&&m.size<=(kind=="rocket-silo"?9:7)&&(m.thermal||m.ejection||m.dimensions.x==m.dimensions.y),
                     "unsupported footprint "+m.name+" "+m.key);
             require(!v.contains("loads")&&!v.contains("locked_loads"),"unsupported load lock "+m.key);
             m.electric=v.value("electric",m.size>=3);

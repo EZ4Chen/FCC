@@ -16,6 +16,7 @@ const names={
   'aquilo':tr('玄冥星','Aquilo'),
   'lab':tr('研究中心','Lab'),'biolab':tr('生物研究中心','Biolab'),
   'impostor-electricity':tr('蒸汽发电','Steam power'),'custom-electric-power':tr('发电功率','Power output'),'steam-engine':tr('蒸汽机','Steam engine'),'boiler':tr('锅炉','Boiler'),
+  'custom-silo-part':tr('井内火箭组件','Rocket parts in silo'),'custom-silo-rocket':tr('井内整箭','Ready rockets'),
   'iron-plate':tr('铁板','Iron plate'),'iron-ore':tr('铁矿石','Iron ore'),'steel-plate':tr('钢材','Steel plate'),'copper-plate':tr('铜板','Copper plate'),'copper-ore':tr('铜矿石','Copper ore'),'iron-gear-wheel':tr('铁齿轮','Iron gear wheel'),
   'iron-stick':tr('铁棒','Iron stick'),'copper-cable':tr('铜线','Copper cable'),'coal':tr('煤','Coal'),'stone':tr('石矿','Stone'),'stone-brick':tr('石砖','Stone brick'),'transport-belt':tr('传送带','Transport belt'),
   'fast-transport-belt':tr('高速传送带','Fast transport belt'),'express-transport-belt':tr('极速传送带','Express transport belt'),'turbo-transport-belt':tr('超速传送带','Turbo transport belt'),
