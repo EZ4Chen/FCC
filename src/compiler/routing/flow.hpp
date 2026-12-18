@@ -90,7 +90,7 @@ Balance solve_static(ProductionView v){
     for(const auto& drop:s.deposits){
         auto& key=s.assets.at(drop.chest).net;
         require(drop.amount>0,"invalid delivery to chest");
-        if(drop.amount>s.assets.at(drop.arm).armRate(p.hw)+eps)
+        if(drop.amount>s.assets.at(drop.arm).armRate(p.hw,true,key)+eps)
             throw Blocked("chest inserter capacity",-1,key);
         required.at(drop.machine).at(key)-=drop.amount;
         result.shipments.push_back({key,drop.machine,-1,drop.amount});

@@ -223,7 +223,7 @@ struct Problem {
     fcc::economy::Bill machinePurchases;
     vector<Reserve> reserves;
     retention::Loops loops;
-    retention::Rules retention;
+    retention::Rules retention,localFuel;
     fcc::sharing::Feeds feeds;
     map<string,double> primingFluids;
     bool requester=false;
@@ -554,6 +554,18 @@ struct Problem {
                 require(!rule.consumers.empty(),"missing reserve consumers");
                 reserves.push_back(move(rule));
             }
+        }
+        // An isolated self-fuelling machine can reserve its own fuel on a
+        // short return belt. Only the fuel crosses that belt. Sending the
+        // entire saleable output through the same station would impose an
+        // artificial throughput limit and delay perishable deliveries.
+        for(auto& m:modules)if(m.count==1&&m.draw.contains(m.fuel)&&retention.contains(m.fuel)){
+            auto& r=retention.at(m.fuel);
+            if(signalMode!="none"&&m.size>=2&&r.returned&&!r.deficit&&r.exported&&!r.fill&&
+               !r.fresh&&!r.local&&r.minimum>0&&r.minimum<=4&&!m.stochastic.contains(m.fuel)&&
+               loops.at(m.fuel).producers.size()==1&&loops.at(m.fuel).withdrawals.size()==1&&
+               r.feed<=hw.capacity(1)+eps&&(!inventory||hw.chestSide==1)&&!hw.circuitReach.empty())
+                localFuel.insert(retention.extract(m.fuel));
         }
         for(auto& [key,rule]:retention)if(rule.fluid){
             require(hw.pumpPerTick>0&&hw.tank.size>0&&hw.pumpWire>=1,"missing metered outlet hardware");

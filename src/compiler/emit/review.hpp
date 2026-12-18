@@ -82,6 +82,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         }),"unpowered growth control");
     }
     reviewReserves(p,s,b,used);
+    fuelGates(p,s);
     reviewFeedMeters(p,s,used);
     if(p.lightning){
         vector<Point> rods;

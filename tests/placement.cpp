@@ -381,6 +381,29 @@ void exercise(const J& hw){
     auto small=ir;
     {
         auto food=ir;
+        food["delivery"]="chest";
+        food["nets"]={{"fruit",item(5)},{"nutrients",item(0,59.75)}};
+        food["nets"]["nutrients"]["spoil"]={{"ticks",18000},{"result","spoilage"},{"result_stack",200},{"trigger",false}};
+        auto line=op("mix",1,1.,1.,{pin("fruit",-5),pin("nutrients",60)});
+        line["electric"]=false;
+        line["fuel"]={{"net","nutrients"},{"amount",.25}};
+        food["modules"]=J::array({line});
+        auto local=run(food);
+        check(local.layout.at("startup").at(0).at("count")==1&&local.layout.at("stock").size()>=3,
+              "self-fuel must be primed and served separately from bulk delivery");
+        auto& guard=local.layout.at("retention").at(0);
+        check(guard.at("outlets").size()==local.layout.at("stock").size()&&
+              local.layout.at("reserve_wires").size()==guard.at("outlets").size()+2&&
+              local.layout.at("entities").at(0).at("control_behavior").at("read_fuel")==true,
+              "unmetered self-fuel output or refill");
+        for(auto& wire:local.layout.at("reserve_wires"))if(wire[0]==1){
+            auto& arm=local.layout.at("entities").at(wire[2].get<int>()-1);
+            auto& limit=arm.at("control_behavior").at("circuit_condition");
+            check(limit.at("constant")==1&&limit.at("comparator")=="≤","fuel pickup waits until starved");
+        }
+    }
+    {
+        auto food=ir;
         food["nets"]={{"spoilage",item(3.75)},{"nutrients",item(0,.375)}};
         food["nets"]["nutrients"]["spoil"]={{"ticks",18000},{"result","spoilage"},{"result_stack",200},{"trigger",false}};
         auto line=op("mix",1,.375,2.,{pin("spoilage",-10),pin("nutrients",1)});

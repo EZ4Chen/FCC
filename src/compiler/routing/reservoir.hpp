@@ -170,6 +170,50 @@ void reviewReserves(const Problem& p,const FactoryState& s,const Board& b,set<in
     }
 }
 
+struct FuelGate {
+    int reader=-1,refill=-1,machine=-1,burner=-1;
+    set<int> outlets;
+};
+map<string,FuelGate> fuelGates(const Problem& p,const FactoryState& s){
+    map<string,FuelGate> gates;
+    for(auto& [key,rule]:p.localFuel){
+        auto& gate=gates[key];
+        for(auto& c:s.circuits)if(c.key==key)for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            if(t.ordered){
+                require(gate.reader<0&&c.input==0&&c.output==0&&c.tracks.size()==1&&c.path.size()==2&&
+                        abs(t.rate())<=eps&&abs(t.taps.front().amount-rule.feed)<=eps,"invalid local fuel circuit");
+                gate.reader=c.path.front();
+                gate.refill=t.taps.front().arm;
+                auto& tap=t.taps.back();
+                auto& m=p.module(tap.machine);
+                if(p.hw.circuitReach.contains(m.name)){
+                    auto& arm=s.assets.at(tap.arm);
+                    auto& at=s.machines[tap.machine];
+                    auto d=at.origin*2+m.extent(at.turn)-arm.p*2-Point{1,1};
+                    if(.5*hypot(double(d.x),double(d.y))<=min(p.hw.circuitReach.at(m.name),p.hw.at(arm.name).wire)+eps){
+                        gate.machine=tap.machine;
+                        gate.burner=tap.arm;
+                    }
+                }
+            }else for(auto& u:t.taps)if(u.amount>0)gate.outlets.insert(u.arm);
+        }
+        for(auto& u:s.deposits)if(s.assets.at(u.chest).net==key)gate.outlets.insert(u.arm);
+        require(gate.reader>=0&&!gate.outlets.empty(),"missing fuel return or delivery");
+        auto& reader=s.assets.at(gate.reader);
+        if(reader.kind||!p.hw.circuitReach.contains(reader.name))throw Blocked("missing readable return belt",-1,key);
+        auto controlled=gate.outlets;
+        controlled.insert(gate.refill);
+        for(int id:controlled){
+            auto& hand=s.assets.at(id);
+            Point d=reader.p-hand.p;
+            if(hypot(double(d.x),double(d.y))>min(p.hw.circuitReach.at(reader.name),p.hw.at(hand.name).wire)+eps)
+                throw Blocked("reserve signal reach",-1,key);
+        }
+    }
+    return gates;
+}
+
 J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& controls){
     for(auto [a,b,color]:s.signals)wires.push_back({a,color,b,color});
     J rules=J::array();
@@ -209,6 +253,47 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
         }
     }
     emitInventories(p,s,entities,controls,wires);
+    for(auto& [key,gate]:fuelGates(p,s)){
+        int first=int(s.machines.size())+1;
+        auto& rule=p.localFuel.at(key);
+        auto& reader=entities.at(first+gate.reader-1);
+        require(!reader.contains("control_behavior"),"competing fuel belt controls");
+        reader["control_behavior"]={{"circuit_read_hand_contents",true},{"circuit_contents_read_mode",2}};
+        // Once the measured fuel reserve is full, leave the remaining
+        // batch for delivery. A full belt of slow-moving fuel can expire.
+        auto& fill=entities.at(first+gate.refill-1);
+        require(!fill.contains("control_behavior"),"competing fuel pickup controls");
+        fill["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
+            {"first_signal",{{"type","item"},{"name",key},{"quality","normal"}}},
+            {"constant",rule.minimum},{"comparator","≤"}}}};
+        wires.push_back({first+gate.reader,1,first+gate.refill,1});
+        if(gate.burner>=0){
+            auto& cb=entities.at(gate.machine)["control_behavior"];
+            require(!cb.contains("read_contents"),"fuel and contents signals would overlap");
+            cb["read_fuel"]=true;
+            auto& inlet=entities.at(first+gate.burner-1);
+            require(!inlet.contains("control_behavior"),"competing burner controls");
+            // Start refuelling before the last unit is exhausted. Waiting
+            // for zero costs a full pickup at every fuel change.
+            inlet["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
+                {"first_signal",{{"type","item"},{"name",key},{"quality","normal"}}},
+                {"constant",1},{"comparator","≤"}}}};
+            wires.push_back({gate.machine+1,2,first+gate.burner,2});
+        }
+        J outlets=J::array();
+        for(int id:gate.outlets){
+            auto& hand=entities.at(first+id-1);
+            require(!hand.contains("control_behavior"),"competing fuel outlet controls");
+            hand["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
+                {"first_signal",{{"type","item"},{"name",key},{"quality","normal"}}},
+                {"constant",rule.minimum},{"comparator",">"}}}};
+            wires.push_back({first+gate.reader,1,first+id,1});
+            outlets.push_back(first+id);
+        }
+        controls.push_back({{"material",key},{"kind","item"},{"minimum",rule.minimum},{"first",rule.first},
+                            {"reader",first+gate.reader},{"open_above",rule.minimum},{"outlets",move(outlets)},
+                            {"cycle",rule.cycle},{"working",rule.working},{"margin",rule.margin}});
+    }
     return rules;
 }
 }

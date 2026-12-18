@@ -845,7 +845,7 @@ struct Mapping {
             vector<Track> keep;
             for(int i=0;i<int(b.tracks.size());i++){
                 auto& t=b.tracks[i];
-                if(p.hw.chestSide==1&&p.storage(t.key)>0&&p.outgoing(t.key)==0&&!graph.consumers.contains(t.key)){
+                if(!t.ordered&&p.hw.chestSide==1&&p.storage(t.key)>0&&p.outgoing(t.key)==0&&!graph.consumers.contains(t.key)){
                     require(t.dir>=0&&t.mate<0,"only solid goods can enter storage");
                     for(auto u:t.taps){
                         u.chest=int(b.assets.size());
@@ -860,7 +860,7 @@ struct Mapping {
             for(auto& t:keep)if(t.mate>=0)t.mate=ids.at(t.mate);
             b.tracks=move(keep);
         }
-        for(auto& [key,balance]:p.boundary)if(p.storage(key)>0&&
+        for(auto& [key,balance]:p.boundary)if(p.storage(key)>0&&!p.localFuel.contains(key)&&
                 (p.hw.chestSide>1||graph.consumers.contains(key)||p.outgoing(key)>0)){
             double q=-p.storage(key);
             int side=p.hw.chestSide;
@@ -1038,13 +1038,41 @@ struct Mapping {
                 auto& t=b.tracks.emplace_back(Track{key,-1,(face+1)%4,0,{}});
                 t.ordered=true;
                 double back=loop->second*graph.load[id];
-                for(double q:{rate+back,-back}){
+                const bool local=p.localFuel.contains(key);
+                for(double q:{(local?0.:rate)+back,-back}){
                     Point pos=b.position({{},face},{3+occupied[face]++,2});
                     int index=int(b.assets.size());
-                    b.assets.push_back(Asset::straight(pos,p.hw.pick(key,q,1,false,true),(face+(q<0?0:2))%4,key));
+                    auto arm=p.hw.pick(key,q,1,false,true);
+                    int hand=local&&back<=arm.arm->swings?1:0;
+                    b.assets.push_back(Asset::straight(pos,arm,(face+(q<0?0:2))%4,key,hand));
                     t.taps.push_back({id,pos+delta[face],q,index});
                 }
-                continue;
+                if(!local)continue;
+                if(p.storage(key)>0){
+                    // Direct inventory transfers need no belt pickup or
+                    // unloading time. Size each hand for a legal full swing.
+                    const Hardware::Arm* best=nullptr;
+                    double capacity=0;
+                    for(auto& arm:p.hw.arms)if(!arm.full&&arm.filters&&arm.covers(1)&&arm.wire>0){
+                        double speed=p.hw.hand(arm,key)*arm.swings;
+                        if(speed>capacity){best=&arm;capacity=speed;}
+                    }
+                    if(!best)throw Blocked("no filtered inserter",-1,key);
+                    int n=max(1,int(ceil(p.storage(key)/capacity-eps)));
+                    for(int j=0;j<n;++j){
+                        while(part<4&&occupied[part]>=z)++part;
+                        if(part==4)throw Blocked("face capacity",-1,key);
+                        auto pos=b.position({{},part},{3+occupied[part]++,2});
+                        int arm=int(b.assets.size());
+                        b.assets.push_back(Asset::straight(pos,{best,1},(part+2)%4,key));
+                        auto box=pos+delta[part];
+                        b.assets.push_back({box,p.hw.chest,0,0,key});
+                        b.deposits.push_back({id,box,p.storage(key)/n,arm,arm+1});
+                    }
+                    if(occupied[part])++part;
+                    rate-=p.storage(key);
+                    if(rate<=eps)continue;
+                }
             }
             double limit=p.boundary.at(key)>0?p.hw.capacity(p.maxTier,true):p.hw.lane();
             if(graph.carried.contains(key)&&graph.carried.at(key)>(balanced?1.:2.)*limit+eps)limit/=2;
