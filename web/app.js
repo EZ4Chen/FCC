@@ -249,6 +249,8 @@ function showDevices(plan,s){
 function fill(){
   const p=state.plan,s=p.settings
   $('fixed').value=s.fixed_machines?'fixed':'resize'
+  $('planetOption').hidden=!(p.eligible_planets?.length>1)
+  options($('planet'),(p.eligible_planets??[p.planet]).map(k=>[k,label(k)]),s.planet)
   $('beaconOption').hidden=s.optimize_beacons===undefined
   $('optimizeBeacons').checked=!!s.optimize_beacons
   $('surplusBlock').hidden=!Object.keys(p.surplus||{}).length
@@ -321,6 +323,7 @@ function settings(){
     limit:+$('limit').value,fixed_machines:$('fixed').value==='fixed',allowed_devices:{},
     delivery:$('delivery').value,regulation:$('regulation').value,signals:$('signals').value,input_layout:$('input_layout').value,input_tier:+$('input_tier').value}
   if(!$('startup').hidden)f.startup_mode=$('startup_mode').value
+  f.planet=$('planet').value
   if($('reliability')){
     const p=$('reliability').valueAsNumber
     if(!(p>0&&p<100)){openTab('inputs');throw Error(tr('冷启动成功概率须大于 0 且小于 100%。','Cold start success must be greater than 0 and less than 100%.'))}

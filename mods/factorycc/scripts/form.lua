@@ -116,6 +116,14 @@ return Locale.view(function(tr,lang)
       :format(g.machines,g.machine_limit,g.steps,g.nets,g.edges,g.machine_ports),W.BLUE,w).tooltip=
       tr("每对有供需关系的工序按方向计一次。端口按各工序的计划台数展开，含燃料。机器本身占地 ","Each directed pair of supplying and consuming steps counts once. Ports include fuel and count every planned machine. Machines occupy ")..g.machine_area..tr(" 格，未计物流和供电。"," tiles before transport and power.")
     select_one(parent,tr("厂区外形","Shape"),shapes,o.shape or "auto",{cc="optimization",key="shape"})
+    if c.form.eligible_planets and #c.form.eligible_planets>1 then
+      local locations={}
+      for _,k in ipairs(c.form.eligible_planets) do
+        locations[#locations+1]={k,game.planets[k].prototype.localised_name}
+      end
+      select_one(parent,tr("生产星球","Production planet"),locations,f.planet,{cc="setting",key="planet"})
+      label(parent,tr("FP 没有导出地区。请核对按工序和设备筛选出的星球。","FP omitted the location. Check the planet selected from those that support all steps and machines."),W.DIM,w)
+    end
     select_one(parent,tr("生产设备","Machines"),{{"fixed",tr("固定机器、插件和配方","Keep machines, modules, recipes")},{"resize",tr("按交付量重算台数","Resize to meet targets")}},
       f.fixed_machines and "fixed" or "resize",{cc="machines"}).enabled=not (c.inventory or c.form.startup)
     if f.optimize_beacons~=nil then

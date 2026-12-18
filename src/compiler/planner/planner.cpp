@@ -525,10 +525,22 @@ struct Reader {
             operations=move(blocked);
         }
         auto planet=snap.value("planet","auto");
+        if(snap.contains("ground_planets")){
+            Names eligible;
+            bool heated=utility(floor,"ingredients","custom-heating-power")>0;
+            for(auto& value:list(snap.at("ground_planets"))){
+                auto name=str(value);
+                if((!restricted||planets.contains(name))&&(name=="aquilo")==heated)eligible.insert(name);
+            }
+            ensure(!eligible.empty(),fcc::tr("所选设备和工序没有共同适用的地面","No common ground location for the chosen machines and steps"));
+            planets=move(eligible);restricted=true;
+        }
+        bool infer=planet=="auto";
         if(planet=="auto")planet=restricted&&!planets.contains("nauvis")?*planets.begin():"nauvis";
         ensure((!restricted||planets.contains(planet))&&(planet=="nauvis"||snap.at("mods").contains("space-age")),fcc::tr("星球不满足工序要求","Planet does not meet the step requirements"));
         J doc={{"schema","factorycc.production.v1"},{"name",plan.value("name","")},{"planet",planet},
                {"mods",snap.at("mods")},{"nets",move(nets)},{"modules",move(rows)}};
+        if(infer&&restricted)doc["eligible_planets"]=planets;
         if(!objectives.empty())doc["objectives"]=objectives;
         if(objectives.contains("custom-electric-power"))
             doc["grid_import"]=utility(floor,"ingredients","custom-electric-power");

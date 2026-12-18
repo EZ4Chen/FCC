@@ -330,6 +330,9 @@ function Snapshot.capture(packed, force, tr, config)
   -- Own the temporary surface before any chunk generation or tile edits can fail.
   local ok,err=pcall(function()
     prepare_surface(surface)
+    snapshot.ground_planets={}
+    for name in pairs(game.planets) do snapshot.ground_planets[#snapshot.ground_planets+1]=name end
+    table.sort(snapshot.ground_planets)
     for name,p in pairs(prototypes.fluid) do snapshot.fluids[name]={default_temperature=p.default_temperature,max_temperature=p.max_temperature} end
     local measure=fields(tr,packed.top_floor)
     local function walk(floor,path)

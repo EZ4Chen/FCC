@@ -10,7 +10,7 @@ namespace {
 constexpr int machineLimit=4096;
 constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
     "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
-    "reliability","risk_horizon"};
+    "reliability","risk_horizon","planet"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
     {"samples",2,2,32},{"workers",2,1,16},{"passes",32,1,512}};
@@ -209,12 +209,17 @@ void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
-             "reliability","risk_horizon","grid_import"},fcc::tr("生产 IR","Production IR"));
+             "reliability","risk_horizon","grid_import","eligible_planets"},fcc::tr("生产 IR","Production IR"));
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
     ensure(!ir.contains("optimize_beacons")||ir.at("optimize_beacons").is_boolean(),fcc::tr("插件塔自动优化开关无效","Invalid automatic beacon optimization switch"));
     ensure(!one(str(ir.at("planet")),{"aquilo","platform"}),fcc::tr("该场地尚不支持","Unsupported surface"));
+    if(ir.contains("eligible_planets")){
+        const auto& eligible=ir.at("eligible_planets");
+        ensure(eligible.is_array()&&ranges::find(eligible,ir.at("planet"))!=eligible.end(),
+               fcc::tr("所选星球不符合工序或设备条件","Selected planet does not meet recipe or equipment conditions"));
+    }
     if(ir.contains("startup")){
         ensure(ir.at("fixed_machines")==true,fcc::tr("闭环初始投料需要固定 Planner 机数","An initial charge for a loop requires fixed Planner machine counts"));
         ensure(one(ir.value("startup_mode","manual"),{"manual","request"}),fcc::tr("启动箱类型无效","Invalid startup chest type"));
@@ -512,6 +517,7 @@ J prepareForm(const J& ir,const Catalog& catalog){
         arm["adjustment"]=range+fcc::tr(" 格 · "," tiles · ")+to_string(points)+fcc::tr(" 个格点"," grid points");
     }
     form["graph"]=graphSize(ir);
+    if(ir.contains("eligible_planets"))form["eligible_planets"]=ir.at("eligible_planets");
     if(ir.contains("objectives"))form["objectives"]=ir.at("objectives");
     if(ir.contains("objectives")&&ir.at("objectives").contains("custom-electric-power"))
         form["power_balance"]={{"internal",plannedPowerLoad(ir)},{"import",ir.value("grid_import",0.)}};
@@ -580,7 +586,9 @@ J apply(const J& ir,const J& settings){
     for(auto required:{"fixed_machines","delivery","regulation","input_layout","input_tier","allowed_devices","optimization"})
         ensure(settings.contains(required),string(fcc::tr("未确认编译设置 ","Unconfirmed compilation setting: "))+required);
     J result=ir;
-    for(auto k:controls)if(k!="input_limits"&&k!="optimize_beacons")result.erase(string(k));
+    if(settings.contains("planet")&&!ir.contains("eligible_planets"))
+        ensure(ir.at("planet")==settings.at("planet"),fcc::tr("不能更改计划指定的星球","The plan specifies a fixed planet"));
+    for(auto k:controls)if(k!="input_limits"&&k!="optimize_beacons"&&k!="planet")result.erase(string(k));
     result.update(settings);
     if(result.contains("accumulation"))
         for(auto& v:result.at("accumulation"))probability::sizeBuffer(v,probability::reliability(result));
