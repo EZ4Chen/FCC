@@ -1290,6 +1290,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     return ranges::any_of(m.pins,[](auto& pin){return pin.fluid&&pin.amount>0;});
                 });
                 if(d.partition.fluidRows&&starts==1)d.depth=p.limit;
+                d.partition.headerInlet=d.partition.fluidRows&&(island+starts)%4==1;
                 d.partition.balanced=p.hw.adjustable?(start==Start::Dense||island%2==1||starts>1):(start==Start::Dense&&island%2==1);
                 if(p.hw.adjustable&&(start==Start::Dense||island%2==1||starts%3==2)){
                     for(auto& row:p.modules)if(row.pins.size()>=2&&row.pins.size()<=min(size_t(3),size_t(row.size))&&

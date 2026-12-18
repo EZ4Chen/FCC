@@ -119,6 +119,17 @@ void exercise(const J& hw){
         }
         check(steamNets==6&&waterNets==1&&compact.summary.at("body_area")<power.summary.at("body_area"),
               "independent steam columns should not require a common header");
+        auto edges=connected;
+        edges.erase("optimization");
+        edges["input_rules"]={{"coal",{{"edge","left"}}}};
+        auto sideFeed=run(edges);
+        edges["input_rules"]["water"]={{"edge","left"}};
+        auto fixedFeed=run(edges);
+        for(auto& port:fixedFeed.layout.at("ports"))
+            check(port.at("edge")=="left","ignored a fixed inlet when sharing fluid headers");
+        check(sideFeed.summary.at("body_area")<=315&&fixedFeed.summary.at("body_area")<=350&&
+              sideFeed.summary.at("services")==fixedFeed.summary.at("services")&&
+              fixedFeed.summary.at("fluid_networks").size()==7,"fluid header inlet or power placement regressed");
         for(auto& f:connected["modules"][1]["fluid_ports"])f["flow_direction"]="input";
         auto valves=run(connected);
         for(auto& n:valves.summary.at("fluid_networks"))if(n.at("key")=="steam")

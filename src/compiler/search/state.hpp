@@ -656,7 +656,7 @@ struct Track {
     // Two distinct supplies may enter a terminal belt from opposite sides.
     int mate=-1;
     Point feed{};
-    int entry=-1;
+    int entry=-1; // direction at a shared belt or an interior fluid header
     vector<Point> manifold{};
     // Nonzero for sockets that tunnel straight under the adjacent trunk.
     Point bypass{};

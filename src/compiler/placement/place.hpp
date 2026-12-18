@@ -221,8 +221,12 @@ struct Board {
                 while(length<=reach&&(wall[index(q+u*length)]||
                      (wall[index(q+u*(length+1))]&&!headers.contains(q+u*(length+1)))))++length;
                 if(length>reach)continue;
+                // A longer direct underground span can use an existing
+                // header and leave the intervening power strip available.
+                if(c.fluid)for(int span=length;span<=reach;++span)
+                    if(!wall[index(q+u*span)]&&headers.contains(q+u*(span+1))){length=span;break;}
                 int shift=3*abs(lane(&c)-j-1)+length-2;
-                if(c.fluid)shift+=headers.contains(q+u*(length+1))?0:4;
+                if(c.fluid)shift+=headers.contains(q+u*(length+1))?2-length:4;
                 if(!approach.empty()){
                     int estimate=approach[4*index(q+u*(length+1))+d];
                     shift=length-2+(estimate==guide::unreachable?10000+shift:estimate/3);

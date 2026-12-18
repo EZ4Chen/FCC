@@ -25,7 +25,7 @@ struct Partition {
     string directKey,feedKey;
     vector<int> feedOrder;
     string powerPrototype;
-    bool tailQuota=false,balanced=false,beaconRows=false,fluidRows=false;
+    bool tailQuota=false,balanced=false,beaconRows=false,fluidRows=false,headerInlet=false;
     auto operator<=>(const Partition&) const = default;
 };
 struct Netlist {
@@ -292,7 +292,7 @@ struct Bank {
                 t.mate+=first;t.feed=position(pose,t.feed);t.entry=(t.entry+pose.turn)%4;
             }
             t.dir=(t.dir+pose.turn)%4;
-        }
+        }else if(t.entry>=0)t.entry=(t.entry+pose.turn)%4;
         for(auto& tap:t.taps){
             tap.p=position(pose,tap.p);
             if(tap.arm>=0)tap.arm+=offset;

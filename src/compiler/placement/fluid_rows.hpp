@@ -30,6 +30,7 @@ void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
             }
             if(!eligible)continue;
             int y=0;
+            bool through=false;
             if(cross){
                 auto& inlet=a.socket(cross->slot);
                 auto left=ranges::find_if(a.sockets,[&](auto& s){
@@ -37,6 +38,10 @@ void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
                 });
                 if(left==a.sockets.end())continue;
                 y=a.face(left->slot,turn).y;
+                through=left->emits&&ranges::any_of(a.sockets,[&](auto& s){
+                    return s.box==left->box&&s.accepts&&s.emits&&s.fits(*left)&&
+                           a.face(s.slot,turn)==Point{dim.x,y};
+                });
                 if(count>1&&!ranges::any_of(a.sockets,[&](auto& s){
                     return s.box==left->box&&s.emits&&s.pipe&&s.fits(*left)&&
                            a.face(s.slot,turn)==Point{dim.x,y};
@@ -84,7 +89,13 @@ void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
                     SupplySpacing spaces(p.hw,pitch,n,choice.powerPrototype);
                     Bank bank;
                     int top=stages*size.y;
-                    int pad=max(int(bool(cross)),-offset);
+                    // A gap already contains the connection between two
+                    // through boxes. Feed that segment from the perpendicular
+                    // edge without leaving a redundant pipe at the row end.
+                    bool header=choice.headerInlet&&cross&&through&&n>1&&(spaces.first<n||pitch>dim.x)&&
+                        p.boundary.at(cross->key)>0&&(!p.entries.contains(cross->key)||
+                        p.entry(cross->key).dir%2==0)&&!p.centralized&&p.repeatAxis<0;
+                    int pad=max(int(cross&&!header),-offset);
                     Track water{cross?cross->key:"",-1,-1},supply{item?item->key:"",-1,1};
                     int end=0;
                     for(int j=0;j<n;++j){
@@ -101,7 +112,13 @@ void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
                         }
                         if(cross){
                             if(!j)water.taps.push_back({id,{x-1,top+y},0.,-1});
-                            else for(int k=end;k<x;++k)water.manifold.push_back({k,top+y});
+                            else for(int k=end;k<x;++k){
+                                if(header&&water.entry<0&&k==x-1){
+                                    water.taps.front().machine=id;
+                                    water.taps.front().p={k,top+y};
+                                    water.entry=2;
+                                }else water.manifold.push_back({k,top+y});
+                            }
                             water.taps.front().amount+=graph.fluidRate(p,id,*cross);
                         }
                         if(item){

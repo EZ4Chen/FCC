@@ -379,6 +379,10 @@ void boundaryTargets(const Problem& p,FactoryState& s,bool scheduled){
         for(auto& c:s.circuits)if((input?c.input:c.output)>0){
             auto rule=p.entry(c.key);
             c.inward=input?rule.dir:p.outDir(c.key);
+            if(input&&c.fluid&&!p.centralized&&p.repeatAxis<0&&!p.entries.contains(c.key)){
+                auto& header=s.tracks.at(c.tracks.front());
+                if(header.entry>=0)c.inward=header.entry;
+            }
             c.through=input&&rule.through;
             edges[input?c.inward:(c.inward+2)%4].push_back(&c);
         }
