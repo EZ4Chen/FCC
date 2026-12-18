@@ -49,7 +49,7 @@ vector<int> placeTanks(const Problem& p,FactoryState& s,Board& b,const vector<in
             if(c.outletPump>=0)signalCost=.4*distance(cornerPos+Point{w/2,w/2},s.assets[c.outletPump].p);
             for(int id:rule.consumers){
                 auto& m=p.module(id);
-                auto center=s.machines[id].origin*2+Point{m.size,m.size};
+                auto center=s.machines[id].origin*2+m.extent(s.machines[id].turn);
                 auto z=cornerPos*2+Point{w,w}-center;
                 double length=.5*hypot(double(z.x),double(z.y));
                 double reach=min(tank.wire,p.hw.circuitReach.at(m.name));

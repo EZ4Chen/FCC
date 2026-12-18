@@ -409,8 +409,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             }
             Point src=a.pickup(p.hw),dst=a.drop(p.hw);
             if(tap.amount>0)swap(src,dst);
-            auto pt=dst-m.origin;
-            require(src==tap.p&&min(pt.x,pt.y)>=0&&max(pt.x,pt.y)<mod.size,
+            require(src==tap.p&&inside(dst,tap.machine),
                     "wrong inserter face");
             if(!used.insert(tap.arm).second){
                 require(t==tail&&partner>=0&&sharing.contains(tap.arm)&&sharing.at(tap.arm)==partner,

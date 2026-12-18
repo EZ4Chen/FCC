@@ -29,7 +29,7 @@ map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const map
     for(auto& [_,v]:stores)for(int id:v.loopPins())if(!v.boxes.contains(id)){
         if(id<first){
             auto& m=p.module(id-1);
-            pins[id]={s.machines[id-1].origin*2+Point{m.size,m.size},p.hw.circuitReach.at(m.name)};
+            pins[id]={s.machines[id-1].origin*2+m.extent(s.machines[id-1].turn),p.hw.circuitReach.at(m.name)};
             continue;
         }
         auto& a=s.assets.at(id-first);

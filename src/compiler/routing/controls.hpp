@@ -72,10 +72,11 @@ void placeClocks(const Problem& p,FactoryState& s,Board& occupied,bool planPower
         auto& m=p.module(i);
         require(m.size>=3&&m.name!="electric-furnace","machine cannot be paced");
         auto& machine=s.machines[i];
-        Point center=machine.origin*2+Point{m.size,m.size};
+        auto extent=m.extent(machine.turn);
+        Point center=machine.origin*2+extent;
         vector<Slot> slots;
         for(int y=-7;y<=7;y++)for(int x=-7;x<=7;x++){
-            Point q=machine.origin+Point{x+m.size/2,y+m.size/2};
+            Point q=machine.origin+Point{x+extent.x/2,y+extent.y/2};
             if(occupied.wall[occupied.index(q)])continue;
             for(int dir:{0,1}){
                 Point b=secondCell(q,dir);
@@ -156,7 +157,7 @@ void reviewClocks(const Problem& p,const FactoryState& s,set<int>& used){
         auto [inc,cost]=clockRatio(s.machines[q.id].load*(1+m.bonus)*(rule>=0?1.:p.pace));
         auto a=check(q.credit),b=check(q.debit);
         auto& c=s.assets.at(q.constant);
-        Point center=s.machines[q.id].origin*2+Point{m.size,m.size};
+        Point center=s.machines[q.id].origin*2+m.extent(s.machines[q.id].turn);
         if(rule>=0){
             auto g=check(q.gate,"decider-combinator");
             double reach=min(p.hw.circuitReach.at(m.name),p.hw.controlWire);

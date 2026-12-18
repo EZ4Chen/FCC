@@ -480,8 +480,10 @@ bool regroupFeeds(Arrangement& d,const Mapping& m){
     vector<Point> centers(m.p.owner.size());
     for(int i=0;i<int(m.banks.size());++i){
         auto& b=m.banks[i];
-        for(auto& [id,device]:b.devices)
-            centers[id]=b.placed(m.p,id,device,d.floor.poses[i]).origin*2+Point{1,1}*(m.p.module(id).size-1);
+        for(auto& [id,device]:b.devices){
+            auto placed=b.placed(m.p,id,device,d.floor.poses[i]);
+            centers[id]=placed.origin*2+m.p.module(id).extent(placed.turn)-Point{1,1};
+        }
     }
     auto order=m.graph.stationOrder();
     int best=0;
@@ -741,13 +743,16 @@ struct Neighborhood {
         vector<int> owners(f.area(),-1);
         for(int i=0;i<int(m.banks.size());++i){
             auto& b=m.banks[i];
-            auto add=[&](Point q,int side){
-                for(int y=0;y<side;++y)for(int x=0;x<side;++x)
+            auto add=[&](Point q,Point extent){
+                for(int y=0;y<extent.y;++y)for(int x=0;x<extent.x;++x)
                     cells[i].push_back(q+Point{x,y});
             };
-            for(auto& [id,v]:b.devices)add(v.origin,m.p.module(id).size);
-            for(auto& v:b.assets)add(v.p,m.p.hw.side(v.name));
-            for(auto& t:b.tracks)for(auto& v:t.taps)add(v.p,1);
+            for(auto& [id,v]:b.devices)add(v.origin,m.p.module(id).extent(v.turn));
+            for(auto& v:b.assets){
+                add(v.p,Point{1,1}*m.p.hw.side(v.name));
+                if(m.p.hw.twoTiles(v.name))cells[i].push_back(secondCell(v.p,v.dir));
+            }
+            for(auto& t:b.tracks)for(auto& v:t.taps)add(v.p,{1,1});
             for(auto local:cells[i]){
                 auto q=b.position(f.poses[i],local);
                 owners.at(q.y*f.width+q.x)=i;

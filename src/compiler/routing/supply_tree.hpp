@@ -187,7 +187,7 @@ bool closeTurnColumn(const Problem& p,FactoryState& s,Routing& routing){
     }
     if(!any)return false;
     for(int i=0;i<int(s.machines.size());++i)
-        if(s.machines[i].origin.x+p.module(i).size>edge)return false;
+        if(s.machines[i].origin.x+p.module(i).extent(s.machines[i].turn).x>edge)return false;
     for(int i=0;i<int(s.assets.size());++i)if(!removed[i]){
         auto& a=s.assets[i];
         if(a.p.x+p.hw.side(a.name)>edge||(a.branchSide&&a.other().x>=edge))return false;

@@ -93,12 +93,12 @@ void compactEntry(const Problem& p,Trial& t,const J* placement=nullptr){
     auto inside=Footprint(p,s,root).body;
     if(inside.area()>=t.value.bodyArea)return;
     Board b(p,s);b.machines(p,s);b.protectGaps(p,s);
-    vector<pair<Point,int>> loads;
-    auto preserve=[&](Point q,int size){
-        if(covers(q,s.anchor,pole,size))loads.emplace_back(q,size);
+    vector<pair<Point,Point>> loads;
+    auto preserve=[&](Point q,Point extent){
+        if(covers(q,s.anchor,pole,extent))loads.emplace_back(q,extent);
     };
     for(int i=0;i<int(s.machines.size());i++)if(p.module(i).electric)
-        preserve(s.machines[i].origin,p.module(i).size);
+        preserve(s.machines[i].origin,p.module(i).extent(s.machines[i].turn));
     vector<int> neighbours;
     for(auto [a,z]:t.wires)if(a==root)neighbours.push_back(z);
     for(auto& a:s.assets)if(&a!=&*it){
@@ -107,9 +107,9 @@ void compactEntry(const Problem& p,Trial& t,const J* placement=nullptr){
         if(a.branchSide)b.claim(a.other());
         if(p.hw.twoTiles(a.name)){
             auto end=secondCell(a.p,a.dir);b.claim(end);
-            preserve(a.p,1);preserve(end,1);
+            preserve(a.p,{1,1});preserve(end,{1,1});
         }
-        if(p.hw.poweredPort(a.name)||a.name=="lightning-rod")preserve(a.p,size);
+        if(p.hw.poweredPort(a.name)||a.name=="lightning-rod")preserve(a.p,{size,size});
     }
     // Leave one free tile on either side of an external top loader.
     vector<bool> clear(s.width,true);

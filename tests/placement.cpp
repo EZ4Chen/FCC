@@ -70,6 +70,14 @@ void exercise(const J& hw){
         auto& watts=power.summary.at("services").at("custom-electric-power");
         check(watts.at("planned")==10000000&&watts.at("installed")==10800000&&power.layout.at("ports").size()==2&&
               power.summary.at("targets").empty(),"power should be delivered directly from connected generators");
+        // A rotated 3x5 engine can meet the bottom of a 13x36 floor.
+        // Exercise pressure projection and neighbourhood moves at the original budget.
+        for(int workers:{1,2}){
+            electric["optimization"]={{"workers",workers},{"islands",4},{"rounds",1},{"samples",2},{"passes",16},{"seed",0}};
+            auto rotated=run(electric);
+            check(rotated.layout.at("machines").size()==18&&rotated.profile.at("attempts")<=128,
+                  "rectangular machine search changed the fleet or exceeded its trial budget");
+        }
         electric["objectives"]["custom-electric-power"]=11000000;
         bool unmet=false;
         try{compiler.prepare(electric);}catch(const std::invalid_argument&){unmet=true;}

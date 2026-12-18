@@ -55,10 +55,10 @@ struct PlacementPressure {
             auto& b=m.banks[i];auto& pose=f.poses[i];
             for(auto& [id,v]:b.devices){
                 auto& machine=m.p.module(id);
-                int z=machine.size;
-                Point pos=b.position(pose,v.origin)+corner({z,z},pose.turn);
-                tiles(pos,pos+Point{z-1,z-1},[](Cell& c,int n){c.free-=n;});
-                if(machine.electric)loads.push_back(pos+Point{z/2,z/2});
+                auto placed=b.placed(m.p,id,v,pose);
+                Point d=machine.extent(placed.turn);
+                tiles(placed.origin,placed.origin+d-Point{1,1},[](Cell& c,int n){c.free-=n;});
+                if(machine.electric)loads.push_back(placed.origin+Point{d.x/2,d.y/2});
             }
             for(auto& a:b.assets){
                 auto placed=b.placed(m.p,a,pose);
