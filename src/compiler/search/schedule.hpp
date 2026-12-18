@@ -136,7 +136,7 @@ void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
     for(int id:deposits){
         auto& t=s.tracks[id];
         double side[2]{};
-        for(auto& u:t.taps)side[depositSide(s,u,t.dir)]+=u.amount;
+        for(auto& u:t.taps)addDeposit(side,s,u,t.dir);
         if(!t.ordered&&max(filled[0]+side[1],filled[1]+side[0])+eps<max(filled[0]+side[0],filled[1]+side[1])){
             swap(side[0],side[1]);ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
         }
@@ -148,8 +148,14 @@ void assignPorts(const Problem& p,FactoryState& s){
     for(auto& c:s.circuits)if(!c.fluid){
         if(c.laneSupply){
             LaneSupply load;
-            for(int id:c.tracks)for(auto& u:s.tracks[id].taps)load.pass(s,u,s.tracks[id].dir);
-            c.tier=p.hw.tier(load.peak);
+            double combined=0;
+            for(int id:c.tracks)for(auto& u:s.tracks[id].taps){
+                load.pass(s,u,s.tracks[id].dir);
+                combined=max(combined,load.remaining);
+            }
+            // Routing can turn at a tap. Reserve the possible merged
+            // lane here, then size each tile from its installed direction.
+            c.tier=p.hw.tier(max(load.peak,min(combined,p.hw.lane())));
             if(c.tier>p.hw.count())throw Blocked("deposit lane capacity",-1,c.key);
             for(int id:c.tracks)s.tracks[id].tier=c.tier;
         }

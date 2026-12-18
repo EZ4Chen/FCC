@@ -181,6 +181,37 @@ void exercise(const J& hw){
             }
         }
         check(pickups>=2,"parallel discharge must divide high-rate products");
+        rapid["crafts"]=.8;
+        rapid["ports"]={pin("feed",-1),pin("feed",.25,.25)};
+        split["nets"]={{"feed",item(.6)}};
+        auto& feed=split["nets"]["feed"];
+        feed["stack_size"]=1;
+        feed["consumption_target"]=.6;
+        auto partial=run(split);
+        check(std::abs(partial.summary.at("consumption").at("feed").get<double>()-.6)<1.e-8&&
+              partial.layout.at("retention").size()==1,"single-item return must retain its makeup path");
+        feed["stack_size"]=50;
+        feed["spoil"]={{"ticks",3600},{"result","ore"},{"result_stack",50},{"trigger",false}};
+        split["freshness"]={{"feed",.75}};
+        auto recycling=run(split);
+        auto& age=recycling.summary.at("freshness").at("feed");
+        double arrival=age.at("arrival"),inlet=age.at("start");
+        double returned=age.at("production").at(0).at("freshness");
+        check(arrival<inlet&&std::abs(returned-(arrival-1./60))<1.e-8&&
+              std::abs(inlet-(.75*.75+.25*returned))<1.e-8,"freshness must include the gross returned share");
+        rapid["ports"][1]["freshness"]={{"reset_freshness_on_craft",true}};
+        auto reset=run(split);
+        auto& renewed=reset.summary.at("freshness").at("feed");
+        check(renewed.at("production").at(0).at("freshness")==1.&&
+              std::abs(renewed.at("start").get<double>()-.8125)<1.e-8,"fresh reset lost its return rate");
+        rapid["ports"][1].erase("freshness");
+        rapid["crafts"]=16.;
+        rapid["speed"]=16.;
+        feed["supply"]=12.;
+        feed["consumption_target"]=12.;
+        auto crowded=run(split);
+        check(crowded.layout.at("cleanup").size()>=5&&crowded.summary.at("consumption").at("feed")==12.,
+              "high-throughput return lost a cleanup site or counted the same deposit twice");
     }
     {
         auto early=ir;

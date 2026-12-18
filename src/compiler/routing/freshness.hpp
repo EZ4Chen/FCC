@@ -51,8 +51,12 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
             if(u.machine>=0&&!type.full&&s.tracks[id].mate<0&&!s.tracks[id].ordered&&!a.stack){
                 // Limit fill inventory where a single swing can serve the
                 // actual peak. Never reduce an existing minimum batch.
-                int hand=clamp(int(ceil(peakRate(p,s,u)/a.stroke.swings(type))),1,p.hw.hand(type,c.key));
-                if(hand<p.hw.hand(type,c.key)&&a.stroke.rate(type,hand)+eps>=peakRate(p,s,u))a.stack=hand;
+                double need=peakRate(p,s,u);
+                for(int hand=max(1,int(ceil(need/a.stroke.swings(type))));hand<p.hw.hand(type,c.key);++hand){
+                    if(a.stroke.rate(type,hand)+eps<need)continue;
+                    if(!a.stroke.active()&&p.hw.movingRate(type,c.key,point.tier,c.input>0,hand)+eps<need)continue;
+                    a.stack=hand;break;
+                }
             }
             double hand=a.stack?a.stack:p.hw.hand(type,c.key);
             double lot=u.machine>=0?-u.amount/s.machines[u.machine].load:1.;
@@ -73,6 +77,14 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
     }
     map<string,double> delivered;
     map<string,bool> conditional;
+    struct Batch {
+        int machine;
+        double seconds,known,share,spoiled;
+        bool fixed,reset;
+        double result(double returned,double life)const{
+            return fcc::freshness::product(known+share*returned,seconds,life,spoiled,fixed,reset);
+        }
+    };
     set<string> pending;
     J info=J::object();
     for(auto& [key,_]:p.perish)pending.insert(key);
@@ -82,9 +94,9 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
             auto& r=routes.at(key);
             double entry=life.entry.value_or(1.);
             bool assumed=life.supply>0&&!life.entry;
-            double incoming=life.supply,total=incoming*entry;
+            double incoming=life.supply,total=incoming*entry,carried=0;
             bool ready=true;
-            J production=J::array();
+            vector<Batch> batches;
             for(int i=0;i<int(s.machines.size());++i){
                 auto& m=p.module(i);
                 if(!m.freshness.contains(key))continue;
@@ -92,28 +104,34 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
                 auto& machine=s.machines[i];
                 double work=1/machine.capacity(m);
                 bool fixed=rule.value("always_fresh",false),reset=rule.value("reset_freshness_on_craft",false);
-                double weight=0,combined=0,rate=0;
+                double weight=0,combined=0,own=0,rate=0;
                 for(auto& pin:m.pins){
-                    if(pin.key==key&&pin.amount>0)rate=pin.amount*machine.load;
-                    if(fixed||pin.amount>=0||pin.key==m.fuel||!p.perish.contains(pin.key))continue;
-                    // A refreshed catalyst still has to survive the craft;
-                    // the returned stack itself does not inherit its age.
-                    if(reset&&pin.key==key&&!delivered.contains(key))continue;
+                    // Pins describe net balance. A returned ingredient is
+                    // both consumed and produced, even for a net deficit.
+                    double draw=m.draw.contains(pin.key)?m.draw.at(pin.key):max(0.,-pin.amount);
+                    if(pin.key==key)rate=(pin.amount+draw)*machine.load;
+                    if(fixed||!draw||pin.key==m.fuel||!p.perish.contains(pin.key))continue;
+                    weight+=draw;
+                    if(pin.key==key){own+=draw;continue;}
                     if(!delivered.contains(pin.key)){ready=false;break;}
-                    weight-=pin.amount;combined-=pin.amount*delivered.at(pin.key);
+                    combined+=draw*delivered.at(pin.key);
                     assumed|=conditional.at(pin.key);
                 }
                 if(!ready)break;
-                double fresh=fcc::freshness::product(weight?combined/weight:1.,work,life.seconds,
-                    rule.value("percent_spoiled",0.),fixed,reset);
-                if(fresh<=0)throw Blocked("spoils during craft",-1,key);
-                production.push_back({{"machine",i+1},{"craft_seconds",work},{"freshness",fresh},{"remaining_seconds",fresh*life.seconds}});
-                total+=fresh*rate;incoming+=rate;
+                auto& batch=batches.emplace_back(Batch{i+1,work,weight?combined/weight:1.,weight?own/weight:0.,
+                    rule.value("percent_spoiled",0.),fixed,reset});
+                total+=batch.result(1.,life.seconds)*rate;
+                incoming+=rate;
+                if(!reset)carried+=rate*batch.share*(1-batch.spoiled);
             }
             if(!ready)continue;
             if(incoming<=eps)throw Blocked("missing perishable source",-1,key);
-            double initial=total/incoming;
             fcc::freshness::Exposure exposure{life.seconds,r.seconds,r.queued};
+            if(incoming-carried<=eps)throw Blocked("unresolved freshness cycle",-1,key);
+            // Solve the steady mixture. A recycled fraction inherits its
+            // previous arrival age, including transport on every pass.
+            double initial=total/incoming;
+            initial-=carried*(1.-exposure.arrival(initial,incoming))/(incoming-carried);
             double rate=incoming;
             auto& row=info[key];
             if(r.labRate>0){
@@ -123,7 +141,7 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
                 if(!isfinite(needed))throw Blocked("spoils before research",-1,key);
                 // Internally assigned supply cannot be multiplied by changing
                 // a shipment. The source must actually produce that amount.
-                if(!production.empty()&&needed>r.labRate+eps){
+                if(!batches.empty()&&needed>r.labRate+eps){
                     Blocked e("fresh science production deficit",-1,key);
                     e.requiredRate=needed;e.availableRate=r.labRate;throw e;
                 }
@@ -145,6 +163,13 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
                     {"curve",move(curve)},{"factor",needed/equivalent}};
             }
             double usable=exposure.arrival(initial,rate);
+            J production=J::array();
+            for(auto& batch:batches){
+                double fresh=batch.result(usable,life.seconds);
+                if(fresh<=0)throw Blocked("spoils during craft",-1,key);
+                production.push_back({{"machine",batch.machine},{"craft_seconds",batch.seconds},
+                    {"freshness",fresh},{"remaining_seconds",fresh*life.seconds}});
+            }
             if(usable<=0)throw Blocked("spoils in transit",-1,key);
             delivered[key]=usable;conditional[key]=assumed;
             row.update(J{{"lifetime_seconds",life.seconds},{"result",life.result},{"conditional",assumed},

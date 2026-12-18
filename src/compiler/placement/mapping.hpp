@@ -701,25 +701,27 @@ struct Mapping {
     // are parallel taps of the same material, sharing one stock signal.
     void addInventory(const string& key,const retention::Rule& rule){
         const Hardware::Arm* arm=nullptr;
-        for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.wire>=1&&
-             (!arm||tuple{-a.rate,a.weight,a.name}<tuple{-arm->rate,arm->weight,arm->name}))arm=&a;
+        auto rank=[&](auto& a){return tuple{-p.hw.beltRate(a,key),a.weight,a.name};};
+        for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.wire>=1&&(!arm||rank(a)<rank(*arm)))arm=&a;
         if(!arm||!p.hw.bufferSlots||p.hw.bufferWire<1||rule.stack<=0)
             throw runtime_error("missing inventory station hardware "+key);
         auto ports=rule.ports();
         require(ports.size()>=2&&ports.size()<=4,"invalid storage balance "+key);
+        int capacity=p.hw.hand(*arm,key);
         int count=1;
-        for(auto [role,rate]:ports)count=max(count,int(ceil(abs(rate)/arm->rate-1.e-9)));
+        for(auto [role,rate]:ports)count=max(count,int(ceil(abs(rate)/p.hw.beltRate(*arm,key)-1.e-9)));
         int64_t size=int64_t(rule.stack)*p.hw.bufferSlots;
         // Keep space for simultaneous fresh deposits, returns and withdrawals.
         // Each extra parallel box adds both storage and active hands.
         int64_t needed=int64_t(max(rule.minimum,rule.protectedCycle()))+max(rule.working,rule.first);
-        while(count<=7&&count*(size-2*arm->hand)<=needed)++count;
-        while(count<=7&&rule.fill&&count*(size-arm->hand)-max(rule.working,rule.cycle)<rule.fill)++count;
+        while(count<=7&&count*(size-2*capacity)<=needed)++count;
+        while(count<=7&&rule.fill&&count*(size-capacity)-max(rule.working,rule.cycle)<rule.fill)++count;
         if(count>7)throw Blocked("storage bank capacity",-1,key);
         Bank b;
         // Adjacent stations share the longitudinal belt corridors. Only
         // the short faces need a transverse tap and a turn on either side.
-        int pitch=ports.size()==4?6:ports.size()==3?4:3;
+        bool cleanup=p.perish.contains(key)&&!p.perish.at(key).result.empty();
+        int pitch=ports.size()==4?6:ports.size()==3?(cleanup?5:4):3;
         b.size={7+pitch*(count-1),7};
         bool singleLane=ranges::all_of(ports,[&](auto& entry){return abs(entry.second)<=p.hw.lane()+eps;});
         map<retention::Port,int> rails;
@@ -736,7 +738,7 @@ struct Mapping {
                 bool release=role==retention::Port::dispatch||
                              (role==retention::Port::internal&&rule.returned&&!rule.deficit);
                 // Small overflow rates need only a single item per hand.
-                int hand=release?min(arm->hand,max(1,int(ceil(q*1.25/arm->swings)))):0;
+                int hand=release?min(capacity,max(1,int(ceil(q*1.25/arm->swings)))):0;
                 b.assets.push_back(Asset::straight(center+axis,{arm,1},q<0?d:(d+2)%4,key,hand));
                 // A single-lane bank can use two continuous rails. On a
                 // two-lane bank leave both approaches reversible by station.

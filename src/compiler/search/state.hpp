@@ -752,7 +752,7 @@ struct Circuit {
     // occupied edge tracks before resurfacing within the chosen tier's reach.
     int span=0;
     bool opposedOutput=false;
-    bool laneSupply=false; // upstream deposits with independently known drop sides
+    bool laneSupply=false; // upstream deposits with bounded load on each lane
     int inward=1; // direction of travel at the boundary
     bool through=false; // carry unused capacity to the next copy, not a product
     // Each priority outlet serves one consumer row. The main path

@@ -39,9 +39,9 @@ inline Bank Mapping::discharge(int id)const{
     };
     auto pickup=p.hw.pick(input,intake,1,false,m.filtered.contains(input));
     int count=max(1,int(ceil(intake/pickup.rate-eps)));
-    if(m.draw.empty()&&(count>m.dimensions.y||(outputs.size()>2&&!transferFor(2,2)))){
-        // A single relay cannot carry this stream. Divide each product
-        // into independent one-lane runs, sized at the actual belt tier.
+    if(!m.freshness.empty()||(m.draw.empty()&&(count>m.dimensions.y||(outputs.size()>2&&!transferFor(2,2))))){
+        // Avoid holding perishable products in a sorting queue. High
+        // transfer rates also need independent runs instead of a relay.
         struct Run {string key;double rate;int hands;Hardware::Pick pick;};
         vector<Run> runs;
         set<string> waste;
@@ -49,24 +49,31 @@ inline Bank Mapping::discharge(int id)const{
             waste.insert(it->second.result);
         auto [w,h]=m.dimensions;
         int slots=2*(w+h)-int(waste.size());
-        for(auto& pin:m.pins){
-            auto& key=pin.key;
-            double q=graph.rate(p,id,key);
+        auto divide=[&](const string& key,double q){
             auto pick=p.hw.pick(key,q,1,false,m.filtered.contains(key));
-            double speed=p.hw.movingRate(*pick.arm,key,q<0?p.maxTier:p.hw.count(),q<0);
-            double limit=q<0?p.hw.capacity(p.maxTier,true):p.hw.lane();
+            bool external=q<0&&!p.retention.contains(key)&&p.boundary.at(key)>0;
+            double speed=p.hw.movingRate(*pick.arm,key,external?p.maxTier:p.hw.count(),external);
+            double limit=external?p.hw.capacity(p.maxTier,true):p.hw.lane();
             if(q>0||(!p.centralized&&!p.entry(key).through))limit=min(limit,2*speed);
             if(abs(q)>8*limit+eps)throw Blocked("face capacity",-1,key);
             int n=max(1,int(ceil(abs(q)/limit-eps)));
             int hands=max(1,int(ceil(abs(q)/(speed*n)-eps)));
             for(int j=0;j<n;++j)runs.push_back({key,q/n,hands,pick});
             slots-=n*hands;
+        };
+        for(auto& pin:m.pins){
+            double q=graph.rate(p,id,pin.key);
+            if(pin.key==input){
+                divide(input,-intake);
+                q+=intake;
+            }
+            if(q>eps)divide(pin.key,q);
         }
         // Keep equal runs if there is room. To free a slot for cleanup,
         // shorten one or more runs and reallocate their exact share.
         for(auto& pin:m.pins){
             double rate=graph.rate(p,id,pin.key);
-            if(rate<=0)continue;
+            if(rate<=0||pin.key==input)continue;
             auto first=ranges::find(runs,pin.key,&Run::key);
             int n=int(ranges::count(runs,pin.key,&Run::key));
             if(n==1||first->hands!=2)continue;
@@ -83,9 +90,9 @@ inline Bank Mapping::discharge(int id)const{
                 slots+=light;
                 continue;
             }
-            // Only add an outlet when it does not take pickup headroom
-            // from another material (in particular the input belt).
-            if(slots<2||runs.size()>=8||rate<=n*2*first->pick.rate+eps)continue;
+            // Extra perishable belts add waiting stock and each requires
+            // its own drain. Preserve pickup capacity on the other runs.
+            if(slots<2||runs.size()>=8||p.perish.contains(pin.key)||rate<=n*2*first->pick.rate+eps)continue;
             int spare=slots;
             for(auto& r:runs)if(r.key!=pin.key&&abs(r.rate)>r.hands*r.pick.rate+eps)--spare;
             if(spare<2)continue;
@@ -126,7 +133,7 @@ inline Bank Mapping::discharge(int id)const{
             bool reverse=groups[face]++!=0;
             int direction=(face+(reverse==intakeRun?3:1))%4;
             auto& t=line.tracks.emplace_back(Track{run.key,-1,direction,0,{}});
-            t.separateInlet=intakeRun&&!p.entry(run.key).through;
+            t.separateInlet=intakeRun&&!p.retention.contains(run.key)&&!p.entry(run.key).through;
             for(int i=0;i<run.hands;++i){
                 int offset=reverse?size[face]-1-i:i;
                 Point arm=origin+start[face]+delta[(face+1)%4]*offset;
@@ -144,14 +151,17 @@ inline Bank Mapping::discharge(int id)const{
     Bank b;
     b.size={max(9,origin.x+m.dimensions.x+3),height+m.dimensions.y+2};
     b.devices.push_back({id,{origin,0,graph.load[id]}});
-    // One continuous feeder along the long side, with as many independent
-    // pickups as needed. A deficit loop delivers its gross intake here.
-    if(count>m.dimensions.y||intake>p.hw.capacity(p.maxTier,true)+eps)throw Blocked("inserter capacity",-1,input);
-    auto& feed=b.tracks.emplace_back(Track{input,-1,0,0,{}});
-    for(int i=0;i<count;++i){
-        Point base{origin.x-1,origin.y+m.dimensions.y-1-i};
-        feed.taps.push_back({id,base+delta[3],-intake/count,int(b.assets.size())});
-        b.assets.push_back(Asset::straight(base,pickup,3,input));
+    // A deficit loop delivers gross intake from the stock bank. Items
+    // that cannot stack may require pickups on both long sides.
+    if(count>2*m.dimensions.y||intake>p.hw.capacity(p.maxTier,true)+eps)throw Blocked("inserter capacity",-1,input);
+    for(int j=0;j<count;j+=m.dimensions.y){
+        int d=j?1:3;
+        auto& feed=b.tracks.emplace_back(Track{input,-1,j?2:0,0,{}});
+        for(int i=0;i<min(m.dimensions.y,count-j);++i){
+            Point base{origin.x+(j?m.dimensions.x:-1),origin.y+(j?i:m.dimensions.y-1-i)};
+            feed.taps.push_back({id,base+delta[d],-intake/count,int(b.assets.size())});
+            b.assets.push_back(Asset::straight(base,pickup,d,input));
+        }
     }
     for(int i=0;i<int(outputs.size());i+=2){
         Point box=origin+*m.ejection+delta[0]*i;

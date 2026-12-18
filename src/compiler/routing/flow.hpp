@@ -22,13 +22,15 @@ bool sharedInlet(const FactoryState& s,const Circuit& c){
 // take either side. Past it neither lane can exceed its previous load or
 // the remaining combined flow. Only use this envelope on deposits followed
 // by withdrawals, never across a mixed belt, side feed or splitter.
-int depositSide(const FactoryState& s,const Tap& tap,int dir){
+void addDeposit(double (&side)[2],const FactoryState& s,const Tap& tap,int dir){
     auto& arm=s.assets.at(tap.arm);
     Point drop=arm.stroke.active()?arm.stroke.bias:delta[arm.dir]*-1;
     Point step=delta[dir];
     int cross=step.x*drop.y-step.y*drop.x;
-    if(!cross)throw Blocked("ambiguous deposit lane",-1,arm.net);
-    return cross>0;
+    // An axial drop can land on either lane. Bound both possible loads,
+    // while the combined material balance counts the item only once.
+    if(cross<=0)side[0]+=tap.amount;
+    if(cross>=0)side[1]+=tap.amount;
 }
 struct LaneSupply {
     double side[2]{},remaining=0,peak=0;
@@ -37,7 +39,7 @@ struct LaneSupply {
         double before=max(side[0],side[1]);
         if(u.amount>0){
             if(draining)throw Blocked("interleaved lane supply");
-            side[depositSide(s,u,dir)]+=u.amount;
+            addDeposit(side,s,u,dir);
         }else draining=true;
         remaining+=u.amount;
         if(remaining< -eps)throw Blocked("unsupplied lane");

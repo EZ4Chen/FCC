@@ -10,7 +10,7 @@ inline double halfSwing(const Problem& p,const FactoryState& s,int id){
 // The distance between paired underground endpoints belongs to this belt.
 // Splitter branches begin at their own origin on the measured trunk.
 struct BeltSpan {
-    struct Position {double seconds=0,slots=0;};
+    struct Position {double seconds=0,slots=0;int tier=0;};
     map<Point,Position> positions;
     Position end;
     double speed=numeric_limits<double>::infinity();
@@ -22,6 +22,7 @@ struct BeltSpan {
                 int tier=a.branchSide?p.hw.splitters.at(a.name):p.hw.grades.at(a.name);
                 double rate=p.hw.capacity(tier,true);
                 speed=min(speed,rate);
+                current.tier=tier;
                 positions[a.p]=current;
                 int tiles=i+1==path.size()?1:max(1,distance(a.p,s.assets.at(path[i+1]).p));
                 current.seconds+=tiles*8/rate;
