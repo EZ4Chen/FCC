@@ -309,15 +309,25 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         }
         throw Issue(Outcome::SearchExhausted,"NO_LAYOUT",fcc::tr("预算内未找到完整布局","No complete layout found within budget")+(cause.empty()?string{}:fcc::tr("。最常见的阻碍是",". Most frequent obstacle: ")+cause)+fcc::tr("。",". ")+remaining,move(details));
     }
-    for(size_t i=1;i<frontier.size();++i)ensure(frontier.at(i-1).at("body_area")<frontier.at(i).at("body_area")&&
-        frontier.at(i-1).at("variable_us")>frontier.at(i).at("variable_us"),fcc::tr("主体面积与采集工时前沿无效","Invalid Pareto frontier for area and acquisition time"));
+    // Equal areas and higher bills can both be efficient when the outline
+    // fits better. Require ordered, mutually non-dominating points.
+    auto improves=[](const J& a,const J& b){
+        return a.at("body_area")<b.at("body_area")||a.at("variable_us")<b.at("variable_us")||
+               a.at("shape_loss")<b.at("shape_loss");
+    };
+    for(size_t i=1;i<frontier.size();++i)for(size_t j=0;j<i;++j){
+        const auto& a=frontier.at(j);
+        const auto& b=frontier.at(i);
+        ensure(a.at("body_area")<=b.at("body_area")&&improves(a,b)&&improves(b,a),
+               fcc::tr("面积、采集工时与外形的候选前沿无效","Invalid Pareto frontier for area, acquisition time and shape"));
+    }
     auto phase=Clock::now();
     J attempts=J::array(),points=J::array();
     for(auto& row:frontier){
         points.push_back({{"width",row.at("width")},{"height",row.at("height")},
                           {"area",row.at("area")},{"bill",row.at("bill")},
                           {"variable_us",row.at("variable_us")},{"towers",row.value("tower_count",0)},
-                          {"body_area",row.at("body_area")},{"body_span",row.at("body_span")}});
+                          {"body_area",row.at("body_area")},{"body_span",row.at("body_span")},{"shape_loss",row.at("shape_loss")}});
         if(row.contains("machine_count"))points.back()["machines"]=row.at("machine_count");
     }
     progress.stage(fcc::tr("整厂静态复核","Verifying the whole factory"));
@@ -343,7 +353,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     while(!candidates.empty()){
         vector<economy::Candidate> options;
         for(auto row:candidates)options.push_back({row->at("body_area"),effort(*row),
-                                                   row->at("area"),row->value("tower_count",0),row->value("machine_count",0)});
+                                                   row->at("area"),row->value("tower_count",0),row->value("machine_count",0),row->at("shape_loss")});
         auto choice=economy::select(options);
         size_t chosen=choice.winner;
         const auto& winner=*candidates[chosen];
@@ -365,7 +375,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
             vector<size_t> others;
             for(size_t i=0;i<candidates.size();++i)if(i!=chosen)others.push_back(i);
             ranges::stable_sort(others,{},[&](size_t i){
-                auto& q=options[i];return choice.balance.rank(q.body,q.effort);
+                auto& q=options[i];return choice.balance.rank(q.body,q.effort,q.shape);
             });
             for(auto i:others){
                 if(screened.size()>=3)break;
@@ -386,7 +396,8 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         candidates.erase(candidates.begin()+chosen);
         if(!seen.insert(str(next.summary.at("sig"))).second)continue;
         result=move(next);
-        result.summary["selection"]=choice.balance.report(selected.at("body_area"),effort(selected));
+        if(selected.contains("shape_band"))search["shape"]["band"]=selected.at("shape_band");
+        result.summary["selection"]=choice.balance.report(selected.at("body_area"),effort(selected),selected.at("shape_loss"));
         if(mode=="static")break;
         if(deadline==Clock::time_point::max())deadline=Clock::now()+external.timeout;
         measure(result,external,progress,deadline);

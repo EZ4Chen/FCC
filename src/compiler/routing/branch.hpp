@@ -208,6 +208,11 @@ struct FrozenWindow {
                 fixed.wall[fixed.index(a.p+delta[a.dir])]=1;
             }
         };
+        s.collection.tunnels(s.assets,[&](int id,int,int length){
+            auto& a=s.assets[id];
+            int layer=1+a.dir%2+2*(beltGrade(p,a)-1);
+            for(int k=0;k<=length;++k)locks.push_back(layer*fixed.n+fixed.index(a.p+delta[a.dir]*k));
+        });
         for(auto& v:s.circuits)if(!v.fluid){
             reserve(v.path);
             for(auto& b:v.branches)reserve(b.path);

@@ -24,8 +24,8 @@ struct Settings {
     double aspect=0;
     bool shareBeacons=true;
     int budget=0;
-    int band(const J& metrics,bool siteOnly=false)const{
-        if(!aspect)return 0;
+    double deviation(const J& metrics,bool siteOnly=false)const{
+        if(!aspect)return 1.;
         auto distance=[&](double w,double h){return max(w/(h*aspect),h*aspect/w);};
         auto& box=metrics.at("body_span");
         double factor=distance(box[0],box[1]);
@@ -33,6 +33,15 @@ struct Settings {
             auto& core=metrics.at("material_span");
             factor=max(factor,distance(core[0],core[1]));
         }
+        return factor;
+    }
+    double shapeLoss(const J& metrics)const{
+        // Fraction of the long dimension outside the preferred band.
+        // An exact shape cannot compensate for unbounded extra land.
+        return max(0.,1.-1.15/deviation(metrics));
+    }
+    int band(const J& metrics,bool siteOnly=false)const{
+        double factor=deviation(metrics,siteOnly);
         int level=0;
         // Compare the original distance with (23/20)^n. Repeatedly dividing
         // the distance by 1.15 misclassifies exact edges such as 529:400.
@@ -40,10 +49,10 @@ struct Settings {
         while(factor>num/den){num*=23.;den*=20.;++level;}
         return level;
     }
-    using Rank=array<int,4>;
-    static constexpr Rank worst{INT_MAX,INT_MAX,INT_MAX,INT_MAX};
-    Rank preference(const J& metrics,bool siteOnly=false)const{
-        return {band(metrics,siteOnly),metrics.value("input_ports",0),metrics.value("signal_links",0),
+    using Rank=array<int,3>;
+    static constexpr Rank worst{INT_MAX,INT_MAX,INT_MAX};
+    Rank preference(const J& metrics)const{
+        return {metrics.value("input_ports",0),metrics.value("signal_links",0),
                 metrics.value("age_seconds",0)};
     }
 };
@@ -64,7 +73,7 @@ struct Finalists {
         if(rank<preference){preference=rank;ids.clear();options.clear();}
         ids.push_back(id);
         auto& v=s.value;
-        options.push_back({v.bodyArea,v.effort,v.area,v.beacons,s.metrics.value("machine_count",0)});
+        options.push_back({v.bodyArea,v.effort,v.area,v.beacons,s.metrics.value("machine_count",0),cfg.shapeLoss(s.metrics)});
     }
 };
 struct Batch {
@@ -79,6 +88,7 @@ struct Trial {
     GridReport grid;
     Routing routed;
     Score value{};
+    double shapeLoss=0;
     EquipmentChange sizing;
     ForkReport forks;
     optional<Point> powerEntry;
@@ -228,13 +238,14 @@ struct LocalFrontier {
     int limit;
     Settings::Rank best=Settings::worst;
     vector<Trial> points;
-    bool accept(const Trial& t,const J& metrics,bool reference=false){
+    bool accept(Trial& t,const J& metrics,bool reference=false){
+        t.shapeLoss=cfg.shapeLoss(metrics);
         auto rank=cfg.preference(metrics);
         if(t.value.bodyArea>limit||rank>best)return false;
         if(rank<best){points.clear();best=rank;}
         return fcc::economy::admit(points,t,[](const Trial& v){
             return tie(v.value.bodyArea,v.value.effort);
-        },reference);
+        },reference,[](const Trial& v){return v.shapeLoss;});
     }
     void offer(Trial&& t,const J& metrics){
         if(accept(t,metrics))points.push_back(move(t));
@@ -316,12 +327,31 @@ struct Arrangement {
         s.height=floor.height;
         s.machines.resize(map.p.owner.size());
         require(map.banks.size()==floor.poses.size(),"incorrect row count");
+        vector<pair<int,int>> offsets;
+        if(!map.streams.empty())offsets.reserve(map.banks.size());
         for(int i=0;i<int(floor.poses.size());++i){
             auto& b=map.banks[i];auto& pose=floor.poses[i];
             require(pose.turn>=0&&pose.turn<4&&pose.pos.x>=0&&pose.pos.y>=0,"bad row orientation");
             auto box=b.box(pose.turn);
             require(pose.pos.x<=s.width-box.x&&pose.pos.y<=s.height-box.y,"row outside site");
+            if(!map.streams.empty())offsets.emplace_back(int(s.assets.size()),int(s.tracks.size()));
             b.bind(map.p,s,i,pose);
+        }
+        for(auto link:map.streams){
+            link.from+=offsets[link.src].first;
+            link.to+=offsets[link.dst].first;
+            link.src=offsets[link.src].second;
+            link.dst=offsets[link.dst].second;
+            // A filtered splitter treats both inputs equally. Match the
+            // two approaches to the actual floor, after all rotations.
+            if(link.second){
+                auto& left=s.collection.links.back();
+                require(!left.second&&left.to==link.to,"unpaired mixed inputs");
+                auto a=link.start(s.assets[link.from]),b=left.start(s.assets[left.from]);
+                auto x=link.end(s.assets[link.to]),y=left.end(s.assets[left.to]);
+                if(distance(a,y)+distance(b,x)<distance(a,x)+distance(b,y))swap(left.second,link.second);
+            }
+            s.collection.links.push_back(link);
         }
         bindBeacons(map.p,s);
         allocate(map.p,s,variant);
@@ -364,7 +394,7 @@ struct Arrangement {
             for(auto& ref:map.banks[i].tracks){
                 auto& t=s.tracks[id++];
                 if(pose.reverse.contains(j)){
-                    require(ref.dir>=0&&ref.mate<0&&!ref.ordered,"cannot reverse fixed terminal");
+                    require(ref.dir>=0&&ref.mate<0&&!ref.ordered&&!ref.sortedStart(),"cannot reverse fixed terminal");
                     ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
                 }
                 ++j;
@@ -464,7 +494,7 @@ struct Arrangement {
         require(fixed.size()<=raw.s.tracks.size(),"too many splitter decisions");
         if(local)compactEntry(p,selected);
         auto serial=check(p,selected);
-        int band=local?local->cfg.band(serial):0;
+        double shape=local?local->cfg.shapeLoss(serial):0;
         auto keep=[&](LocalFrontier& choices,Trial& t,const J& metrics,const vector<ForkSite>& sites,int retained){
             t.forks=report;t.forks.retained=retained;
             t.forks.sites.insert(t.forks.sites.end(),sites.begin(),sites.end());
@@ -472,9 +502,10 @@ struct Arrangement {
         };
         auto improves=[&](const Trial& t,const J& metrics){
             if(t.value.bodyArea>local->limit)return false;
-            auto next=local->cfg.band(metrics);
-            return next<band||(next==band&&fcc::economy::dominates(t.value.bodyArea,t.value.effort,
-                                                                  selected.value.bodyArea,selected.value.effort));
+            auto next=local->cfg.shapeLoss(metrics);
+            return next<=shape&&(fcc::economy::dominates(t.value.bodyArea,t.value.effort,
+                    selected.value.bodyArea,selected.value.effort)||
+                    (next<shape&&t.value.bodyArea==selected.value.bodyArea&&t.value.effort==selected.value.effort));
         };
         // Keep part of the same 32-attempt budget for a joint move. An
         // isolated takeoff may have no saving until its neighbor moves.
@@ -509,7 +540,7 @@ struct Arrangement {
                                 keep(*local,evaluated,metrics,{site},retained);
                                 return;
                             }
-                            if(local)band=local->cfg.band(metrics);
+                            if(local)shape=local->cfg.shapeLoss(metrics);
                             best=site;
                             report.retained=retained;
                             next=move(routed);

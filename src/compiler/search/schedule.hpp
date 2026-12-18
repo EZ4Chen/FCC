@@ -38,7 +38,7 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
         // return path, with no change in the order of consumers.
         if(n==1){
             auto& t=s.tracks.at(c.tracks.front());
-            if(t.separateInlet&&t.mate<0&&t.entry==c.inward&&t.dir==t.entry)continue;
+            if(t.sortedStart()||(t.separateInlet&&t.mate<0&&t.entry==c.inward&&t.dir==t.entry))continue;
         }
         // The supply DP already chose the required interleaving when the
         // total would overflow a lane. Keep it, including on long chains.

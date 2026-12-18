@@ -106,7 +106,7 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
                 if(fit<best){best=fit;owners.clear();candidates.clear();}
                 auto& score=r.score;
                 owners.push_back(i);
-                candidates.push_back({score.bodyArea,score.effort,score.area,score.beacons,r.metrics.value("machine_count",0)});
+                candidates.push_back({score.bodyArea,score.effort,score.area,score.beacons,r.metrics.value("machine_count",0),cfg.shapeLoss(r.metrics)});
             }
             if(!owners.empty()){
                 auto choice=fcc::economy::select(candidates);
@@ -209,9 +209,10 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
     for(size_t i=0;i<done.size();++i){
         auto& r=done[i];
         pool.add(cfg,r,i);
+        r.metrics["shape_loss"]=cfg.shapeLoss(r.metrics);
         if(cfg.aspect)r.metrics["shape_band"]=cfg.band(r.metrics);
     }
-    J front=J::array(),archive=J::array();
+    J front=J::array(),archive=J::array(),shape=J::object();
     set<string> structures;
     map<string,int> partitions;
     for(auto& r:done){
@@ -228,7 +229,9 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
     }
     if(!pool.options.empty()){
         auto choice=fcc::economy::select(pool.options);
-        selected=plants[owners[pool.ids[choice.winner]]].selection;
+        auto winner=pool.ids[choice.winner];
+        selected=plants[owners[winner]].selection;
+        if(cfg.aspect)shape["band"]=archive.at(winner).at("shape_band");
         for(auto index:choice.frontier){
             auto id=pool.ids[index];
             auto& r=done[id];
@@ -246,7 +249,7 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
             row["layout"]=move(rebuilt["layout"]);front.push_back(move(row));
         }
     }
-    return {{"trace",move(trace)},{"archive",move(archive)},{"frontier",move(front)},{"allocation",allocation.report()},
+    return {{"trace",move(trace)},{"archive",move(archive)},{"frontier",move(front)},{"shape",move(shape)},{"allocation",allocation.report()},
             {"attempts",attempts},{"feasible_seen",reviewed},{"unique_layouts",layouts.size()},
             {"paired_attempts",pairedAttempts},{"paired_valid",pairedValid},
             {"branches",{{"sampled",sampled},{"incomplete",incomplete},{"scanned",scanned},{"budget_limited",limited}}},
@@ -376,9 +379,8 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
         report["machines"]=move(sized.at("modules"));
         report["nets"]=move(sized.at("nets"));
     }
-    report["shape"]={{"preference",shape},{"target",cfg.aspect}};
-    if(!report["frontier"].empty()&&cfg.aspect)
-        report["shape"]["band"]=report["frontier"][0]["shape_band"];
+    report["shape"]["preference"]=shape;
+    report["shape"]["target"]=cfg.aspect;
     if(profile){
         J total=J::object();
         for(auto& w:cache){

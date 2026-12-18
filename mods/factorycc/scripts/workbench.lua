@@ -31,9 +31,12 @@ return Locale.view(function(tr,lang)
     label(parent,tr("信号网络    ","Circuits    ")..modes[m.signals.mode]..tr("    红绿线 ","    Red/green wires ")..m.signals.links..tr(" 条",""),BLUE,w)
     label(parent,tr("布局用料 ","Layout materials ")..labor(cost,true)..tr("    全厂已估 ","    Factory estimate ")..labor(cost),BLUE,w)
     if b and b.cost_loss then
-      label(parent,tr("与本次可行方案的单项最低值相比，面积多 ","Compared to the best individual values, area is up ")..number(b.area_loss*100)..tr("% ，布局用料工时多 ","% and material time is up ")..number(b.cost_loss*100)..tr("%。取两项中较大的差距最小的方案。","%. The chosen layout minimizes the larger gap."),DIM,w)
+      label(parent,tr("与本次可行方案的单项最低值相比，面积多 ","Compared to the best individual values, area is up ")..number(b.area_loss*100)..tr("%，布局用料工时多 ","% and material time is up ")..number(b.cost_loss*100)..tr("%。","%."),DIM,w)
     elseif b then
-      label(parent,cost.captured and tr("候选用料缺少可比较的工时，只比较主体面积。","Material times cannot be compared. Only main area is ranked.") or tr("快照缺少建造配方，请从游戏重新导出。","Construction recipes missing. Export a new snapshot in the game."),GOLD,w)
+      label(parent,cost.captured and tr("各方案的用料工时无法比较，本次不计入评分。","Material gathering times cannot be compared and are excluded from the score.") or tr("快照缺少建造配方，请从游戏重新导出。","Construction recipes missing. Export a new snapshot in the game."),GOLD,w)
+    end
+    if b and b.shape_loss and m.shape and m.shape.target>0 then
+      label(parent,tr("外形超出首选区间的扣分为 ","Shape penalty outside the preferred range is ")..number(b.shape_loss*100)..tr("%，与面积和可比的用料工时一起评分。","%. The score also considers area and comparable gathering times."),DIM,w)
     end
     label(parent,tr("额定负载 ","Rated load ")..number(p.watts/1e6)..tr(" MW    机器 "," MW    Machines ")..number(p.machines/1e6)..tr(" MW    插件塔 "," MW    Beacons ")..number(p.beacons/1e6)..tr(" MW    物流与控制 "," MW    Logistics and control ")..number(p.logistics/1e6).." MW",BLUE,w)
     if p.unrated>0 then label(parent,tr("缺少 ","Missing power ratings for ")..W.count(p.unrated," 个控制器","controller")..tr("的功率。","."),GOLD,w) end

@@ -365,6 +365,10 @@ struct Board {
             int side=p.hw.side(a.name);
             for(int x=0;x<side;++x)for(int y=0;y<side;++y)claim(a.p+Point{x,y});
         }
+        for(auto& link:s.collection.links){
+            claim(link.start(s.assets.at(link.from)));
+            claim(link.end(s.assets.at(link.to)));
+        }
         set<int> starts;
         if(conflicts)for(auto& c:s.circuits)if(!c.fluid&&!c.input)starts.insert(c.tracks.at(0));
         for(int i=0;i<int(s.tracks.size());i++){

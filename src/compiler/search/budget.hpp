@@ -55,7 +55,7 @@ struct Allocation {
         if(!pool.options.empty()){
             auto selection=fcc::economy::select(pool.options);
             auto [island,chosen]=points[pool.ids[selection.winner]];
-            auto loss=[&](const Solution& s){return selection.balance.rank(s.value.bodyArea,s.value.effort);};
+            auto loss=[&](const Solution& s){return selection.balance.rank(s.value.bodyArea,s.value.effort,cfg.shapeLoss(s.metrics));};
             // A new ideal can move every relative score. Reprice the
             // preceding winner against this round's identical reference.
             improved=!previous||pool.preference<cfg.preference(previous->metrics)||loss(*chosen)<loss(*previous);

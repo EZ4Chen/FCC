@@ -774,7 +774,8 @@ struct Track {
     bool separateInlet=false,separateOutlet=false;
     bool tunnel(Point a,Point z)const{return underArms&&distance(a,z)>=4;}
     double rate()const{double v=0;for(auto& t:taps)v+=t.amount;return v;}
-    Point start()const{return mate>=0?feed:enterOnTap?taps.front().p:taps.front().p-delta[dir];}
+    bool sortedStart()const{return separateOutlet&&!taps.empty()&&taps.front().sorted>=0;}
+    Point start()const{return mate>=0?feed:enterOnTap||sortedStart()?taps.front().p:taps.front().p-delta[dir];}
     int heading()const{return mate<0?dir:entry;}
     Point end()const{return leaveOnTap||separateInlet?taps.back().p:taps.back().p+delta[dir];}
 };
@@ -818,26 +819,43 @@ struct Circuit {
     Point inlet()const{return boundary+delta[inward]*(span+1);}
 };
 struct Shipment {string key; int from,to; double rate;};
-// The collector can be rotated and packed with its producers. References
-// into its fixed assets survive placement, unlike absolute tile addresses.
+// A mixed leg joins two independently placed terminals. In the mapping
+// src/dst identify banks and from/to are local asset indices. Once bound,
+// they refer to the adjacent tracks and the installed assets.
 struct Collection {
     struct Source {int machine,belt,arm;};
-    struct Stage {int id;vector<int> parents;};
+    struct Link {
+        int src,dst,from,to,tier;
+        bool second;
+        Point start(const Asset& a)const{return a.p+delta[a.dir];}
+        Point end(const Asset& a)const{return (second?a.other():a.p)-delta[a.dir];}
+    };
     struct Outlet {
         SortKey key;
         vector<pair<int,double>> producers;
     };
     vector<Source> sources;
-    vector<Stage> stages;
+    vector<Link> links;
+    vector<int> stages;
     vector<int> belts;
     map<int,SortKey> filters;
     map<int,Outlet> outlets;
-    void append(const Collection& next,int offset){
-        for(auto step:next.stages){
-            step.id+=offset;
-            for(auto& v:step.parents)v+=offset;
-            stages.push_back(move(step));
+    template<class Visit>
+    void tunnels(const vector<Asset>& assets,Visit visit)const{
+        for(size_t i=0;i<belts.size();++i){
+            int id=belts[i];
+            auto& a=assets.at(id);
+            if(a.kind!=1)continue;
+            int other=belts.at(++i);
+            auto& z=assets.at(other);
+            int n=distance(a.p,z.p);
+            require(z.kind==2&&z.name==a.name&&z.dir==a.dir&&z.p==a.p+delta[a.dir]*n,
+                    "invalid mixed underground pair");
+            visit(id,other,n);
         }
+    }
+    void append(const Collection& next,int offset){
+        for(int id:next.stages)stages.push_back(id+offset);
         for(auto [machine,belt,arm]:next.sources)
             sources.push_back({machine,belt+offset,arm<0?-1:arm+offset});
         for(int id:next.belts)belts.push_back(id+offset);

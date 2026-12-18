@@ -51,6 +51,17 @@ struct Mixture {
     }
     // A splitter preserves belt lanes. Turns never swap left and right.
     bool fits(double speed)const{return peak()<=speed/2+1.e-7;}
+    // Each filtered product side-loads a single pure lane, even if it
+    // arrived on both lanes. Check future outlets before committing a join.
+    bool canDischargeWith(const Mixture& other,double speed)const{
+        for(auto& [k,p]:other.cargo){
+            auto at=cargo.find(k);
+            double q=p.rate[0]+p.rate[1];
+            if(at!=cargo.end())q+=at->second.rate[0]+at->second.rate[1];
+            if(q>speed/2+1.e-7)return false;
+        }
+        return true;
+    }
     void merge(const Mixture& other){
         for(auto& [k,p]:other.cargo)for(int i:{0,1})add(k,i,p.rate[i],p.layers);
     }
@@ -91,11 +102,10 @@ struct CollectionRow {
     }
 };
 
-// Each step installs one horizontal takeoff. The remaining streams go
-// straight on. The unused input of a filter may consume a neighbouring
-// belt when both input lanes still fit together, without a second merger.
+// A step represents one pure outlet. Stream identities do not constrain
+// where its splitters sit or which face a feeder enters.
 struct SortStep {
-    struct Cut {int column,join;};
+    struct Cut {int stream,join;double peak,otherPeak;};
     SortKey key;
     std::vector<Cut> cuts;
     bool last;
@@ -112,15 +122,17 @@ inline std::vector<SortStep> sortingPlan(const std::vector<CollectionRow>& rows,
         for(auto it=live.begin();it!=live.end();++it){
             auto& flow=it->second;
             int join=-1;
-            auto next=std::next(it);
-            if(merge&&!last&&next!=live.end()){
-                auto both=flow;
-                both.merge(next->second);
-                if(both.fits(speed)&&both.rate(key)<=speed/2+1.e-7){
-                    join=next->first;
-                    live.erase(next);
-                    flow=std::move(both);
-                }
+            auto lane=flow.load();
+            double peak=std::max(lane[0],lane[1]),otherPeak=0;
+            if(merge&&!last)for(auto next=std::next(it);next!=live.end();++next){
+                auto other=next->second.load();
+                if(std::max(lane[0]+other[0],lane[1]+other[1])>speed/2+1.e-7||
+                   !flow.canDischargeWith(next->second,speed))continue;
+                join=next->first;
+                otherPeak=std::max(other[0],other[1]);
+                flow.merge(next->second);
+                live.erase(next);
+                break;
             }
             auto match=flow.extract(key);
             double rate=match.rate(key);
@@ -130,7 +142,7 @@ inline std::vector<SortStep> sortingPlan(const std::vector<CollectionRow>& rows,
                 steps.push_back({key,{},last});
                 load=0;
             }
-            steps.back().cuts.push_back({it->first,join});
+            steps.back().cuts.push_back({it->first,join,peak,otherPeak});
             load+=rate;
         }
     }

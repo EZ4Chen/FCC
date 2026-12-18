@@ -419,6 +419,20 @@ void installPaths(const Problem& p,FactoryState& s,const Board& b,
     map<int,Crossing> openings;
     for(auto& gap:gaps)if(gap.level)openings.emplace(gap.first,gap);
     int job=0;
+    // Keep mixed assets before all re-routable pure paths. Subsequent
+    // branch edits can then replace a pure belt without moving these IDs.
+    for(auto& link:s.collection.links){
+        int begin=int(s.assets.size());
+        for(auto& step:steps(job)){
+            int id=s.add(b.point(step.cell),p.hw.belts.at(step.level).type(step.kind),step.dir,step.kind);
+            s.collection.belts.push_back(id);
+        }
+        auto& t=s.tracks.at(link.dst);
+        int end=int(s.assets.size());
+        report.legs.push_back({link.src,link.dst,begin,end});
+        if(end-begin>report.length){report.worst=t.group;report.length=end-begin;report.net=t.key;}
+        ++job;
+    }
     map<int,vector<int>> shared;
     for(auto& c:s.circuits)if(!c.fluid){
         auto* path=&c.path;
@@ -488,6 +502,13 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
     pipes(p,s,b,price?&passages:nullptr);
     pipeTime.stop();
     vector<Request> jobs;
+    for(auto& link:s.collection.links){
+        auto& a=s.assets.at(link.from);
+        auto& z=s.assets.at(link.to);
+        jobs.push_back({b.index(link.start(a)),a.dir,b.index(link.end(z)),z.dir,
+                        link.tier,p.hw.count(),-1,0,0});
+        feedback.links.emplace_back(link.src,link.dst);
+    }
     for(auto& c:s.circuits)if(!c.fluid){
         Point last=c.inlet();int prev=c.inward;
         int prior=-1;
@@ -523,6 +544,11 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
             !t->ordered&&t->taps.size()==1&&b.index(t->end())==jobs[passages.access.reversible.size()].a);
     }
     vector<int> locks;
+    s.collection.tunnels(s.assets,[&](int id,int,int length){
+        const auto& a=s.assets[id];
+        int base=(1+a.dir%2+2*(p.hw.grades.at(a.name)-1))*b.n;
+        for(int k=0;k<=length;++k)locks.push_back(base+b.index(a.p+delta[a.dir]*k));
+    });
     for(auto& c:s.circuits)if(c.input&&!c.fluid&&c.span>1){
         int base=(1+c.inward%2+2*(c.tier-1))*b.n;
         for(int x=0;x<=c.span;x++)locks.push_back(base+b.index(c.boundary+delta[c.inward]*x));

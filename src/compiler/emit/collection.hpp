@@ -2,46 +2,86 @@
 #include "placement/collection.hpp"
 
 namespace physical {
-// Export distances between successive physical cuts. A turn preserves
-// the lane. The bridge between columns moves in one transverse direction,
-// so tile distance includes the whole underground span and the approach.
+// Follow a physical belt, including turns, both splitter faces and buried
+// spans. Use the same measured distances for the inventory event model.
+struct MixedHop {int id,tiles;Point face;};
+template<class At>
+MixedHop followMixed(const Problem& p,const FactoryState& s,At& at,int id,bool branch){
+    auto& a=s.assets.at(id);
+    Point exit=branch?a.other():a.p;
+    auto dir=delta[a.dir];
+    int length=1;
+    if(a.kind==1){
+        int reach=p.hw.belts.at(p.hw.grades.at(a.name)).span;
+        for(length=2;length<=reach;++length){
+            int peer=at(exit+dir*length);
+            if(peer<0)continue;
+            auto& b=s.assets.at(peer);
+            if(b.name==a.name&&b.dir==a.dir)break;
+        }
+        if(length>reach)throw Blocked("broken mixed conveyor");
+    }
+    Point face=exit+dir*length;
+    int next=at(face);
+    if(next<0)throw Blocked("broken mixed conveyor");
+    auto& z=s.assets[next];
+    if((z.dir+2)%4==a.dir||((z.branchSide||z.kind)&&z.dir!=a.dir)||((z.kind==2)!=(a.kind==1)))
+        throw Blocked("misdirected mixed flow");
+    return {next,length,face};
+}
+
 inline J describeCollection(const Problem& p,const FactoryState& s,int first){
     auto& grid=s.collection;
-    map<int,int> source;
-    for(auto [machine,id,arm]:grid.sources)source[id]=machine;
+    map<Point,int> cells;
+    for(int id:grid.belts){
+        auto& a=s.assets[id];
+        cells.emplace(a.p,id);
+        if(a.branchSide)cells.emplace(a.other(),id);
+    }
+    auto at=[&](Point q){auto it=cells.find(q);return it==cells.end()?-1:it->second;};
+    map<int,J> incoming;
+    for(int id:grid.stages)incoming[id]=J::array();
+    set<Point> entries,approaches;
+    auto trace=[&](int parent,J source){
+        int here=parent,tiles=0;
+        for(size_t i=0;i<grid.belts.size();++i){
+            auto hop=followMixed(p,s,at,here,false);
+            here=hop.id;
+            tiles+=hop.tiles;
+            if(!incoming.contains(here))continue;
+            approaches.insert(hop.face);
+            if(source.contains("machine"))entries.insert(hop.face);
+            source["tiles"]=tiles;
+            incoming.at(here).push_back(move(source));
+            return;
+        }
+        throw Blocked("cyclic mixed conveyor");
+    };
+    bool separate=false;
+    for(auto [machine,id,arm]:grid.sources){
+        auto& inlet=s.assets[id];
+        auto v=delta[inlet.dir];
+        auto r=(arm<0?s.machines[machine].origin:s.assets[arm].pickup(p.hw))-inlet.p;
+        int lane=(v.x*r.y-v.y*r.x>0)^(arm>=0);
+        trace(id,{{"machine",machine+1},{"lane",lane}});
+        separate|=p.separate(p.module(machine));
+    }
     J stations=J::array();
-    int inputs=0,joins=0;
-    bool separate=ranges::any_of(grid.sources,[&](auto& v){return p.separate(p.module(v.machine));});
-    for(auto& stage:grid.stages){
-        auto& point=s.assets[stage.id];
+    for(int id:grid.stages){
+        auto& point=s.assets[id];
         int tier=point.branchSide?p.hw.splitters.at(point.name):p.hw.grades.at(point.name);
-        J node={{"id",first+stage.id},{"speed",p.hw.belts[tier].speed},{"from",J::array()}};
+        require(!incoming.at(id).empty(),"unfed sorting stage");
+        J node={{"id",first+id},{"speed",p.hw.belts[tier].speed},{"from",move(incoming.at(id))}};
         if(point.branchSide){
-            auto& k=grid.filters.at(stage.id);
+            auto& k=grid.filters.at(id);
             node["item"]=k.item;
             if(!k.quality.empty())node["quality"]=k.quality;
+            trace(id,{{"stage",first+id}});
         }
-        set<int> lines;
-        for(int parent:stage.parents){
-            auto& inlet=s.assets[parent];
-            int tiles=distance(inlet.p,point.p);
-            auto v=delta[inlet.dir];
-            int column=v.x*inlet.p.y-v.y*inlet.p.x;
-            bool fresh=lines.insert(column).second;
-            J edge={{"tiles",tiles}};
-            if(auto it=source.find(parent);it!=source.end()){
-                auto r=s.machines[it->second].origin-inlet.p;
-                edge["lane"]=int((v.x*r.y-v.y*r.x>0)^!p.module(it->second).ejection);
-                edge["machine"]=it->second+1;
-                if(fresh)++inputs;
-            }else edge["stage"]=first+parent;
-            node["from"].push_back(move(edge));
-        }
-        joins+=int(lines.size())-1;
         stations.push_back(move(node));
     }
     return {{"stages",move(stations)},{"summary",{{"machines",grid.sources.size()},
-            {"trunks",inputs},{"filters",grid.filters.size()},{"merges",joins},
+            {"trunks",entries.size()},{"filters",grid.filters.size()},{"merges",approaches.size()-grid.stages.size()},
             {"outlets",grid.outlets.size()},{"by_quality",separate}}}};
 }
 // Walk the installed tiles, including the two distinct faces of a splitter.
@@ -106,26 +146,8 @@ void reviewCollection(const Problem& p,const FactoryState& s,set<int>& used,map<
                     received.at(id)[machine]+=rate;
                     break;
                 }
-                Point atExit=a.p;
-                if(a.branchSide&&grid.filters.at(id).accepts(key))atExit=a.other();
-                auto dir=delta[a.dir];
-                int next=at(atExit+dir);
-                if(a.kind==1){
-                    next=-1;
-                    for(int d=2;d<=spec.span;++d){
-                        int other=at(atExit+dir*d);
-                        if(other<0)continue;
-                        auto& peer=s.assets[other];
-                        if(peer.name!=a.name||peer.dir!=a.dir)continue;
-                        if(peer.kind==2)next=other;
-                        break;
-                    }
-                }
-                if(next<0||!owned.at(next))throw Blocked("broken mixed conveyor",-1,key.item);
-                auto& z=s.assets[next];
-                require((z.dir+2)%4!=a.dir&&(!(z.branchSide||z.kind)||z.dir==a.dir)&&
-                    ((z.kind==2)==(a.kind==1)),"misdirected mixed flow");
-                id=next;
+                bool branch=a.branchSide&&grid.filters.at(id).accepts(key);
+                id=followMixed(p,s,at,id,branch).id;
             }
         }
     }

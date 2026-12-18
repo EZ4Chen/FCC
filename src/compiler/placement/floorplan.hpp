@@ -25,7 +25,9 @@ class Floorplanner {
     vector<array<Point,2>> boxes;
     vector<array<Point,4>> clearance;
     vector<Point> centers;
-    vector<int> collectors;
+    struct Mouth {int bank,dir,edge;Point local;};
+    vector<Mouth> contacts;
+    vector<bool> oriented;
     int count;
     struct Sequence {
         vector<int> order,rank,turn;
@@ -41,7 +43,7 @@ class Floorplanner {
         return {max(minimum.x,extent.x+margin.x),max(minimum.y,extent.y+margin.y)};
     }
     double ratio;
-    bool shaped=false;
+    bool shaped=false,expand=false;
     Point extent;
     template<bool save=false>
     double measure(const Sequence& s,double pressure){
@@ -76,19 +78,33 @@ class Floorplanner {
             if(net.edge&8)r=width;
             wire+=(r-l+b-t)*(net.terminals.size()>3?3:2);
         }
-        // A bank centre says nothing about the side of a long takeoff.
-        // Price the actual outlet positions and the turns to the exit.
-        for(int i:collectors){
-            auto& bank=m.banks[i];
+        // Score the actual two faces of each independently movable
+        // junction. The shorter assignment is also the one used at bind.
+        auto placed=[&](int i,Point q){
             int turn=s.turn[i];
+            auto& bank=m.banks[i];
             auto size=bank.box(turn);
-            Point corner=centers[i]-Point{size.x/2,size.y/2};
-            for(auto& t:bank.tracks)if(t.separateOutlet&&t.taps.front().sorted>=0){
-                int dir=m.p.outDir(t.key);
-                Point end=bank.position({corner,turn},t.taps.back().p);
-                wire+=edgeDistance(end,(dir+2)%4,width,height);
-                if((t.dir+turn)%4!=dir)wire+=min(width,height);
-            }
+            Point origin=centers[i]-Point{size.x/2,size.y/2}+inset;
+            return origin+rotateBy(q,turn)-corner(bank.size,turn);
+        };
+        for(size_t i=0;i<m.streams.size();++i){
+            auto& leg=m.streams[i];
+            auto source=[&](const Collection::Link& link){
+                return placed(link.src,link.start(m.banks[link.src].assets[link.from]));
+            };
+            auto& dest=m.banks[leg.dst].assets[leg.to];
+            Point a=source(leg),x=placed(leg.dst,leg.end(dest));
+            if(i+1<m.streams.size()&&m.streams[i+1].second){
+                auto& other=m.streams[++i];
+                Point b=source(other),y=placed(leg.dst,other.end(dest));
+                wire+=min(distance(a,x)+distance(b,y),distance(a,y)+distance(b,x));
+            }else wire+=distance(a,x);
+        }
+        for(auto& port:contacts){
+            int direction=(port.dir+s.turn[port.bank])%4;
+            int edge=port.edge<0?direction:port.edge;
+            wire+=edgeDistance(placed(port.bank,port.local),edge,width,height);
+            if(port.edge>=0&&(direction+2)%4!=edge)wire+=min(width,height);
         }
         int area=width*height;
         double shape=abs(width-ratio*height);
@@ -104,8 +120,9 @@ class Floorplanner {
     }
     Floorplan materialize(const Sequence& s,double bias){
         auto [width,height]=outline();
-        // Distribute the available routing whitespace, staying inside the site.
-        while((width+1)*height<=target||width*(height+1)<=target){
+        // A placement budget is a ceiling. Keep a compact packing as a
+        // candidate alongside proposals with room for extra routes.
+        while(expand&&((width+1)*height<=target||width*(height+1)<=target)){
             if(width*(height+1)>target||((width+1)*height<=target&&width<ratio*height))++width;
             else ++height;
         }
@@ -134,6 +151,7 @@ public:
         xy(count),wh(count),latest(count),front(count),target(0),ratio(1.){
         vector<int> coefficient(count);
         centers.resize(count);
+        oriented.resize(count);
         // A measured field can overlap another row. Pack the actual
         // footprint and validate the receivers at their final positions.
         // Exact coverage still needs the original separation.
@@ -156,7 +174,18 @@ public:
         map<string,set<int>> adj;
         map<string,int> inlets,outlets;
         set<string> fluids;
-        for(int i=0;i<count;i++)if(!m.banks[i].collection.sources.empty())collectors.push_back(i);
+        set<string> otherTerminals;
+        for(int i=0;i<count;++i){
+            auto& bank=m.banks[i];
+            oriented[i]=!bank.collection.belts.empty();
+            for(auto& t:bank.tracks){
+                if(t.sortedStart())
+                    contacts.push_back({i,t.dir,(m.p.outDir(t.key)+2)%4,t.taps.back().p});
+                else if(t.separateInlet&&t.mate<0&&t.entry>=0&&oriented[i])
+                    contacts.push_back({i,t.entry,-1,t.taps.front().p});
+                else otherTerminals.insert(t.key);
+            }
+        }
         for(int i=0;i<count;i++)for(auto& t:m.banks[i].tracks){
             adj[t.key].insert(i);
             if(t.dir<0)fluids.insert(t.key);
@@ -167,6 +196,9 @@ public:
         // borders of every pass-through in the wire-length estimate.
         array<int,4> space{1,1,1,1},mouths{};
         if(m.p.entries.empty())space[1]=3;
+        // Free inlets rotate with their production rows. The marker,
+        // underground exit and first routed tile must fit on any edge.
+        if(ranges::any_of(contacts,[](auto& port){return port.edge<0;}))space.fill(4);
         if(!m.p.inventory)space[(m.p.productDir()+2)%4]=3;
         for(auto& [key,terminals]:adj){
             double capacity=m.p.hw.capacity(key,m.p.maxTier,true);
@@ -203,6 +235,7 @@ public:
                     mouths[d]+=pipe?2*n:max(n,outlets[key]);
                 }
             }
+            if(!otherTerminals.contains(key))continue;
             if(terminals.size()>2||(edge<0&&side!=2)||(edge>0&&side!=8)){
                 nets.push_back({{terminals.begin(),terminals.end()},side});
                 continue;
@@ -234,14 +267,14 @@ public:
     }
 
     Floorplan generate(mt19937& rng,int area,double aspect,bool preferred,
-                       vector<Floorplan>* alternatives=nullptr){
+                       vector<Floorplan>* alternatives=nullptr,bool compact=false){
         constexpr int steps=26000;
         static const auto temperatures=[](){
             vector<double> values(steps);
             for(int k=0;k<steps;++k)values[k]=220.*exp(-5.6*k/steps);
             return values;
         }();
-        shaped=preferred;
+        shaped=preferred;expand=!compact;
         target=area;ratio=aspect;
         Sequence current{vector<int>(count),vector<int>(count),vector<int>(count)};
         iota(current.order.begin(),current.order.end(),0);current.rank=current.order;
@@ -273,9 +306,8 @@ public:
                 if(op==5)current.turn[i]=(current.turn[i]+4+change*d)%4;
             };
             update(1);
-            // A 180 degree turn can change a port without changing this
-            // cost model. Keep the decision and the same random stream.
-            bool same=op==5?(change==2||boxes[i][0]==boxes[i][1]):a==b;
+            // Rotating a square bank can still change both endpoints.
+            bool same=op==5?!oriented[i]&&(change==2||boxes[i][0]==boxes[i][1]):a==b;
             double next=same?cost:measure(current,pressure);
             int over=same?excess:overflow();
             double metric=next+(30.-pressure)*over;

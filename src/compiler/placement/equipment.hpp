@@ -208,6 +208,10 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
     // span is free. Visit the lowest layers first to account for every pair.
     stable_sort(spans.begin(),spans.end(),[](auto a,auto b){return a.grade<b.grade;});
     set<tuple<int,int,Point>> occupied;
+    s.collection.tunnels(s.assets,[&](int id,int,int length){
+        auto& a=s.assets[id];
+        for(int k=0;k<=length;++k)occupied.emplace(beltGrade(p,a),a.dir%2,a.p+delta[a.dir]*k);
+    });
     for(auto span:spans){
         auto& a=s.assets[span.input];
         auto& b=s.assets[span.output];

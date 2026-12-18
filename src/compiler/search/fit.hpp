@@ -26,7 +26,7 @@ bool flip(Arrangement& plan,const Mapping& m,int id){
         auto& b=m.banks[i];
         if(id<int(b.tracks.size())){
             auto& t=b.tracks[id];
-            if(t.mate>=0||t.dir<0||t.ordered)return false;
+            if(t.mate>=0||t.dir<0||t.ordered||t.sortedStart())return false;
             auto& flips=plan.floor.poses[i].reverse;
             if(!flips.erase(id))flips.insert(id);
             return true;
@@ -288,8 +288,7 @@ struct FitResult {
     vector<ForkSite> forks;
     optional<Point> powerEntry;
 };
-// Rank a closed batch against the same two ideals used for delivery.
-// The minima are taken only within the requested shape and inlet class.
+// Rank a closed batch with the same area, cost and shape comparison used for delivery.
 const FitResult& recommend(const vector<FitResult>& points,const Settings& cfg,const FitResult* anchor=nullptr){
     auto preference=[&](auto& v){return cfg.preference(v.metrics);};
     auto best=preference(*ranges::min_element(points,{},preference));
@@ -300,7 +299,7 @@ const FitResult& recommend(const vector<FitResult>& points,const Settings& cfg,c
         if(preference(v)!=best)return;
         pool.push_back(&v);
         auto& s=v.score;
-        options.push_back({s.bodyArea,s.effort,s.area,s.beacons,v.metrics.value("machine_count",0)});
+        options.push_back({s.bodyArea,s.effort,s.area,s.beacons,v.metrics.value("machine_count",0),cfg.shapeLoss(v.metrics)});
     };
     if(anchor)add(*anchor);
     for(auto& v:points)add(v);
@@ -336,6 +335,7 @@ struct FitWorkspace : SearchWork {
         auto dominates=[&](const FitResult& a,const FitResult& b){
             auto x=cfg.preference(a.metrics),y=cfg.preference(b.metrics);
             if(x!=y)return x<y;
+            if(cfg.shapeLoss(a.metrics)>cfg.shapeLoss(b.metrics))return false;
             // An extra tower may buy a smaller or less expensive installation.
             if(a.metrics.contains("machine_count")&&a.score.beacons>b.score.beacons)return false;
             return a.score.effort.comparable(b.score.effort)&&a.score.bodyArea<=b.score.bodyArea&&
@@ -1368,7 +1368,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 int held=request&&request->base&&start==Start::Remap&&version==first+1?
                     regroupLocal(d.floor,*request->base,m):0;
                 if(held)event["retained_groups"]=held;
-                else d.floor=place.generate(rng,budget,ratio,cfg.aspect>0,guide?&alternatives:nullptr);
+                else d.floor=place.generate(rng,budget,ratio,cfg.aspect>0,guide?&alternatives:nullptr,
+                                            start==Start::Dense||(!m.streams.empty()&&starts==1));
                 d.variant=int(rng()%2);
                 d.effort=d.variant?5:2;
                 if(guide&&d.floor.area()<=gridLimit)

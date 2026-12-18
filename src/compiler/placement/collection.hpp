@@ -25,36 +25,29 @@ inline Mixture productsOf(const Problem& p,const Module& m,double crafts){
     return result;
 }
 
-// Independent rows keep their own feed and lane limits. Their discharge
-// ports line up with a common set of movable, perpendicular collectors.
-struct CollectionGrid {
+// Banks contain only contacts that actually have to line up. A mixed belt
+// between banks belongs to the same routing problem as every pure belt.
+struct MixedBank {
     const Problem& p;
     const Netlist& graph;
     const Hardware::Belt& belt;
     Bank bank;
-    struct Column {
-        int x,until;
-        vector<int> machines;
-        vector<int> parents;
-    };
-    map<int,Column> columns;
-    int bottom=0;
     int put(int x,int y,int dir=2,int kind=0){
         int id=int(bank.assets.size());
         bank.collection.belts.push_back(id);
         bank.assets.push_back({{x,y},belt.type(kind),dir,kind,{}});
         return id;
     }
-    void feed(const CollectionRow& row,int index){
-        int sample=row.devices[0].front();
-        auto& ref=p.module(sample);
+    int feed(const CollectionRow& row){
+        auto& ref=p.module(row.devices[0].front());
         auto extent=ref.extent(outletTurn(ref,0));
-        int inputs=int(row.feed[0].size());
-        int half=extent.x+!ref.ejection+2*inputs+2;
-        int x=bank.size.x+half;
-        auto& column=columns[index];
-        column.x=x;
-        bank.size.x=x+half+1;
+        auto width=[&](int side){
+            if(row.devices[side].empty())return 0;
+            return extent.x+!ref.ejection+2*int(row.feed[side].size())+1;
+        };
+        int x=width(0);
+        bank.size.x=x+1+width(1);
+        int bottom=0;
         map<int,pair<int,int>> mouths;
         for(int side:{0,1}){
             int sign=side?1:-1,inward=side?1:3;
@@ -67,7 +60,7 @@ struct CollectionGrid {
                 if(track.separateInlet&&!p.entries.contains(key)&&p.repeatAxis<0)track.entry=2;
                 tracks.push_back(t);
             }
-            int top=4;
+            int top=1;
             for(int id:row.devices[side]){
                 auto& m=p.module(id);
                 int turn=outletTurn(m,side);
@@ -95,7 +88,6 @@ struct CollectionGrid {
                 }
                 require(mouths.emplace(y,pair{id,arm}).second,"overlapping belt discharges");
                 bank.devices.push_back({id,{origin,turn,graph.load[id]}});
-                column.machines.push_back(id);
                 int reach=0;
                 for(int tid:tracks){
                     auto& t=bank.tracks[tid];
@@ -109,84 +101,78 @@ struct CollectionGrid {
                 }
                 top=origin.y+size.y;
             }
-            bottom=max(bottom,top+2);
+            bottom=max(bottom,top);
         }
-        for(int y=mouths.begin()->first;y<=mouths.rbegin()->first;++y){
-            int cell=put(x,y);
-            if(auto it=mouths.find(y);it!=mouths.end()){
-                bank.collection.sources.push_back({it->second.first,cell,it->second.second});
-                column.parents.push_back(cell);
-            }
+        bank.size.y=bottom+1;
+        int outlet=-1;
+        for(int y=mouths.begin()->first;y<bottom;++y){
+            outlet=put(x,y);
+            if(auto it=mouths.find(y);it!=mouths.end())
+                bank.collection.sources.push_back({it->second.first,outlet,it->second.second});
         }
-        column.until=mouths.rbegin()->first+1;
+        return outlet;
     }
 
-    void sort(const vector<SortStep>& program){
-        for(auto& [_,c]:columns)for(int y=c.until;y<bottom;++y)put(c.x,y);
-        int y=bottom;
-        for(auto& step:program){
-            auto& key=step.key;
-            auto& track=bank.tracks.emplace_back(Track{key.item,-1,1});
-            track.separateOutlet=p.boundary.at(key.item)<0&&!graph.consumers.contains(key.item);
-            // Converge onto the unused input of the next filter. Every
-            // surviving belt keeps its own lane identities through both turns.
-            bool joining=ranges::any_of(step.cuts,[](auto v){return v.join>=0;});
-            if(joining){
-                for(auto [i,j]:step.cuts)if(j>=0){
-                    auto& a=columns.at(i);
-                    auto& b=columns.at(j);
-                    for(int x=b.x;x>a.x+1;--x)put(x,y,3);
-                    put(a.x+1,y);
-                    a.machines.insert(a.machines.end(),b.machines.begin(),b.machines.end());
-                    a.parents.insert(a.parents.end(),b.parents.begin(),b.parents.end());
-                    columns.erase(j);
-                }
-                for(auto& [_,c]:columns)put(c.x,y);
-                ++y;
+    // A filter needs a second face. A final remainder needs only a belt.
+    // Reserve a crossing precisely where a surviving lane and the pure
+    // takeoff intersect. A single terminal can turn directly toward its edge.
+    void separate(const SortStep& step,const vector<vector<int>>& producers,
+                  vector<int>& heads,vector<int>& tails){
+        const auto& key=step.key;
+        auto& track=bank.tracks.emplace_back(Track{key.item,-1,1});
+        track.separateOutlet=p.boundary.at(key.item)<0&&!graph.consumers.contains(key.item);
+        const int n=int(producers.size());
+        const bool direct=track.separateOutlet&&n==1;
+        int y=max(1,bank.size.y);
+        int x=1;
+        int pitch=step.last&&heads.front()<0?1:2;
+        for(int i=0;i<n;++i){
+            int station=put(x,y);
+            bank.collection.stages.push_back(station);
+            if(heads[i]<0)heads[i]=station;
+            int feeder=station;
+            Point tap{x,y+1};
+            if(!step.last){
+                auto& filter=bank.assets[station];
+                filter.name=belt.splitter;
+                filter.branchSide=-1;
+                bank.collection.filters[station]=key;
+                int face=filter.other().x;
+                feeder=put(face,y+1,direct?1:2);
+                tap=bank.assets[feeder].p+delta[bank.assets[feeder].dir];
             }
-            set<int> closed;
-            for(auto [i,j]:step.cuts){
-                auto& c=columns.at(i);
-                int x=c.x;
-                int stage=int(bank.assets.size());
-                bank.collection.stages.push_back({stage,move(c.parents)});
-                c.parents={stage};
-                if(step.last)closed.insert(i);
-                else{
-                    int id=put(x,y);
-                    auto& splitter=bank.assets[id];
-                    splitter.name=belt.splitter;splitter.branchSide=-1;
-                    bank.collection.filters[id]=key;
-                    ++x;
-                }
-                if(step.last)put(x,y);
-                int end=put(x,y+1);
-                auto& outlet=bank.collection.outlets[end];
-                outlet.key=key;
-                double total=0;
-                for(int id:c.machines){
-                    auto& m=p.module(id);
-                    double rate=productsOf(p,m,graph.load[id]).rate(key);
-                    if(rate>0){outlet.producers.emplace_back(id,rate);total+=rate;}
-                }
-                auto& tap=track.taps.emplace_back(Tap{-1,{x,y+2},total,-1});
-                tap.sorted=end;
+            auto& outlet=bank.collection.outlets[feeder];
+            outlet.key=key;
+            double total=0;
+            for(int id:producers[i]){
+                double rate=productsOf(p,p.module(id),graph.load[id]).rate(key);
+                if(rate>0){outlet.producers.emplace_back(id,rate);total+=rate;}
             }
-            for(int i:closed)columns.erase(i);
-            int lo=track.taps.front().p.x-1,hi=track.taps.back().p.x+1;
-            for(auto& [i,c]:columns){
-                bool split=ranges::any_of(step.cuts,[&](auto cut){return cut.column==i;});
-                if(!split)put(c.x,y);
-                if(c.x>=lo&&c.x<=hi){
-                    put(c.x,y+1,2,1);put(c.x,y+3,2,2);
-                }else for(int k=1;k<=3;++k)put(c.x,y+k);
+            auto& contact=track.taps.emplace_back(Tap{-1,tap,total,-1});
+            contact.sorted=feeder;
+            bool crossing=!step.last&&(i>0||!track.separateOutlet);
+            int last=tap.y+int(!step.last&&!direct);
+            if(crossing){
+                put(x,tap.y-1,2,1);
+                tails[i]=put(x,tap.y+1,2,2);
+            }else if(!step.last){
+                for(int row=y+1;row<=last;++row)tails[i]=put(x,row);
             }
-            y+=4;
+            bank.size.y=max(bank.size.y,last+1);
+            bank.size.x=max(bank.size.x,tap.x+2);
+            x+=pitch;
         }
-        require(columns.empty(),"unterminated mixed belt");
-        bank.size.y=y+1;
     }
 };
+
+// The identity of a stream describes its provenance, never its x position.
+// Only consecutive cuts sharing the same approaches can share local belts.
+// At a junction the next bank gets its own position and orientation.
+inline bool sameApproaches(const SortStep& a,const SortStep& b){
+    return ranges::equal(a.cuts,b.cuts,[](auto u,auto v){
+        return u.stream==v.stream&&v.join<0;
+    });
+}
 
 inline bool Mapping::collect(const Row& row,int depth,const Partition& choice,bool opposed){
     if(!row.via.empty()||p.inventory||row.devices.empty())return false;
@@ -242,7 +228,7 @@ inline bool Mapping::collect(const Row& row,int depth,const Partition& choice,bo
         return false;
     }
     if(local&&!separate)alternatives.emplace_back(first,"local");
-    if(mode!="mix"&&mode!="mix-rows"&&mode!="mix-near"&&mode!="mix-wide")
+    if(mode!="mix"&&mode!="mix-rows"&&mode!="mix-near"&&mode!="mix-wide"&&mode!="mix-groups")
         throw Blocked("unavailable transfer",-1,sample.key);
     if(mode=="mix-near"){
         ranges::stable_sort(order,[&](auto& a,auto& b){
@@ -254,49 +240,110 @@ inline bool Mapping::collect(const Row& row,int depth,const Partition& choice,bo
     int width=min(depth,p.limit);
     if(mode=="mix-wide")width=max(1,(width+1)/2);
     vector<CollectionRow> rows;
-    auto cut=[&](int i,int limit){
+    auto appendRow=[&](int i,int limit){
         int id=ids[i];
         bool start=rows.empty()||choice.cuts.contains(id)||
                    feeds.separate(rows.back().devices[0].front(),id);
-        auto insert=[&](){return rows.back().add(id,products[i],inputs[i],
-            p.hw.belts[p.maxTier].speed,kit.speed,limit);};
+        auto insert=[&](){
+            auto& line=rows.back();
+            return line.output.canDischargeWith(products[i],kit.speed)&&
+                   line.add(id,products[i],inputs[i],p.hw.belts[p.maxTier].speed,kit.speed,limit);
+        };
         if(!start&&insert())return true;
         rows.emplace_back();
         return insert();
     };
-    for(int i=0;i<n;++i)if(!cut(i,width))return false;
+    for(int i=0;i<n;++i)if(!appendRow(i,width))return false;
     // Spread the last partial row instead of paying for sparsely loaded
     // stations. Each physical column still respects the player's row limit.
     if(opposed&&rows.size()>1){
         width=(n+int(rows.size())-1)/int(rows.size());
         rows.clear();
-        for(int i=0;i<n;++i)if(!cut(i,width))return false;
+        for(int i=0;i<n;++i)if(!appendRow(i,width))return false;
     }
-    vector<Bank> built;
-    for(int i=0;i<int(rows.size());){
-        int len=min(32,int(rows.size())-i);
-        for(;;){
-            vector<CollectionRow> part(rows.begin()+i,rows.begin()+i+len);
-            auto plan=sortingPlan(part,order,kit.speed,mode!="mix-rows");
-            if(!plan.empty()){
-                CollectionGrid grid{p,graph,kit};
-                for(int j=0;j<len;++j)grid.feed(part[j],j);
-                grid.sort(plan);
-                bindInlets(grid.bank);
-                built.push_back(move(grid.bank));
-                break;
-            }
-            if(len==1)return false;
-            len=(len+1)/2;
+    // Compete independent local, intermediate and full pooling within
+    // the original transfer search. Each row is free to move in all cases.
+    // Cut a local pool when the next row would need an extra pure lane.
+    // A light final row can share a pool even when full rows cannot.
+    vector<int> breaks;
+    Mixture pooled;
+    for(int i=0;i<int(rows.size());++i){
+        if(!pooled.canDischargeWith(rows[i].output,kit.speed)){
+            breaks.push_back(i);
+            pooled={};
         }
-        i+=len;
+        pooled.merge(rows[i].output);
+    }
+    bool partial=!breaks.empty()&&breaks.size()+1<rows.size();
+    breaks.push_back(int(rows.size()));
+    struct Stream {int bank,exit;vector<int> producers;};
+    for(int i=0,pool=0;i<int(rows.size());){
+        int stop=mode=="mix-rows"?i+1:mode=="mix-groups"?breaks.at(pool++):int(rows.size());
+        int len=stop-i;
+        vector<CollectionRow> part(rows.begin()+i,rows.begin()+i+len);
+        auto plan=sortingPlan(part,order,kit.speed,true);
+        if(plan.empty())throw Blocked("mixed lane capacity",-1,sample.key);
+        map<int,Stream> live;
+        for(int j=0;j<len;++j){
+            auto& rowPart=part[j];
+            MixedBank inlet{p,graph,kit};
+            auto& stream=live[j];
+            stream.bank=int(banks.size());
+            stream.exit=inlet.feed(rowPart);
+            for(auto& side:rowPart.devices)
+                stream.producers.insert(stream.producers.end(),side.begin(),side.end());
+            bindInlets(inlet.bank);
+            banks.push_back(move(inlet.bank));
+        }
+        for(int begin=0;begin<int(plan.size());){
+            int end=begin+1;
+            const auto& start=plan[begin];
+            auto destination=[&](const SortKey& key){
+                return graph.consumers.contains(key.item)?-1:p.outDir(key.item);
+            };
+            while(end<int(plan.size())&&sameApproaches(start,plan[end])&&
+                  destination(start.key)==destination(plan[end].key))++end;
+            int dest=int(banks.size());
+            int count=int(start.cuts.size());
+            vector<vector<int>> sources(count);
+            vector<int> heads(count,-1),tails(count,-1);
+            auto eachInput=[&](auto action){
+                for(int j=0;j<count;++j){
+                    auto cut=start.cuts[j];
+                    action(j,live.at(cut.stream),false);
+                    if(cut.join>=0)action(j,live.at(cut.join),true);
+                }
+            };
+            eachInput([&](int j,Stream& stream,bool){
+                auto& idsHere=sources[j];
+                idsHere.insert(idsHere.end(),stream.producers.begin(),stream.producers.end());
+            });
+            MixedBank station{p,graph,kit};
+            for(int k=begin;k<end;++k)station.separate(plan[k],sources,heads,tails);
+            eachInput([&](int j,Stream& stream,bool second){
+                const auto& cut=start.cuts[j];
+                int grade=p.hw.tier({},second?cut.otherPeak:cut.peak);
+                streams.push_back({stream.bank,dest,stream.exit,heads[j],grade,second});
+            });
+            for(int j=0;j<count;++j){
+                auto cut=start.cuts[j];
+                if(cut.join>=0)live.erase(cut.join);
+                if(plan[end-1].last)live.erase(cut.stream);
+                else live.at(cut.stream)={dest,tails[j],move(sources[j])};
+            }
+            if(!plan[end-1].last)++station.bank.size.y; // mixed routing terminals
+            banks.push_back(move(station.bank));
+            begin=end;
+        }
+        require(live.empty(),"unterminated mixed conveyor");
+        i=stop;
     }
     transfers[first]=mode;
     if(mode!="mix")alternatives.emplace_back(first,"mix");
+    if(partial&&mode!="mix-groups")alternatives.emplace_back(first,"mix-groups");
     if(rows.size()>1&&mode!="mix-rows")alternatives.emplace_back(first,"mix-rows");
     if(n>1&&width>1&&mode!="mix-wide")alternatives.emplace_back(first,"mix-wide");
     if(order.size()>2&&mode!="mix-near")alternatives.emplace_back(first,"mix-near");
-    for(auto& b:built)banks.push_back(move(b));
     return true;
 }
 }

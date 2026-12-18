@@ -275,11 +275,11 @@ Json Book::describe(const Json& entities,size_t fixed)const{
             {"raw",total.usage.raw},{"sources",move(sources)},{"processes",total.usage.steps},
             {"total_us",total.effort.us},{"variable_us",layout.effort.us}};
 }
-Json Balance::report(int a,const Effort& work)const{
-    auto [loss,total,_]=rank(a,work);
+Json Balance::report(int a,const Effort& work,double shape)const{
+    auto [loss,total,_]=rank(a,work,shape);
     return {{"min_body_area",area},{"min_variable_us",priced()?Json(cost):Json(nullptr)},
             {"comparable",comparable},{"area_loss",double(a-area)/area},
-            {"cost_loss",priced()?Json(double(work.us-cost)/cost):Json(nullptr)},{"max_loss",loss}};
+            {"cost_loss",priced()?Json(double(work.us-cost)/cost):Json(nullptr)},{"shape_loss",shape},{"max_loss",loss}};
 }
 Selection select(const vector<Candidate>& options){
     check(!options.empty(),fcc::tr("没有可供比较的完整布局","No complete layouts to compare"));
@@ -307,37 +307,41 @@ Selection select(const vector<Candidate>& options){
         erase_if(order,[&](size_t id){auto& v=options[id];return v.towers!=fewest.at(v.machines);});
     }
     stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
-        auto key=[](auto& v){return tuple{v.body,v.effort.us,!v.effort.unknown.empty(),v.towers,v.machines,v.occupied};};
+        auto key=[](auto& v){return tuple{v.body,v.effort.us,v.shape,!v.effort.unknown.empty(),v.towers,v.machines,v.occupied};};
         return key(options[a])<key(options[b]);
     });
     // The known subtotal of an incomplete bill is a lower bound. When a
     // fully priced installation already wins at that bound on both axes,
     // the missing price cannot affect either ideal or the recommendation.
-    auto full=numeric_limits<Micros>::max();
+    vector<size_t> full;
     erase_if(order,[&](size_t id){
         auto& v=options[id];
-        if(v.effort.unknown.empty())full=min(full,v.effort.us);
-        else if(full<=v.effort.us)return true;
+        if(v.effort.unknown.empty())full.push_back(id);
+        else if(ranges::any_of(full,[&](auto i){
+            return options[i].effort.us<=v.effort.us&&options[i].shape<=v.shape;
+        }))return true;
         result.balance.include(v.body,v.effort);
         return false;
     });
     auto& balance=result.balance;
     if(!balance.priced()){
         // Unknown purchases can never win by artificially lowering the
-        // subtotal. Without comparable hours the one known axis is area.
+        // subtotal. Shape and occupied space are still measurable.
         result.winner=*ranges::min_element(order,{},[&](size_t id){
             auto& v=options[id];
-            return tuple{v.body,!v.effort.unknown.empty(),v.occupied,v.towers};
+            return tuple{balance.rank(v.body,v.effort,v.shape),!v.effort.unknown.empty(),v.occupied,v.towers};
         });
         result.frontier.push_back(result.winner);
         return result;
     }
-    Micros lowest=numeric_limits<Micros>::max();
-    auto rank=[&](size_t id){auto& v=options[id];return balance.rank(v.body,v.effort);};
+    auto rank=[&](size_t id){auto& v=options[id];return balance.rank(v.body,v.effort,v.shape);};
     for(auto id:order){
         auto& v=options[id];
-        if(v.effort.us>=lowest)continue;
-        lowest=v.effort.us;
+        // Area order is monotone. A smaller plant dominates this one
+        // only if its bill and its shape deviation are also no worse.
+        if(ranges::any_of(result.frontier,[&](auto i){
+            return options[i].effort.us<=v.effort.us&&options[i].shape<=v.shape;
+        }))continue;
         if(result.frontier.empty()||rank(id)<rank(result.winner))result.winner=id;
         result.frontier.push_back(id);
     }

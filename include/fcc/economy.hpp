@@ -37,8 +37,8 @@ public:
     Json describe(const Json& entities,size_t fixed)const;
 };
 
-// Only compare closed, feasible candidates in the same requested shape
-// and inlet class. Unequal unpriced purchases cannot be valued as free.
+// Compare closed layouts with the same hard logistics obligations.
+// Shape loss is a dimensionless fraction of the preferred outline.
 struct Balance {
     int area=0;
     Micros cost=0;
@@ -51,18 +51,19 @@ struct Balance {
         comparable&=unknown==work.unknown;
     }
     bool priced()const{return comparable&&cost>0;}
-    auto rank(int a,const Effort& work)const{
+    auto rank(int a,const Effort& work,double shape=0)const{
         double space=double(a-area)/area;
         double labor=priced()?double(work.us-cost)/cost:0.;
-        return std::tuple{std::max(space,labor),space+labor,a};
+        return std::tuple{std::max({space,labor,shape}),space+labor+shape,a};
     }
-    Json report(int a,const Effort& work)const;
+    Json report(int a,const Effort& work,double shape=0)const;
 };
 struct Candidate {
     int body;
     Effort effort;
     int occupied,towers;
     int machines=0;
+    double shape=0;
 };
 struct Selection {
     Balance balance;
@@ -76,18 +77,20 @@ inline bool dominates(int a,const Effort& work,int prior,const Effort& previous)
     return work.comparable(previous)&&a<=prior&&work.us<=previous.us&&
            (a<prior||work.us<previous.us);
 }
-// Called within one feasible shape, inlet and machine allocation. The
+// Called within one feasible inlet and machine allocation. The
 // projection lets the solver retain the actual replayable installations.
-template<class T,class Project>
-bool admit(std::vector<T>& points,const T& next,Project costs,bool preferTie=false){
+template<class T,class Project,class Shape=double(*)(const T&)>
+bool admit(std::vector<T>& points,const T& next,Project costs,bool preferTie=false,
+           Shape shape=[](const T&){return 0.;}){
     auto [area,work]=costs(next);
     for(auto& v:points){
         auto [a,w]=costs(v);
-        if(dominates(a,w,area,work)||(!preferTie&&a==area&&w==work))return false;
+        if(shape(v)<=shape(next)&&(dominates(a,w,area,work)||
+           (a==area&&w==work&&(!preferTie||shape(v)<shape(next)))))return false;
     }
     std::erase_if(points,[&](const T& v){
         auto [a,w]=costs(v);
-        return dominates(area,work,a,w)||(area==a&&w==work);
+        return shape(next)<=shape(v)&&(dominates(area,work,a,w)||(area==a&&w==work));
     });
     return true;
 }

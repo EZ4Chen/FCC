@@ -376,6 +376,7 @@ struct Mapping {
     InletPlan feeds;
     DirectSites direct;
     vector<Bank> banks;
+    vector<Collection::Link> streams;
     int clearance;
     bool balanced;
     map<int,string> requested,transfers;
