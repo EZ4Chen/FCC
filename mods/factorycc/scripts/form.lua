@@ -334,7 +334,7 @@ local function search(parent,c,w)
   local choices={}
   for _,k in ipairs(c.guides) do choices[#choices+1]={k,names[k]} end
   select_one(parent,"粗布线",choices,o.guide,{cc="optimization",key="guide"})
-  parent.add{type="checkbox",caption="将布线与供电结果反馈给布局",state=o.feedback,tags={cc="feedback"}}
+  parent.add{type="checkbox",caption="根据布线、供电和库存评估调整布局",state=o.feedback,tags={cc="feedback"}}
   if o.mode=="auto" then
     local g=c.form.graph
     label(parent,("首轮参与评选。%d 道工序可分组，%d 种回流物料，每道工序最多 %d 种输入。实际参数见结果。")

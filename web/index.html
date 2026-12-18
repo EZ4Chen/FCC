@@ -60,7 +60,7 @@
           <p class="note">无信号要求纯物理分配。最少信号优先减少红绿线。自动平衡抢料，强控制还会检查上游分支。原料充足时放开抓取。</p>
           <label>末端限产<select id="regulation"><option value="off">关闭</option><option value="quota">按完工脉冲限产</option></select></label>
           <label>编译强度<select id="intensity"><option value="quick">快速 · 32 次</option><option value="standard">标准 · 128 次</option><option value="fine">精细 · 256 次</option></select></label>
-          <label>搜索参数<select id="searchMode"><option value="auto">自动</option><option value="manual">手动 · 高级设置</option></select></label>
+          <label>搜索参数<select id="searchMode"><option value="auto">自动</option><option value="manual">手动 · 计算页</option></select></label>
           <label class="check"><input id="auto_workers" type="checkbox">自动选择 CPU 线程数</label>
           <div id="cpuBudget"></div>
           <label class="check"><input id="auto_limit" type="checkbox">自动选择每组机器上限</label>
@@ -94,7 +94,7 @@
         </section>
         <section id="advanced" hidden>
           <label>寻路加速<select id="guide"></select></label>
-          <label class="check"><input id="feedback" type="checkbox">将布线和供电反馈给布局</label>
+          <label class="check"><input id="feedback" type="checkbox">根据布线、供电和库存评估调整布局</label>
           <hr><h3>搜索预算</h3>
           <p class="note" id="autoHint"></p>
           <div id="budgets"></div>

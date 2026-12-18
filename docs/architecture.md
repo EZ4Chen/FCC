@@ -9,7 +9,7 @@ FCC 的输入是已经求解的生产计划。物理搜索需要决定机组怎�
 | 准备 | 将 Planner 快照降为 `factorycc.production.v1`，核对生产目标、物料流、插件、机数、设备和初始投料 | [planner.cpp](../src/compiler/planner/planner.cpp)、[contract.cpp](../src/model/contract.cpp) |
 | 决策 | 根据设备目录和用户设置生成候选分组、相对朝向、接口和机位 | [mapping.hpp](../src/compiler/placement/mapping.hpp)、[floorplan.hpp](../src/compiler/placement/floorplan.hpp) |
 | 布线与修复 | 为候选分配供需、机械臂、带、管、电网和控制实体。把布线压力反馈给下一轮分组和排布 | [fit.hpp](../src/compiler/search/fit.hpp)、[routing](../src/compiler/routing)、[power.hpp](../src/compiler/placement/power.hpp) |
-| 选择 | 比较同等约束下的主体面积和布局采集工时，选出一份设计 | [economy.cpp](../src/model/economy.cpp)、[engine.cpp](../src/compiler/engine.cpp) |
+| 选择 | 比较同等约束下的主体面积和布局采集工时，易腐和概率生产链再复核候选的启动、库存与恢复 | [economy.cpp](../src/model/economy.cpp)、[engine.cpp](../src/compiler/engine.cpp)、[事件模拟](../src/compiler/assessment/events.cpp) |
 | 输出 | 重建设计，核对实装流量与覆盖，生成蓝图原串、报告及 `factorycc.synthesis.v1` | [pipeline.cpp](../src/compiler/pipeline.cpp)、[blueprint.cpp](../src/compiler/emit/blueprint.cpp)、[audit.cpp](../src/bench/audit.cpp) |
 
 可以从 [示例快照](../web/example.json) 跟踪这条路径。`Compiler::prepare` 构建生产中间表示和设置表单。`Compiler::compile` 发起搜索。`Compiler::verify` 固定生产合同和物理决策，检查签名、重放并比较完整设计。改变计划或设置后要重新编译。
@@ -18,7 +18,15 @@ FCC 的输入是已经求解的生产计划。物理搜索需要决定机组怎�
 
 [FactoryState](../src/compiler/search/state.hpp) 记录一次候选的物理状态。外层搜索改变分组、朝向和相对位置。内部试排利用占格、物流和供电的实际结果判断候选是否可行。某一条线路变短，并不能保证整厂计价降低。候选集合和搜索预算有限，结果没有全局最优保证。
 
-**回流与启动**　[物料图](../include/fcc/model/circulation.hpp)从单批毛投入、毛产出识别强连通分量。[计划导入](../src/compiler/planner/planner.cpp)从持续原料出发推导可开机工序，再从可用的消耗端与出口反向检查伴生成品是否能排走。对可独立加工、固定数量的双概率产物，若回流确定净增并能由库存信号控制上游，按二项分布求首批缺料概率不超过十万分之一的最小试验次数。按每次最大伴生产量折算缓冲，结合实测每箱格数、堆叠、在制量和同时入箱的机械臂数量，校验实际停料门限。外部投料只保留开机所需的项。启动清单与稳态流量分开。中间加工不会自动解除下游堵塞。
+**搜索预算**　[合同分析](../src/model/contract.cpp)记录机器、占地和端口，另列设备与分组选择、回流和共享输入等约束。[分轮分配](../src/compiler/search/budget.hpp)扣除首轮与已用额度，再分配给不同起点。每一轮按固定顺序汇总成功率、失败原因与改进量，不让线程返回的先后顺序参与决策。
+
+**流体**　[游戏采集](../mods/factorycc/scripts/fluid_ports.lua)分别保存设备角色、接口方向、流体箱序号、连接类别和温度约束。[设备排布](../src/compiler/placement/fluid_rows.hpp)可以并列串接具有贯通流体箱的设备，在端部或机列间接管。[连通复核](../src/compiler/routing/fluids.hpp)合并双向连通域，单向口保留方向。每个独立网络都要能按方向把实际供应分配给对应负载。
+
+**保质期**　[新鲜度估算](../src/compiler/routing/freshness.hpp)按易腐原料数量加权，考虑工时、刷新和固定腐烂比例。设目标满鲜当量为 R、入口新鲜度为 f、寿命为 L、运输时间为 t、平均额外排队件数为 B。外供农业科技包的实际输入量为 `(R + B/L) / (f - t/L)`，分母必须为正。按修正后的实际件数复核物流与限额。设计中的生产合同仍保留原规划。[过滤清理](../src/compiler/routing/cleanup.hpp)为机器和物流末端设置独立出口，逐段核对取放点、供电和占格。
+
+**回流与启动**　[物料图](../include/fcc/model/circulation.hpp)从单批毛投入、毛产出识别强连通分量。[计划导入](../src/compiler/planner/planner.cpp)从持续原料出发推导可开机工序，再从可用的消耗端与出口反向检查伴生成品是否能排走。对可独立加工、固定数量的双概率产物，若回流确定净增并能由库存信号控制上游，按二项分布求达到指定成功概率的最小试验次数。按每次最大伴生产量折算缓冲，结合实测每箱格数、堆叠、在制量和同时入箱的机械臂数量，校验实际停料门限。外部投料只保留开机所需的项。启动清单与稳态流量分开。中间加工不会自动解除下游堵塞。
+
+**随机产出与持续生产**　[产物分布](../include/fcc/model/probability.hpp)按单次完工抽一个共享值，每个产物单独做独立概率、数量范围和额外件数抽取。生产力完工重新抽取并扣除豁免量。[波动计算](../src/compiler/assessment/variability.cpp)利用区间交集计算协方差，分开报告期望、波动和缓冲耗尽时间。[模拟](../src/compiler/assessment/events.cpp)只推进到下一个完工、到货、取料或过期事件，按物料汇总在途量和库存。候选共用种子，重放执行相同评估。模拟在事件上限处显式标记截断，不能代替逐格物流和实际游戏验收。
 
 **库存与布线**　[库存规则](../include/fcc/model/retention.hpp)区分首次取用、回路在制量和外排保留量。[回流控制](../src/compiler/routing/inventory.hpp)按实际物流顺序分配首机、放开取料和控制补料。布线前先预留固定通道，再检查可变出口。可反向的出口被占用时，[搜索](../src/compiler/search/fit.hpp)在当前试排预算中重建候选，重新核对首机与投料点。静态复核不能替代空机启动与堵塞恢复测试。
 
@@ -26,7 +34,7 @@ FCC 的输入是已经求解的生产计划。物理搜索需要决定机组怎�
 
 **方案选择**　[建造清单](../mods/factorycc/scripts/construction.lua)包括当前游戏的可用配方和标准采集设备。对相同外形及进料约束下的完整方案，[经济核算](../src/model/economy.cpp)展开用料，[排序](../include/fcc/economy.hpp)比较面积、布局采集工时相对各自最小值的增幅，优先缩小较大的一项。只有相同的未估价清单才能相互抵消。功率在报告中另列。
 
-**回归检查**　[启动判定](../tests/startup.cpp)覆盖概率联产、前后多步转化、预置与自然积累。[完整编译](../tests/placement.cpp)从生产 IR 到成品蓝图，重放检查投料、保留量、逐机覆盖和签名。[经济核算](../tests/economy.cpp)核对资源展开与排序。
+**回归检查**　[启动判定](../tests/startup.cpp)覆盖概率分位数、联产、多步转化、投料与自然积累。[事件测试](../tests/events.cpp)核对断料、堵塞、恢复与启动量。[完整编译](../tests/placement.cpp)从生产 IR 到成品蓝图，重放检查矩形设备、流体分网、新鲜度、投料、保留量、逐机覆盖和签名。[搜索测试](../tests/search.cpp)核对预算和复现性。[经济核算](../tests/economy.cpp)核对资源展开与排序。
 
 **粗布线**　[CPU 路径](../src/compiler/routing/channel.cpp)与 [CUDA 内核](../src/compiler/cuda/guide.cu)都可以计算反向距离场。设置 `off` 会跳过这一步。选择 `cpu` 或 `cuda` 后，详细布线、布局和结果复核仍在 CPU 上运行。
 
