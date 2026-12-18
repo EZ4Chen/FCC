@@ -97,7 +97,7 @@ J measurementLayout(const Result& result){
 J Evaluation::run(const Result& result,const Progress& progress,Clock::time_point deadline)const{
     ensure(available(),fcc::tr("未配置 FactoryBench","FactoryBench is not configured"));
     auto expired=[&]{
-        return Issue("FB_TIMEOUT",fcc::tr("FactoryBench 验收超过 ","FactoryBench stopped after exceeding the time limit of ")+to_string(timeout.count())+fcc::tr(" 秒，已停止本次验收。"," seconds."),
+        return Issue(Outcome::Failed,"FB_TIMEOUT",fcc::tr("FactoryBench 验收超过 ","FactoryBench stopped after exceeding the time limit of ")+to_string(timeout.count())+fcc::tr(" 秒，已停止本次验收。"," seconds."),
                      {{"timeout_seconds",timeout.count()}});
     };
     ensure(!progress.stop.stop_requested(),fcc::tr("验收中止","Acceptance cancelled"));

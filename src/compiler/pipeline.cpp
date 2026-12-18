@@ -170,6 +170,13 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         J lane,exit,closest;
         int reversed=0,routed=0;
         for(auto& e:search.at("trace")){
+            if(e.at("phase")=="unsupported"){
+                auto id=str(e.at("module"));
+                if(e.contains("net"))throw Issue(Outcome::Unsupported,"FLUID_PORT",
+                    fcc::localizedFormat("工序 {} 的流体 {} 缺少可映射的接口。","No supported port for fluid {1} in step {0}.",id,str(e.at("net"))),e);
+                throw Issue(Outcome::Unsupported,"SOLID_PORTS",
+                    fcc::tr("当前无法布置这组物料进出口，工序 ","Unsupported combination of item ports in step ")+id,e);
+            }
             if(e.at("phase")=="infeasible"&&e.value("reason","")=="transfer capacity"){
                 auto d=e.at("capacity");
                 d["attempts"]=search.at("attempts");
@@ -180,9 +187,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                     d.at("input_rate").get<double>(),d.at("output_rate").get<double>(),
                     d.at("required_positions").get<double>(),d.at("available_positions").get<int>());
                 if(d.at("automatic_discharge")==true)message+=fcc::tr("自动出料箱的取出能力也不足。"," The automatic discharge bin also lacks pickup capacity.");
-                throw Issue("TRANSFER_CAPACITY",move(message),move(d));
+                throw Issue(Outcome::Infeasible,"TRANSFER_CAPACITY",move(message),move(d));
             }
-            if(e.value("reason","")=="machine footprint")throw Issue("AREA_LIMIT",fcc::tr("仅生产机器的占地已超过面积上限","Production machines alone exceed the area limit"),
+            if(e.value("reason","")=="machine footprint")throw Issue(Outcome::Infeasible,"AREA_LIMIT",fcc::tr("仅生产机器的占地已超过面积上限","Production machines alone exceed the area limit"),
                 {{"machine_area",e.at("machine_area")},{"limit",e.at("limit")}});
             if(e.contains("error"))++failures[str(e.at("error"))];
             if(e.at("phase")=="incomplete"&&e.value("feasible_seen",0)>0&&
@@ -213,7 +220,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         J shortage;
         for(auto& e:search.at("trace"))if(e.contains("required_rate")&&e.value("error","").starts_with("fresh science")&&
            (shortage.is_null()||e.at("required_rate")<shortage.at("required_rate")))shortage=e;
-        if(!shortage.is_null())throw Issue("FRESH_SCIENCE_CAPACITY",fcc::localizedFormat(
+        if(!shortage.is_null())throw Issue(Outcome::SearchExhausted,"FRESH_SCIENCE_CAPACITY",fcc::localizedFormat(
             "保持研究目标需 {} 至少 {:.6g} 件/秒，{}仅 {:.6g} 件/秒。","To maintain the research target, {} must reach {:.6g}/s. The {} is only {:.6g}/s.",str(shortage.at("net")),
             shortage.at("required_rate").get<double>(),shortage.at("error")=="fresh science input limit"?fcc::tr("指定上限","specified limit"):
             shortage.at("error")=="fresh science production deficit"?fcc::tr("已分配的厂内供给","allocated internal supply"):fcc::tr("当前物流能力","current transport capacity"),
@@ -232,14 +239,14 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         string remaining=search.at("equipment_limited").get<bool>()?fcc::tr("搜索预算内还有未试排的设备或机数组合。","Some equipment or machine counts were not tried within the search budget."):"";
         if(!closest.is_null()){
             details["closest_branch"]=closest;
-            throw Issue("INSUFFICIENT_SAMPLES",fcc::localizedFormat(
+            throw Issue(Outcome::SearchExhausted,"INSUFFICIENT_SAMPLES",fcc::localizedFormat(
                 "已找到可行布局。单个搜索分支最多有 {} 次通过静态复核，其中 {} 个布局不同，未达到所需的 {} 次。","Feasible layout found. The best branch passed static verification {} times with {} distinct layouts, below the required {} passes.",
                 closest.at("feasible_seen").get<int>(),closest.at("unique_layouts").get<int>(),config.at("samples").get<int>())+remaining,
                 move(details));
         }
         if(!lane.is_null()){
             details.update(lane);
-            throw Issue("CATALYST_LANE_CAPACITY",fcc::localizedFormat("已试排的方案中，催化剂 {} 回流需要 {:.9g} 件/秒，超过所选传送带的单侧容量 {:.9g} 件/秒。","In the layouts tried, returning catalyst {} requires {:.9g}/s. One lane of the selected belt can carry {:.9g}/s.",
+            throw Issue(Outcome::SearchExhausted,"CATALYST_LANE_CAPACITY",fcc::localizedFormat("已试排的方案中，催化剂 {} 回流需要 {:.9g} 件/秒，超过所选传送带的单侧容量 {:.9g} 件/秒。","In the layouts tried, returning catalyst {} requires {:.9g}/s. One lane of the selected belt can carry {:.9g}/s.",
                 str(lane.at("material")),lane.at("required_rate").get<double>(),lane.at("available_rate").get<double>())+remaining,
                 move(details));
         }
@@ -288,7 +295,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
             details["reversal_attempts"]=reversed;
             details["routing_attempts"]=routed;
         }
-        throw Issue("NO_LAYOUT",fcc::tr("本次预算内没有完整可行的布局","No complete feasible layout found within this budget")+(cause.empty()?string{}:fcc::tr("。常见原因是",". Common cause: ")+cause)+fcc::tr("。",". ")+remaining,move(details));
+        throw Issue(Outcome::SearchExhausted,"NO_LAYOUT",fcc::tr("预算内未找到完整布局","No complete layout found within budget")+(cause.empty()?string{}:fcc::tr("。最常见的阻碍是",". Most frequent obstacle: ")+cause)+fcc::tr("。",". ")+remaining,move(details));
     }
     for(size_t i=1;i<frontier.size();++i)ensure(frontier.at(i-1).at("body_area")<frontier.at(i).at("body_area")&&
         frontier.at(i-1).at("variable_us")>frontier.at(i).at("variable_us"),fcc::tr("主体面积与采集工时前沿无效","Invalid Pareto frontier for area and acquisition time"));

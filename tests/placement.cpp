@@ -85,7 +85,9 @@ void exercise(const J& hw){
         internal["nets"]["part"]=item();
         internal["nets"]["done"]=item(0,1.);
         rejected=false;
-        try{compiler.prepare(internal);}catch(const std::exception&){rejected=true;}
+        try{compiler.prepare(internal);}catch(const fcc::Issue& e){
+            rejected=e.outcome==fcc::Outcome::Unsupported&&e.code=="QUALITY_ROUTING";
+        }
         check(rejected,"upgraded products credited to a normal ingredient");
         high["modules"][0]["quality"]="";
         bool invalid=false;

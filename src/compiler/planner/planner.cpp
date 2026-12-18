@@ -49,6 +49,11 @@ const J& list(const J& v){
 string quality(const J& v){
     return v.contains("quality_proto")&&!v.at("quality_proto").is_null()?v.at("quality_proto").value("name","normal"):"normal";
 }
+void materialQuality(const J& item,const string& key){
+    if(auto grade=quality(item);grade!="normal")throw Issue(Outcome::Unsupported,"MATERIAL_QUALITY",
+        fcc::tr("物料仅按普通品质规划，当前指定了 ","Material planning requires normal quality. Requested ")+key+" / "+grade,
+        {{"material",key},{"quality",grade}});
+}
 J modules(const J& machine,const J& measured,const string& key){
     using Key=pair<string,string>;
     map<Key,int64_t> want,got;
@@ -159,7 +164,7 @@ struct Reader {
                 if(field!="ingredients")r[key]+=amount(v.at("amount"),key,boundary);
                 continue;
             }
-            ensure(quality(v)=="normal",fcc::tr("物料品质不支持 ","Unsupported material quality: ")+key);
+            materialQuality(v,key);
             double value=amount(v.at("amount"),key,boundary);
             if(!value)continue;
             if(kind=="fluid")key=fluidName(key,field=="ingredients"&&node.contains("recipe")&&node.at("recipe").contains("temperatures")?
@@ -189,6 +194,7 @@ struct Reader {
             }
             auto& proto=row.at("proto");
             auto key=str(proto.at("name")),kind=proto.value("category","item");
+            if(kind=="item")materialQuality(row,key);
             if(!one(kind,{"item","fluid"})&&!(kind=="entity"&&serviceKey(key))){virtualGoal=key;continue;}
             if(kind=="fluid")key=fluidName(key);
             if(row.contains("amount")&&row.at("amount")!=0){
@@ -198,7 +204,7 @@ struct Reader {
                 if(!consumes&&kind=="entity"&&key=="custom-silo-rocket"&&!outputs.contains(key))outputs[key]=solved;
                 const auto& flow=consumes?inputs:outputs;
                 if(directed&&(!flow.contains(key)||!nearly(flow.at(key),solved,1.e-5)))
-                    throw Issue("FP_FLOW_MISMATCH",fcc::tr("FP 目标与顶层求解流量不一致 ","FP target differs from the top-level solution for ")+key+fcc::tr("，请重新求解。",". Solve the plan again."),
+                    throw Issue(Outcome::Infeasible,"FP_FLOW_MISMATCH",fcc::tr("FP 目标与顶层求解流量不一致 ","FP target differs from the top-level solution for ")+key+fcc::tr("，请重新求解。",". Solve the plan again."),
                                 {{"material",key},{"item",solved},{consumes?"input":"output",flow.contains(key)?flow.at(key):0.}});
                 if(consumes)intake[key]=solved;
                 else goals[key]=solved;
@@ -206,12 +212,12 @@ struct Reader {
             }
             auto d=row.value("definition",J::object());
             if(d.value("amount",0.)>0||d.value("belt_count",0.)>0)
-                throw Issue("FP_UNSOLVED_TARGET",fcc::tr("目标 ","Target ")+key+fcc::tr(" 已设置，但 FP 的求解产量为零或缺失。请检查产线是否启用并重新求解。"," is set, but the solved FP rate is zero or missing. Check that the line is enabled and solve again."),
+                throw Issue(Outcome::Infeasible,"FP_UNSOLVED_TARGET",fcc::tr("目标 ","Target ")+key+fcc::tr(" 已设置，但 FP 的求解产量为零或缺失。请检查产线是否启用并重新求解。"," is set, but the solved FP rate is zero or missing. Check that the line is enabled and solve again."),
                             {{"material",key},{"requested",d.value("amount",0.)},{"belts",d.value("belt_count",0.)},{"solved",0}});
             zero=key;
         }
         if(!virtualGoal.empty())
-            throw Issue("FP_VIRTUAL_TARGET",fcc::tr("缺少目标 ","Missing equipment for target ")+virtualGoal+fcc::tr(" 对应的可实测生产设备。"," that can be measured in the game."),{{"material",virtualGoal}});
+            throw Issue(Outcome::Unsupported,"FP_VIRTUAL_TARGET",fcc::tr("缺少目标 ","Missing equipment for target ")+virtualGoal+fcc::tr(" 对应的可实测生产设备。"," that can be measured in the game."),{{"material",virtualGoal}});
         if(directed){
             for(auto& v:list(floor.at("products"))){
                 auto& proto=v.at("proto");
@@ -236,8 +242,8 @@ struct Reader {
         }
         for(auto& [k,q]:intake)nets.at(k)["consumption_target"]=q;
         if(outputs.empty()&&intake.empty()){
-            if(!zero.empty())throw Issue("FP_ZERO_TARGET",fcc::tr("目标 ","Target ")+zero+fcc::tr(" 的产量为零。请在 FP 中填写大于零的目标产量并求解。"," has zero output. Enter a positive target in FP and solve again."),{{"material",zero}});
-            throw Issue("FP_NO_TARGET",fcc::tr("FP 未导出产物或消耗目标。请检查工厂目标并重新求解。","FP exported no products or consumption targets. Check the factory targets and solve again."));
+            if(!zero.empty())throw Issue(Outcome::Infeasible,"FP_ZERO_TARGET",fcc::tr("目标 ","Target ")+zero+fcc::tr(" 的产量为零。请在 FP 中填写大于零的目标产量并求解。"," has zero output. Enter a positive target in FP and solve again."),{{"material",zero}});
+            throw Issue(Outcome::Infeasible,"FP_NO_TARGET",fcc::tr("FP 未导出产物或消耗目标。请检查工厂目标并重新求解。","FP exported no products or consumption targets. Check the factory targets and solve again."));
         }
         for(auto& [k,_]:objectives)outputs.erase(k);
         return outputs;
@@ -322,17 +328,17 @@ struct Reader {
             const auto& data=snap.at("evaluated").at(key);
             const auto& proto=data.at("prototype");
             const auto& raw=data.contains("operation")?data.at("operation"):snap.at("recipes").at(recipe);
-            if(!raw.value("enabled",true))throw Issue("RECIPE_LOCKED",
+            if(!raw.value("enabled",true))throw Issue(Outcome::Infeasible,"RECIPE_LOCKED",
                 fcc::tr("当前阵营尚未解锁所选配方 ","The force has not unlocked the selected recipe: ")+recipe);
             if(snap.contains("hardware")&&snap.at("hardware").contains("locked")){
                 auto& locked=snap.at("hardware").at("locked");
                 auto name=str(proto.at("name"));
-                if(locked.contains(name))throw Issue("MACHINE_LOCKED",
+                if(locked.contains(name))throw Issue(Outcome::Infeasible,"MACHINE_LOCKED",
                     fcc::tr("当前阵营尚未解锁计划设备 ","The force has not unlocked the planned machine: ")+name);
             }
             bool towers=row.contains("beacon")&&!row.at("beacon").is_null()&&row.at("beacon").value("amount",0.)!=0;
             if(towers!=data.contains("beacon"))
-                throw Issue("BEACON_CAPTURE",recipe+fcc::tr(" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。"," lacks beacon measurements matching the plan. Export a new snapshot with the current mod."),{{"line",key}});
+                throw Issue(Outcome::Failed,"BEACON_CAPTURE",recipe+fcc::tr(" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。"," lacks beacon measurements matching the plan. Export a new snapshot with the current mod."),{{"line",key}});
             ensure(proto.at("name")==machine.at("proto").at("name")&&quality(machine)==proto.value("quality","normal"),
                    recipe+fcc::tr(" 机器或品质与采集结果不符"," has a different machine or quality from the snapshot"));
             double effect=amount(data.value("quality_probability",0.),recipe,true);
@@ -357,7 +363,7 @@ struct Reader {
             if(data.contains("research_bonus")&&factory.contains("productivity_boni")&&factory.at("productivity_boni").contains(recipe)){
                 auto requested=factory.at("productivity_boni").at(recipe).get<double>()/10000.;
                 auto measured=data.at("research_bonus").get<double>();
-                if(!nearly(requested,measured,1.e-6))throw Issue("FP_PRODUCTIVITY_MISMATCH",
+                if(!nearly(requested,measured,1.e-6))throw Issue(Outcome::Infeasible,"FP_PRODUCTIVITY_MISMATCH",
                     fcc::localizedFormat("{} 的 FP 手动科技生产力为 {:.4g}%，当前阵营实测为 {:.4g}%。请在 FP 恢复阵营值或完成对应研究后重新求解。",
                     "{} has an FP research override of {:.4g}%, but the current force has {:.4g}%. Restore the force value in FP or complete the research, then solve again.",recipe,requested*100,measured*100),
                     {{"recipe",recipe},{"planned",requested},{"measured",measured}});
@@ -516,7 +522,7 @@ struct Reader {
             auto& m=op.module;
             auto& spec=m.at("silo");
             auto part=str(spec.at("part"));
-            if(inputs.contains(part))throw Issue("SILO_EXTERNAL_PARTS",fcc::tr(
+            if(inputs.contains(part))throw Issue(Outcome::Infeasible,"SILO_EXTERNAL_PARTS",fcc::tr(
                 "火箭组件无法送入发射井。请在 FP 中加入同一发射井的组件生产工序，消除外购组件后重新求解。",
                 "Rocket parts cannot be delivered into a silo. Add its parts recipe in FP and solve without external rocket parts."),{{"material",part}});
             if(m.at("recipe")==spec.at("recipe"))sources[part].push_back(&op);
@@ -920,7 +926,8 @@ J lower(const J& snapshot){
                fcc::tr("请导入包含配方和实测设备的 Planner 快照，或 FactoryCC 生产 IR","Import a Planner snapshot containing recipes and measured equipment, or FactoryCC production IR"));
         ir=Reader(snapshot).read();
     }
-    ensure(snapshot.value("logistics","auto")=="auto",fcc::tr("不支持固定物流网络","Fixed logistics networks are unsupported"));
+    if(snapshot.value("logistics","auto")!="auto")throw Issue(Outcome::Unsupported,"FIXED_LOGISTICS",
+        fcc::tr("不支持固定物流网络","Fixed logistics networks are unsupported"));
     if(!ir.contains("space"))ir["space"]="free";
     if(!ir.contains("search"))ir["search"]="joint";
     if(!ir.contains("logistics"))ir["logistics"]="auto";

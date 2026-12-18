@@ -18,9 +18,11 @@ local function fail(c,message,response,op)
   if request and request.op=="verify" then
     request={settings=c.last_compile and c.last_compile.settings,accept=request.accept}
   end
-  D.record(c.index,op,message,response and response.diagnostic,snapshots[c.index] or c.capture_input,request)
+  local detail=response and response.diagnostic
+  D.record(c.index,op,message,detail,snapshots[c.index] or c.capture_input,request)
   c.capture_input=nil
-  c.error=message
+  c.notice=detail and detail.title
+  c.error=c.notice and c.notice.." · "..message or message
   c.capturing=nil
   c.pending=nil
   c.poll_at=nil
@@ -203,7 +205,7 @@ local function status(c,p)
   end
   c.poll_at=nil
   c.stage=nil
-  if p.state=="failed" then
+  if p.state=="rejected" or p.state=="exhausted" or p.state=="failed" then
     fail(c,p.error or tr("编译任务失败。","Compilation failed."),p,c.submitting.op)
     return true
   end

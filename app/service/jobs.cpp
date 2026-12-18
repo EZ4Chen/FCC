@@ -166,7 +166,7 @@ struct Jobs::State {
                         result->summary[k]=previous->summary.at(k);
                 }
                 if(result->report.at("passed")!=true)
-                    problem=describe(Issue("ASSESSMENT_FAILED",fcc::tr("蓝图未通过验收，请检查报告中的产量和控制记录。","The blueprint failed acceptance. Check the output and control logs in the report.")));
+                    problem=describe(Issue(Outcome::Failed,"ASSESSMENT_FAILED",fcc::tr("蓝图未通过验收，请检查报告中的产量和控制记录。","The blueprint failed acceptance. Check the output and control logs in the report.")));
             }catch(const exception& e){
                 if(stop.stop_requested())return;
                 result.reset();problem=describe(e);
@@ -179,7 +179,10 @@ struct Jobs::State {
             }else if(result){
                 job->stage=result->report.at("passed")==true?fcc::tr("已完成","Completed"):fcc::tr("验收未通过","Acceptance failed");
                 job->output=move(result);
-            }else job->error=str(problem.at("error"));
+            }else{
+                job->error=str(problem.at("error"));
+                if(problem.contains("title"))job->stage=str(problem.at("title"));
+            }
             job->problem=move(problem);
             while(scope.tasks.size()>Scope::history)scope.tasks.pop_front();
             active.reset();
@@ -247,8 +250,15 @@ struct Jobs::State {
             J r={{"job_id",job.name},{"stage",job.stage},{"state",job.done?"done":"running"},
                  {"elapsed_ms",job.done?job.elapsedMs:elapsed(job.start)}};
             if(job.batches)r["progress"]={{"attempts",job.attempts},{"completed",job.completed},{"batches",job.batches}};
-            if(!job.problem.is_null())r["diagnostic"]=job.problem;
-            if(!job.error.empty())r.update(J{{"state","failed"},{"error",job.error}});
+            if(!job.problem.is_null()){
+                r["diagnostic"]=job.problem;
+                r["outcome"]=job.problem.at("outcome");
+            }else if(job.done)r["outcome"]="success";
+            if(!job.error.empty()){
+                auto& outcome=job.problem.at("outcome");
+                r["state"]=outcome=="failed"?"failed":outcome=="search_exhausted"?"exhausted":"rejected";
+                r["error"]=job.error;
+            }
             else if(job.done){
                 r.update(J{{"result_id",job.result},{"summary",job.output->summary},{"assessment",job.output->report}});
             }
@@ -282,7 +292,8 @@ J Jobs::call(const string& peer,int player,const string& sid,const string& rid,c
     auto stage=requestStage(op);
     auto explain=[&](const exception& e,const string& kind){
         auto detail=diagnostic(peer,op,stage,state->gpu,e,elapsed(start));
-        J r=failed(str(detail.at("error")),kind);
+        J r=failed(str(detail.at("error")),detail.at("outcome")=="failed"?kind:"rejected");
+        r["outcome"]=detail.at("outcome");
         if(op=="hello")r.update(buildInfo());
         r["diagnostic"]=move(detail);return r;
     };
@@ -290,7 +301,7 @@ J Jobs::call(const string& peer,int player,const string& sid,const string& rid,c
         auto r=state->handle(peer,player,sid,rid,body);
         if(stage&&!r.at("ok").get<bool>()){
             auto kind=str(r.at("kind"));
-            return explain(Issue(kind=="build"?"BUILD_MISMATCH":kind,str(r.at("error"))),kind);
+            return explain(Issue(Outcome::Failed,kind=="build"?"BUILD_MISMATCH":kind,str(r.at("error"))),kind);
         }
         return r;
     }catch(const exception& e){

@@ -445,7 +445,7 @@ return Locale.view(function(tr,lang)
     if export.visible~=(r~=nil) then export.visible=r~=nil end
     if r then
       local d=r.diagnostic
-      export.tooltip=d.id.."   "..d.stage.."\n"..d.error..tr("\n保存到 script-output/factorycc/reports。含 Mod 清单、可用的生产快照与编译设置，不含工厂名称、备注和蓝图。仅写入本机。","\nSave locally to script-output/factorycc/reports. Includes the mod list, available production snapshot and settings. Excludes factory names, notes and blueprints.")
+      export.tooltip=d.id.."   "..(d.title or d.stage).."\n"..d.error..tr("\n保存到 script-output/factorycc/reports。含 Mod 清单、可用的生产快照与编译设置，不含工厂名称、备注和蓝图。仅写入本机。","\nSave locally to script-output/factorycc/reports. Includes the mod list, available production snapshot and settings. Excludes factory names, notes and blueprints.")
     end
   end
   function U.draw(player,s)

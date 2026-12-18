@@ -215,6 +215,12 @@ struct DirectMoves {
         }
     }
 };
+// An interface outside FCC's placement model is not a failed route.
+struct UnsupportedPorts : Blocked {
+    string module;
+    explicit UnsupportedPorts(const string& id,const string& fluid={}):
+        Blocked(fluid.empty()?"unsupported solid faces":"unmapped fluid port",-1,fluid),module(id){}
+};
 struct Problem {
     const Hardware& hw;
     DirectMoves moves;
@@ -456,7 +462,7 @@ struct Problem {
                         boxes[box]=k;
                         m.pins.push_back({k,qty,true,slot});found=true;break;
                     }
-                    if(!found)throw Blocked("unmapped fluid port "+m.key+" "+k,-1,k);
+                    if(!found)throw UnsupportedPorts(m.key,k);
                     m.single=true;
                 }else{
                     auto& side=out?outputs:inputs;
@@ -496,7 +502,7 @@ struct Problem {
             int faces=m.size>=3?12-int(outputs.size()):m.single?4:2;
             int exports=int(ranges::count_if(outputs,[](auto& pin){return pin.amount>0;}));
             if(!m.ejection&&((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces))
-                throw Blocked("unsupported solid faces "+m.key);
+                throw UnsupportedPorts(m.key);
             stable_sort(inputs.begin(),inputs.end(),[](auto& a,auto& b){return a.amount<b.amount;});
             if(inputs.size()>=4)m.single=true;
             if(inputs.size()+outputs.size()>2&&hw.limit(2)==0)m.single=true;

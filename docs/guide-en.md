@@ -83,7 +83,7 @@ Solve the FP factory with the current force's research. Check that the recipes, 
 FP may omit the region. Check the selected planet when several match the recipes and equipment. Fulgora needs lightning protection. Connect an external heat source to heat exchangers and to heating pipes on Aquilo. Preheat a frozen factory before relying on the steady heat budget.
 
 - **Recycling and supply**. Connect every parallel input and output. Empty transfer chests can feed several belts. Recycling loops use gross rates for transport and net consumption for targets. When a factory makes and imports the same item, supply the external share specified in FP.
-- **Quality**. Build machines, modules and beacons at the specified quality. Final products can share an output across quality tiers. All tiers count toward the total and must be collected. Random upgrades feeding an intermediate step or a loop with a fixed quality requirement are unsupported.
+- **Quality**. Build machines, modules and beacons at the specified quality. Final products can share an output across quality tiers. All tiers count toward the total and must be collected. FCC does not yet support non-normal ingredients, separate targets per tier, or feeding upgraded products into another step or a loop.
 - **Rockets**. Plan rocket part production inside the same silo. Once a rocket is ready, part production waits for launch. For a base game satellite launch, include rocket assembly and the satellite supply. Leave room for the cargo landing pad. The first batch of space science may take hours to arrive.
 
 ### Power, research and perishables
@@ -98,6 +98,12 @@ Pentapod and biter eggs can hatch during a power failure or a blockage. Limiting
 
 ## Troubleshooting
 
-Select the connection status to check the backend. For errors, record the `FCC-…` ID. Local backend logs are in `%LOCALAPPDATA%\FactoryCC\logs`. **Export error report** saves a file under `script-output\factorycc\reports` in the game or downloads it from the web app. Inspect the file before sharing. It may contain the production plan, mods, equipment and settings. Import a report with a complete snapshot in the matching web app to reproduce the problem.
+- **Plan infeasible under current constraints**. Check research, machines, supplies and site limits. For fixed machine counts, FCC checks inserter capacity before trying layouts. A larger search budget cannot create more positions around a machine.
+- **Not yet supported**. This version cannot handle a requirement such as routing upgraded products back into production.
+- **Search inconclusive**. The search budget ran out before FCC could deliver a verified layout. The plan may still be feasible. Check the diagnostic for attempts and constraints.
+
+Use the `FCC-…` ID to find a record in `%LOCALAPPDATA%\FactoryCC\logs`. The backend records these three outcomes in `diagnostics-YYYY-MM-DD.jsonl` and errors or failed assessments in `errors-YYYY-MM-DD.jsonl`. Dates use UTC.
+
+**Export diagnostic report** saves a file under `script-output\factorycc\reports` in the game or downloads it from the web app. Inspect the file before sharing. It may contain the production plan, mods, equipment and settings. Import a report with a complete snapshot in the matching web app to reproduce the problem.
 
 Closing the web tab or game panel leaves a manually started backend running. Export any results you need, then close its console or press **Ctrl+C**. Use `.\FactoryCC.exe --licenses` for license notices.

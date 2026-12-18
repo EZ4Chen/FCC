@@ -1,5 +1,5 @@
 local Locale=require("scripts.locale")
--- Keep the failed revision in memory until the user asks to export it.
+-- Keep the diagnosed revision in memory until the user asks to export it.
 -- Selection and transport state never enter the report.
 local Build=require("scripts.build")
 local D={last={}}
@@ -31,7 +31,7 @@ local function clear_notes(floor)
 end
 function D.export(index)
   local tr=Locale.text(index)
-  local report=assert(D.last[index],tr("没有可导出的错误报告。","There is no error report to export."))
+  local report=assert(D.last[index],tr("没有可导出的诊断报告。","There is no diagnostic report to export."))
   local copy=helpers.json_to_table(helpers.table_to_json(report))
   local snap=copy.snapshot
   if snap then

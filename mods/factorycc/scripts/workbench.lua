@@ -454,12 +454,12 @@ return Locale.view(function(tr,lang)
     local footer=row(body)
     footer.style.horizontally_stretchable=true
     if c and c.error then
-      local l=label(footer,c.error,RED,w-(c.retry and 200 or 145))
+      local l=label(footer,c.error,c.notice and GOLD or RED,w-(c.retry and 200 or 145))
       l.style.maximal_height=60
       l.tooltip=c.error
       W.fill(footer)
       if c.retry then button(footer,tr("重试","Retry"),"cc_resume") end
-      if not c.form or c.retry then button(footer,tr("重新连接","Reconnect"),"cc_connect") else button(footer,tr("知道了","Dismiss"),"cc_ok") end
+      if not c.notice and (not c.form or c.retry) then button(footer,tr("重新连接","Reconnect"),"cc_connect") else button(footer,tr("知道了","Dismiss"),"cc_ok") end
     elseif active then
       footer.name="status"
       local stage=label(footer,progress(c),BLUE,w-110)

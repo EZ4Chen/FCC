@@ -43,9 +43,23 @@ $server.StartInfo.CreateNoWindow = $true
 $server.StartInfo.RedirectStandardOutput = $true
 $server.StartInfo.RedirectStandardError = $true
 $server.StartInfo.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $PWD.Path 'profile'
-function Request-FccApi($body, $language='zh-CN') {
-    $payload = @{ v=1; player=1; session=''; request=[guid]::NewGuid().ToString(); body=$body }
-    Invoke-RestMethod "$url/api" -Method Post -ContentType 'application/json' -Headers @{'Accept-Language'=$language} -Body (ConvertTo-Json $payload -Compress)
+function Request-FccApi($body, $language='zh-CN', $session='') {
+    $payload = @{ v=1; player=1; session=$session; request=[guid]::NewGuid().ToString(); body=$body }
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $payload -Compress -Depth 12))
+    Invoke-RestMethod "$url/api" -Method Post -ContentType 'application/json' -Headers @{'Accept-Language'=$language} -Body $bytes
+}
+function Test-FccOutcome($plan, $state, $outcome) {
+    $job = Request-FccApi @{op='compile'; accept='static'; snapshot_id=$plan.snapshot_id; settings=$plan.settings} 'en' $hello.session
+    if (-not $job.job_id) { throw "Job not accepted: $($job.error)" }
+    do {
+        $result = Request-FccApi @{op='status'; job_id=$job.job_id} 'en' $hello.session
+    } while ($result.state -eq 'running')
+    if ($result.state -ne $state -or $result.outcome -ne $outcome -or
+        ($state -eq 'done') -ne [bool]$result.result_id -or
+        ($state -ne 'done' -and ($result.diagnostic.outcome -ne $outcome -or -not $result.diagnostic.title))) {
+        throw "Expected $state / $outcome, received $($result.state) / $($result.outcome) $($result.error)"
+    }
+    return $result
 }
 [void]$server.Start()
 try {
@@ -98,6 +112,24 @@ try {
         $health.build -cne $info.build -or $health.commit -cne $info.commit) {
         throw 'Matching client and service did not agree'
     }
+    $example = (Invoke-WebRequest "$url/example.json" -UseBasicParsing).Content
+    $fixed = $example.Insert($example.LastIndexOf('}'), ',"logistics":"fixed"')
+    $unsupported = Request-FccApi @{op='prepare'; document=$fixed} 'en' $hello.session
+    if ($unsupported.kind -ne 'rejected' -or $unsupported.outcome -ne 'unsupported' -or
+        $unsupported.diagnostic.title -ne 'Not yet supported') { throw 'Unsupported plan reported as a failure' }
+    $bad = Request-FccApi @{op='prepare'; document='{'} 'en' $hello.session
+    if ($bad.outcome -ne 'failed' -or $bad.diagnostic.code -ne 'INVALID_JSON') { throw 'Malformed document reported as a plan decision' }
+    $plan = Request-FccApi @{op='prepare'; document=$example} 'en' $hello.session
+    if (-not $plan.snapshot_id) { throw $plan.error }
+    $plan.settings.fixed_machines = $true
+    $plan.settings.optimization = @{mode='manual'; islands=1; workers=1; rounds=0; passes=32; samples=2; seed=1; max_area=1}
+    $limit = Test-FccOutcome $plan 'rejected' 'infeasible'
+    if ($limit.diagnostic.code -ne 'AREA_LIMIT' -or $limit.diagnostic.context.attempts -ne 0) { throw 'Site limit did not stop search' }
+    $plan.settings.optimization.Remove('max_area')
+    $plan.settings.optimization.passes = 1
+    [void](Test-FccOutcome $plan 'exhausted' 'search_exhausted')
+    $plan.settings.optimization.passes = 32
+    [void](Test-FccOutcome $plan 'done' 'success')
 } finally {
     if (-not $server.HasExited) { $server.Kill() }
     $server.WaitForExit()

@@ -25,10 +25,13 @@ using namespace std;
 namespace fs = std::filesystem;
 using J = nlohmann::json;
 using Clock = chrono::steady_clock;
+enum class Outcome { Infeasible, Unsupported, SearchExhausted, Failed };
 struct Issue : invalid_argument {
+    Outcome outcome;
     string code;
     J details;
-    Issue(string key,string text,J data=J::object()):invalid_argument(move(text)),code(move(key)),details(move(data)){}
+    Issue(Outcome result,string key,string text,J data=J::object()):
+        invalid_argument(move(text)),outcome(result),code(move(key)),details(move(data)){}
 };
 struct Progress {
     function<void(string)> stage;

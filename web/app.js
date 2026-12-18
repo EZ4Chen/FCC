@@ -53,13 +53,16 @@ const notify=message=>{
   toast.textContent=message;toast.hidden=false
   toast.timer=setTimeout(()=>toast.hidden=true,3600)
 }
-function message(text=''){$('message').hidden=!text;$('message').textContent=text}
+function message(text='',notice=false){
+  const panel=$('message')
+  panel.hidden=!text;panel.textContent=text;panel.classList.toggle('notice',notice)
+}
 function showError(error,assessment){
   const ctx=state.attempt||{}
   const d=error.diagnostic||{id:'FCC-W-'+crypto.randomUUID().slice(0,12),operation:ctx.op||'web',
     stage:ctx.op==='prepare'?tr('读取计划文件','Reading plan file'):tr('网页操作','Web action'),code:'web.failed',error:error.message,source:'web',utc:new Date().toISOString()}
-  message(d.stage+' · '+d.error)
-  const save=action(tr('导出错误报告','Export error report'),()=>{
+  message((d.title||d.stage)+' · '+d.error,!!d.title)
+  const save=action(tr('导出诊断报告','Export diagnostic report'),()=>{
     const record={schema:'factorycc.diagnostic.v1',diagnostic:d,client,settings:ctx.settings,accept:ctx.accept,assessment}
     const doc=ctx.source
     const data=doc?.schema==='factorycc.diagnostic.v1'?doc.snapshot:doc?.schema==='factorycc.synthesis.v1'?doc.production:doc
@@ -511,8 +514,12 @@ async function submit(verify){
   while(true){
     r=await api('status',{job_id:job.job_id})
     if(r.job_id!==state.job)throw Error(tr('结果与当前任务不匹配','Result does not match the current job'))
-    if(r.state==='failed')throw Object.assign(Error(r.error),{diagnostic:r.diagnostic})
+    if(r.state==='rejected'||r.state==='exhausted'){
+      showError({diagnostic:r.diagnostic});showSummary()
+      return
+    }
     if(r.state==='done')break
+    if(r.state!=='running')throw Object.assign(Error(r.error),{diagnostic:r.diagnostic})
     showProgress(r)
     await new Promise(resolve=>setTimeout(resolve,performance.now()-started<1000?80:350))
   }

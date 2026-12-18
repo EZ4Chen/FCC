@@ -308,6 +308,11 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
             auto& plant=plants.emplace_back(Plant{selection,move(problem)});
             plant.problem.guidance=guide;
             plant.problem.compareGuides=compare;
+        }catch(const UnsupportedPorts& e){
+            reject(selection,e);
+            auto& event=trace.back();
+            event["module"]=e.module;
+            if(ir.value("fixed_machines",true))event["phase"]="unsupported";
         }catch(const Blocked& e){
             if(ir.value("fixed_machines",true))throw;
             reject(selection,e);

@@ -232,7 +232,8 @@ void validate(const J& ir){
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
     ensure(!ir.contains("optimize_beacons")||ir.at("optimize_beacons").is_boolean(),fcc::tr("插件塔自动优化开关无效","Invalid automatic beacon optimization switch"));
-    ensure(ir.at("planet")!="platform",fcc::tr("该场地尚不支持","Unsupported surface"));
+    if(ir.at("planet")=="platform")throw Issue(Outcome::Unsupported,"SPACE_PLATFORM",
+        fcc::tr("当前仅支持地面工厂。","Only ground factories are supported."));
     bool cold=ir.at("planet")=="aquilo";
     double heat=0;
     if(ir.contains("heat")){
@@ -252,8 +253,10 @@ void validate(const J& ir){
     }else ensure(!cold,fcc::tr("玄冥星需要防冻热量数据，请重新采集","Aquilo needs heating data. Capture the plan again."));
     if(ir.contains("eligible_planets")){
         const auto& eligible=ir.at("eligible_planets");
-        ensure(eligible.is_array()&&ranges::find(eligible,ir.at("planet"))!=eligible.end(),
-               fcc::tr("所选星球不符合工序或设备条件","Selected planet does not meet recipe or equipment conditions"));
+        ensure(eligible.is_array(),fcc::tr("星球列表格式无效","Invalid planet list"));
+        if(ranges::find(eligible,ir.at("planet"))==eligible.end())
+            throw Issue(Outcome::Infeasible,"PLANET_CONSTRAINT",
+                        fcc::tr("所选星球不符合工序或设备条件","Selected planet does not meet recipe or equipment conditions"));
     }
     if(ir.contains("startup")){
         ensure(ir.at("fixed_machines")==true,fcc::tr("闭环初始投料需要固定 Planner 机数","An initial charge for a loop requires fixed Planner machine counts"));
@@ -316,7 +319,7 @@ void validate(const J& ir){
                        !str(effect.at("entity")).empty(),fcc::tr("孵化与腐烂结果冲突 ","Conflicting hatch and spoil results for ")+k);
                 number(effect.at("items_per_trigger"),1,INT_MAX,k);
             }else if(life.at("trigger")==true)
-                throw Issue("SPOIL_TRIGGER",fcc::tr("物料 ","Material ")+k+fcc::tr(" 过期会触发事件，不能按普通腐烂物清理。"," triggers an event on expiry and cannot use normal spoilage removal."));
+                throw Issue(Outcome::Unsupported,"SPOIL_TRIGGER",fcc::tr("物料 ","Material ")+k+fcc::tr(" 过期会触发事件，不能按普通腐烂物清理。"," triggers an event on expiry and cannot use normal spoilage removal."));
         }
         double supply=positive(v.at("supply"),k,true),demand=positive(v.at("demand"),k,true);
         ensure(!supply||!demand,fcc::tr("同一物料不能同时进出厂 ","A material cannot be both imported and exported: ")+k);
@@ -334,7 +337,7 @@ void validate(const J& ir){
         delta[k]=supply;outputs|=demand>0;
     }
     ensure(!grouped||hasSurplus,fcc::tr("计划没有需要集中外排的副产物","No byproducts to route to a common outlet"));
-    if(!outputs&&objectives.empty())throw Issue("IR_NO_DEMAND",fcc::tr("生产计划中没有正的交付或消耗目标。","The plan has no positive delivery or consumption target."));
+    if(!outputs&&objectives.empty())throw Issue(Outcome::Infeasible,"IR_NO_DEMAND",fcc::tr("生产计划中没有正的交付或消耗目标。","The plan has no positive delivery or consumption target."));
     if(ir.contains("freshness")){
         ensure(ir.at("freshness").is_object(),fcc::tr("入口新鲜度必须逐项声明","Specify inlet freshness separately for each material"));
         for(auto& [k,v]:ir.at("freshness").items())
@@ -349,7 +352,9 @@ void validate(const J& ir){
             double limit=positive(v,k+fcc::tr(" 的每秒进料上限"," maximum input per second"));
             // A different measured productivity can reduce this draw. Check
             // every installed choice against the limit after rebalancing.
-            ensure(ir.at("fixed_machines")==false||rates::atMost(delta.at(k),limit),fcc::tr("原料限额低于固定计划用量 ","Input limit is below fixed plan consumption for ")+k);
+            if(ir.at("fixed_machines")==true&&!rates::atMost(delta.at(k),limit))
+                throw Issue(Outcome::Infeasible,"INPUT_LIMIT",fcc::tr("原料限额低于固定计划用量 ","Input limit is below fixed plan consumption for ")+k,
+                            {{"material",k},{"required_rate",delta.at(k)},{"available_rate",limit}});
         }
     }
     bool stochastic=false;
@@ -400,7 +405,8 @@ void validate(const J& ir){
                    fcc::tr("火箭组件不能作为外部物料搬运 ","Rocket parts cannot cross the silo boundary: ")+id);
             double q=(1.+m.at("bonus").get<double>())/parts;
             if(spec.contains("launch_speed"))
-                ensure(rates::atMost(q*crafts,count*positive(spec.at("launch_speed"),id)),fcc::tr("计划发射频率超过井数上限","Launch rate exceeds silo capacity"));
+                if(!rates::atMost(q*crafts,count*positive(spec.at("launch_speed"),id)))
+                    throw Issue(Outcome::Infeasible,"LAUNCH_CAPACITY",fcc::tr("计划发射频率超过井数上限","Launch rate exceeds silo capacity"));
             if(autoLaunch){
                 auto key=str(spec.at("payload"));
                 ensure(spec.at("platforms")==false&&spec.contains("launch_speed")&&ranges::any_of(m.at("ports"),[&](auto& pin){
@@ -451,8 +457,10 @@ void validate(const J& ir){
         }
         // A resizable request supplies a starting count. The installed IR
         // is always validated as fixed, including on independent replay.
-        ensure(ir.at("fixed_machines")==false||rates::atMost(crafts,count*(m.at("speed").get<double>()/cycle)),
-               fcc::tr("设备产能低于计划 ","Machine throughput is below plan: ")+id);
+        double capacity=count*(m.at("speed").get<double>()/cycle);
+        if(ir.at("fixed_machines")==true&&!rates::atMost(crafts,capacity))
+            throw Issue(Outcome::Infeasible,"MACHINE_CAPACITY",fcc::tr("设备产能低于计划 ","Machine throughput is below plan: ")+id,
+                        {{"module",id},{"required_rate",crafts},{"available_rate",capacity}});
         if(m.contains("equipment")){
             ensure(m.at("equipment").is_array(),fcc::tr("备选设备格式错误 ","Invalid equipment alternative: ")+id);
             for(auto& v:m.at("equipment")){
@@ -506,9 +514,11 @@ void validate(const J& ir){
             delta[k]-=positive(f.at("amount"),k)*crafts;used.insert(k);
         }
     }
-    for(auto& k:graded)ensure(!consumed.contains(k)&&nets.at(k).at("demand")>0,
-        fcc::tr("升品产物仅支持按各品质合计交付。厂内消耗或回流需明确各品质去向 ",
-                "Upgraded items can be delivered as a combined output. Internal use or feedback needs routing by quality for ")+k);
+    for(auto& k:graded)if(consumed.contains(k)||nets.at(k).at("demand")<=0)
+        throw Issue(Outcome::Unsupported,"QUALITY_ROUTING",
+            fcc::tr("升品产物仅支持按各品质合计交付。厂内消耗或回流需明确各品质去向 ",
+                    "Upgraded items can be delivered as a combined output. Internal use or feedback needs routing by quality for ")+k,
+            {{"material",k}});
     ensure(launches.size()==arrivals.size()&&ranges::all_of(launches,[&](auto& v){
         return arrivals.contains(v.first)&&nearly(arrivals.at(v.first),v.second);
     }),fcc::tr("卫星发射与地面接收量不一致","Launches differ from cargo pad arrivals"));

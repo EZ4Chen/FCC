@@ -6,7 +6,7 @@
 
 namespace fcc {
 // Local events contain no session, document, blueprint or file name. Only
-// the user-facing export attaches a reproducible copy of the failed input.
+// the user-facing export attaches a reproducible copy of the input.
 J diagnostic(const string& peer,const string& operation,const string& stage,bool cuda,
              const exception& error,double ms,J context){
     auto problem=dynamic_cast<const Issue*>(&error);
@@ -26,6 +26,17 @@ J diagnostic(const string& peer,const string& operation,const string& stage,bool
             {"error",text},{"source",peer=="web"?"web":"mod"},{"backend",FCC_VERSION},
             {"compiler",buildInfo()},{"cuda_available",cuda},{"elapsed_ms",ms},
             {"utc",format("{}T{:02}:{:02}:{:02}Z",day,now.wHour,now.wMinute,now.wSecond)}};
+    auto outcome=problem?problem->outcome:Outcome::Failed;
+    switch(outcome){
+        case Outcome::Infeasible:
+            data["outcome"]="infeasible";data["title"]=tr("当前条件下规划不可行","Plan infeasible under current constraints");break;
+        case Outcome::Unsupported:
+            data["outcome"]="unsupported";data["title"]=tr("暂不支持","Not yet supported");break;
+        case Outcome::SearchExhausted:
+            data["outcome"]="search_exhausted";data["title"]=tr("本次搜索未出解","Search inconclusive");break;
+        case Outcome::Failed:
+            data["outcome"]="failed";break;
+    }
     if(problem&&!problem->details.empty())context["details"]=problem->details;
     if(!context.empty())data["context"]=move(context);
     // Reporting must not replace the original error on a read-only profile.
@@ -34,7 +45,8 @@ J diagnostic(const string& peer,const string& operation,const string& stage,bool
         lock_guard lock(files);
         auto folder=appDirectory()/"logs";
         fs::create_directories(folder);
-        ofstream log(folder/("errors-"+day+".jsonl"),ios::binary|ios::app);
+        auto prefix=outcome==Outcome::Failed?"errors-":"diagnostics-";
+        ofstream log(folder/(prefix+day+".jsonl"),ios::binary|ios::app);
         log<<data.dump(-1,' ',false,J::error_handler_t::replace)<<'\n';
     }catch(const exception&){}
     return data;

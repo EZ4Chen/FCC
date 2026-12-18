@@ -753,7 +753,7 @@ void transferBounds(const J& hw){
                 {"concrete",item(78.125)},{"result",item(0,.15625)}};
     auto check=[&](const J& plan){
         try{run(plan);}catch(const Issue& e){
-            ensure(e.code=="TRANSFER_CAPACITY"&&e.details.at("attempts")==0&&
+            ensure(e.outcome==Outcome::Infeasible&&e.code=="TRANSFER_CAPACITY"&&e.details.at("attempts")==0&&
                    e.details.at("required_positions")>e.details.at("available_positions"),
                    "missing pre-search transfer proof");
             return;
@@ -761,6 +761,23 @@ void transferBounds(const J& hw){
         throw runtime_error("accepted an overloaded machine");
     };
     check(ir);
+    auto unsupported=ir;
+    for(auto key:{"byproduct","waste"}){
+        unsupported["modules"][0]["ports"].push_back(pin(key,1));
+        unsupported["nets"][key]=item(0,.15625);
+    }
+    try{
+        run(unsupported);
+        throw runtime_error("ignored unsupported port combination");
+    }catch(const Issue& e){
+        ensure(e.outcome==Outcome::Unsupported&&e.code=="SOLID_PORTS","misclassified unsupported ports");
+    }
+    auto recycling=ir;
+    recycling["modules"][0].update(J{{"machine_type","furnace"},{"machine","recycler"},{"size",{2,4}},
+        {"ejection",{0,-1}},{"cycle",.5},{"speed",.5},{"crafts",1.},
+        {"ports",{pin("result",-1),pin("copper",125),pin("steel",125),pin("circuit",125),pin("concrete",125)}}});
+    for(auto& [key,net]:recycling["nets"].items())net=key=="result"?item(1):item(0,125);
+    check(recycling);
     auto free=ir;
     free["fixed_machines"]=false;
     free["modules"][0]["count"]=2;
@@ -938,7 +955,7 @@ void equipment(const J& hw){
         run(partial);
         throw runtime_error("accepted a factory smaller than its machine");
     }catch(const Issue& e){
-        ensure(e.code=="NO_LAYOUT"&&e.details.at("equipment_limited")==true,
+        ensure(e.outcome==Outcome::SearchExhausted&&e.code=="NO_LAYOUT"&&e.details.at("equipment_limited")==true,
                "one rejected catalogue entry was treated as a universal bound");
     }
     try{run(fast);}catch(const Issue& e){if(e.code=="AREA_LIMIT"&&e.details.at("machine_area")==9)return;throw;}
@@ -948,6 +965,14 @@ void equipment(const J& hw){
 int main(){
     try{
         auto example=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON"));
+        auto qualityTarget=example;
+        qualityTarget["planner"]["products"][0]["quality_proto"]={{"name","rare"}};
+        try{
+            Compiler({}).prepare(qualityTarget);
+            throw runtime_error("lost a fixed quality target");
+        }catch(const Issue& e){
+            ensure(e.outcome==Outcome::Unsupported&&e.code=="MATERIAL_QUALITY","misclassified a quality target");
+        }
         supplies(example.at("hardware"));
         limitedEquipment(example);
         transferBounds(example.at("hardware"));

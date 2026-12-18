@@ -37,6 +37,7 @@ input[type=range]{width:100%;height:6px;display:block;margin:13px auto 12px}inpu
 .submit{border-top:1px solid var(--line);padding:14px 21px 18px}.submit .line{justify-content:space-between;margin:0 0 12px}.submit select{width:77%;margin:0;font-size:13px}
 #compile{width:100%;font-size:15px;height:43px}#compile svg{fill:currentColor;stroke-width:.6}
 #message{border-left:3px solid #be5438;color:#923a26;font-size:13px;padding:9px 10px;margin-bottom:12px;background:#fff4ef;border-radius:3px;line-height:1.65;overflow-wrap:anywhere;max-height:13vh;overflow:auto}
+#message.notice{border-left-color:#a6782b;color:#714f17;background:#fff8e9;max-height:min(32vh,270px)}
 #message small{display:block;font:12px/1.8 Consolas,monospace}
 #message button{margin-top:4px;min-height:27px;padding:3px 10px;font-size:12px}
 article{flex:1;min-width:0;padding:18px 22px 16px;display:flex;flex-direction:column}

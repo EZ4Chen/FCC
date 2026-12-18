@@ -169,7 +169,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
                 {"poles",fcc::tr("电线杆","electric poles")},{"chests",fcc::tr("交付箱","delivery chests")},
                 {"pipes",fcc::tr("管道","pipes")},{"buried_pipes",fcc::tr("地下管道","underground pipes")},
                 {"tanks",fcc::tr("储液罐","storage tanks")}};
-            throw Issue("TECH_REQUIRED",fcc::localizedFormat(
+            throw Issue(Outcome::Infeasible,"TECH_REQUIRED",fcc::localizedFormat(
                 "当前阵营没有已解锁且适用的{}。请检查相关科技后重新同步规划。",
                 "This force has no unlocked supported {}. Check the required technologies and sync the plan again.",
                 devices.at(key)));

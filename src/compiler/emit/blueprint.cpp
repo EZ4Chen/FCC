@@ -233,7 +233,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         auto& locked=ir.at("hardware").at("locked");
         for(auto& e:layout.at("entities")){
             auto name=str(e.at("name"));
-            if(locked.contains(name))throw Issue("TECH_REQUIRED",fcc::tr("当前阵营尚未解锁蓝图所需设备 ","A required blueprint entity is locked for this force: ")+name);
+            if(locked.contains(name))throw Issue(Outcome::Infeasible,"TECH_REQUIRED",fcc::tr("当前阵营尚未解锁蓝图所需设备 ","A required blueprint entity is locked for this force: ")+name);
         }
     }
     auto signal=wires(layout,false);
