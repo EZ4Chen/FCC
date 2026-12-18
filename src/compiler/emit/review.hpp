@@ -360,6 +360,14 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     if(i+1==int(path.size())){
                         int next=at(a.p+step);
                         require(a.kind!=1,"belt ends inside a tunnel");
+                        // Independent pickups can face one another. Neither
+                        // feeds the other belt, unlike a perpendicular join.
+                        if(next>=0&&terminal.separateInlet&&c.input>0&&!through&&!c.output){
+                            auto& other=s.assets[next];
+                            if(other.net==c.key&&p.hw.grades.contains(other.name)&&!other.kind&&
+                               other.dir==(a.dir+2)%4)break;
+                            if(ranges::any_of(terminal.taps,[&](auto& tap){return tap.arm==next;}))break;
+                        }
                         if(next>=0&&!p.hw.pole(s.assets[next].name)&&s.assets[next].name!="lightning-rod"&&
                            ranges::none_of(s.cleanup,[&](auto& outlet){return outlet.arm==next;}))
                             throw Blocked("unintended side feed at "+to_string(a.p.x)+","+to_string(a.p.y)+
@@ -416,8 +424,9 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             }
             require(index[q]>previous,"unreachable downstream tap");previous=index[q];
             auto& a=s.assets.at(tap.arm);supply(a.p);
-            if(m.hits>=0)
-                require(peakRate(p,s,tap)<=a.armRate(p.hw,false,c.key)+eps,"mixed coverage arm capacity");
+            double needed=m.hits>=0?peakRate(p,s,tap):abs(tap.amount);
+            if(needed>a.movingRate(p.hw,c.key,beltGrade(p,s.assets.at(q)),c.input>0&&s.tracks[t].mate<0&&tap.amount<0)+eps)
+                throw Blocked("inserter capacity",-1,c.key);
             if(p.hw.at(a.name).full){
                 auto pin=ranges::find(mod.pins,c.key,&Pin::key);
                 require(tap.amount<0&&s.tracks[t].mate<0&&!s.tracks[t].ordered&&c.input>0&&a.stack>1&&

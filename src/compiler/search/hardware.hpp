@@ -74,6 +74,17 @@ struct Hardware {
     }
     int hand(const Arm& a,const string& key)const{return min(a.hand,stackCap(key));}
     double beltRate(const Arm& a,const string& key)const{return min(a.rate,hand(a,key)*a.swings);}
+    // A bulk inserter can gather from both lanes of a full intake. An
+    // unloading arm deposits onto one lane. Two items fit in the drop
+    // window during the swing. The remaining items need belt advance.
+    double movingRate(const Arm& a,const string& key,int grade,bool intake,int stack=0,double upstream=0)const{
+        int n=min(stack?stack:a.hand,stackCap(key));
+        if(!a.bulk||a.full||a.reach!=1||n<4)return min(a.rate,n*a.swings);
+        double stream=capacity(grade,intake)-upstream;
+        if(stream<=0)return 0;
+        double ticks=2*ceil(.5/a.rotation-1.e-9)+ceil(60.*(intake?n:n-2)/stream-1.e-9);
+        return min(n*a.swings,60.*n/ticks);
+    }
     bool adjustable=false;
     vector<Pole> poles;
     map<string,int> splitters;

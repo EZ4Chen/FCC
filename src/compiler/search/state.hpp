@@ -635,6 +635,10 @@ struct Asset {
         require(stroke.legal(a,dir)&&stack>=0&&stack<=min(255,a.hand),"invalid inserter stroke or hand");
         return stroke.rate(a,min(stack?stack:a.hand,hw.stackCap(material.empty()?net:material)),direct);
     }
+    double movingRate(const Hardware& hw,const string& key,int grade,bool intake)const{
+        if(stroke.active())return armRate(hw,false,key);
+        return hw.movingRate(hw.at(name),key,grade,intake,stack);
+    }
     // Both ingredients occupy the same arm. Use the same time budget in
     // candidate selection and in the final check of the installed arm.
     double sharedLoad(const Hardware& hw,const string& a,double qa,const string& b,double qb)const{
@@ -696,11 +700,12 @@ struct Track {
     // In a three-belt face the long arm stands on the near lane.
     // The two tiles next to the pickups are its underground mouths.
     bool underArms=false;
+    bool separateInlet=false;
     bool tunnel(Point a,Point z)const{return underArms&&distance(a,z)>=4;}
     double rate()const{double v=0;for(auto& t:taps)v+=t.amount;return v;}
     Point start()const{return mate>=0?feed:enterOnTap?taps.front().p:taps.front().p-delta[dir];}
     int heading()const{return mate<0?dir:entry;}
-    Point end()const{return leaveOnTap?taps.back().p:taps.back().p+delta[dir];}
+    Point end()const{return leaveOnTap||separateInlet?taps.back().p:taps.back().p+delta[dir];}
 };
 struct Branch {
     int track,splitter;

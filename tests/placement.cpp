@@ -427,6 +427,24 @@ void exercise(const J& hw){
         auto aged=run(aging);
         check(aged.summary.at("targets").at("ore")==1&&!aged.summary.contains("cleanup"),
               "deliberately matured product diverted to waste");
+        aging["nets"]["culture"]["supply"]=20.;
+        aging["nets"]["ore"]["demand"]=20.;
+        aging["modules"][0]["crafts"]=20.;
+        auto fast=run(aging);
+        check(fast.layout.at("machines").size()==1&&!fast.summary.contains("cleanup")&&
+              fast.summary.at("targets").at("ore")==20,"multi-face maturation lost the conversion target");
+    }
+    {
+        auto heavy=ir;
+        heavy["nets"]={{"plates",item(31.25)},{"frames",item(31.25)},{"chips",item(31.25)},
+                       {"blocks",item(31.25)},{"building",item(0,.0625)}};
+        heavy["modules"]=J::array({op("build",1,.0625,16.,{pin("plates",-500),pin("frames",-500),
+            pin("chips",-500),pin("blocks",-500),pin("building",1)})});
+        auto bulk=run(heavy);
+        int arms=0;
+        for(auto& e:bulk.layout.at("entities"))if(e.at("name")=="bulk-inserter")++arms;
+        check(arms>=8&&bulk.layout.at("machines").size()==1&&bulk.summary.at("inputs").at("plates")==31.25,
+              "independent high-flow inlets changed the supply or machine count");
     }
     // Two returned streams above 15/s, plus a fractional fresh source.
     // A red belt can carry these only with deposits on both sides.

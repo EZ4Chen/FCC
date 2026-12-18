@@ -31,6 +31,7 @@ int intakeStack(const Problem& p,const FactoryState& s,const Track& t,const Tap&
     double best=numeric_limits<double>::infinity();
     int limit=0;
     for(int n=1;n<=min(255,hand);++n){
+        if(a.bulk&&p.hw.movingRate(a,t.key,t.tier,t.mate<0,n)+eps<rate)continue;
         if(s.assets.at(u.arm).stroke.rate(a,n)+eps<rate||(fmod(lot,n)!=0&&fmod(n,lot)!=0))continue;
         double error=max(n/target,target/n);
         if(error<=best){best=error;limit=n;}
@@ -60,6 +61,7 @@ int exportStack(const Problem& p,const FactoryState& s,const Track& t,const Tap&
     }
     int hand=p.hw.hand(a,t.key);
     for(int n=1;n<hand&&n<=255;++n){
+        if(a.bulk&&p.hw.movingRate(a,t.key,t.tier,false,n)+eps<peak)continue;
         if(arm.stroke.rate(a,n)+eps>=peak&&n+eps>=peak*(period+(burst+n-1)/p.hw.capacity(t.tier)))return n;
     }
     return 0;
@@ -71,6 +73,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
     vector<Span> spans;
     for(auto& c:s.circuits)if(!c.fluid){
         map<Point,double> taps;
+        map<Point,int> requiredGrade;
         double downstream=c.output;
         int sources=0;
         bool exporting=c.output>0&&!c.input&&!p.retention.contains(c.key)&&
@@ -133,6 +136,12 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
                 arm.stack=intakeStack(p,s,s.tracks[id],u);
             if(exporting&&drops.at(u.machine)>1)arm.stack=exportStack(p,s,s.tracks[id],u);
             if(before!=arm.stack)++changes.stacks;
+            if(p.hw.at(arm.name).bulk){
+                auto& grade=requiredGrade[u.p];
+                grade=max(1,grade);
+                bool intake=c.input>0&&s.tracks[id].mate<0&&u.amount<0;
+                while(grade<c.tier&&abs(u.amount)>arm.movingRate(p.hw,c.key,grade,intake)+eps)++grade;
+            }
         }
         // Keep headroom at every drop. A separate final belt can release
         // batches at a constant rate when its lane exactly matches the
@@ -161,6 +170,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
                 }
                 // Reserve the installed inlet speed all the way to the next site.
                 if(through||((c.input||c.output)&&a.p==c.boundary))grade=portTier;
+                if(auto it=requiredGrade.find(a.p);it!=requiredGrade.end())grade=max(grade,it->second);
                 demand[id]=max(demand[id],grade);
                 if(a.kind==1){
                     int out=path.at(i+1);

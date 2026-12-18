@@ -180,7 +180,7 @@ Balance solve_static(ProductionView v){
                     throw Blocked("deposit lane capacity",t.group,c.key);
                 if(!c.fluid){
                     auto& arm=s.assets.at(tap.arm);
-                    double armRate=arm.armRate(p.hw,false,t.key);
+                    double armRate=arm.movingRate(p.hw,t.key,t.tier,c.input>0&&t.mate<0&&tap.amount<0);
                     double needed=tap.machine>=0&&s.machines.at(tap.machine).hits>=0?peakRate(p,s,tap):abs(tap.amount);
                     if(needed>armRate+eps)throw Blocked("inserter capacity",t.group,t.key);
                 }
@@ -559,6 +559,10 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 total+=tap.amount;peak=max(peak,total);
             }
             int tier=min(maxTier,p.hw.tier(peak*1.07,both));
+            for(int i:tracks)for(auto& tap:s.tracks[i].taps)if(tap.arm>=0){
+                auto& arm=s.assets[tap.arm];
+                while(tier<maxTier&&abs(tap.amount)>arm.movingRate(p.hw,k,tier,both&&tap.amount<0)+eps)++tier;
+            }
             for(int i:tracks)s.tracks[i].tier=tier;
             s.circuits.push_back({k,false,tier,move(tracks),input,output,{},{}});
         };
@@ -628,7 +632,8 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 if(boundary<0&&p.surplus.contains(k)){
                     for(size_t j=0;j<feeds.size();++j)if(feeds[j].rate+q<=cap+eps&&
                             (next==feeds.size()||feeds[j].rate>feeds[next].rate))next=j;
-                }else if(next&&feeds.back().rate+q<=cap+eps)--next;
+                }else if(next&&!t.separateInlet&&!s.tracks[feeds.back().tracks.front()].separateInlet&&
+                         feeds.back().rate+q<=cap+eps)--next;
                 if(next==feeds.size())feeds.emplace_back();
                 feeds[next].tracks.push_back(id);
                 feeds[next].rate+=q;

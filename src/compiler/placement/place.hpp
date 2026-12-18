@@ -416,7 +416,7 @@ struct Board {
         if(conflicts){
             for(int i=0;i<int(s.tracks.size());++i){
                 auto& t=s.tracks[i];
-                if(t.dir<0||t.ordered||t.mate>=0||t.leaveOnTap)continue;
+                if(t.dir<0||t.ordered||t.mate>=0||t.leaveOnTap||t.separateInlet)continue;
                 if(!wall.at(index(t.end()))){claim(t.end());continue;}
                 // A priority outlet terminates at its last pickup. It needs
                 // no outgoing connection. Review still rejects side feeds.

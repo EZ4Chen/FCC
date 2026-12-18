@@ -1013,8 +1013,9 @@ struct Mapping {
             occupied[port.y<0?0:port.x==z?1:port.y==z?2:3]=z;
         }
         b.devices.push_back({id,{{3,3},turn,graph.load[id]}});
-        int part=0;
+        int part=0,unassigned=int(pins.size());
         for(auto& key:pins){
+            --unassigned;
             double rate=graph.rate(p,id,key);
             if(auto loop=m.draw.find(key);loop!=m.draw.end()){
                 // The drop is upstream of the return arm on one straight
@@ -1075,40 +1076,93 @@ struct Mapping {
                 }
             }
             double limit=p.boundary.at(key)>0?p.hw.capacity(p.maxTier,true):p.hw.lane();
-            if(graph.carried.contains(key)&&graph.carried.at(key)>(balanced?1.:2.)*limit+eps)limit/=2;
+            bool terminal=abs(p.boundary.at(key)+rate)<=eps&&!p.entry(key).through&&!p.retention.contains(key);
+            if(!terminal&&!p.localFuel.contains(key)&&graph.carried.contains(key)&&graph.carried.at(key)>(balanced?1.:2.)*limit+eps)limit/=2;
             const auto& cuts=feeds.get(id,key);
             // Size the number of belts by the physical face capacity. The
             // pickup margin can use spare slots, but cannot require a belt.
             const bool filtered=m.filtered.contains(key);
-            int pieces=int(cuts.size());
+            bool intake=rate<0&&p.boundary.at(key)>0;
+            auto pick=[&](double q,int reach){
+                auto a=p.hw.pick(key,q,reach,false,filtered);
+                if(reach==1&&a.arm->reach==1)a.rate=p.hw.movingRate(*a.arm,key,intake?p.maxTier:p.hw.count(),intake);
+                return a;
+            };
+            int pieces=int(cuts.size()),across=0,radials=0;
+            double tail=0;
             if(!pieces){
-                double perFace=z*p.hw.pick(key,rate,1,false,filtered).rate;
-                pieces=max(1,int(ceil(abs(rate)/min(limit,perFace)-1e-9)));
+                double perFace=z*pick(rate,1).rate;
+                if(part>=4&&p.hw.limit(2,key)>0){
+                    int available=0;
+                    for(int f=part;f<8;++f)available=max(available,z-occupied[f%4]);
+                    if(available){
+                        perFace=available*p.hw.limit(2,key);
+                        if(terminal&&(!intake||!p.centralized))perFace=max(perFace,pick(rate,1).rate);
+                    }
+                }
+                limit=min(limit,perFace);
+                pieces=max(1,int(ceil(abs(rate)/limit-1e-9)));
+                if(terminal&&intake&&!p.centralized&&part<4){
+                    for(int f=part;f<4;++f)if(!occupied[f])++across;
+                    if(across&&pieces>across){
+                        // Fill the straight feeds first. Additional inputs
+                        // can fit on individual exposed tiles of those faces.
+                        tail=-rate-across*limit;
+                        auto a=pick(tail,1);
+                        radials=int(ceil(tail/p.hw.movingRate(*a.arm,key,p.maxTier,false)-eps));
+                        pieces=across+radials;
+                    }
+                }
             }
+            double left=rate;
             for(int j=0;j<pieces;++j,++part){
                 double partRate=cuts.empty()?rate/pieces:-cuts[j].rate;
+                if(radials)partRate=j<across?-limit:-tail/radials;
+                if(terminal&&rate>0&&cuts.empty()&&pieces>1&&z>1&&rate>limit+eps)
+                    partRate=min(limit,left);
+                left-=partRate;
                 int face=0,count=0;
-                bool far=false;
+                bool far=false,radial=false;
                 Hardware::Pick arm{};
                 for(;part<8;part++){
                     face=part%4;far=part>=4;
                     if(occupied[face]==z)continue;
-                    arm=p.hw.pick(key,partRate,far?2:1,false,filtered);
+                    if(far&&terminal&&occupied[face]>0&&cuts.empty()&&(!intake||!p.centralized)){
+                        arm=pick(partRate,1);
+                        if(abs(partRate)<=arm.rate+eps){
+                            radial=true;far=false;count=1;break;
+                        }
+                    }
+                    arm=pick(partRate,far?2:1);
                     int needed=max(1,int(ceil(abs(partRate)/arm.rate-eps)));
-                    count=(pieces>1||pins.size()>4||part>=4)?min(z-occupied[face],needed):arm.taps(partRate,z-occupied[face]);
+                    count=(pieces>1||pins.size()>4||part+unassigned>=4||abs(partRate)>p.hw.limit(1,key)*z+eps)?
+                          min(z-occupied[face],needed):arm.taps(partRate,z-occupied[face]);
                     if(count>=1&&abs(partRate)<=count*arm.rate+eps)break;
                 }
                 if(part>=8)throw Blocked("face capacity",-1,key);
-                auto& t=b.tracks.emplace_back(Track{key,-1,(face+1)%4,0,{}});
-                if(!cuts.empty())t.inletGroup=cuts[j].inlet;
-                int first=far?z-count:0;
+                // Two high-rate pickups in series do not both see a full
+                // belt. A distributed feed can approach from both ends.
+                double share=partRate/count;
+                bool separate=terminal&&intake&&count==2&&!far&&!p.centralized&&cuts.empty()&&
+                              -share>p.hw.movingRate(*arm.arm,key,p.maxTier,true,0,-share*(count-1))+eps;
+                if(separate&&z-occupied[face]>count&&int(pins.size())<=4+part){
+                    separate=false;share=partRate/++count;
+                }
+                int first=radial?occupied[face]:far?z-count:0;
                 for(int a=0;a<count;a++){
+                    if(!a||separate){
+                        int turnBy=radial?(intake?2:0):separate&&a?3:1;
+                        auto& t=b.tracks.emplace_back(Track{key,-1,(face+turnBy)%4,0,{}});
+                        t.separateInlet=separate||(intake&&radial);
+                        if(!cuts.empty())t.inletGroup=cuts[j].inlet;
+                    }
                     Point pos=b.position({{},face},{3+first+a,2});
                     int index=int(b.assets.size());
                     b.assets.push_back(Asset::straight(pos,arm,(face+(rate<0?0:2))%4,key));
-                    t.taps.push_back({id,pos+delta[face]*(far?2:1),partRate/count,index});
+                    b.tracks.back().taps.push_back({id,pos+delta[face]*(far?2:1),share,index});
                 }
                 occupied[face]+=count;
+                if(radial&&occupied[face]<z)--part;
             }
         }
         for(auto& [key,amount]:m.charge){
@@ -1452,6 +1506,7 @@ struct Mapping {
             }
         };
         auto solids=keys(ids);
+        if(n==1&&m.maturation&&row.via.empty())return cell(ids[first],solids);
         if(n==1&&!liquids&&row.via.empty()&&solids.size()>2&&p.hw.limit(2)==0)
             return cell(ids[first],solids);
         if(gathered&&liquids==0&&row.via.empty()&&m.draw.empty()&&!feeds.split(ids[first]))
