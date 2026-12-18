@@ -1,4 +1,5 @@
 #include <fcc/compiler.hpp>
+#include <fcc/model/probability.hpp>
 #include <fcc/model/rates.hpp>
 #include <fcc/model/retention.hpp>
 #include <charconv>
@@ -22,29 +23,21 @@ void check(const Rates& planned,const Rates& computed,const string& where){
             throw invalid_argument(format("{} 供需不符 {}，Planner {:.8g}/秒，按配方和生产力计算 {:.8g}/秒。请核对科技、插件与计划设置后重新导入。",where,k,value,actual));
     }
 }
-struct Yield {
-    double mean,exempt;
-    bool variable;
-};
-Yield outputYield(const J& p,const string& key){
-    double ignored=amount(p.value("ignored_by_productivity",0.),key,true);
-    double extra=amount(p.value("extra_count_fraction",0.),key,true);
-    ensure(extra<1.,"无效的额外产出比例 "+key);
+probability::Draw outputDraw(const J& p,const string& key){
+    probability::Draw d;
+    d.ignored=amount(p.value("ignored_by_productivity",0.),key,true);
+    d.extra=amount(p.value("extra_count_fraction",0.),key,true);
+    ensure(d.extra<1.,"无效的额外产出比例 "+key);
     if(p.contains("amount")){
         ensure(!p.contains("amount_min")&&!p.contains("amount_max"),"产量同时声明了定值和范围 "+key);
-        double mean=amount(p.at("amount"),key,true)+extra;
-        ensure(mean>0,"产量必须大于零 "+key);
-        return {mean,min(mean,ignored),extra>0};
+        d.low=d.high=amount(p.at("amount"),key,true);
+        ensure(d.high+d.extra>0,"产量必须大于零 "+key);
+    }else{
+        ensure(p.contains("amount_min")&&p.contains("amount_max"),"缺少产量或完整的产量范围 "+key);
+        d.low=amount(p.at("amount_min"),key,true);d.high=amount(p.at("amount_max"),key,true);
+        ensure(d.low<=d.high&&d.high>0&&floor(d.low)==d.low&&floor(d.high)==d.high,"无效的整数产量范围 "+key);
     }
-    ensure(p.contains("amount_min")&&p.contains("amount_max"),"缺少产量或完整的产量范围 "+key);
-    double lo=amount(p.at("amount_min"),key,true),hi=amount(p.at("amount_max"),key,true);
-    ensure(lo<=hi&&hi>0&&floor(lo)==lo&&floor(hi)==hi,"无效的整数产量范围 "+key);
-    // Uniform integer roll. Only the part above the catalyst allowance
-    // receives productivity. Average that part over all possible rolls.
-    double mean=(lo+hi)/2+extra;
-    double eligible=(max(0.,lo-ignored)+max(0.,hi-ignored))/2;
-    if(ignored>lo&&ignored<hi)eligible*=(hi-ignored+1)/(hi-lo+1);
-    return {mean,mean-eligible,lo!=hi||extra>0};
+    return d;
 }
 // Factorio emits an empty Lua table as {}. Only interpret that shape as an
 // empty sequence where the Planner schema explicitly declares a list.
@@ -202,18 +195,22 @@ struct Reader {
     }
     Rates pins(J& ports,const J& raw,bool output,double bonus){
         Rates values,exempt,chance;vector<string> order;
+        map<string,vector<probability::Draw>> draws;
         Names variable;
         for(auto& p:list(raw)){
             string key=str(p.at("name")),kind=p.value("type","item");
             material(key,kind);
-            double probability=p.value("independent_probability",p.value("probability",1.));
+            auto draw=output?outputDraw(p,key):probability::Draw{};
+            draw.independent=p.value("independent_probability",p.value("probability",1.));
+            double probability=draw.independent;
             ensure(probability>0&&probability<=1&&
                    (!p.contains("probability")||p.at("probability")==probability),"无效的独立产出概率 "+key);
             if(p.contains("shared_probability")&&!p.at("shared_probability").empty()){
                 auto& bounds=p.at("shared_probability");
                 double lo=bounds.at("min"),hi=bounds.at("max");
                 ensure(lo>=0&&lo<hi&&hi<=1,"无效的共享概率区间 "+key);
-                probability*=hi-lo;
+                draw.begin=lo;draw.end=hi;
+                probability=draw.chance();
             }
             ensure(output||probability==1.,"原料消耗不能声明概率 "+key);
             if(kind=="fluid"){
@@ -233,16 +230,20 @@ struct Reader {
                 // single Bernoulli probability. Keep the variability marker.
                 chance[key]=1.;variable.insert(key);
             }
-            auto y=output?outputYield(p,key):Yield{amount(p.at("amount"),key),0.,false};
-            values[key]+=probability*(y.mean+bonus*(y.mean-y.exempt));
-            exempt[key]+=probability*y.exempt;
-            if(y.variable)variable.insert(key);
+            if(output){
+                auto base=draw.moments(false).mean,extra=draw.moments(true).mean;
+                values[key]+=base+bonus*extra;
+                exempt[key]+=max(0.,base-extra);
+                if(draw.variable())variable.insert(key);
+                draws[key].push_back(draw);
+            }else values[key]+=amount(p.at("amount"),key);
         }
         for(auto& k:order){
             J pin={{"net",k},{"side",output?"out":"in"},{"amount",values[k]}};
             if(exempt[k]>0)pin["exempt"]=exempt[k];
             if(chance.at(k)<1)pin["probability"]=chance.at(k);
             if(variable.contains(k))pin["variable_amount"]=true;
+            if(probability::randomPin(pin))for(auto& draw:draws.at(k))pin["draws"].push_back(draw.encode());
             ports.push_back(move(pin));
         }
         return values;
@@ -463,36 +464,11 @@ struct Reader {
             if(doc.at("nets").contains(key)&&doc.at("nets").at(key).at("kind")=="item")
                 doc["nets"][key]["stack_size"]=size;
         for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_tier","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
-                    "regulation","signals","reserves","input_limits","optimize_beacons","optimization","freshness"})if(snap.contains(k))doc[k]=snap.at(k);
+                    "regulation","signals","reserves","input_limits","optimize_beacons","optimization","freshness",
+                    "reliability","risk_horizon"})if(snap.contains(k))doc[k]=snap.at(k);
         return doc;
     }
 };
-}
-// Smallest number of independent rolls whose lower binomial tail
-// P(successes < lots) is at most 1 in 100,000. Evaluate from the last
-// included term down to zero so very small p or large n cannot underflow
-// the initial (1-p)^n term and report a false guarantee.
-static int startupRolls(int lots,double p){
-    ensure(lots>0&&p>0&&p<1,"概率启动参数无效");
-    auto enough=[&](int n){
-        int k=lots-1;
-        if(n*p<lots)return false;
-        double term=exp(lgamma(n+1.)-lgamma(k+1.)-lgamma(n-k+1.)+
-                        k*log(p)+(n-k)*log1p(-p));
-        double tail=term;
-        for(;k>0&&tail<=1.e-5;--k){
-            term*=k*(1.-p)/((n-k+1.)*p);
-            tail+=term;
-        }
-        return tail<=1.e-5;
-    };
-    int lo=lots-1,hi=1000000000;
-    ensure(enough(hi),"概率启动所需缓冲超过可计量范围");
-    while(lo+1<hi){
-        int mid=lo+(hi-lo)/2;
-        if(enough(mid))hi=mid;else lo=mid;
-    }
-    return hi;
 }
 // Find a starting cut in each unpowered material cycle. A gross input is
 // needed even when its own process returns more of it than it consumes.
@@ -710,10 +686,10 @@ static J startingCharges(const J& ir,J& accumulation){
                 double amount=source.units.at(key);
                 double perRoll=source.units.at(stock);
                 ensure(amount>=1-1.e-9&&perRoll>=1-1.e-9,"概率启动单次产出无效 "+key);
-                int rolls=startupRolls(max(1,int(ceil(lot/amount-1.e-9))),chance);
-                double space=rolls*ceil(perRoll-1.e-9);
-                ensure(space<=1.e9,"概率启动缓冲过大 "+stock);
-                accumulation[stock]={{"material",key},{"batch",lot},{"required",int(space)},{"rolls",rolls}};
+                auto& fill=accumulation[stock];
+                fill={{"material",key},{"batch",lot},{"chance",chance},{"per_roll",ceil(perRoll-1.e-9)},
+                      {"successes",max(1,int(ceil(lot/amount-1.e-9)))}};
+                probability::sizeBuffer(fill,probability::reliability(ir));
                 continue;
             }
         }
@@ -763,10 +739,15 @@ J lower(const J& snapshot){
     const J initial={{"limit",12},{"delivery","belt"},{"regulation","off"},{"signals","auto"},{"input_layout","distributed"},
                      {"input_tier",0},{"fixed_machines",true}};
     for(auto& [key,value]:initial.items())if(!ir.contains(key))ir[key]=value;
+    if(!ir.contains("risk_horizon"))for(auto& m:ir.at("modules"))
+        if(ranges::any_of(m.at("ports"),probability::randomPin)){ir["risk_horizon"]=3600;break;}
     J accumulation=J::object();
     auto charges=startingCharges(ir,accumulation);
     if(ir.contains("accumulation"))ensure(ir.at("accumulation")==accumulation,"启动缓冲与生产闭环不符");
-    if(!accumulation.empty())ir["accumulation"]=move(accumulation);
+    if(!accumulation.empty()){
+        ir["reliability"]=probability::reliability(ir);
+        ir["accumulation"]=move(accumulation);
+    }
     if(ir.contains("startup"))ensure(ir.at("startup")==charges,"启动投料与生产闭环不符");
     if(!charges.empty()){
         ir["startup"]=charges;

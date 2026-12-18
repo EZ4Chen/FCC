@@ -38,6 +38,7 @@ add_library(fcc_factorio STATIC src/factorio/evaluation.cpp)
 target_link_libraries(fcc_factorio PUBLIC fcc_model)
 
 add_library(fcc_compiler STATIC
+  src/compiler/assessment/variability.cpp
   src/compiler/planner/planner.cpp
   src/compiler/emit/blueprint.cpp
   src/compiler/pipeline.cpp)

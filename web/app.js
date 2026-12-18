@@ -128,8 +128,22 @@ function setShape(shape){
   $('ratioHint').textContent=text;slider.setAttribute('aria-valuetext',text)
 }
 function showInputs(plan,s){
-  $('accumulation').replaceChildren(...Object.entries(plan.accumulation||{}).map(([stock,v])=>
-    node('p','自动积累 '+label(v.material)+' × '+v.batch+'，为 '+label(stock)+' 预留至少 '+v.required+' 件空间。无需额外投料。','note')))
+  const risk=$('accumulation')
+  risk.replaceChildren()
+  if(s.reliability!==undefined){
+    const row=numeric('冷启动成功概率（%）',0,100,'reliability')
+    row.lastChild.step='any'
+    row.lastChild.value=+(s.reliability*100).toPrecision(14)
+    risk.append(row)
+    for(const [stock,v] of Object.entries(plan.accumulation))risk.append(node('p',
+      '自动积累 '+label(v.material)+' × '+v.batch+'。初始设置 '+Number((100*v.target).toPrecision(12))+
+      '% 时为 '+label(stock)+' 预留至少 '+v.required+' 件空间。更改概率后按新值编译。','note'))
+  }
+  if(s.risk_horizon!==undefined){
+    const row=numeric('持续生产库存评估时长（秒）',1,86400,'risk_horizon')
+    row.lastChild.value=s.risk_horizon
+    risk.append(row)
+  }
   const charges=plan.startup||[]
   $('startup').hidden=!charges.length
   $('charges').replaceChildren(...charges.map(v=>node('p',label(v.material)+(v.kind==='item'?
@@ -297,6 +311,12 @@ function settings(){
     limit:+$('limit').value,fixed_machines:$('fixed').value==='fixed',allowed_devices:{},
     delivery:$('delivery').value,regulation:$('regulation').value,signals:$('signals').value,input_layout:$('input_layout').value,input_tier:+$('input_tier').value}
   if(!$('startup').hidden)f.startup_mode=$('startup_mode').value
+  if($('reliability')){
+    const p=$('reliability').valueAsNumber
+    if(!(p>0&&p<100)){openTab('inputs');throw Error('冷启动成功概率须大于 0 且小于 100%。')}
+    f.reliability=p/100
+  }
+  if($('risk_horizon'))f.risk_horizon=$('risk_horizon').valueAsNumber
   if(!$('beaconOption').hidden)f.optimize_beacons=$('optimizeBeacons').checked
   if(!$('surplusBlock').hidden&&$('surplus_output').value)f.surplus_output=$('surplus_output').value
   for(const input of $('retentionRows').querySelectorAll('input'))if(input.value){
@@ -558,6 +578,15 @@ function report(){
     }
     if(r.cleanup?.length)nodes.push(node('p','清理口需保持畅通，过期物品不计入计划交付。'),table(['清理物','出口','行','列'],r.cleanup.map(q=>[label(q.item),sides[q.edge],q.row,q.column])))
   }
+  if(r.variability){
+    const v=r.variability,seconds=q=>q==null?'—':fmt(q)+' 秒'
+    nodes.push(node('h3','随机产出与库存 · '+v.seconds+' 秒'),
+      node('p','按规划速度连续生产，计算产出总量的标准差。平均供需相等时，有限缓存仍有断料和积压风险。','note'),
+      table(['物料','产量标准差','可用库存上限','持续最低产量下从满到空','持续最高产量下从空到满'],
+        Object.entries(v.materials).map(([k,t])=>[label(k),fmt(t.deviation),fmt(t.buffer),seconds(t.empty_from_full_seconds),seconds(t.full_from_empty_seconds)])),
+      node('p','按停料阈值、箱容量或带位估算。两种极端情况仅用于比较，冷启动没有预填库存。','note'))
+    for(const t of v.covariance)nodes.push(node('p',label(t.a)+' 与 '+label(t.b)+' 每次常规完工的协方差为 '+fmt(t.normal)+'。'))
+  }
   constructionReport(r,nodes)
   if(r.retention?.length){
     nodes.push(node('h3','厂内优先'),table(['物料','读数位置','保留量','外排条件'],r.retention.map(v=>[
@@ -566,8 +595,11 @@ function report(){
       v.open_above?'库存 > '+fmt(v.open_above):'回收优先，按需补料'])))
     for(const v of r.retention){
       if(v.belt_reader)nodes.push(node('p',label(v.material)+' 回流带末端的机器先启动，其余 '+v.stages.length+' 台按箱内和带上库存依次取料。','note'))
-      if(v.accumulation)nodes.push(node('p','自动攒够 '+label(v.accumulation.material)+' × '+v.accumulation.batch+
-        ' 后启动。共 '+v.boxes.length+' 个缓冲箱。若停矿时仍未攒够，取走部分 '+label(v.material)+' 即可恢复。','note'))
+      if(v.accumulation){
+        const a=v.accumulation
+        nodes.push(node('p','自动积累 '+label(a.material)+' × '+a.batch+'。目标 '+(100*a.target).toFixed(6)+'%，'+a.rolls+
+          ' 次抽取内攒够的概率为 '+(100*a.success).toFixed(6)+'%。为 '+label(v.material)+' 预留至少 '+a.required+' 件空间，共 '+v.boxes.length+' 个缓冲箱。','note'))
+      }
       if(v.stop_at)nodes.push(node('p',label(v.material)+' 库存达到 '+fmt(v.stop_at)+' 时停止补料，降到该值以下自动恢复。','note'))
     }
   }

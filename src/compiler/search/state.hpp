@@ -236,6 +236,7 @@ struct Problem {
         double supply;
     };
     map<string,Life> perish;
+    bool stochastic=false;
     set<string> limitedInputs;
     // Boundary balance includes both requested and incidental production.
     // Only the latter bypasses storage when a corner has been selected.
@@ -385,7 +386,9 @@ struct Problem {
             map<int,string> boxes;
             for(auto& p:ports){
                 string k=p.at("net"); bool out=p.at("side")=="out";
-                if(out&&(p.contains("probability")||p.value("variable_amount",false)))m.stochastic.insert(k);
+                if(out&&(p.contains("probability")||p.value("variable_amount",false))){
+                    m.stochastic.insert(k);stochastic=true;
+                }
                 double qty=p.at("amount").get<double>()*(out?1:-1);
                 if(perish.contains(k)){
                     m.filtered.insert(k);

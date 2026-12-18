@@ -70,6 +70,8 @@ local function init(c)
   c.rules=f.input_rules or {}
   c.limits={}
   c.freshness={}
+  c.reliability=f.reliability and tostring(f.reliability*100)
+  c.horizon=f.risk_horizon and tostring(f.risk_horizon)
   for k,q in pairs(f.freshness or {}) do c.freshness[k]=tostring(q*100) end
   for k,q in pairs(f.input_limits or {}) do c.limits[k]=tostring(q) end
   c.inventory=f.reserves~=nil
@@ -187,10 +189,18 @@ function F.startup_reason(parent,sources,w)
 end
 local function inputs(parent,c,w)
   local f=c.form.settings
+  if f.reliability then
+    local holder=field(parent,"冷启动成功概率（%）")
+    holder.add{type="textfield",numeric=true,allow_decimal=true,allow_negative=false,
+      text=c.reliability,tags={cc="reliability"}}.style.width=130
+  end
+  if f.risk_horizon then
+    integer(parent,"持续生产库存评估时长（秒）",c.horizon,{cc="horizon"})
+  end
   for _,stock in ipairs(keys(c.form.accumulation or {})) do
     local v=c.form.accumulation[stock]
-    label(parent,{"","自动积累 ",title("item",v.material)," × ",v.batch,"，为 ",title("item",stock),
-      " 预留至少 ",v.required," 件空间。无需额外投料。"},W.BLUE,w)
+    label(parent,{"","自动积累 ",title("item",v.material)," × ",v.batch,"。初始设置 ",v.target*100,
+      "% 时为 ",title("item",stock)," 预留至少 ",v.required," 件空间。更改概率后按新值编译。"},W.BLUE,w)
   end
   if c.form.startup then
     local boxes=false
@@ -370,6 +380,8 @@ function F.change(c,e)
   elseif a=="limit" then f.limit=tonumber(e.text)
   elseif a=="input_limit" then c.limits[k]=e.text~="" and e.text or nil
   elseif a=="freshness" then c.freshness[k]=e.text~="" and e.text or nil
+  elseif a=="reliability" then c.reliability=e.text
+  elseif a=="horizon" then c.horizon=e.text
   elseif a=="machines" then f.fixed_machines=value=="fixed" refresh=true
   elseif a=="optimize_beacons" then f.optimize_beacons=e.state
   elseif a=="budget" then f.optimization[k]=tonumber(e.text)
@@ -429,6 +441,16 @@ function F.settings(c)
     outlet_reserves=f.outlet_reserves,
     delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,signals=f.signals,input_tier=f.input_tier,
     input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}
+  if f.reliability then
+    local percent=tonumber(c.reliability)
+    if not percent or percent<=0 or percent>=100 then error("冷启动成功概率须大于 0 且小于 100%。",0) end
+    out.reliability=percent/100
+  end
+  if f.risk_horizon then
+    local seconds=tonumber(c.horizon)
+    if not seconds or seconds<1 or seconds>86400 or seconds%1~=0 then error("库存评估时长须为 1 到 86400 秒的整数。",0) end
+    out.risk_horizon=seconds
+  end
   for k,text in pairs(c.freshness) do
     local value=tonumber(text)
     if not value or value<=0 or value>100 then error("入口新鲜度应大于 0 且不超过 100%。",0) end

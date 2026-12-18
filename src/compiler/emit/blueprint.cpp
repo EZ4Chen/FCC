@@ -1,4 +1,5 @@
 #include "emit/blueprint.hpp"
+#include "assessment/variability.hpp"
 #include <fcc/bench.hpp>
 #include <format>
 #include <limits>
@@ -177,6 +178,8 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;
     if(layout.contains("freshness"))result.summary["freshness"]=layout.at("freshness");
+    if(ir.contains("risk_horizon"))
+        result.summary["variability"]=assessment::variability(ir,assessment::measuredRoutes(ir,layout));
     result.summary["signals"]={{"mode",mode},{"links",signal.size()}};
     if(ir.contains("objectives"))result.summary["services"]=proof.at("services");
     auto construction=economy::Book(ir).describe(layout.at("entities"),beacons::joint(source)?0:layout.at("machines").size());

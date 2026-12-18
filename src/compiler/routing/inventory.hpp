@@ -196,6 +196,7 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
         gate(v.external,">",v.release);
         J rule={{"material",key},{"kind","item"},{"first",r.first},{"minimum",r.minimum},
                 {"cycle",r.cycle},{"working",r.working},{"margin",r.margin},{"reader",*v.boxes.begin()},{"boxes",v.boxes}};
+        rule["capacity"]=int64_t(v.boxes.size())*p.hw.bufferSlots*r.stack;
         if(!v.external.empty())rule.update(J{{"open_above",v.release},{"outlets",v.external}});
         if(!v.local.empty())rule.update(J{{"consume_above",v.threshold},{"consumers",v.local}});
         if(!v.recycle.empty())rule["recycle"]=v.recycle;

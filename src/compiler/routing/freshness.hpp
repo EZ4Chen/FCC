@@ -1,5 +1,5 @@
 #pragma once
-#include "search/state.hpp"
+#include "routing/transit.hpp"
 #include <fcc/model/freshness.hpp>
 
 namespace physical {
@@ -16,10 +16,7 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
     if(p.perish.empty())return;
     map<string,FreshRoute> routes;
     for(auto& [key,_]:p.perish)routes[key]={};
-    auto armSeconds=[&](int id){
-        auto& a=s.assets.at(id);
-        return .5/a.stroke.swings(p.hw.at(a.name));
-    };
+    auto armSeconds=[&](int id){return halfSwing(p,s,id);};
     for(auto& link:s.direct)if(p.perish.contains(link.flow.key)){
         auto& r=routes.at(link.flow.key);++r.direct;
         r.seconds=max(r.seconds,armSeconds(link.arm));
@@ -34,27 +31,10 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
     }
     for(auto& c:s.circuits)if(p.perish.contains(c.key)){
         auto& r=routes.at(c.key);
-        struct Position {double seconds=0,slots=0;};
-        map<Point,Position> positions;
-        double belt=numeric_limits<double>::infinity(),lab=0;
-        auto measure=[&](const vector<int>& path,Position current){
-            for(size_t i=0;i<path.size();++i){
-                auto& a=s.assets.at(path[i]);
-                int tier=a.branchSide?p.hw.splitters.at(a.name):p.hw.grades.at(a.name);
-                double speed=p.hw.capacity(tier,true);
-                belt=min(belt,speed);
-                positions[a.p]=current;
-                int tiles=i+1==path.size()?1:max(1,distance(a.p,s.assets.at(path[i+1]).p));
-                current.seconds+=tiles*8/speed;
-                current.slots+=tiles*8;
-            }
-            return current;
-        };
-        auto end=measure(c.path,{});
-        for(auto& branch:c.branches){
-            auto origin=positions.at(s.assets[branch.splitter].p);
-            measure(branch.path,origin);
-        }
+        BeltSpan span(p,s,c);
+        auto& positions=span.positions;
+        auto end=span.end;
+        double belt=span.speed,lab=0;
         double first=c.input?0:end.seconds,sourceArm=0;
         for(int id:c.tracks)for(auto& u:s.tracks[id].taps)if(u.amount>0){
             first=min(first,positions.at(u.p).seconds);

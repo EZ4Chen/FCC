@@ -1,5 +1,6 @@
 #include <fcc/compiler.hpp>
 #include <fcc/model/retention.hpp>
+#include <fcc/model/probability.hpp>
 #include <iostream>
 
 namespace {
@@ -41,6 +42,32 @@ void run(){
     ore["modules"][0]["ports"]={pin("ore",-1),pin("A",.007,.007),pin("B",.993,.993)};
     ore["modules"][1]["ports"]={pin("A",-40),pin("A",41),pin("B",-5),pin("B",2)};
     check(fcc::lower(ore).at("accumulation").at("B").at("required")==10395,"rare 40-unit lot");
+    {
+        using namespace fcc::probability;
+        for(auto [target,n]:std::map<double,int>{{.5,5667},{.95,7272},{.99,8015},{.999,8906},{.9999,9685},{.99999,10395}}){
+            auto test=ore;
+            test["reliability"]=target;
+            auto sized=fcc::lower(test).at("accumulation").at("B");
+            check(sized.at("rolls")==n&&sized.at("success")>=target&&success(n-1,40,.007)<target,
+                  "incorrect lower binomial quantile");
+        }
+        for(double invalid:{0.,1.,1.1}){
+            auto test=ore;test["reliability"]=invalid;
+            bool failed=false;
+            try{fcc::lower(test);}catch(const std::exception&){failed=true;}
+            check(failed,"invalid cold-start reliability");
+        }
+        Draw rare{1,1,0,0,1,0,.007},common{1,1,0,0,1,.007,1};
+        auto unused=[]()->double{throw std::runtime_error("extra shared roll");};
+        for(double shared:{0.,.006,.007,.2,.999})
+            check(rare.sample(false,shared,unused)+common.sample(false,shared,unused)==1,"co-products were rolled independently");
+        check(fcc::nearly(rare.covariance(common,false),-.007*.993),"shared roll covariance");
+        Draw uniform{1,5,.25,2,.5};
+        check(fcc::nearly(uniform.moments(false).mean,1.625)&&fcc::nearly(uniform.moments(true).mean,.725)&&
+              fcc::nearly(uniform.moments(true).second,1.825),"integer amount, extra item and catalyst exemption");
+        Draw independent{1,1,0,0,.007};
+        check(independent.covariance(common,false)==0,"independent roll correlated with shared roll");
+    }
     auto boosted=ore;
     boosted["modules"][0]["bonus"]=.2;
     boosted["modules"][0]["ports"]={pin("ore",-1),pin("A",.0084,.007),pin("B",1.1916,.993)};

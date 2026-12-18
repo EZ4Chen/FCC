@@ -420,6 +420,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
 J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     J entities=J::array(),loads=J::array(),ports=J::array(),links=J::array(),flows=J::array(),paths=J::array();
     int first=int(s.machines.size())+1;
+    bool dynamic=p.stochastic||!p.perish.empty();
     auto add=[&](Point pt,const string& name,int d,double offset)->J&{
         entities.push_back({{"entity_number",entities.size()+1},{"name",name},{"direction",d*4},
             {"position",{{"x",pt.x+offset-s.width/2},{"y",pt.y+offset-s.height/2}}}});
@@ -505,6 +506,8 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         deposit(u);
         paths.push_back({{"key",s.assets.at(u.chest).net},{"tier",0},
                          {"assets",J::array({u.arm+first,u.chest+first})},{"taps",J::array()}});
+        if(dynamic)paths.back()["transport"]={{"rate",abs(u.amount)},{"output",abs(u.amount)},
+                                              {"seconds",halfSwing(p,s,u.arm)},{"slots",0}};
     }
     for(auto& a:s.direct){
         auto& f=a.flow;
@@ -512,6 +515,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         paths.push_back({{"key",f.key},{"tier",0},{"assets",J::array({a.arm+first})},
                          {"capacity",arm.armRate(p.hw,true)},
                          {"taps",J::array()},{"direct",J::array({f.from+1,f.to+1,f.rate})}});
+        if(dynamic)paths.back()["transport"]={{"rate",f.rate},{"seconds",halfSwing(p,s,a.arm)},{"slots",0}};
     }
     for(auto& c:s.circuits){
         J path=J::array(),taps=J::array();
@@ -544,6 +548,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,s.researchRate(p,c.key,t.machine,t.amount)});
         }
         paths.push_back({{"key",c.key},{"tier",c.tier},{"assets",move(path)},{"taps",move(taps)}});
+        if(dynamic&&!c.fluid)paths.back()["transport"]=BeltSpan(p,s,c).describe(p,s,c);
         if(!branches.empty())paths.back()["branches"]=move(branches);
         if(c.input||c.output){
             int id=ids.at(c.boundary);

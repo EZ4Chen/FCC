@@ -1,5 +1,6 @@
 #include <fcc/compiler.hpp>
 #include <fcc/model/freshness.hpp>
+#include <fcc/model/probability.hpp>
 #include <iostream>
 
 namespace {
@@ -33,7 +34,25 @@ void exercise(const J& hw){
           {"modules",{
             op("split",4,1.,4.,{pin("feed",-1),pin("seed",.1,.1),pin("salt",.9,.9)}),
             op("convert",6,.3,20.,{pin("seed",-6),pin("seed",7),pin("salt",-5),pin("salt",2)})}}};
-    auto result=run(ir);
+    auto linked=ir;
+    auto& drops=linked["modules"][0]["ports"];
+    drops[1]["draws"]=J::array({fcc::probability::Draw{1,1,0,0,1,0,.1}.encode()});
+    drops[2]["draws"]=J::array({fcc::probability::Draw{1,1,0,0,1,.1,1}.encode()});
+    auto result=run(linked);
+    auto& risk=result.summary.at("variability");
+    auto& salt=risk.at("materials").at("salt");
+    check(fcc::nearly(salt.at("deviation"),18.)&&salt.at("buffer")>=217&&salt.at("box_capacity")>salt.at("buffer")&&
+          fcc::nearly(risk.at("covariance").at(0).at("normal"),-.09)&&salt.at("balanced_risk")==true,
+          "shared draws, installed buffer or inventory variation lost");
+    auto revised=compiler.prepare(linked);
+    auto config=revised.form.at("settings");config["reliability"]=.5;config["risk_horizon"]=100;
+    auto applied=fcc::apply(revised.source,config);
+    check(applied.at("accumulation").at("salt").at("rolls")<217&&applied.at("nets")==revised.source.at("nets"),
+          "changing reliability changed the asked rates or failed to resize the buffer");
+    drops[1]["draws"][0]["to"]=.2;
+    bool inconsistent=false;
+    try{compiler.prepare(linked);}catch(const std::exception&){inconsistent=true;}
+    check(inconsistent,"accepted inconsistent single-roll distribution");
     auto& startup=result.summary.at("startup");
     check(startup.empty(),"automatic accumulation must start without a box of seed");
     auto& rules=result.summary.at("retention");
@@ -47,7 +66,7 @@ void exercise(const J& hw){
     passive["nets"]={{"feed",item(1.)},{"seed",item()},{"product",item(0,1.)}};
     passive["modules"]=J::array({op("closed",1,1.,1.,{pin("feed",-1),pin("seed",-1),pin("seed",1),pin("product",1)})});
     auto closed=run(passive);
-    check(closed.summary.at("signals").at("links")==0&&closed.summary.at("startup").size()==1,
+    check(!closed.summary.contains("variability")&&closed.summary.at("signals").at("links")==0&&closed.summary.at("startup").size()==1,
           "a locally returned catalyst should only require its initial seed");
     {
         auto electric=ir;

@@ -1,12 +1,14 @@
 #include <fcc/model.hpp>
 #include <fcc/model/beacons.hpp>
+#include <fcc/model/probability.hpp>
 #include <thread>
 
 namespace fcc {
 namespace {
 constexpr int machineLimit=4096;
 constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
-    "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness"};
+    "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
+    "reliability","risk_horizon"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
     {"samples",2,2,32},{"workers",2,1,16},{"passes",32,1,512}};
@@ -204,7 +206,8 @@ J searchSettings(const J& ir){
 void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
-             "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness"},"生产 IR");
+             "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
+             "reliability","risk_horizon"},"生产 IR");
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto","需要联合编译的生产 IR");
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),"缺少名称或机器约束");
@@ -285,6 +288,7 @@ void validate(const J& ir){
             ensure(ir.at("fixed_machines")==false||rates::atMost(delta.at(k),limit),"原料限额低于固定计划用量 "+k);
         }
     }
+    bool stochastic=false;
     set<string> emitters;
     for(auto& line:ir.at("modules"))if(line.contains("beacon"))emitters.insert(str(line.at("id")));
     int total=0;
@@ -371,6 +375,11 @@ void validate(const J& ir){
             if(p.contains("variable_amount"))ensure(side=="out"&&p.at("variable_amount")==true,
                                                     "随机产量标记无效 "+k);
             if(p.contains("probability"))ensure(side=="out"&&positive(p.at("probability"),k)<1,"产出概率无效 "+k);
+            if(probability::randomPin(p)||p.contains("draws")){
+                ensure(side=="out"&&probability::randomPin(p),"仅随机产物可以声明单次分布 "+k);
+                probability::validate(p,m.value("bonus",0.));
+                stochastic=true;
+            }
             if(side=="in"&&nets.at(k).at("kind")=="fluid")consumers[k].insert(id);
             delta[k]+=(side=="out"?q:-q)*crafts;used.insert(k);
         }
@@ -378,6 +387,16 @@ void validate(const J& ir){
             auto& f=m.at("fuel");string k=str(f.at("net"));
             ensure(nets.at(k).at("kind")=="item"&&(!pins.contains({"out",k})||ir.at("delivery")=="chest"),"无效的燃料 "+k);
             delta[k]-=positive(f.at("amount"),k)*crafts;used.insert(k);
+        }
+    }
+    ensure(stochastic==ir.contains("risk_horizon"),"仅概率配方需填写库存风险评估时长");
+    if(stochastic)number(ir.at("risk_horizon"),1,86400,"库存评估秒数");
+    ensure(ir.contains("reliability")==ir.contains("accumulation"),"冷启动概率只适用于自动积累启动原料");
+    if(ir.contains("reliability")){
+        double target=probability::reliability(ir);
+        for(auto& v:ir.at("accumulation")){
+            J check=v;probability::sizeBuffer(check,target);
+            ensure(v==check,"启动缓冲与设定的概率不符");
         }
     }
     for(auto& [k,v]:nets.items())ensure(used.contains(k)&&nearly(delta.at(k),v.at("demand"),1.e-5),"生产 IR 物料不守恒 "+k);
@@ -540,6 +559,8 @@ J apply(const J& ir,const J& settings){
     J result=ir;
     for(auto k:controls)if(k!="input_limits"&&k!="optimize_beacons")result.erase(string(k));
     result.update(settings);
+    if(result.contains("accumulation"))
+        for(auto& v:result.at("accumulation"))probability::sizeBuffer(v,probability::reliability(result));
     if(result.at("optimization").value("auto_limit",false))result["limit"]=rowLimit(result);
     else ensure(result.contains("limit"),"请填写每组机器上限");
     if(result.contains("input_limits")&&result.at("input_limits")==J::object())result.erase("input_limits");

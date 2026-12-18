@@ -127,6 +127,21 @@ local function report(parent,c,w)
       label(parent,{"","保持清理口畅通  ",title("item",q.item),"  ",directions[q.edge],"侧 第 ",q.row," 行，第 ",q.column," 列"},GOLD,w)
     end
   end
+  if m.variability then
+    local v=m.variability
+    label(parent,"随机产出与库存 · "..v.seconds.." 秒",GOLD,w)
+    label(parent,"平均供需相等时，有限缓存仍有断料和积压风险。极端产量用于比较，冷启动没有预填库存。",DIM,w)
+    for k,t in pairs(v.materials) do
+      label(parent,{"",title("item",k),"  产量标准差 ",number(t.deviation),"，可用库存上限 ",number(t.buffer)},BLUE,w)
+      if t.empty_from_full_seconds and t.full_from_empty_seconds then
+        label(parent,("持续最低产量下从满到空 %.2f 秒，持续最高产量下从空到满 %.2f 秒。"):format(
+          t.empty_from_full_seconds,t.full_from_empty_seconds),DIM,w)
+      end
+    end
+    for _,t in ipairs(v.covariance) do
+      label(parent,{"",title("item",t.a)," 与 ",title("item",t.b)," 单次常规完工的协方差为 ",number(t.normal)},DIM,w)
+    end
+  end
   if m.adjustable_arms and m.adjustable_arms>0 then
     label(parent,("可调机械臂 %d 只    转角 ≤90° 的有 %d 只，其中 ≤45° 的有 %d 只"):format(
       m.adjustable_arms,m.arms_le_90,m.arms_le_45),BLUE,w).tooltip="按蓝图实际取放点计算夹角，包含传送带侧偏移。"
@@ -227,8 +242,9 @@ local function report(parent,c,w)
       end
       if v.accumulation then
         local a=v.accumulation
-        label(parent,{"","自动攒够 ",title("item",a.material)," × ",a.batch," 后启动。共 ",#v.boxes,
-          " 个缓冲箱。若停矿时仍未攒够，取走部分 ",title("item",v.material)," 即可恢复。"},DIM,w)
+        label(parent,{"","自动积累 ",title("item",a.material)," × ",a.batch,
+          ("。目标 %.6f%%，%d 次抽取内攒够的概率为 %.6f%%。为 "):format(a.target*100,a.rolls,a.success*100),
+          title("item",v.material)," 预留至少 ",a.required," 件空间，共 ",#v.boxes," 个缓冲箱。"},DIM,w)
       end
       if v.stop_at then
         label(parent,"库存达到 "..number(v.stop_at).." 时停止补料，降到该值以下自动恢复。",DIM,w)
