@@ -27,6 +27,8 @@ void exercise(const J& hw){
         auto result=compiler.compile(plan,plan.form.at("settings"),"static",progress);
         auto replay=compiler.verify(result.design,"static",progress);
         check(result.summary.at("sig")==replay.summary.at("sig")&&result.layout==replay.layout,"replay changed a physical commitment");
+        check(result.summary.value("simulation",J{})==replay.summary.value("simulation",J{}),
+              "event evaluation changed on independent replay");
         return result;
     };
     J ir={{"schema","factorycc.production.v1"},{"hardware",hw},{"mods",hw.at("mods")},{"name","test"},{"planet","nauvis"},
@@ -40,6 +42,10 @@ void exercise(const J& hw){
     drops[2]["draws"]=J::array({fcc::probability::Draw{1,1,0,0,1,.1,1}.encode()});
     auto result=run(linked);
     auto& risk=result.summary.at("variability");
+    auto& simulation=result.summary.at("simulation");
+    check(simulation.at("trials")==8&&simulation.at("steady")>0&&simulation.at("first_batch_seconds")>0&&
+          !simulation.at("requires_charge").get<bool>()&&result.summary.at("runtime_selection").at("compared").size()<=3,
+          "automatic accumulation or final candidate screening failed");
     auto& salt=risk.at("materials").at("salt");
     check(fcc::nearly(salt.at("deviation"),18.)&&salt.at("buffer")>=217&&salt.at("box_capacity")>salt.at("buffer")&&
           fcc::nearly(risk.at("covariance").at(0).at("normal"),-.09)&&salt.at("balanced_risk")==true,
@@ -66,7 +72,7 @@ void exercise(const J& hw){
     passive["nets"]={{"feed",item(1.)},{"seed",item()},{"product",item(0,1.)}};
     passive["modules"]=J::array({op("closed",1,1.,1.,{pin("feed",-1),pin("seed",-1),pin("seed",1),pin("product",1)})});
     auto closed=run(passive);
-    check(!closed.summary.contains("variability")&&closed.summary.at("signals").at("links")==0&&closed.summary.at("startup").size()==1,
+    check(!closed.summary.contains("simulation")&&!closed.summary.contains("variability")&&closed.summary.at("signals").at("links")==0&&closed.summary.at("startup").size()==1,
           "a locally returned catalyst should only require its initial seed");
     {
         auto electric=ir;
@@ -197,6 +203,9 @@ void exercise(const J& hw){
         food["modules"]=J::array({line});
         auto r=run(food);
         auto& life=r.summary.at("freshness").at("nutrients");
+        auto probe=r.summary.at("simulation").at("restart");
+        check(probe.at("expired")>0&&probe.at("restarted")==true&&r.summary.at("simulation").at("spoiled")==0,
+              "planned outage was lost, or counted as a steady spoilage loss");
         check(fcc::nearly(life.at("production").at(0).at("remaining_seconds"),150.-2./.75)&&
               life.at("remaining_seconds")<148&&r.summary.at("cleanup").size()==2,"output-only spoilage lost its clock");
         auto aging=ir;

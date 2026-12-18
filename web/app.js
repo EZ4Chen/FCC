@@ -587,6 +587,22 @@ function report(){
       node('p','按停料阈值、箱容量或带位估算。两种极端情况仅用于比较，冷启动没有预填库存。','note'))
     for(const t of v.covariance)nodes.push(node('p',label(t.a)+' 与 '+label(t.b)+' 每次常规完工的协方差为 '+fmt(t.normal)+'。'))
   }
+  if(r.simulation){
+    const t=r.simulation,u=r.runtime_selection
+    nodes.push(node('h3','离散事件模拟 · '+t.seconds+' 秒'),
+      node('p',t.machines+' 台设备，种子 '+t.seed+'，'+t.events+' 个事件。'+(t.requires_charge?'仅投入声明的启动量。':'从空线启动。')+
+        '按物料汇总库存和在途量，假定清理口畅通。样本不能替代实机验收。','note'))
+    if(t.truncated)nodes.push(node('p','达到事件上限，已排除未跑完的样本。计划 '+t.requested+' 次，完成 '+t.trials+' 次。'))
+    if(t.first_batch_seconds!=null)nodes.push(node('p','自动积累首批原料平均用时 '+fmt(t.first_batch_seconds)+' 秒。'))
+    nodes.push(node('p',t.steady+' / '+t.trials+' 次进入持续观察'+(t.ramp_seconds!=null?'，平均准备时间 '+fmt(t.ramp_seconds)+' 秒。':'。')+
+      (t.steady<t.trials?'其余样本在 '+fmt(t.cold_limit)+' 秒内未完成启动。':'')))
+    if(t.steady)nodes.push(node('p','有断料 '+t.shortage+' 次，堵料 '+t.blocked+' 次，过期 '+t.spoiled+' 次。发生恢复 '+t.recovered+' 次，结束时仍有等待 '+t.pending+' 次。均按样本计。'),
+      table(['物料','断料样本','堵料样本','最长等待（秒）','峰值库存','模拟交付 / 秒'],
+        Object.entries(t.materials).map(([k,v])=>[label(k),v.shortage,v.blocked,fmt(v.longest_seconds),fmt(v.peak),v.delivered_per_second==null?'—':fmt(v.delivered_per_second)])))
+    if(t.restart)nodes.push(node('p','另测暂停取料 '+fmt(t.restart.pause_seconds)+' 秒。'+
+      (t.restart.truncated?'未完成恢复观察。':'过期约 '+fmt(t.restart.expired)+' 件，恢复需求后'+(t.restart.restarted?'已重新取料。':'未观察到全部恢复。'))))
+    if(u)nodes.push(node('p','复核 '+u.compared.length+' 个候选。'+(u.changed?'按启动和库存表现调整了推荐。':'保留面积和工时综合推荐。'),'note'))
+  }
   constructionReport(r,nodes)
   if(r.retention?.length){
     nodes.push(node('h3','厂内优先'),table(['物料','读数位置','保留量','外排条件'],r.retention.map(v=>[

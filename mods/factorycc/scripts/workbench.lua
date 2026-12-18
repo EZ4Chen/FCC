@@ -142,6 +142,30 @@ local function report(parent,c,w)
       label(parent,{"",title("item",t.a)," 与 ",title("item",t.b)," 单次常规完工的协方差为 ",number(t.normal)},DIM,w)
     end
   end
+  if m.simulation then
+    local t=m.simulation
+    label(parent,("离散事件模拟 · %d 秒 · 种子 %d"):format(t.seconds,t.seed),GOLD,w)
+    label(parent,(t.requires_charge and "仅投入声明的启动量。" or "从空线启动。")..
+      "按物料汇总库存和在途量，假定清理口畅通。样本不能替代实机验收。",DIM,w)
+    if t.truncated then label(parent,"达到事件上限，已排除未跑完的样本。计划 "..t.requested.." 次，完成 "..t.trials.." 次。",RED,w) end
+    if t.first_batch_seconds then label(parent,"自动积累首批原料平均用时 "..number(t.first_batch_seconds).." 秒。",DIM,w) end
+    label(parent,("%d / %d 次进入持续观察，启动时限 %.1f 秒。"):format(t.steady,t.trials,t.cold_limit),BLUE,w)
+    if t.steady>0 then
+      label(parent,("平均准备 %.1f 秒。断料 %d 次，堵料 %d 次，过期 %d 次。有恢复 %d 次，结束时仍等待 %d 次。均按样本计。")
+        :format(t.ramp_seconds,t.shortage,t.blocked,t.spoiled,t.recovered,t.pending),DIM,w)
+      for k,v in pairs(t.materials) do
+        label(parent,{"",title("item",k),"  最长等待 ",number(v.longest_seconds)," 秒，峰值库存 ",number(v.peak),
+          v.delivered_per_second and "，模拟交付 "..number(v.delivered_per_second).."/秒" or ""},BLUE,w)
+      end
+    end
+    if t.restart then
+      local q=t.restart
+      label(parent,("另测暂停取料 %.1f 秒。"):format(q.pause_seconds)..(q.truncated and "未完成恢复观察。" or
+        "过期约 "..number(q.expired).." 件，恢复需求后"..(q.restarted and "已重新取料。" or "未观察到全部恢复。")),DIM,w)
+    end
+    local u=m.runtime_selection
+    if u then label(parent,"复核 "..#u.compared.." 个候选。"..(u.changed and "按启动和库存表现调整了推荐。" or "保留面积和工时综合推荐。"),DIM,w) end
+  end
   if m.adjustable_arms and m.adjustable_arms>0 then
     label(parent,("可调机械臂 %d 只    转角 ≤90° 的有 %d 只，其中 ≤45° 的有 %d 只"):format(
       m.adjustable_arms,m.arms_le_90,m.arms_le_45),BLUE,w).tooltip="按蓝图实际取放点计算夹角，包含传送带侧偏移。"

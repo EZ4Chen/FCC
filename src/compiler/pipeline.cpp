@@ -2,6 +2,7 @@
 #include <fcc/bench.hpp>
 #include <fcc/economy.hpp>
 #include "emit/blueprint.hpp"
+#include "assessment/events.hpp"
 #include "physical.hpp"
 #include <format>
 
@@ -22,6 +23,30 @@ bool cudaAvailable() noexcept {
 #endif
 }
 namespace {
+void screen(Result& r,const Progress& progress){
+    auto& ir=r.layout.at("ir");
+    if(!ir.contains("risk_horizon")&&!r.layout.contains("freshness"))return;
+    auto routes=assessment::measuredRoutes(ir,r.layout);
+    r.summary["simulation"]=assessment::simulate(ir,r.layout,routes,progress.stop);
+}
+// Use the same sample streams and horizon. A shorter or incomplete
+// simulation cannot displace a candidate. If risks trade off, retain
+// the existing area / construction choice rather than inventing weights.
+bool safer(const J& a,const J& b){
+    if(a.at("truncated")==true||b.at("truncated")==true||a.at("trials")!=b.at("trials"))return false;
+    if(a.at("steady")!=b.at("steady"))return a.at("steady")>b.at("steady");
+    bool better=false;
+    if(a.contains("restart")&&b.contains("restart")){
+        auto& x=a.at("restart");auto& y=b.at("restart");
+        if(x.at("truncated")==true||y.at("truncated")==true)return false;
+        if(x.at("restarted")!=y.at("restarted"))return x.at("restarted")==true;
+    }
+    for(auto key:{"blocked","shortage","spoiled","pending"}){
+        if(a.at(key)>b.at(key))return false;
+        better|=a.at(key)<b.at(key);
+    }
+    return better;
+}
 int notify(const void* context,int finishedBatch,int batches) noexcept {
     auto& p=*static_cast<const Progress*>(context);
     if(p.stop.stop_requested())return 0;
@@ -111,6 +136,7 @@ Result Compiler::verify(const J& design,const string& mode,const Progress& progr
     auto hw=catalog.resolve(ir,catalog.describe(ir).at("options"));
     const J& placement=decision.at("physical");
     auto result=materialize(ir,hw,placement,invokePhysical(ir,hw,placement,true));
+    screen(result,progress);
     ensure(result.design==design,"独立重放的设计与原结果不一致");
     if(mode!="static")measure(result,external,progress,Clock::now()+external.timeout);
     result.report["elapsed_ms"]=elapsed(start);
@@ -252,7 +278,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         for(auto k:{"area","bill","variable_us","unpriced_key","width","height","body_area","body_span","body_origin","occupied","material_span"})
             ensure(replay.at("metrics").at(k)==row.at(k),"重放与入选方案不一致");
         if(row.contains("layout"))ensure(row.at("layout")==replay.at("layout"),"重放实体或物流分配不符");
-        return materialize(ir,profile,placement,replay);
+        auto candidate=materialize(ir,profile,placement,replay);
+        screen(candidate,progress);
+        return candidate;
     };
     // Rejected layouts must not define an unattainable ideal for the next
     // FB attempt. The physical search selects the admissible class once.
@@ -268,15 +296,48 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         for(auto row:candidates)options.push_back({row->at("body_area"),effort(*row),
                                                    row->at("area"),row->value("tower_count",0),row->value("machine_count",0)});
         auto choice=economy::select(options);
-        auto it=candidates.begin()+choice.winner;
-        const auto& winner=**it;
+        size_t chosen=choice.winner;
+        const auto& winner=*candidates[chosen];
         auto match=ranges::find_if(frontier,[&](auto& row){return row.at("placement")==winner.at("placement");});
         ensure(!seen.empty()||match!=frontier.end(),"综合推荐未进入可行前沿");
         auto next=rebuild(match==frontier.end()?winner:*match);
-        candidates.erase(it);
+        if(seen.empty()&&next.summary.contains("simulation")&&config.at("feedback")==true){
+            progress.stage("比较候选布局的启动和库存风险");
+            J screened=J::array();
+            auto record=[&](const Result& entry){
+                auto& q=entry.summary.at("simulation");
+                J evidence={{"sig",entry.summary.at("sig")},{"body_area",entry.metrics.at("body_area")}};
+                for(auto key:{"trials","steady","truncated","blocked","shortage","spoiled","pending"})evidence[key]=q.at(key);
+                screened.push_back(move(evidence));
+            };
+            record(next);
+            // These are existing closed layouts, not additional search
+            // passes. Compare the nearest economic alternatives first.
+            vector<size_t> others;
+            for(size_t i=0;i<candidates.size();++i)if(i!=chosen)others.push_back(i);
+            ranges::stable_sort(others,{},[&](size_t i){
+                auto& q=options[i];return choice.balance.rank(q.body,q.effort);
+            });
+            for(auto i:others){
+                if(screened.size()>=3)break;
+                auto& current=next.summary.at("simulation");
+                bool restarted=!current.contains("restart")||current.at("restart").value("restarted",false);
+                if(current.at("truncated")==true||
+                   (restarted&&current.at("steady")==current.at("trials")&&current.at("shortage")==0&&
+                    current.at("blocked")==0&&current.at("spoiled")==0))break;
+                auto test=rebuild(*candidates[i]);
+                record(test);
+                if(safer(test.summary.at("simulation"),current)){
+                    next=move(test);chosen=i;
+                }
+            }
+            next.summary["runtime_selection"]={{"compared",move(screened)},{"changed",chosen!=choice.winner}};
+        }
+        auto& selected=*candidates[chosen];
+        candidates.erase(candidates.begin()+chosen);
         if(!seen.insert(str(next.summary.at("sig"))).second)continue;
         result=move(next);
-        result.summary["selection"]=choice.balance.report(winner.at("body_area"),effort(winner));
+        result.summary["selection"]=choice.balance.report(selected.at("body_area"),effort(selected));
         if(mode=="static")break;
         if(deadline==Clock::time_point::max())deadline=Clock::now()+external.timeout;
         measure(result,external,progress,deadline);
