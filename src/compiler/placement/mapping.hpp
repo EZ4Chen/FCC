@@ -1167,7 +1167,11 @@ struct Mapping {
                     if(occupied[face]==z)continue;
                     if(far&&terminal&&occupied[face]>0&&cuts.empty()&&(!intake||!p.centralized)){
                         arm=pick(partRate,1);
-                        if(abs(partRate)<=arm.rate+eps){
+                        Point tap=b.position({{},face},{3+occupied[face],1});
+                        bool reserved=ranges::any_of(b.tracks,[&](auto& t){
+                            return t.ordered&&(t.start()==tap||t.end()==tap);
+                        });
+                        if(!reserved&&abs(partRate)<=arm.rate+eps){
                             radial=true;far=false;count=1;break;
                         }
                     }
