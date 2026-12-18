@@ -57,7 +57,7 @@ J auditBeacons(const J& layout,const map<string,const J*>& modules,map<string,in
         int hits=0;
         for(size_t i=0;i<rows.size();++i){
             auto& m=*receiver[i];
-            if(one(m.value("machine_type",""),{"boiler","generator"}))continue;
+            if(one(m.value("machine_type",""),{"boiler","generator","container"}))continue;
             auto& center=entities.at(i).at("position");
             double limit=.5*(m.at("size").at(0).get<int>()+z)+radius;
             if(abs(center.at("x").get<double>()-x)>=limit||abs(center.at("y").get<double>()-y)>=limit)continue;

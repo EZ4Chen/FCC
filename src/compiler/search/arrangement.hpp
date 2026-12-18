@@ -3,6 +3,7 @@
 #include "search/schedule.hpp"
 #include "emit/review.hpp"
 #include "routing/supply_tree.hpp"
+#include "routing/freshness.hpp"
 
 namespace physical {
 
@@ -39,8 +40,11 @@ struct Settings {
         while(factor>num/den){num*=23.;den*=20.;++level;}
         return level;
     }
-    array<int,3> preference(const J& metrics,bool siteOnly=false)const{
-        return {band(metrics,siteOnly),metrics.value("input_ports",0),metrics.value("signal_links",0)};
+    using Rank=array<int,4>;
+    static constexpr Rank worst{INT_MAX,INT_MAX,INT_MAX,INT_MAX};
+    Rank preference(const J& metrics,bool siteOnly=false)const{
+        return {band(metrics,siteOnly),metrics.value("input_ports",0),metrics.value("signal_links",0),
+                metrics.value("age_seconds",0)};
     }
 };
 struct Solution {
@@ -185,6 +189,11 @@ J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,TransportDemand
         if(q.after>=0)result["exchange"]["after"]=q.after;
     }
     if(p.centralized)result["input_ports"]=ranges::count_if(t.s.circuits,[](auto& c){return c.input>0;});
+    if(!t.s.freshness.empty()){
+        double age=0;
+        for(auto& row:t.s.freshness)age=max(age,row.at("travel_seconds").get<double>()+row.at("waiting_seconds").get<double>());
+        result["age_seconds"]=int(ceil(min(age,double(INT_MAX))));
+    }
     if(p.signalMode=="minimal"){
         // Count the actual links, including relays, isolated control
         // networks and one-time startup controls. Copper is independent.
@@ -202,7 +211,7 @@ J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,TransportDemand
 struct LocalFrontier {
     const Settings& cfg;
     int limit;
-    array<int,3> best{INT_MAX,INT_MAX,INT_MAX};
+    Settings::Rank best=Settings::worst;
     vector<Trial> points;
     bool accept(const Trial& t,const J& metrics,bool reference=false){
         auto rank=cfg.preference(metrics);
@@ -373,6 +382,7 @@ struct Arrangement {
         Timer sizing(work?&work->equipment:nullptr);
         int original=installedBill(p,s);
         trial.sizing=sizeEquipment(p,s,batchInputs);
+        evaluateFreshness(p,s);
         require(original-installedBill(p,s)==trial.sizing.saving,"equipment bill mismatch");
         // Access clearances are needed while routing. A terminal's empty
         // continuation is available for poles once all belt paths are fixed.
@@ -388,6 +398,7 @@ struct Arrangement {
             if(p.hw.twoTiles(a.name))occupied.claim(secondCell(a.p,a.dir),i);
             if(a.branchSide)occupied.claim(a.other(),i);
         }
+        routeCleanup(p,s,occupied,grid==GridPolicy::Reserve);
         if(ranges::any_of(p.retention,[](auto& q){return !q.second.grower.empty();})){
             Board sites=occupied;
             auto powered=controlSpace(p,s,sites);

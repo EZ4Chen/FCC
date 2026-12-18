@@ -94,7 +94,7 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
         if(gen&&cfg.feedback&&active>1&&active*(cfg.samples+2)>quota){
             vector<int> rank(jobs,4),owners;
             vector<fcc::economy::Candidate> candidates;
-            array<int,3> best{INT_MAX,INT_MAX,INT_MAX};
+            Settings::Rank best=Settings::worst;
             for(int i:order){
                 if(cache[i].unfinished)rank[i]=3;
                 if(cache[i].front.empty())continue;
@@ -203,7 +203,7 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
         pairedAttempts+=attempts-before;
     }
     require(!cfg.budget||attempts<=cfg.budget,"automatic search exceeded budget");
-    array<int,3> bestFit{INT_MAX,INT_MAX,INT_MAX};
+    Settings::Rank bestFit=Settings::worst;
     for(auto& r:done){
         auto fit=cfg.preference(r.metrics);
         bestFit=min(bestFit,fit);
@@ -223,6 +223,7 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
         row.erase("grouping");
         row["partition"]=partitions.try_emplace(move(key),int(partitions.size())).first->second;
         if(cfg.preference(row)==bestFit){
+            row["eligible"]=true;
             auto& v=r.value;
             ids.push_back(archive.size());
             options.push_back({v.bodyArea,v.effort,v.area,v.beacons,row.value("machine_count",0)});

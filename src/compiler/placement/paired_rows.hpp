@@ -262,7 +262,7 @@ J replayPaired(const Problem& p,const J& placement){
 void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& result){
     auto& trace=result.events;
     // The local mixed-belt pattern has fixed mouths on three sides.
-    if(!p.beacons.empty()||!p.reserves.empty()||!p.retention.empty()||(cfg.aspect&&!p.centralized&&p.entries.empty())||p.modules.size()>2||p.modules.front().size!=2)return;
+    if(!p.perish.empty()||!p.beacons.empty()||!p.reserves.empty()||!p.retention.empty()||(cfg.aspect&&!p.centralized&&p.entries.empty())||p.modules.size()>2||p.modules.front().size!=2)return;
     PairedRows rows(p);
     if(!rows.pairs)return;
     struct Group {Solution main;vector<Solution> variants;};

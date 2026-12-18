@@ -1,4 +1,5 @@
 #include <fcc/compiler.hpp>
+#include <fcc/model/freshness.hpp>
 #include <iostream>
 
 namespace {
@@ -120,12 +121,76 @@ void exercise(const J& hw){
         check(fcc::nearly(points.at("planned"),.77)&&fcc::nearly(points.at("installed"),.77)&&
               research.layout.at("ports").size()==1&&research.summary.at("targets").empty(),
               "research productivity must be applied once, without a physical research output");
+        auto farm=study;
+        auto& pack=farm["nets"]["automation-science-pack"];
+        pack["spoil"]={{"ticks",216000},{"result","spoilage"},{"result_stack",200},{"trigger",false}};
+        farm["signals"]="none";
+        auto assumed=run(farm);
+        auto& evidence=assumed.summary.at("freshness").at("automation-science-pack");
+        check(evidence.at("conditional")==true&&evidence.at("research").at("curve").size()==5&&
+              evidence.at("research").at("minimum_entry")>0&&assumed.summary.at("cleanup").size()==2,
+              "missing freshness curve, machine drain or terminal drain");
+        farm["freshness"]={{"automation-science-pack",.5}};
+        auto half=run(farm);
+        auto& info=half.summary.at("freshness").at("automation-science-pack");
+        double input=half.summary.at("inputs").at("automation-science-pack");
+        check(input>1.4&&fcc::nearly(input*info.at("arrival").get<double>(),.7)&&
+              half.summary.at("services")==research.summary.at("services")&&half.summary.at("signals").at("links")==0&&
+              half.design.at("production").at("nets").at("automation-science-pack").at("supply")==.7,
+              "research correction changed the plan or ignored time in transit");
+        farm["input_limits"]={{"automation-science-pack",1.4}};
+        bool shortage=false;
+        try{run(farm);}catch(const fcc::Issue& e){shortage=e.code=="FRESH_SCIENCE_CAPACITY";}
+        check(shortage,"accepted insufficient fresh equivalents");
+        farm.erase("input_limits");
+        auto fast=farm;
+        fast["nets"]["automation-science-pack"]["supply"]=10.;
+        fast["objectives"]["custom-research-300"]=11.;
+        fast["modules"][0].update(J{{"speed",25.},{"count",2},{"crafts",10.}});
+        auto ten=run(fast);
+        auto& estimate=ten.summary.at("freshness").at("automation-science-pack");
+        double delivered=ten.summary.at("inputs").at("automation-science-pack");
+        check(delivered>20&&delivered<21&&fcc::nearly(delivered*estimate.at("arrival").get<double>(),10.),
+              "10 fresh equivalents at 50 percent need two belts or sufficient belt grade");
+        pack["spoil"]["trigger"]=true;
+        bool hatches=false;
+        try{compiler.prepare(farm);}catch(const fcc::Issue& e){hatches=e.code=="SPOIL_TRIGGER";}
+        check(hatches,"egg hatching treated as a trash stream");
+        using namespace fcc::freshness;
+        check(fcc::nearly(Exposure{3600,0,0}.required(10,.5),20)&&
+              fcc::nearly(Exposure{3600,60,0}.required(10,.5),600./29)&&
+              Exposure{3600,10,1000}.required(10,.5)>Exposure{3600,50,0}.required(10,.5)&&
+              product(.01,4,300,0,false,true)<=0&&product(.4,4,300,0,false,true)==1.,
+              "freshness, batch inventory or reset semantics changed");
         study["modules"][0]["cycle"]=4.;
         bool wrong=false;
         try{compiler.prepare(study);}catch(const std::invalid_argument&){wrong=true;}
         check(wrong,"accepted a mismatched research duration");
     }
     auto small=ir;
+    {
+        auto food=ir;
+        food["nets"]={{"spoilage",item(3.75)},{"nutrients",item(0,.375)}};
+        food["nets"]["nutrients"]["spoil"]={{"ticks",18000},{"result","spoilage"},{"result_stack",200},{"trigger",false}};
+        auto line=op("mix",1,.375,2.,{pin("spoilage",-10),pin("nutrients",1)});
+        line["speed"]=.75;
+        line["ports"][1]["freshness"]={{"percent_spoiled",.5}};
+        food["modules"]=J::array({line});
+        auto r=run(food);
+        auto& life=r.summary.at("freshness").at("nutrients");
+        check(fcc::nearly(life.at("production").at(0).at("remaining_seconds"),150.-2./.75)&&
+              life.at("remaining_seconds")<148&&r.summary.at("cleanup").size()==2,"output-only spoilage lost its clock");
+        auto aging=ir;
+        aging["nets"]={{"culture",item(1.)},{"ore",item(0,1.)}};
+        aging["nets"]["culture"]["spoil"]={{"ticks",3600},{"result","ore"},{"result_stack",50},{"trigger",false}};
+        auto box=op("age",1,1.,.6,{pin("culture",-1),pin("ore",1)});
+        box.update(J{{"machine","steel-chest"},{"machine_type","container"},{"electric",false},{"watts",0},
+                    {"size",{1,1}},{"recipe","impostor-spoiling-culture"},{"speed",48}});
+        aging["modules"]=J::array({box});
+        auto aged=run(aging);
+        check(aged.summary.at("targets").at("ore")==1&&!aged.summary.contains("cleanup"),
+              "deliberately matured product diverted to waste");
+    }
     // Two returned streams above 15/s, plus a fractional fresh source.
     // A red belt can carry these only with deposits on both sides.
     auto dense=ir;

@@ -69,6 +69,8 @@ local function init(c)
   end
   c.rules=f.input_rules or {}
   c.limits={}
+  c.freshness={}
+  for k,q in pairs(f.freshness or {}) do c.freshness[k]=tostring(q*100) end
   for k,q in pairs(f.input_limits or {}) do c.limits[k]=tostring(q) end
   c.inventory=f.reserves~=nil
   c.stock={}
@@ -230,6 +232,12 @@ local function inputs(parent,c,w)
     local limit=r.add{type="textfield",numeric=true,allow_decimal=true,allow_negative=false,
       text=c.limits[k] or "",tags={cc="input_limit",key=k},tooltip={"",title(n.kind,k)," 每秒进料上限，留空不限"}}
     limit.style.width=110
+    if n.spoil then
+      local holder=field(parent,{"",title("item",k)," 入口新鲜度（%）"})
+      local fresh=holder.add{type="textfield",numeric=true,allow_decimal=true,allow_negative=false,
+        text=c.freshness[k] or "",tags={cc="freshness",key=k},tooltip="选填 0 到 100 之间的正数。留空时报告比较不同新鲜度。"}
+      fresh.style.width=110
+    end
   end
   label(parent,edge_hint(c.rules),W.DIM,w).name="edge_hint"
 end
@@ -361,6 +369,7 @@ function F.change(c,e)
   elseif a=="single" then c.devices[k]={[value]=true}
   elseif a=="limit" then f.limit=tonumber(e.text)
   elseif a=="input_limit" then c.limits[k]=e.text~="" and e.text or nil
+  elseif a=="freshness" then c.freshness[k]=e.text~="" and e.text or nil
   elseif a=="machines" then f.fixed_machines=value=="fixed" refresh=true
   elseif a=="optimize_beacons" then f.optimize_beacons=e.state
   elseif a=="budget" then f.optimization[k]=tonumber(e.text)
@@ -420,6 +429,12 @@ function F.settings(c)
     outlet_reserves=f.outlet_reserves,
     delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,signals=f.signals,input_tier=f.input_tier,
     input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}
+  for k,text in pairs(c.freshness) do
+    local value=tonumber(text)
+    if not value or value<=0 or value>100 then error("入口新鲜度应大于 0 且不超过 100%。",0) end
+    out.freshness=out.freshness or {}
+    out.freshness[k]=value/100
+  end
   if next(c.limits) or f.input_limits then
     out.input_limits={}
     for k,text in pairs(c.limits) do

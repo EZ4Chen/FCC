@@ -269,6 +269,18 @@ end
 -- one unit of incoming fluid. Power is energy per unit multiplied by flow.
 local function native_process(line,proto,quality)
   local name=line.recipe.proto.name
+  if proto.type=="container" then
+    local key=name:match("^impostor%-spoiling%-(.+)$")
+    local item=key and prototypes.item[key]
+    local result=item and item.spoil_result
+    local ticks=item and item.get_spoil_ticks("normal")
+    if not result or not ticks or ticks<=0 or item.spoil_to_trigger_result then
+      error("此物料无法在容器中安全转化 "..name,0)
+    end
+    local slots=proto.get_inventory_size(defines.inventory.chest,quality)
+    return {energy=ticks/(60*item.stack_size),speed=slots,ingredients={{type="item",name=key,amount=1}},
+      products={{type="item",name=result.name,amount=1}}}
+  end
   if proto.type=="lab" and name:match("^impostor%-research%-") then return research_process(line,proto) end
   if proto.type=="boiler" and name:match("^impostor%-boil%-") then
     local input,output
@@ -367,9 +379,9 @@ function Snapshot.capture(packed, force, config)
           if not machine then error("无法评估计划机器："..proto.name,0) end
           -- Electric furnaces select the recipe from their input at runtime.
           local lab=proto.type=="lab"
-          local thermal=operation and not lab
+          local passive=operation and not lab
           if operation then
-            if thermal and tower then error("热力设备不接受插件塔 "..proto.name,0) end
+            if passive and tower then error("此设备不接受插件塔 "..proto.name,0) end
           elseif machine.type~='furnace' then
             machine.set_recipe(name)
             if not machine.get_recipe() then error("计划机器不接受配方："..name,0) end
@@ -383,14 +395,14 @@ function Snapshot.capture(packed, force, config)
           local modules=install_modules(machine,line.machine)
           local beacon,towers,exposure=nil,{},nil
           local research=not operation and force.recipes[name].productivity_bonus or 0
-          if not thermal then beacon,towers,exposure=measure(machine,line,here,tower,recipe,research) end
+          if not passive then beacon,towers,exposure=measure(machine,line,here,tower,recipe,research) end
           local ports={}
           for _,direction in ipairs(operation and {0} or {0,4,8,12}) do
             machine.direction=direction
             capture_ports(machine,ports,recipe)
           end
           local effects=machine.effects or {}; local consumption=effects.consumption or 0
-          local peak=proto.get_max_energy_usage(quality)*60*math.max(0.2,1+consumption)
+          local peak=proto.type=="container" and 0 or proto.get_max_energy_usage(quality)*60*math.max(0.2,1+consumption)
           local fuel
           local burner=proto.burner_prototype
           if burner then
@@ -415,8 +427,8 @@ function Snapshot.capture(packed, force, config)
           -- belongs to the force's recipe. The recipe cap applies to their sum.
           -- Labs already include the force's research productivity in
           -- their live value. Never add it again as a recipe technology.
-          local productivity=thermal and 0 or machine.productivity_bonus+research
-          local speed=thermal and operation.speed or working_speed(machine)
+          local productivity=passive and 0 or machine.productivity_bonus+research
+          local speed=passive and operation.speed or working_speed(machine)
           snapshot.evaluated[here]={operation=operation,beacon=beacon,exposure=exposure,perishable=perishable,fuel=fuel,crafting_speed=speed,
             productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),
             quality_probability=math.max(0,effects.quality or 0),planets=planets,module_slots=proto.module_inventory_size,

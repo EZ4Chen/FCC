@@ -126,6 +126,8 @@ struct Module {
         return *it;
     }
     bool single=false,electric=false;
+    bool laboratory=false,maturation=false;
+    map<string,J> freshness;
     map<string,double> draw; // local catalyst withdrawals per craft
     map<string,int> charge;
     set<string> sharedCharge,filtered,stochastic;
@@ -226,6 +228,14 @@ struct Problem {
     bool requester=false;
     vector<int> owner;
     map<string,double> boundary;
+    struct Life {
+        double seconds;
+        string result;
+        optional<double> entry;
+        double limit;
+        double supply;
+    };
+    map<string,Life> perish;
     set<string> limitedInputs;
     // Boundary balance includes both requested and incidental production.
     // Only the latter bypasses storage when a corner has been selected.
@@ -278,6 +288,13 @@ struct Problem {
         for(auto& [k,n]:ir.at("nets").items()){
             require(n.at("kind")!="fluid"||hw.pipeReach>0,"missing fluid devices");
             boundary[k]=n.at("supply").get<double>()-n.at("demand").get<double>();
+            if(n.contains("spoil")){
+                auto& life=n.at("spoil");
+                Life info{life.at("ticks").get<double>()/60.,life.value("result",""),nullopt,
+                          ir.value("input_limits",J::object()).value(k,numeric_limits<double>::infinity()),n.at("supply")};
+                if(ir.contains("freshness")&&ir.at("freshness").contains(k))info.entry=ir.at("freshness").at(k).get<double>();
+                perish.emplace(k,move(info));
+            }
             if(ir.contains("input_limits")&&ir.at("input_limits").contains(k))limitedInputs.insert(k);
             if(!corner.empty()&&n.contains("surplus")){
                 double q=n.at("surplus");
@@ -315,9 +332,11 @@ struct Problem {
             m.size=max(m.dimensions.x,m.dimensions.y);
             auto kind=v.value("machine_type","");
             m.thermal=kind=="boiler"||kind=="generator";
+            m.maturation=kind=="container";
+            if(m.maturation)m.single=true;
             m.crafts=v.at("crafts");m.cap=v.at("speed").get<double>()/v.at("cycle").get<double>();
             require(m.count>0&&m.count<=4096-int(owner.size()),"machine budget exceeded");
-            require(min(m.dimensions.x,m.dimensions.y)>=2&&m.size<=7&&(m.thermal||m.dimensions.x==m.dimensions.y),
+            require(min(m.dimensions.x,m.dimensions.y)>=(m.maturation?1:2)&&m.size<=7&&(m.thermal||m.dimensions.x==m.dimensions.y),
                     "unsupported footprint "+m.name+" "+m.key);
             require(!v.contains("loads")&&!v.contains("locked_loads"),"unsupported load lock "+m.key);
             m.electric=v.value("electric",m.size>=3);
@@ -348,6 +367,7 @@ struct Problem {
                 if(it==beacons.end())beacons.push_back(move(spec));
             }
             vector<Pin> inputs,outputs;
+            m.laboratory=v.value("machine_type","")=="lab";
             auto ports=v.at("ports");
             if(v.contains("fuel")){
                 auto fuel=v.at("fuel");fuel["side"]="in";ports.push_back(fuel);
@@ -367,6 +387,14 @@ struct Problem {
                 string k=p.at("net"); bool out=p.at("side")=="out";
                 if(out&&(p.contains("probability")||p.value("variable_amount",false)))m.stochastic.insert(k);
                 double qty=p.at("amount").get<double>()*(out?1:-1);
+                if(perish.contains(k)){
+                    m.filtered.insert(k);
+                    if(out)m.freshness[k]=p.value("freshness",J::object());
+                    else if(m.laboratory&&boundary.at(k)>0){
+                        double extra=qty*(1/perish.at(k).entry.value_or(1.)-1);
+                        qty+=extra;boundary.at(k)-=extra*m.crafts;
+                    }
+                }
                 if(ir.at("nets").at(k).at("kind")=="fluid"){
                     bool found=false;
                     for(auto& f:v.at("fluid_ports")){
@@ -419,9 +447,10 @@ struct Problem {
                 m.single=true;
             }
             if(outputs.size()>1)m.single=true;
+            bool perishable=ranges::any_of(inputs,[&](auto& pin){return perish.contains(pin.key);})||!m.freshness.empty();
             for(const auto& pin:outputs)
-                if(outputs.size()>1||inventory||m.draw.contains(pin.key))m.filtered.insert(pin.key);
-            int faces=m.single?4:m.size>=3?7:2;
+                if(perishable||outputs.size()>1||inventory||m.draw.contains(pin.key))m.filtered.insert(pin.key);
+            int faces=m.single?4:m.size>=3?(outputs.empty()?12:7):2;
             int exports=int(ranges::count_if(outputs,[](auto& pin){return pin.amount>0;}));
             if((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces)
                 throw Blocked("unsupported solid faces "+m.key);
@@ -714,12 +743,30 @@ struct Fill {
     int port,pump,tank,indicator,marker,threshold;
     Point tap;
 };
+struct Cleanup {
+    int machine=-1,source=-1,arm=-1;
+    string result;
+    vector<int> path;
+};
 struct FactoryState {
     int version=0,width=0,height=0;
     vector<Machine> machines;
     vector<Point> serviceStrip;
     vector<Asset> assets;
     vector<Track> tracks;
+    vector<Cleanup> cleanup;
+    J freshness;
+    map<string,double> researchScale;
+    double researchRate(const Problem& p,const string& key,int to,double rate)const{
+        auto scale=researchScale.find(key);
+        return scale!=researchScale.end()&&to>=0&&p.module(to).laboratory?rate*scale->second:rate;
+    }
+    double inletRate(const Problem& p,const Circuit& c)const{
+        double rate=c.input;
+        if(researchScale.contains(c.key))for(int track:c.tracks)for(auto& u:tracks[track].taps)
+            if(u.amount<0)rate+=u.amount-researchRate(p,c.key,u.machine,u.amount);
+        return rate;
+    }
     vector<Circuit> circuits;
     vector<Shipment> shipments;
     vector<Direct> direct;

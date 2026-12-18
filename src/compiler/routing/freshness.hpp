@@ -1,0 +1,226 @@
+#pragma once
+#include "search/state.hpp"
+#include <fcc/model/freshness.hpp>
+
+namespace physical {
+// A time estimate is conditional on steady supply and an open outlet.
+// Measure installed routes, including the distance crossed underground.
+// Inventory at a blocked exit has a separate, finite lifetime.
+struct FreshRoute {
+    double seconds=0,queued=0,slots=0;
+    double margin=numeric_limits<double>::infinity();
+    double labRate=0;
+    int direct=0;
+};
+void evaluateFreshness(const Problem& p,FactoryState& s){
+    if(p.perish.empty())return;
+    map<string,FreshRoute> routes;
+    for(auto& [key,_]:p.perish)routes[key]={};
+    auto armSeconds=[&](int id){
+        auto& a=s.assets.at(id);
+        return .5/a.stroke.swings(p.hw.at(a.name));
+    };
+    for(auto& link:s.direct)if(p.perish.contains(link.flow.key)){
+        auto& r=routes.at(link.flow.key);++r.direct;
+        r.seconds=max(r.seconds,armSeconds(link.arm));
+        if(p.module(link.flow.to).laboratory){
+            r.labRate+=link.flow.rate;
+            r.margin=min(r.margin,s.assets.at(link.arm).armRate(p.hw,true)/link.flow.rate);
+        }
+    }
+    for(auto& drop:s.deposits){
+        auto& key=s.assets.at(drop.arm).net;
+        if(p.perish.contains(key))routes.at(key).seconds=max(routes.at(key).seconds,armSeconds(drop.arm));
+    }
+    for(auto& c:s.circuits)if(p.perish.contains(c.key)){
+        auto& r=routes.at(c.key);
+        struct Position {double seconds=0,slots=0;};
+        map<Point,Position> positions;
+        double belt=numeric_limits<double>::infinity(),lab=0;
+        auto measure=[&](const vector<int>& path,Position current){
+            for(size_t i=0;i<path.size();++i){
+                auto& a=s.assets.at(path[i]);
+                int tier=a.branchSide?p.hw.splitters.at(a.name):p.hw.grades.at(a.name);
+                double speed=p.hw.capacity(tier,true);
+                belt=min(belt,speed);
+                positions[a.p]=current;
+                int tiles=i+1==path.size()?1:max(1,distance(a.p,s.assets.at(path[i+1]).p));
+                current.seconds+=tiles*8/speed;
+                current.slots+=tiles*8;
+            }
+            return current;
+        };
+        auto end=measure(c.path,{});
+        for(auto& branch:c.branches){
+            auto origin=positions.at(s.assets[branch.splitter].p);
+            measure(branch.path,origin);
+        }
+        double first=c.input?0:end.seconds,sourceArm=0;
+        for(int id:c.tracks)for(auto& u:s.tracks[id].taps)if(u.amount>0){
+            first=min(first,positions.at(u.p).seconds);
+            sourceArm=max(sourceArm,armSeconds(u.arm));
+        }
+        if(c.output){
+            r.seconds=max(r.seconds,end.seconds-first+sourceArm);
+            r.slots=max(r.slots,end.slots);
+        }
+        for(int id:c.tracks)for(auto& u:s.tracks[id].taps)if(u.amount<0){
+            auto point=positions.at(u.p);
+            auto& a=s.assets.at(u.arm);
+            auto& type=p.hw.at(a.name);
+            if(u.machine>=0&&!type.full&&s.tracks[id].mate<0&&!s.tracks[id].ordered&&!a.stack){
+                // Limit fill inventory where a single swing can serve the
+                // actual peak. Never reduce an existing minimum batch.
+                int hand=clamp(int(ceil(peakRate(p,s,u)/a.stroke.swings(type))),1,p.hw.hand(type,c.key));
+                if(hand<p.hw.hand(type,c.key)&&a.stroke.rate(type,hand)+eps>=peakRate(p,s,u))a.stack=hand;
+            }
+            double hand=a.stack?a.stack:p.hw.hand(type,c.key);
+            double lot=u.machine>=0?-u.amount/s.machines[u.machine].load:1.;
+            bool research=u.machine>=0&&p.module(u.machine).laboratory;
+            double waiting=(max(0.,hand-1)+(research?0:max(0.,lot-1)))*.5;
+            r.queued=max(r.queued,waiting);
+            r.seconds=max(r.seconds,max(0.,point.seconds-first)+sourceArm+armSeconds(u.arm));
+            r.slots=max(r.slots,point.slots);
+            if(research){
+                lab-=u.amount;
+                r.margin=min(r.margin,a.armRate(p.hw,false,c.key)/(-u.amount));
+            }
+        }
+        if(lab>0){
+            r.labRate+=lab;
+            r.margin=min(r.margin,1+(belt-c.input)/lab);
+        }
+    }
+    map<string,double> delivered;
+    map<string,bool> conditional;
+    set<string> pending;
+    J info=J::object();
+    for(auto& [key,_]:p.perish)pending.insert(key);
+    while(!pending.empty()){
+        int before=int(pending.size());
+        for(auto& [key,life]:p.perish)if(pending.contains(key)){
+            auto& r=routes.at(key);
+            double entry=life.entry.value_or(1.);
+            bool assumed=life.supply>0&&!life.entry;
+            double incoming=life.supply,total=incoming*entry;
+            bool ready=true;
+            J production=J::array();
+            for(int i=0;i<int(s.machines.size());++i){
+                auto& m=p.module(i);
+                if(!m.freshness.contains(key))continue;
+                auto& rule=m.freshness.at(key);
+                auto& machine=s.machines[i];
+                double work=1/machine.capacity(m);
+                bool fixed=rule.value("always_fresh",false),reset=rule.value("reset_freshness_on_craft",false);
+                double weight=0,combined=0,rate=0;
+                for(auto& pin:m.pins){
+                    if(pin.key==key&&pin.amount>0)rate=pin.amount*machine.load;
+                    if(fixed||pin.amount>=0||pin.key==m.fuel||!p.perish.contains(pin.key))continue;
+                    // A refreshed catalyst still has to survive the craft;
+                    // the returned stack itself does not inherit its age.
+                    if(reset&&pin.key==key&&!delivered.contains(key))continue;
+                    if(!delivered.contains(pin.key)){ready=false;break;}
+                    weight-=pin.amount;combined-=pin.amount*delivered.at(pin.key);
+                    assumed|=conditional.at(pin.key);
+                }
+                if(!ready)break;
+                double fresh=fcc::freshness::product(weight?combined/weight:1.,work,life.seconds,
+                    rule.value("percent_spoiled",0.),fixed,reset);
+                if(fresh<=0)throw Blocked("spoils during craft",-1,key);
+                production.push_back({{"machine",i+1},{"craft_seconds",work},{"freshness",fresh},{"remaining_seconds",fresh*life.seconds}});
+                total+=fresh*rate;incoming+=rate;
+            }
+            if(!ready)continue;
+            if(incoming<=eps)throw Blocked("missing perishable source",-1,key);
+            double initial=total/incoming;
+            fcc::freshness::Exposure exposure{life.seconds,r.seconds,r.queued};
+            double rate=incoming;
+            auto& row=info[key];
+            if(r.labRate>0){
+                double equivalent=r.labRate*entry;
+                double capacity=min(r.margin*r.labRate,life.limit-(life.supply-equivalent));
+                double needed=exposure.required(equivalent,initial);
+                if(!isfinite(needed))throw Blocked("spoils before research",-1,key);
+                // Internally assigned supply cannot be multiplied by changing
+                // a shipment. The source must actually produce that amount.
+                if(!production.empty()&&needed>r.labRate+eps){
+                    Blocked e("fresh science production deficit",-1,key);
+                    e.requiredRate=needed;e.availableRate=r.labRate;throw e;
+                }
+                if(needed>capacity+eps){
+                    Blocked e(needed>life.limit-(life.supply-equivalent)+eps?"fresh science input limit":"fresh science logistics",-1,key);
+                    e.requiredRate=needed;e.availableRate=capacity;throw e;
+                }
+                rate+=needed-equivalent;
+                s.researchScale[key]=needed/r.labRate;
+                J curve=J::array();
+                for(double f:{1.,.75,.5,.25,.1}){
+                    double q=exposure.required(equivalent,f);
+                    J sample={{"entry",f},{"feasible",q<=capacity+eps}};
+                    if(isfinite(q))sample["required_rate"]=q;
+                    curve.push_back(move(sample));
+                }
+                row["research"]={{"equivalent_rate",equivalent},{"required_rate",needed},
+                    {"capacity",capacity},{"minimum_entry",exposure.minimum(equivalent,capacity)},
+                    {"curve",move(curve)},{"factor",needed/equivalent}};
+            }
+            double usable=exposure.arrival(initial,rate);
+            if(usable<=0)throw Blocked("spoils in transit",-1,key);
+            delivered[key]=usable;conditional[key]=assumed;
+            row.update(J{{"lifetime_seconds",life.seconds},{"result",life.result},{"conditional",assumed},
+                {"production",move(production)},{"start",initial},{"arrival",usable},{"remaining_seconds",usable*life.seconds},
+                {"travel_seconds",r.seconds},{"waiting_seconds",r.queued/rate},{"queued_items",r.queued},
+                {"full_belt_seconds",r.slots/rate},{"direct",r.direct}});
+            pending.erase(key);
+        }
+        if(before==int(pending.size()))throw Blocked("unresolved freshness cycle",-1,*pending.begin());
+    }
+    s.freshness=move(info);
+}
+
+// A stopped consumer should not fill the whole line. Read the complete
+// dedicated output belt, and cap work in transit at lead-time demand plus
+// a replenishment batch. Direct insertion already follows downstream demand.
+void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layout){
+    if(s.freshness.empty()||p.signalMode=="minimal"||p.signalMode=="none")return;
+    auto& entities=layout.at("entities");
+    for(auto& c:s.circuits)if(!c.input&&s.freshness.contains(c.key)&&c.branches.empty()&&!p.retention.contains(c.key)){
+        auto& info=layout.at("freshness").at(c.key);
+        double rate=0,batch=0;
+        map<int,int> readers;
+        bool dedicated=true;
+        for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            if(t.mate>=0)dedicated=false;
+            for(auto& u:t.taps)if(u.amount>0&&u.machine>=0){
+                auto& m=p.module(u.machine);
+                rate+=u.amount;batch+=u.amount/s.machines[u.machine].load;
+                if(m.maturation||m.freshness.empty()||!p.hw.circuitReach.contains(m.name)||
+                   entities.at(u.machine).contains("control_behavior")||
+                   ranges::count_if(m.pins,[](auto& pin){return pin.amount>0;})!=1)continue;
+                auto it=ranges::find_if(c.path,[&](int i){return s.assets[i].p==u.p;});
+                if(it==c.path.end())continue;
+                auto& reader=s.assets[*it];
+                if(reader.kind||reader.branchSide||!p.hw.circuitReach.contains(reader.name)||
+                   entities.at(first+*it-1).contains("control_behavior"))continue;
+                auto& machine=s.machines[u.machine];
+                auto dim=m.extent(machine.turn);
+                auto diff=reader.p-machine.origin;
+                double reach=min(p.hw.circuitReach.at(reader.name),p.hw.circuitReach.at(m.name));
+                if(hypot(diff.x-(dim.x-1)*.5,diff.y-(dim.y-1)*.5)<=reach+eps)readers[u.machine]=*it;
+            }
+        }
+        if(!dedicated)continue;
+        int target=max(1,int(ceil(rate*info.at("travel_seconds").get<double>()+batch)));
+        for(auto [machine,reader]:readers){
+            auto& box=entities.at(machine);
+            if(box.contains("control_behavior"))continue;
+            entities.at(first+reader-1)["control_behavior"]={{"circuit_read_hand_contents",true},{"circuit_contents_read_mode",2}};
+            box["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
+                {"first_signal",{{"type","item"},{"name",c.key}}},{"constant",target},{"comparator","<"}}}};
+            layout["freshness_wires"].push_back({first+reader,2,machine+1,2});
+            info["controls"].push_back({{"machine",machine+1},{"reader",first+reader},{"below",target}});
+        }
+    }
+}
+}

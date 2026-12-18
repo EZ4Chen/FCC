@@ -161,6 +161,14 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                (lane.is_null()||e.at("required_rate")>lane.at("required_rate")))
                 lane={{"material",e.at("net")},{"required_rate",e.at("required_rate")},{"available_rate",e.at("available_rate")}};
         }
+        J shortage;
+        for(auto& e:search.at("trace"))if(e.contains("required_rate")&&e.value("error","").starts_with("fresh science")&&
+           (shortage.is_null()||e.at("required_rate")<shortage.at("required_rate")))shortage=e;
+        if(!shortage.is_null())throw Issue("FRESH_SCIENCE_CAPACITY",format(
+            "保持研究目标需 {} 至少 {:.6g} 件/秒，{}仅 {:.6g} 件/秒。",str(shortage.at("net")),
+            shortage.at("required_rate").get<double>(),shortage.at("error")=="fresh science input limit"?"指定上限":
+            shortage.at("error")=="fresh science production deficit"?"已分配的厂内供给":"当前物流能力",
+            shortage.at("available_rate").get<double>()),shortage);
         auto most=max_element(failures.begin(),failures.end(),[](auto& a,auto& b){return a.second<b.second;});
         string cause=most==failures.end()?"":most->first;
         string location;
@@ -188,6 +196,11 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         }
         if(cause=="storage bank capacity")cause="按当前箱容量和堆叠上限，缓冲区无法容纳所需库存";
         if(cause=="occupied exit")cause="预留的传送带出口被占用";
+        if(cause=="machine spoil outlet"||cause=="transport spoil outlet")cause="缺少可达厂区边界的过期产物清理路径";
+        if(cause=="spoils before research"||cause=="spoils in transit")cause="在到达用料工位前已过期";
+        if(cause=="spoils during craft")cause="产物在加工结束前已过期";
+        if(cause=="fresh science production deficit")cause="厂内科技包有效供给不足，无法按原规划维持研究目标";
+        if(cause=="unresolved freshness cycle")cause="无法从已知原料和刷新规则确定回流物料的新鲜度";
         if(cause=="face capacity")cause="机器周围没有足够的机械臂安装位置来满足取放需求";
         if(cause=="shared feed requires signals")cause="无信号模式下未找到可以消除抢料的物理分配";
         if(cause=="input limit")cause="所试设备组合的原料用量超过指定上限";
@@ -242,13 +255,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         return materialize(ir,profile,placement,replay);
     };
     // Rejected layouts must not define an unattainable ideal for the next
-    // FB attempt. Only the original shape and inlet class can compete.
+    // FB attempt. The physical search selects the admissible class once.
     vector<const J*> candidates;
-    const auto& first=frontier.front();
-    for(auto& row:search.at("archive"))
-        if(row.value("shape_band",-1)==first.value("shape_band",-1)&&
-           row.value("input_ports",-1)==first.value("input_ports",-1)&&
-           row.value("signal_links",0)==first.value("signal_links",0))candidates.push_back(&row);
+    for(auto& row:search.at("archive"))if(row.value("eligible",false))candidates.push_back(&row);
     auto effort=[](const J& row)->economy::Effort{return {row.at("variable_us"),str(row.at("unpriced_key"))};};
     Result result;
     auto deadline=Clock::time_point::max();

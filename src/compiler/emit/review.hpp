@@ -6,6 +6,8 @@
 #include "routing/controls.hpp"
 #include "routing/reservoir.hpp"
 #include "routing/sharing.hpp"
+#include "routing/cleanup.hpp"
+#include "routing/freshness.hpp"
 #include "search/startup.hpp"
 namespace physical {
 using Wires=vector<array<int,2>>;
@@ -96,6 +98,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         return min(r.x,r.y)>=0&&r.x<d.x&&r.y<d.y;
     };
     reviewStartup(p,s,used,supply,inside);
+    reviewCleanup(p,s,used,supply,inside);
     set<tuple<string,int,int>> directEdges;
     for(auto& link:s.direct){
         auto& a=s.assets.at(link.arm);supply(a.p);
@@ -306,7 +309,8 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     if(i+1==int(path.size())){
                         int next=at(a.p+step);
                         require(a.kind!=1,"belt ends inside a tunnel");
-                        if(next>=0&&!p.hw.pole(s.assets[next].name)&&s.assets[next].name!="lightning-rod")
+                        if(next>=0&&!p.hw.pole(s.assets[next].name)&&s.assets[next].name!="lightning-rod"&&
+                           ranges::none_of(s.cleanup,[&](auto& outlet){return outlet.arm==next;}))
                             throw Blocked("unintended side feed at "+to_string(a.p.x)+","+to_string(a.p.y)+
                                           " into "+s.assets[next].name,-1,c.key);
                         break;
@@ -464,16 +468,24 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         if(u.machine<0||u.arm<0)return;
         const auto& m=p.module(u.machine);
         if(m.filtered.contains(key)){
-            require(p.hw.at(s.assets[u.arm].name).filters>0,"selective transfer requires filtered inserter");
+            if(!p.hw.at(s.assets[u.arm].name).filters)throw Blocked("selective transfer requires filtered inserter",-1,key);
+            if(p.perish.contains(key))entities.at(first-1+u.arm)["spoil_priority"]="fresh-first";
             entities.at(first-1+u.arm)["use_filters"]=true;
             entities.at(first-1+u.arm)["filters"]=J::array({
                 {{"index",1},{"name",key},{"quality","normal"},{"comparator","="}}});
+            if(m.maturation&&u.amount<0){
+                if(p.hw.at(s.assets[u.arm].name).filters<2)throw Blocked("missing maturation filter",-1,key);
+                entities.at(first-1+u.arm)["filters"].push_back({{"index",2},{"name",p.perish.at(key).result},
+                    {"quality","normal"},{"comparator","="}});
+            }
         }
     };
     for(auto& t:s.tracks)for(auto& tap:t.taps)if(t.mate<0)filter(tap,t.key);
     for(auto& u:s.deposits)filter(u,s.assets.at(u.chest).net);
+    for(auto& a:s.direct)if(p.perish.contains(a.flow.key))
+        filter({a.flow.from,{},a.flow.rate,a.arm},a.flow.key);
     for(auto [a,b]:wires)links.push_back({a+first,5,b+first,5});
-    for(auto& f:s.shipments)flows.push_back({f.key,f.from+1,f.to+1,f.rate});
+    for(auto& f:s.shipments)flows.push_back({f.key,f.from+1,f.to+1,s.researchRate(p,f.key,f.to,f.rate)});
     vector<Shipment> liquids;
     auto networks=FluidGraph(p,s).audit(s,liquids);
     for(auto& f:liquids)flows.push_back({f.key,f.from+1,f.to+1,f.rate});
@@ -506,16 +518,18 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         map<Point,int> ids;
         J branches=J::array();
         map<Point,double> transfers;
-        double supply=c.through?p.hw.capacity(c.tier,true):c.input;
+        double required=s.inletRate(p,c);
+        double supply=c.through?p.hw.capacity(c.tier,true):required;
         if(!c.branches.empty())for(int id:c.tracks)
-            for(auto& u:s.tracks.at(id).taps)transfers[u.p]+=u.amount;
+            for(auto& u:s.tracks.at(id).taps)transfers[u.p]+=s.researchRate(p,c.key,u.machine,u.amount);
         auto addId=[&](int i){path.push_back(i+first);ids[s.assets[i].p]=i+first;};
         for(int i:c.path){
             addId(i);
             if(auto branch=c.branchAt(i)){
                 J branchIds=J::array();
                 for(int j:branch->path){addId(j);branchIds.push_back(j+first);}
-                double draw=-s.tracks.at(branch->track).rate();
+                double draw=0.;
+                for(auto& u:s.tracks.at(branch->track).taps)draw-=s.researchRate(p,c.key,u.machine,u.amount);
                 branches.push_back({{"splitter",i+first},{"assets",move(branchIds)},
                                     {"rate",draw},{"incoming",supply},{"onward",max(0.,supply-draw)}});
                 supply-=draw;
@@ -527,7 +541,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         }
         for(int i:c.tracks)for(auto& t:s.tracks[i].taps){
             if(t.chest>=0)deposit(t);
-            taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,t.amount});
+            taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,s.researchRate(p,c.key,t.machine,t.amount)});
         }
         paths.push_back({{"key",c.key},{"tier",c.tier},{"assets",move(path)},{"taps",move(taps)}});
         if(!branches.empty())paths.back()["branches"]=move(branches);
@@ -535,7 +549,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             int id=ids.at(c.boundary);
             J port={{"item",c.key},{"role",c.input?"input":"output"},{"edge",edgeName[c.input?c.inward:(c.inward+2)%4]},
                     {"entity_id",to_string(id)},{"position",entities.at(id-1).at("position")},
-                    {"required_rate",c.input+c.output}};
+                    {"required_rate",required+c.output}};
             if(c.input){
                 int marker=c.marker+first;
                 port["marker_id"]=marker;
@@ -545,14 +559,14 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                 J section={{"index",1},{"filters",J::array({signal})}};
                 label["control_behavior"]["sections"]["sections"]=J::array({section});
                 ostringstream note;
-                note<<"计划输入 "<<fixed<<setprecision(3)<<c.input<<"/s";
+                note<<"计划输入 "<<fixed<<setprecision(3)<<required<<"/s";
                 if(c.through){
                     int end=c.path.back()+first;
                     double speed=p.hw.capacity(c.tier,true);
-                    int64_t copies=int64_t(floor((speed+1e-8)/c.input));
+                    int64_t copies=int64_t(floor((speed+1e-8)/required));
                     port["continuation"]={{"entity_id",to_string(end)},{"edge",edgeName[(c.inward+2)%4]},
                         {"position",entities.at(end-1).at("position")},{"capacity",speed},
-                        {"remaining",max(0.,speed-c.input)},{"copies",copies}};
+                        {"remaining",max(0.,speed-required)},{"copies",copies}};
                     note<<" · 贯通 "<<speed<<"/s · 理论共 "<<copies<<" 座";
                 }
                 label["player_description"]=note.str();
@@ -590,7 +604,10 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             {"stock",move(stock)},{"shipments",move(flows)},{"paths",move(paths)},{"width",s.width},{"height",s.height},
             {"anchor",s.anchor},{"watts",int64_t(ceil(installed))}};
     if(!networks.empty())layout["fluid_networks"]=move(networks);
+    if(!s.cleanup.empty())layout["cleanup"]=emitCleanup(s,layout.at("entities"),first);
+    if(!s.freshness.empty())layout["freshness"]=s.freshness;
     emitFeedMeters(p,s,first,layout);
+    regulateFreshness(p,s,first,layout);
     return layout;
 }
 }

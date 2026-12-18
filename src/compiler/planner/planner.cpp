@@ -463,7 +463,7 @@ struct Reader {
             if(doc.at("nets").contains(key)&&doc.at("nets").at(key).at("kind")=="item")
                 doc["nets"][key]["stack_size"]=size;
         for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_tier","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
-                    "regulation","signals","reserves","input_limits","optimize_beacons","optimization"})if(snap.contains(k))doc[k]=snap.at(k);
+                    "regulation","signals","reserves","input_limits","optimize_beacons","optimization","freshness"})if(snap.contains(k))doc[k]=snap.at(k);
         return doc;
     }
 };

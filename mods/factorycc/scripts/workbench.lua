@@ -101,6 +101,32 @@ local function report(parent,c,w)
     local e=m.exchange
     label(parent,"联合改线试探 "..e.probes.." 次    接受 "..e.accepted.." 次",DIM,w)
   end
+  if m.fluid_networks then
+    local joins=0
+    for _,net in ipairs(m.fluid_networks) do joins=joins+net.direct end
+    label(parent,("独立流体网络 %d 个，设备直连 %d 处。已逐网核对流量。"):format(#m.fluid_networks,joins),BLUE,w)
+  end
+  if m.freshness then
+    label(parent,"保质期与等待",GOLD,w)
+    for k,t in pairs(m.freshness) do
+      label(parent,{"",title("item",k),t.conditional and " · 未填入口按满鲜估算" or "",
+        ("  起点 %.2f%%，抵达 %.2f%%，剩余 %.2f 秒"):format(100*t.start,100*t.arrival,t.remaining_seconds)},BLUE,w)
+      label(parent,("运输 %.2f 秒，批量等待 %.2f 秒，满带约 %.2f 秒。"):format(t.travel_seconds,t.waiting_seconds,t.full_belt_seconds),DIM,w)
+      for _,c in ipairs(t.controls or {}) do
+        label(parent,("设备 %d 读取整条传送带，库存低于 %d 时开机。"):format(c.machine,c.below),DIM,w)
+      end
+      local q=t.research
+      if q then
+        label(parent,("折合满鲜 %.5g 个/秒，供料需 %.5g 个/秒，最低入口新鲜度 %.2f%%。"):format(q.equivalent_rate,q.required_rate,q.minimum_entry*100),GOLD,w)
+        for _,v in ipairs(q.curve) do
+          label(parent,("入口 %g%%  %s"):format(v.entry*100,v.required_rate and (number(v.required_rate).." 个/秒") or "抵达前过期"),v.feasible and DIM or RED,w)
+        end
+      end
+    end
+    for _,q in ipairs(m.cleanup or {}) do
+      label(parent,{"","保持清理口畅通  ",title("item",q.item),"  ",directions[q.edge],"侧 第 ",q.row," 行，第 ",q.column," 列"},GOLD,w)
+    end
+  end
   if m.adjustable_arms and m.adjustable_arms>0 then
     label(parent,("可调机械臂 %d 只    转角 ≤90° 的有 %d 只，其中 ≤45° 的有 %d 只"):format(
       m.adjustable_arms,m.arms_le_90,m.arms_le_45),BLUE,w).tooltip="按蓝图实际取放点计算夹角，包含传送带侧偏移。"

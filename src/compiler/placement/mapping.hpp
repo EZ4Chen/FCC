@@ -923,10 +923,55 @@ struct Mapping {
         if(p.hw.adjustable)assignTransfers(b);
         banks.push_back(move(b));return true;
     }
+    // Use the two lanes of an outer belt for a pair of terminal ingredients.
+    // The near belt stays independent, including its filter and cleanup site.
+    Bank terminalCell(int id,vector<string> keys)const{
+        auto& m=p.module(id);
+        if(m.size<3||!m.draw.empty()||!m.charge.empty()||feeds.split(id)||keys.size()>12||
+           ranges::any_of(m.pins,[](auto& pin){return pin.fluid||pin.amount>0;}))
+            throw Blocked("face capacity",-1,m.key);
+        auto dedicated=[&](auto& k){
+            return p.perish.contains(k)||p.entry(k).through||p.retention.contains(k)||graph.consumers.at(k)>1;
+        };
+        stable_partition(keys.begin(),keys.end(),dedicated);
+        Bank b;
+        int z=m.size,n=int(keys.size());
+        b.size={z+8,z+8};
+        b.devices.push_back({id,{{4,4},0,graph.load[id]}});
+        for(int face=0;face<4;++face){
+            Point pos=b.position({{},face},{4,3});
+            auto& key=keys[face];
+            double q=graph.rate(p,id,key);
+            int arm=int(b.assets.size());
+            b.assets.push_back(Asset::straight(pos,p.hw.pick(key,q,1,false,m.filtered.contains(key)),face,key));
+            b.tracks.push_back({key,-1,(face+1)%4,0,{{id,pos+delta[face],q,arm}}});
+            pos=b.position({{},face},{3+z,3});
+            Point tap=pos+delta[face]*2;
+            arm=int(b.assets.size());
+            auto& a=keys[4+face];double qa=graph.rate(p,id,a);
+            if(face>=n-8){
+                b.assets.push_back(Asset::straight(pos,p.hw.pick(a,qa,2,false,m.filtered.contains(a)),face,a));
+                b.tracks.push_back({a,-1,(face+1)%4,0,{{id,tap,qa,arm}}});
+                continue;
+            }
+            auto& c=keys[8+face];double qc=graph.rate(p,id,c);
+            auto pick=Asset::sharedPickup(p.hw,a,qa,c,qc);
+            if(dedicated(a)||dedicated(c)||!pick.arm)throw Blocked("no feasible terminal pair",-1,m.key);
+            b.assets.push_back(Asset::straight(pos,pick,face,a));
+            int start=int(b.tracks.size());
+            for(int j=0;j<2;++j){
+                auto& t=b.tracks.emplace_back(Track{j?c:a,-1,(face+2)%4,0,{{id,tap,j?qc:qa,arm}}});
+                t.mate=start+1-j;t.entry=(face+1+j*2)%4;
+                t.feed=tap+delta[face]-delta[t.entry];
+            }
+        }
+        return b;
+    }
     // A single machine with many distinct ingredients has four exposed
     // faces. Assign independent taps in descending flow order, using the
     // outer belts only after all four near belts have been allocated.
     Bank cell(int id,const vector<string>& pins)const{
+        if(pins.size()>8)return terminalCell(id,pins);
         Bank b;
         int z=p.module(id).size;
         b.size={z+6,z+6};

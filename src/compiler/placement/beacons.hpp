@@ -245,7 +245,7 @@ vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,vector<F
     byX.reserve(count.size());
     int widest=0;
     for(int i=0;i<int(count.size());++i){
-        if(p.module(i).thermal)continue;
+        if(p.module(i).thermal||p.module(i).maturation)continue;
         byX.emplace_back(s.machines[i].origin.x,i);
         widest=max(widest,p.module(i).size);
     }

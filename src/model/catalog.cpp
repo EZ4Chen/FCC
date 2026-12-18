@@ -239,6 +239,13 @@ J Catalog::resolve(const J& ir,const J& groups)const{
             }
         }
     }
+    if(catalog.contains("circuit_reach"))for(auto& m:ir.at("modules")){
+        auto name=str(m.at("machine"));
+        auto& reach=catalog.at("circuit_reach");
+        if(reach.contains(name)&&positive(reach.at(name))&&ranges::any_of(m.at("ports"),[&](auto& pin){
+            return pin.at("side")=="out"&&ir.at("nets").at(str(pin.at("net"))).contains("spoil");
+        }))result["circuit_reach"][name]=reach.at(name);
+    }
     if(!result.at("tanks").empty()||buffer||(sharing&&catalog.contains("circuit_reach"))){
         const auto& reach=source(ir).at("circuit_reach");
         set<string> controlled;

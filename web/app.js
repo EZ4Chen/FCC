@@ -160,6 +160,13 @@ function showInputs(plan,s){
     limit.dataset.item=item;limit.value=s.input_limits?.[item]??''
     limit.setAttribute('aria-label',label(item)+'每秒进料上限')
     caption.append(limit);row.append(direction,caption);$('edges').append(row)
+    if(plan.perishable?.[item]){
+      const field=numeric(label(item)+' · 入口新鲜度（%）',0,100,'fresh-'+item)
+      const el=field.lastChild
+      el.required=false;el.step='any';el.dataset.fresh=item;el.placeholder='留空比较不同新鲜度'
+      if(s.freshness?.[item])el.value=100*s.freshness[item]
+      $('edges').append(field)
+    }
   }
   $('reserve').checked=!!s.reserves?.length
   $('reservePanel').hidden=!keys(plan.consumers).length
@@ -315,11 +322,17 @@ function settings(){
   }
   if(rules.length)f.input_rules=Object.fromEntries(rules)
   const limits=[]
-  for(const el of $('edges').querySelectorAll('input'))if(el.value!==''){
+  for(const el of $('edges').querySelectorAll('input[data-item]'))if(el.value!==''){
     if(!(el.valueAsNumber>0)){openTab('inputs');el.focus();throw Error('供料上限需大于零，留空表示不限。')}
     limits.push([el.dataset.item,el.valueAsNumber])
   }
   if(limits.length||state.plan.settings.input_limits)f.input_limits=Object.fromEntries(limits)
+  const fresh=[]
+  for(const el of $('edges').querySelectorAll('input[data-fresh]'))if(el.value!==''){
+    if(!(el.valueAsNumber>0&&el.valueAsNumber<=100)){openTab('inputs');el.focus();throw Error('入口新鲜度应大于 0 且不超过 100%。')}
+    fresh.push([el.dataset.fresh,el.valueAsNumber/100])
+  }
+  if(fresh.length)f.freshness=Object.fromEntries(fresh)
   if($('reserve').checked){
     f.reserves=[]
     for(const row of $('reserveRows').children){
@@ -525,6 +538,25 @@ function report(){
     nodes.push(table(['设备交付','计划','实装额定'],Object.entries(r.services).map(([k,v])=>[label(k),rate(v.planned,k),rate(v.installed,k)])))
     if(r.services['custom-electric-power'])nodes.push(node('p','发电功率为发电机额定总和。电动机械臂需要启动供电，实际发电量取决于燃料、蒸汽和电网负载。','note'))
     if(keys(r.services).some(k=>k.startsWith('custom-research-')))nodes.push(node('p','请选择相应研究周期和科技包的科技。研究点随研究进度交付，实际耗包取决于当前科技。','note'))
+  }
+  if(r.fluid_networks?.length){
+    nodes.push(node('h3','流体网络'),table(['物料','设备数','直接接触','供给 / 秒','需求 / 秒'],
+      r.fluid_networks.map(t=>[label(t.key),t.machines.length,t.direct,fmt(t.supply),fmt(t.demand)])))
+  }
+  if(r.freshness){
+    nodes.push(node('h3','保质期与等待'),node('p','按已安装的输送路径、机械臂和批量估算。满带停留时间用于评估积压。停机和下游堵塞会增加损耗。','note'))
+    for(const [key,t] of Object.entries(r.freshness)){
+      const percent=v=>fmt(100*v)+'%'
+      nodes.push(node('h4',label(key)+(t.conditional?' · 未填入口按满鲜估算':'')))
+      nodes.push(node('p','起点 '+percent(t.start)+'，抵达 '+percent(t.arrival)+'，剩余 '+fmt(t.remaining_seconds)+' 秒。运输 '+fmt(t.travel_seconds)+' 秒，批量等待 '+fmt(t.waiting_seconds)+' 秒，满带约 '+fmt(t.full_belt_seconds)+' 秒。'))
+      if(t.controls?.length)nodes.push(table(['按需生产设备编号','读带位置编号','低于此库存时开机'],t.controls.map(c=>[c.machine,c.reader,c.below])))
+      const q=t.research
+      if(q){
+        nodes.push(node('p','研究目标折合满鲜 '+fmt(q.equivalent_rate)+' 个/秒。当前供料需求 '+fmt(q.required_rate)+' 个/秒，入口最低新鲜度 '+percent(q.minimum_entry)+'。'))
+        nodes.push(table(['入口新鲜度','需要供给 / 秒','当前运力与上限'],q.curve.map(x=>[percent(x.entry),x.required_rate?fmt(x.required_rate):'抵达前过期',x.feasible?'可满足':'不足'])))
+      }
+    }
+    if(r.cleanup?.length)nodes.push(node('p','清理口需保持畅通，过期物品不计入计划交付。'),table(['清理物','出口','行','列'],r.cleanup.map(q=>[label(q.item),sides[q.edge],q.row,q.column])))
   }
   constructionReport(r,nodes)
   if(r.retention?.length){

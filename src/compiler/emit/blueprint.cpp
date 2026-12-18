@@ -76,6 +76,7 @@ J wires(const J& layout,bool copper){
     auto append=[&](const char* key){for(auto& w:layout.at(key))result.push_back(w);};
     for(auto key:{"quota_wires","reserve_wires","startup_wires"})append(key);
     if(layout.contains("feed_wires"))append("feed_wires");
+    if(layout.contains("freshness_wires"))append("freshness_wires");
     if(copper)append("copper");
     return result;
 }
@@ -144,6 +145,26 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.layout=compiled.at("layout");
     result.metrics=compiled.at("metrics");
     auto& layout=result.layout;auto& metrics=result.metrics;
+    // The saved production plan remains in full-fresh research units.
+    // Audit the physical ledger in actual items at the installed ports.
+    if(layout.contains("freshness")){
+        for(auto& [k,row]:layout.at("freshness").items())if(row.contains("research")){
+            auto& lab=row.at("research");
+            double factor=lab.at("factor");
+            double extra=0;
+            for(auto& m:ir.at("modules"))if(m.value("machine_type","")=="lab")
+                for(auto& u:m.at("ports"))if(u.at("net")==k&&u.at("side")=="in"){
+                    double amount=u.at("amount");
+                    extra+=m.at("crafts").get<double>()*amount*(factor-1.);
+                    u["amount"]=amount*factor;
+                }
+            auto& supply=ir.at("nets").at(k).at("supply");
+            supply=supply.get<double>()+extra;
+            ensure(nearly(extra,lab.at("required_rate").get<double>()-lab.at("equivalent_rate").get<double>()),
+                   "农业科技包供给与有效研究量不符 "+k);
+        }
+        validate(ir);
+    }
     auto proof=audit(ir,hardware,layout,metrics);
     auto signal=wires(layout,false);
     const auto mode=ir.value("signals","auto");
@@ -155,6 +176,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.design={{"schema","factorycc.synthesis.v1"},{"production",source},{"placement",placement},{"options",J::object()},
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;
+    if(layout.contains("freshness"))result.summary["freshness"]=layout.at("freshness");
     result.summary["signals"]={{"mode",mode},{"links",signal.size()}};
     if(ir.contains("objectives"))result.summary["services"]=proof.at("services");
     auto construction=economy::Book(ir).describe(layout.at("entities"),beacons::joint(source)?0:layout.at("machines").size());
@@ -175,6 +197,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     if(ir.contains("input_limits"))result.summary["input_limits"]=ir.at("input_limits");
     if(layout.contains("feed_shares"))result.summary["feed_shares"]=layout.at("feed_shares");
     if(layout.contains("fluid_networks"))result.summary["fluid_networks"]=layout.at("fluid_networks");
+    if(layout.contains("cleanup"))result.summary["cleanup"]=layout.at("cleanup");
     for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization"})result.summary[k]=metrics.at(k);
     if(metrics.contains("exchange"))result.summary["exchange"]=metrics.at("exchange");
     result.summary.update(J{{"machines",layout.at("machines").size()},{"entities",layout.at("entities").size()},
@@ -223,6 +246,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         }
     }
     for(auto& u:result.summary["retention"])location(u,u.at("reader"));
+    if(result.summary.contains("cleanup"))for(auto& u:result.summary["cleanup"])location(u,u.at("entity_id"));
     if(ir.contains("accumulation"))for(auto& rule:result.summary.at("retention")){
         auto key=str(rule.at("material"));
         if(!ir.at("accumulation").contains(key))continue;
