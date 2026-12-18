@@ -123,7 +123,13 @@ return Locale.view(function(tr,lang)
       label(parent,tr("按实测速度分配每台机器的负载。允许重算设备时同时优化机数。关闭后每台保持规划覆盖数，仍可共用塔。","Assign load by measured speed. When resizing is allowed, optimize machine counts too. When disabled, each machine keeps the planned coverage and can still share beacons."),W.DIM,w)
     end
     for k,q in pairs(c.form.objectives or {}) do
-      label(parent,{"",title("entity",k),"   ",W.service_rate(k,q),tr("    由设备直接交付","    Delivered by machines")},W.BLUE,w)
+      if k=="custom-electric-power" then
+        local g=c.form.power_balance
+        label(parent,{"",tr("FP 总发电 ","FP generation "),W.service_rate(k,g.internal+q-g.import),
+          tr("    自用 ","    On-site load "),W.service_rate(k,g.internal),tr("    净外送 ","    Net export "),W.service_rate(k,q)},W.BLUE,w)
+      else
+        label(parent,{"",title("entity",k),"   ",W.service_rate(k,q),tr("    由设备直接交付","    Delivered by machines")},W.BLUE,w)
+      end
     end
     local products=next(c.form.targets)~=nil
     if products then

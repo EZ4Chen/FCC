@@ -56,6 +56,11 @@ inline int researchTicks(string_view name){
     return p==end&&ec==errc()&&ticks>0?ticks:0;
 }
 inline bool serviceKey(string_view key){return key=="custom-electric-power"||researchTicks(key)>0;}
+inline double plannedPowerLoad(const J& ir){
+    double watts=0;
+    for(const auto& m:ir.at("modules"))watts+=m.value("fp_watts",0.);
+    return watts;
+}
 inline bool nearly(double x,double y,double rel=1e-7){
     return abs(x-y)<=max(1.e-6,rel*max(abs(x),abs(y)));
 }

@@ -139,12 +139,21 @@ struct Reader {
         ensure(!key.empty()&&ptr==end&&ec==errc()&&fluid(key),fcc::tr("无法识别 Planner 流体或温度 ","Unknown Planner fluid or temperature: ")+name);
         return temperature(key,t);
     }
+    static double utility(const J& node,const string& field,const string& key){
+        double total=0;
+        if(node.contains(field))for(auto& v:list(node.at(field))){
+            auto& proto=v.at("proto");
+            if(proto.value("category","")=="entity"&&proto.at("name")==key)total+=amount(v.at("amount"),key,true);
+        }
+        return total;
+    }
     Rates rates(const J& node,const string& field,bool boundary=false){
         Rates r;
         if(!node.contains(field))return r;
         for(auto& v:list(node.at(field))){
             auto& proto=v.at("proto");
             string key=str(proto.at("name")),kind=proto.value("category","item");
+            if(kind=="entity"&&one(key,{"custom-pollution","custom-spores"}))continue;
             if(kind=="entity"&&serviceKey(key)){
                 if(field!="ingredients")r[key]+=amount(v.at("amount"),key,boundary);
                 continue;
@@ -314,6 +323,15 @@ struct Reader {
                 planets=move(allowed);restricted=true;
             }else ensure(!raw.contains("blocked_property")||raw.at("blocked_property").empty(),recipe+fcc::tr(" 缺少适用星球数据"," lacks eligible planet data"));
             double bonus=data.value("productivity_bonus",0.);
+            auto& factory=snap.at("planner");
+            if(data.contains("research_bonus")&&factory.contains("productivity_boni")&&factory.at("productivity_boni").contains(recipe)){
+                auto requested=factory.at("productivity_boni").at(recipe).get<double>()/10000.;
+                auto measured=data.at("research_bonus").get<double>();
+                if(!nearly(requested,measured,1.e-6))throw Issue("FP_PRODUCTIVITY_MISMATCH",
+                    fcc::localizedFormat("{} 的 FP 手动科技生产力为 {:.4g}%，当前阵营实测为 {:.4g}%。请在 FP 恢复阵营值或完成对应研究后重新求解。",
+                    "{} has an FP research override of {:.4g}%, but the current force has {:.4g}%. Restore the force value in FP or complete the research, then solve again.",recipe,requested*100,measured*100),
+                    {{"recipe",recipe},{"planned",requested},{"measured",measured}});
+            }
             ensure(bonus>=0,fcc::tr("产能加成无效 ","Invalid productivity bonus: ")+recipe);
             J ports=J::array();
             auto selected=row.at("recipe").value("temperatures",J::object());
@@ -375,6 +393,7 @@ struct Reader {
             if(raw.contains("service")){
                 auto& goal=raw.at("service");
                 auto k=str(goal.at("key"));
+                if(k=="custom-electric-power")objectives.try_emplace(k,0.);
                 ensure(grossOut.empty()&&serviceKey(k)&&objectives.contains(k)&&products.contains(k),
                        recipe+fcc::tr(" 缺少对应的交付目标 "," lacks a matching delivery target for ")+k);
                 out[k]=amount(goal.at("amount"),k)*(1+bonus);
@@ -402,6 +421,12 @@ struct Reader {
                  {"inventory",data.value("module_inventory",J(nullptr))},{"fluid_ports",proto.value("fluid_ports",J::array())},
                  {"machine_type",proto.value("type","assembling-machine")},{"electric",proto.at("electric")},{"ports",move(ports)}};
             if(data.contains("module_slots"))m["module_slots"]=data.at("module_slots");
+            if(proto.value("idle_power_watts",0.)>0)m["idle_watts"]=proto.at("idle_power_watts");
+            if(double draw=utility(row,"ingredients","custom-electric-power");draw>0)m["fp_watts"]=draw;
+            for(auto key:{"custom-pollution","custom-spores"}){
+                double q=utility(row,"products",key)+utility(row,"byproducts",key)-utility(row,"ingredients",key);
+                if(q!=0)m["emissions"][key]=q;
+            }
             if(raw.contains("service")){
                 m["service"]=raw.at("service");
                 m["service"]["amount"]=amount(raw.at("service").at("amount"),recipe)*(1+bonus);
@@ -497,6 +522,8 @@ struct Reader {
         J doc={{"schema","factorycc.production.v1"},{"name",plan.value("name","")},{"planet",planet},
                {"mods",snap.at("mods")},{"nets",move(nets)},{"modules",move(rows)}};
         if(!objectives.empty())doc["objectives"]=objectives;
+        if(objectives.contains("custom-electric-power"))
+            doc["grid_import"]=utility(floor,"ingredients","custom-electric-power");
         if(snap.contains("item_stack_sizes"))for(auto& [key,size]:snap.at("item_stack_sizes").items())
             if(doc.at("nets").contains(key)&&doc.at("nets").at(key).at("kind")=="item")
                 doc["nets"][key]["stack_size"]=size;

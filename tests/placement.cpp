@@ -179,6 +179,22 @@ void exercise(const J& hw){
         auto& watts=power.summary.at("services").at("custom-electric-power");
         check(watts.at("planned")==10000000&&watts.at("installed")==10800000&&power.layout.at("ports").size()==2&&
               power.summary.at("targets").empty(),"power should be delivered directly from connected generators");
+        {
+            auto self=electric;
+            auto load=op("smelt",1,.5,1.,{pin("ore",-1),pin("plate",1)});
+            load["fp_watts"]=75000.;load["idle_watts"]=5000.;
+            load["emissions"]={{"custom-pollution",2}};
+            self["modules"].push_back(load);
+            self["nets"]["ore"]=item(.5);
+            self["nets"]["plate"]=item(0,.5);
+            self["objectives"]["custom-electric-power"]=9925000.;
+            auto result=run(self);
+            auto& grid=result.summary.at("services").at("custom-electric-power");
+            check(grid.at("internal")==75000&&grid.at("planned")==9925000&&
+                  std::abs(grid.at("gross").get<double>()-1e7)<.001&&grid.at("minimum_shortfall")>=2500&&
+                  result.summary.at("emissions_per_minute").at("custom-pollution")==2,
+                  "net generation, idle drain or emissions omitted");
+        }
         // A rotated 3x5 engine can meet the bottom of a 13x36 floor.
         // Exercise pressure projection and neighbourhood moves at the original budget.
         for(int workers:{1,2}){

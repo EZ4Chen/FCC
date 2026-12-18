@@ -240,9 +240,12 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
                 if(line.at("line")==key)installed=line.at("capacity");
             capacity+=installed*value;
         }
-        ensure(nearly(output,q)&&rates::atMost(output,capacity),fcc::tr("实装设备未覆盖交付目标 ","Installed machines cannot meet the delivery targets: ")+k);
-        ratio=min(ratio,output/q.get<double>());
+        auto target=q.get<double>();
+        if(k=="custom-electric-power")target+=plannedPowerLoad(ir)-ir.value("grid_import",0.);
+        ensure(target>0&&nearly(output,target)&&rates::atMost(output,capacity),fcc::tr("实装设备未覆盖交付目标 ","Installed machines cannot meet the delivery targets: ")+k);
+        ratio=min(ratio,output/target);
         services[k]={{"planned",q},{"installed",capacity}};
+        if(k=="custom-electric-power")services[k].update(J{{"gross",output},{"internal",plannedPowerLoad(ir)},{"import",ir.value("grid_import",0.)}});
     }
     for(auto& [key,net]:ir.at("nets").items()){
         if(net.at("supply")>0){

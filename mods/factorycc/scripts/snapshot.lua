@@ -430,7 +430,7 @@ function Snapshot.capture(packed, force, tr, config)
           local productivity=passive and 0 or machine.productivity_bonus+research
           local speed=passive and operation.speed or working_speed(machine)
           snapshot.evaluated[here]={operation=operation,beacon=beacon,exposure=exposure,perishable=perishable,fuel=fuel,crafting_speed=speed,
-            productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),
+            productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),research_bonus=research,
             quality_probability=math.max(0,effects.quality or 0),planets=planets,module_slots=proto.module_inventory_size,
             module_inventory=lab and defines.inventory.lab_modules or defines.inventory.crafter_modules,
             peak_power_watts=peak,joules_per_craft=peak*recipe.energy/speed,

@@ -232,11 +232,21 @@ return Locale.view(function(tr,lang)
         for _,v in ipairs(step.control and step.control.errors or {}) do label(parent,v,RED,w) end
       end
     end
+    for k,q in pairs(m.emissions_per_minute or {}) do
+      label(parent,(k=="custom-spores" and tr("FP 孢子排放 ","FP spores ") or tr("FP 污染排放 ","FP pollution "))..number(q)..tr(" /分钟"," /min"),DIM,w)
+    end
     label(parent,tr("对外输出","Outputs"),GOLD)
     for k,v in pairs(m.services or {}) do
       label(parent,{"",title("entity",k),tr("    计划 ","    Plan "),W.service_rate(k,v.planned),tr("    实装额定 ","    Installed rating "),W.service_rate(k,v.installed)},GREEN,w)
       if k=="custom-electric-power" then
-        label(parent,tr("这里显示发电机额定总功率。电动机械臂需要启动供电，实际发电量取决于燃料、蒸汽和电网负载。","Total rated generator output. Electric inserters need startup power. Actual generation depends on fuel, steam and grid load."),DIM,w)
+        label(parent,{"",tr("FP 总发电 ","FP generation "),W.service_rate(k,v.gross),tr("    自用 ","    On-site load "),W.service_rate(k,v.internal),
+          tr("    外购 ","    Grid import "),W.service_rate(k,v.import),tr("    净外送 ","    Net export "),W.service_rate(k,v.planned)},BLUE,w)
+        label(parent,{"",tr("按额定负载扣除配套用电和目标后的余量 ","Rated margin after loads and target "),W.service_rate(k,v.rated_margin),
+          tr("。FP 未计入新增物流耗电。机械臂需要启动供电，持续净输出取决于实际燃料、蒸汽和负载。",". FP excludes added logistics. Inserters need startup power. Sustained net export depends on fuel, steam and load.")},GOLD,w)
+        if v.minimum_shortfall>0.001 then
+          label(parent,{"",tr("按计划供料，长期供电至少缺少 ","At the planned feed rate, sustained operation is short by at least "),W.service_rate(k,v.minimum_shortfall),
+            tr("，尚未计机械臂动作。不能保证持续达产。"," before inserter motion. Sustained delivery is unverified.")},GOLD,w)
+        end
       elseif k:match("^custom%-research%-") then
         label(parent,tr("请选择相应研究周期和科技包的科技。研究点随研究进度交付，实际耗包取决于当前科技。","Select a technology with matching research time and packs. Research points accrue as research progresses. Actual pack use depends on the technology."),DIM,w)
       end

@@ -582,9 +582,15 @@ function report(){
     Object.entries(r.consumption).map(([k,q])=>[label(k),fmt(q),fmt(stats.inputs[k])])))
   if(r.input_limits)nodes.push(table([tr('原料','Input'),tr('设计用量 / 秒','Planned use / s'),tr('指定上限 / 秒','Input limit / s')],
     Object.entries(r.inputs).map(([name,q])=>[label(name),fmt(q),Object.hasOwn(r.input_limits,name)?fmt(r.input_limits[name]):tr('不限','Unlimited')])))
+  if(r.emissions_per_minute)for(const [k,q] of Object.entries(r.emissions_per_minute))
+    nodes.push(node('p',(k==='custom-spores'?tr('FP 孢子排放 ','FP spores '):tr('FP 污染排放 ','FP pollution '))+fmt(q)+tr(' /分钟',' /min')))
   if(r.services){
     nodes.push(table([tr('设备交付','Machine delivery'),tr('计划','Planned'),tr('实装额定','Installed rating')],Object.entries(r.services).map(([k,v])=>[label(k),rate(v.planned,k),rate(v.installed,k)])))
-    if(r.services['custom-electric-power'])nodes.push(node('p',tr('发电功率为发电机额定总和。电动机械臂需要启动供电，实际发电量取决于燃料、蒸汽和电网负载。','Power is total rated generator output. Electric inserters need startup power. Actual generation depends on fuel, steam and grid load.'),'note'))
+    const grid=r.services['custom-electric-power']
+    if(grid)nodes.push(table([tr('FP 总发电','FP generation'),tr('自用','On-site load'),tr('外购','Grid import'),tr('净外送','Net export'),tr('额定余量','Rated margin')],
+      [[grid.gross,grid.internal,grid.import,grid.planned,grid.rated_margin].map(q=>rate(q,'custom-electric-power'))]),
+      node('p',tr('额定余量已扣除已知设备和物流负载及净外送目标。FP 未计入新增物流耗电。机械臂需要启动供电，持续净输出取决于燃料、蒸汽和负载。','Rated margin deducts known machine and logistics loads and net export. FP excludes added logistics. Inserters need startup power. Sustained net export depends on fuel, steam and load.'),'note'))
+    if(grid?.minimum_shortfall>0.001)nodes.push(node('p',tr('按计划供料，长期供电至少缺少 ','At the planned feed rate, sustained operation is short by at least ')+rate(grid.minimum_shortfall,'custom-electric-power')+tr('，尚未计机械臂动作。不能保证持续达产。',' before inserter motion. Sustained delivery is unverified.'),'note'))
     if(keys(r.services).some(k=>k.startsWith('custom-research-')))nodes.push(node('p',tr('请选择相应研究周期和科技包的科技。研究点随研究进度交付，实际耗包取决于当前科技。','Select a technology with matching research time and packs. Research points accrue as research progresses. Actual pack use depends on the technology.'),'note'))
   }
   if(r.fluid_networks?.length){

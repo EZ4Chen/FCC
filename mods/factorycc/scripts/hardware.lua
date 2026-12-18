@@ -79,6 +79,7 @@ local function capture(force)
           rotation=p.get_inserter_rotation_speed('normal'),extension=p.get_inserter_extension_speed('normal'),
           bulk=p.bulk,hand=1+p.inserter_stack_size_bonus+(p.uses_inserter_stack_size_bonus and research or 0),
           full=p.wait_for_full_hand,vectors=vectors(p),filters=p.filter_count or 0,wire=p.get_max_circuit_wire_distance('normal'),
+          idle_watts=p.electric_energy_source_prototype.drain*60,
           watts=p.get_max_energy_usage('normal')*60+p.electric_energy_source_prototype.drain*60})
       elseif k=='electric-pole' then
         put(p,'pole',{radius=p.get_supply_area_distance('normal'),wire=p.get_max_wire_distance('normal'),

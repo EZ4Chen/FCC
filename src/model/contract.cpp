@@ -209,7 +209,7 @@ void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
-             "reliability","risk_horizon"},fcc::tr("生产 IR","Production IR"));
+             "reliability","risk_horizon","grid_import"},fcc::tr("生产 IR","Production IR"));
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
@@ -236,9 +236,17 @@ void validate(const J& ir){
         ensure(ir.at("objectives").is_object()&&!ir.at("objectives").empty(),fcc::tr("设备交付目标无效","Invalid machine delivery target"));
         for(auto& [k,q]:ir.at("objectives").items()){
             ensure(serviceKey(k)&&!nets.contains(k),fcc::tr("未知或重复的设备交付目标 ","Unknown or duplicate machine delivery target: ")+k);
-            objectives[k]=positive(q,k);
+            objectives[k]=positive(q,k,k=="custom-electric-power");
+            if(k=="custom-electric-power"){
+                auto draw=plannedPowerLoad(ir);
+                auto imported=positive(ir.value("grid_import",0.),k,true);
+                ensure(!imported||(!objectives[k]&&imported<draw),fcc::tr("计划的进出电力不一致","Grid imports and exports are inconsistent"));
+                objectives[k]+=draw-imported;
+                ensure(objectives[k]>0,fcc::tr("缺少发电负载或净交付目标","Missing generation load or net export target"));
+            }
         }
     }
+    ensure(!ir.contains("grid_import")||objectives.contains("custom-electric-power"),fcc::tr("缺少厂内发电工序","Missing on-site generation"));
     const bool grouped=ir.contains("surplus_output");
     if(grouped)ensure(one(str(ir.at("surplus_output")),{"top-right","bottom-right"}),fcc::tr("副产物出口位置无效","Invalid byproduct outlet position"));
     for(auto& [k,v]:nets.items()){
@@ -309,6 +317,9 @@ void validate(const J& ir){
         total+=count;
         ensure(total<=machineLimit,fcc::tr("生产清单超过 ","The production list exceeds ")+to_string(machineLimit)+fcc::tr(" 台设备"," machines"));
         double crafts=positive(m.at("crafts"),id),cycle=positive(m.at("cycle"),id);
+        if(m.contains("fp_watts"))positive(m.at("fp_watts"),id);
+        if(m.contains("emissions"))for(auto& [k,q]:m.at("emissions").items())
+            ensure(one(k,{"custom-pollution","custom-spores"})&&q.is_number()&&isfinite(q.get<double>()),fcc::tr("排放统计无效 ","Invalid emissions: ")+id);
         machine(m,id,m.contains("fuel"));
         auto type=m.value("machine_type","assembling-machine");
         if(type=="container"){
@@ -502,6 +513,8 @@ J prepareForm(const J& ir,const Catalog& catalog){
     }
     form["graph"]=graphSize(ir);
     if(ir.contains("objectives"))form["objectives"]=ir.at("objectives");
+    if(ir.contains("objectives")&&ir.at("objectives").contains("custom-electric-power"))
+        form["power_balance"]={{"internal",plannedPowerLoad(ir)},{"import",ir.value("grid_import",0.)}};
     if(ir.contains("accumulation"))form["accumulation"]=ir.at("accumulation");
     auto rules=retention::derive(ir);
     bool protectFluid=retention::uses(rules,true);

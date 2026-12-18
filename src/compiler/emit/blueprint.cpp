@@ -152,14 +152,26 @@ J rating(const J& ir,const J& hardware,const J& layout,const J& towers){
     for(auto& m:ir.at("modules"))if(m.value("electric",false))
         machines+=m.at("watts").get<double>()*m.at("count").get<int>();
     if(!towers.is_null())machines+=towers.at("machine_delta_watts").get<double>();
-    map<string,double> ratings;
+    map<string,double> ratings,idle;
     for(auto group:{"arms","startup"})if(hardware.contains(group))for(auto& e:hardware.at(group))
-        if(e.contains("watts"))ratings[str(e.at("name"))]=e.at("watts");
+        if(e.contains("watts")){
+            ratings[str(e.at("name"))]=e.at("watts");
+            idle[str(e.at("name"))]=e.value("idle_watts",0.);
+        }
+    double floor=beacons;
+    // The inactive fraction of an installed machine still drains power.
+    // Exclude arm swings and other variable loads from this lower bound.
+    for(auto& m:ir.at("modules"))if(m.value("electric",false)){
+        double drain=m.value("idle_watts",0.);
+        floor+=drain*m.at("count").get<double>();
+        if(towers.is_null())floor+=(m.at("watts").get<double>()-drain)*m.at("crafts").get<double>()*
+                                    m.at("cycle").get<double>()/m.at("speed").get<double>();
+    }
     int unknown=0;
     auto& entities=layout.at("entities");
     for(size_t i=layout.at("machines").size();i<entities.size();++i){
         auto name=str(entities[i].at("name"));
-        if(auto it=ratings.find(name);it!=ratings.end())logistics+=it->second;
+        if(auto it=ratings.find(name);it!=ratings.end()){logistics+=it->second;floor+=idle.at(name);}
         else if(name=="arithmetic-combinator"||name=="decider-combinator"){
             if(ir.contains("construction")){
                 auto& placing=ir.at("construction").at("placing");
@@ -171,7 +183,7 @@ J rating(const J& ir,const J& hardware,const J& layout,const J& towers){
         }
     }
     return {{"machines",machines},{"beacons",beacons},{"logistics",logistics},
-            {"watts",machines+beacons+logistics},{"unrated",unknown}};
+            {"watts",machines+beacons+logistics},{"minimum_load",floor},{"unrated",unknown}};
 }
 } // namespace
 
@@ -223,6 +235,17 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     ensure(construction.at("variable_us")==metrics.at("variable_us"),fcc::tr("蓝图建造工时与搜索结果不一致","Blueprint construction time differs from the search result"));
     result.summary["construction"]=move(construction);
     result.summary["rated_power"]=rating(ir,hardware,layout,proof.at("beacons"));
+    if(ir.contains("objectives")&&ir.at("objectives").contains("custom-electric-power")){
+        auto& grid=result.summary["services"]["custom-electric-power"];
+        auto& load=result.summary.at("rated_power");
+        grid["rated_margin"]=grid.at("installed").get<double>()+grid.at("import").get<double>()-
+                             load.at("watts").get<double>()-grid.at("planned").get<double>();
+        grid["minimum_shortfall"]=max(0.,load.at("minimum_load").get<double>()-grid.at("internal").get<double>());
+    }
+    map<string,double> emissions;
+    for(const auto& m:ir.at("modules"))if(m.contains("emissions"))
+        for(auto& [key,q]:m.at("emissions").items())emissions[key]+=q.get<double>();
+    if(!emissions.empty())result.summary["emissions_per_minute"]=emissions;
     if(!proof.at("beacons").is_null()){
         auto& towers=result.summary["beacons"]=proof.at("beacons");
         towers["optimized"]=beacons::optimize(source);
