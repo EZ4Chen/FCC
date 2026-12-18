@@ -299,6 +299,7 @@ struct Bank {
             if(tap.arm>=0)tap.arm+=offset;
             if(tap.chest>=0)tap.chest+=offset;
             if(tap.buffer>=0)tap.buffer+=offset;
+            if(tap.relay>=0)tap.relay+=offset;
         }
         for(auto& q:t.manifold)q=position(pose,q);
         t.bypass=rotateBy(t.bypass,pose.turn);
@@ -373,6 +374,7 @@ struct Mapping {
     void pairFluids(vector<int>& paired,int depth,const Partition& choice);
     optional<Bank> recycleRow(const Row& row,int first,int n,bool narrow)const;
     Bank discharge(int id)const;
+    optional<Bank> stageInputs(int id,const vector<string>& keys)const;
     void addCharge(Bank& b,int id,const string& key,int amount,int f,Point hand,Point box,Point marker,Point end)const{
         const Hardware::Arm* arm=nullptr;
         for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.filters>0&&(!p.requester||a.wire>=sqrt(1.25))){
@@ -1005,6 +1007,7 @@ struct Mapping {
     // outer belts only after all four near belts have been allocated.
     Bank cell(int id,const vector<string>& pins)const{
         if(pins.size()>8)return terminalCell(id,pins);
+        if(auto staged=stageInputs(id,pins))return move(*staged);
         Bank b;
         int z=p.module(id).size;
         b.size={z+6,z+6};
@@ -1249,7 +1252,7 @@ struct Mapping {
     void assignTransfers(Bank& b)const{
         struct Job {int machine=-1;Point tap{};double demand=0;};
         vector<Job> jobs(b.assets.size());
-        for(auto& t:b.tracks)for(auto& u:t.taps)if(u.arm>=0&&u.machine>=0){
+        for(auto& t:b.tracks)for(auto& u:t.taps)if(u.arm>=0&&u.machine>=0&&u.relay<0){
             Job& j=jobs.at(u.arm);
             require(j.machine<0||(j.machine==u.machine&&j.tap==u.p),"inconsistent shared arm");
             j.machine=u.machine;j.tap=u.p;
@@ -1769,5 +1772,6 @@ struct Mapping {
 
 #include "placement/recycle_rows.hpp"
 #include "placement/discharge.hpp"
+#include "placement/staging.hpp"
 #include "placement/beacon_rows.hpp"
 #include "placement/fluid_rows.hpp"

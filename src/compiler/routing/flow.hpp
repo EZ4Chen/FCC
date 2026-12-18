@@ -563,6 +563,10 @@ void allocate(const Problem& p,FactoryState& s,int variant){
             int tier=min(maxTier,p.hw.tier(peak*1.07,both));
             for(int i:tracks)for(auto& tap:s.tracks[i].taps)if(tap.arm>=0){
                 auto& arm=s.assets[tap.arm];
+                // Several independent pickups sustain a single fast chest
+                // transfer. A tap parallel to a belt end cannot gather as
+                // quickly as one across a straight belt.
+                if(tap.relay>=0&&both&&-tap.amount>arm.armRate(p.hw,false,k)+eps)tier=maxTier;
                 while(tier<maxTier&&abs(tap.amount)>arm.movingRate(p.hw,k,tier,both&&tap.amount<0)+eps)++tier;
             }
             for(int i:tracks)s.tracks[i].tier=tier;

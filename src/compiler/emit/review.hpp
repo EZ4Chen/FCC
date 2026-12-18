@@ -153,6 +153,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         if(output&&p.module(machine).ejection&&!retained.contains(machine))return bins.contains(q)&&bins.at(q)==machine;
         return inside(q,machine);
     };
+    map<int,double> relayLoads;
     set<tuple<string,int,int>> directEdges;
     for(auto& link:s.direct){
         auto& a=s.assets.at(link.arm);supply(a.p);
@@ -444,6 +445,21 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             }
             Point src=a.pickup(p.hw),dst=a.drop(p.hw);
             if(tap.amount>0)swap(src,dst);
+            if(tap.relay>=0){
+                int box=at(dst);
+                auto& feed=s.assets.at(tap.relay);
+                require(tap.amount<0&&box>=0&&s.assets.at(box).name=="wooden-chest"&&
+                        s.assets[box].net==c.key&&feed.pickup(p.hw)==dst&&feed.net==c.key,
+                        "incorrect ingredient handoff");
+                double& combined=relayLoads[tap.relay];
+                if(!combined){
+                    require(used.insert(tap.relay).second&&used.insert(box).second,"shared staging chest");
+                    supply(feed.p);
+                }
+                combined+=needed;
+                if(combined>feed.armRate(p.hw,true,c.key)+eps)throw Blocked("inserter capacity",-1,c.key);
+                dst=feed.drop(p.hw);
+            }
             require(src==tap.p&&reaches(dst,tap.machine,tap.amount>0),
                     "wrong inserter face");
             if(!used.insert(tap.arm).second){

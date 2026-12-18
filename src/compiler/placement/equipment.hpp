@@ -140,6 +140,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
                 auto& grade=requiredGrade[u.p];
                 grade=max(1,grade);
                 bool intake=c.input>0&&s.tracks[id].mate<0&&u.amount<0;
+                if(intake&&u.relay>=0)grade=c.tier;
                 while(grade<c.tier&&abs(u.amount)>arm.movingRate(p.hw,c.key,grade,intake)+eps)++grade;
             }
         }

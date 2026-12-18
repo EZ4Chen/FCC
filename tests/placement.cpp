@@ -214,6 +214,19 @@ void exercise(const J& hw){
               "high-throughput return lost a cleanup site or counted the same deposit twice");
     }
     {
+        auto heavy=ir;
+        auto press=op("press",1,.09375,8.,{pin("a",-500),pin("b",-500),pin("c",-500),pin("d",-500),pin("finished",1)});
+        press["speed"]=.75;
+        heavy["modules"]=J::array({press});
+        heavy["nets"]={{"a",item(46.875)},{"b",item(46.875)},{"c",item(46.875)},{"d",item(46.875)},
+                       {"finished",item(0,.09375)}};
+        auto result=run(heavy);
+        int boxes=0;
+        for(auto& e:result.layout.at("entities"))boxes+=e.at("name")=="wooden-chest";
+        check(boxes==8&&result.layout.at("startup").empty()&&result.layout.at("ports").size()==17,
+              "high-rate inputs need independent feeders and empty staging boxes");
+    }
+    {
         auto early=ir;
         auto& devices=early["hardware"]["items"];
         devices["transport-belt"]["open_inlet"]=true;

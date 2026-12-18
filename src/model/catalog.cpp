@@ -198,7 +198,14 @@ J Catalog::resolve(const J& ir,const J& groups)const{
     const auto& catalog=source(ir);
     const bool sharing=ir.value("signals","auto")!="none"&&!fcc::sharing::feeds(ir).empty()&&catalog.at("items").contains("decider-combinator");
     const bool eject=ranges::any_of(ir.at("modules"),[](auto& m){return m.contains("ejection");});
-    if(ir.contains("startup")||valve||buffer||sharing||eject){
+    // A single inlet that exceeds a whole belt can use several pickups
+    // feeding an empty staging chest. It needs no signal equipment.
+    const auto& stock=catalog.at("items");
+    bool staging=stock.contains("wooden-chest")&&!stock.at("wooden-chest").value("locked",false)&&
+        ranges::any_of(ir.at("nets"),[&](const J& n){
+            return n.at("kind")=="item"&&n.at("supply")>result.at("belts").back().at("speed");
+        });
+    if(ir.contains("startup")||valve||buffer||sharing||eject||staging){
         auto& items=source(ir).at("items");
         auto put=[&](string name,const string& kind,int height,int weight){
             ensure(items.contains(name),fcc::tr("请重新导出含库存控制设备的快照，缺少 ","Export a snapshot with inventory control equipment. Missing ")+name);
@@ -209,7 +216,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
         };
         bool water=needsCharge(ir,"fluid"),box=needsCharge(ir,"item"),request=ir.value("startup_mode","manual")=="request";
         if(box)put(request?"requester-chest":"wooden-chest","startup-box",1,2);
-        if(buffer||eject){
+        if(buffer||eject||staging){
             if(!box||request)put("wooden-chest","startup-box",1,2);
             for(auto& [key,r]:rules)if(!r.fluid)
                 ensure(r.stack>0,fcc::tr("库存反馈缺少物品堆叠数，请重新导出计划 ","Missing stack size for inventory feedback. Export the plan again for ")+key);

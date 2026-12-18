@@ -139,10 +139,12 @@ public:
             clearance.push_back(pad);
         }
         map<string,set<int>> adj;
+        map<string,int> inlets;
         set<string> fluids;
         for(int i=0;i<count;i++)for(auto& t:m.banks[i].tracks){
             adj[t.key].insert(i);
             if(t.dir<0)fluids.insert(t.key);
+            else if(t.separateInlet&&t.rate()<0)++inlets[t.key];
         }
         // Reserve access on the physical edges, and include *both* fixed
         // borders of every pass-through in the wire-length estimate.
@@ -161,6 +163,10 @@ public:
                 if(m.p.centralized){
                     if(mouths[d])mouths[d]+=inletGap;
                     mouths[d]+=max(1,int(ceil((flow-eps)/(fluids.contains(key)?fluidPortRate:capacity))));
+                }else if(!fluids.contains(key)){
+                    // Dedicated taps still consume a boundary lane when
+                    // their aggregate rate fits on fewer belts.
+                    mouths[d]+=max(inlets[key],int(ceil((flow-eps)/capacity)));
                 }
                 space[d]=max(space[d],3);
                 side=1<<d;

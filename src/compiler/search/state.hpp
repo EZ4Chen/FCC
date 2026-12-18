@@ -697,6 +697,7 @@ struct Tap {
     // This pickup and its partner are the two mouths under a shared field.
     // Machine identity survives rotating a bank and reversing its track.
     int across=-1;
+    int relay=-1; // a shared direct arm between an input chest and this machine
     bool bridges(const Tap& z)const{
         return machine>=0&&z.machine>=0&&(across==z.machine||z.across==machine);
     }
