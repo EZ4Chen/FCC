@@ -88,6 +88,53 @@ struct FluidGraph {
             terminals.push_back({tap,-1,c.input-c.output});
         }
     }
+    // Balancing the planned flows is insufficient when a faster consumer
+    // can drain another product's supply. Follow each installed source,
+    // including one-way sockets. Disjoint pipe systems cannot compete.
+    static set<int> competing(const Problem& p,const FactoryState& s){
+        set<int> result;
+        if(p.feeds.empty()||ranges::none_of(p.modules,[&](const auto& m){
+            return ranges::any_of(m.pins,[&](const Pin& pin){return pin.fluid&&p.feeds.contains(pin.key);});
+        }))return result;
+        FluidGraph graph(p,s);
+        map<int,vector<int>> edges,loads;
+        set<int> sources;
+        for(auto [from,to]:graph.valves)edges[graph.root(from)].push_back(graph.root(to));
+        for(auto& t:graph.terminals){
+            int n=graph.root(t.node);
+            auto it=p.feeds.find(graph.keys[n]);
+            if(it==p.feeds.end())continue;
+            if(t.rate>0)sources.insert(n);
+            if(t.rate<0&&t.machine>=0&&it->second.contains(p.owner[t.machine]))
+                loads[n].push_back(t.machine);
+        }
+        for(int start:sources){
+            auto& key=graph.keys[start];
+            const auto& users=p.feeds.at(key);
+            vector<int> queue{start},members;
+            set<int> visited;
+            set<fcc::sharing::Delivery> deliveries;
+            for(size_t i=0;i<queue.size();++i){
+                int at=queue[i];
+                if(!visited.insert(at).second)continue;
+                for(int next:edges[at])queue.push_back(next);
+                for(int id:loads[at]){
+                    deliveries.insert(users.at(p.owner[id]));
+                    members.push_back(id);
+                }
+            }
+            if(deliveries.size()<2)continue;
+            for(int id:members){
+                const auto& machine=s.machines[id];
+                const auto& m=p.module(id);
+                if(machine.load>=machine.capacity(m)-eps)continue;
+                if(p.signalMode=="none"||m.thermal||m.laboratory)
+                    throw Blocked("shared fluid draw needs separate supply or machine control",-1,key);
+                result.insert(id);
+            }
+        }
+        return result;
+    }
     // A one-way port may serve several loads. Match only reachable pairs
     // and reroute earlier allocations when a later sink has fewer choices.
     J audit(const FactoryState& s,vector<Shipment>& flows){

@@ -13,7 +13,7 @@ using Consumers=std::map<int,Delivery>;
 using Feeds=std::map<std::string,Consumers>;
 inline Feeds feeds(const nlohmann::json& ir){
     Feeds result;
-    if(ir.value("regulation","off")=="quota")return result;
+    const bool quota=ir.value("regulation","off")=="quota";
     const auto& nets=ir.at("nets");
     // In strong mode a competing branch can be several recipes away
     // from its delivery. Propagate demand identities back through the
@@ -57,7 +57,7 @@ inline Feeds feeds(const nlohmann::json& ir){
         // only one input stream even when several products leave it.
         for(const auto& pin:row.at("ports"))if(pin.at("side")=="in"){
             auto key=pin.at("net").get<std::string>();
-            if(nets.at(key).at("kind")=="item")result[key][index]=outputs;
+            if(!quota||nets.at(key).at("kind")=="fluid")result[key][index]=outputs;
         }
     }
     std::erase_if(result,[](const auto& entry){

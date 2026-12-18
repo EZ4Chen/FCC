@@ -777,6 +777,7 @@ struct FactoryState {
     Point anchor{};
     string powerPrototype;
     vector<Quota> quotas;
+    set<int> fluidPaced;
     map<string,array<int,2>> growth; // completion counter and outlet gate
     vector<FeedMeter> meters;
     vector<array<int,4>> meterWires; // asset, connector, asset, connector

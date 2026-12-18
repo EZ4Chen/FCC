@@ -380,6 +380,7 @@ struct Arrangement {
 
     void finish(const Problem& p,Trial& trial,SearchWork* work=nullptr)const{
         auto& s=trial.s;
+        s.fluidPaced=FluidGraph::competing(p,s);
         Timer sizing(work?&work->equipment:nullptr);
         int original=installedBill(p,s);
         trial.sizing=sizeEquipment(p,s,batchInputs);

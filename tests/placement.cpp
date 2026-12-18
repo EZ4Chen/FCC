@@ -120,6 +120,21 @@ void exercise(const J& hw){
         auto pipe=[](int index,double x,double y,const char* name,const char* role){
             return J{{"index",index},{"direction",0},{"filter",name},{"role",role},{"x",x},{"y",y},{"categories",{"default"}}};
         };
+        {
+            auto share=ir;
+            auto source=op("melt",1,.5,1.,{pin("ore",-2),pin("liquid",4)});
+            auto left=op("thin",1,.25,1.,{pin("liquid",-2),pin("sheet",1)});
+            auto right=op("thick",1,.5,1.,{pin("liquid",-3),pin("plate",1)});
+            source["fluid_ports"]=J::array({pipe(1,1.5,-.5,"liquid","output")});
+            left["fluid_ports"]=right["fluid_ports"]=J::array({pipe(1,1.5,3.5,"liquid","input")});
+            share["modules"]={source,left,right};
+            share["nets"]={{"ore",item(1)},{"sheet",item(0,.25)},{"plate",item(0,.5)},{"liquid",steam}};
+            auto controlled=run(share);
+            const auto& entities=controlled.layout.at("entities");
+            check(!entities.at(0).contains("control_behavior")&&entities.at(1).contains("control_behavior")&&
+                  entities.at(2).contains("control_behavior")&&controlled.layout.at("quota_wires").size()==10,
+                  "unregulated competing fluid deliveries");
+        }
         boiler.update(J{{"machine","boiler"},{"machine_type","boiler"},{"size",{3,2}},{"speed",6.},{"watts",1800000},
             {"electric",false},{"fuel",{{"net","coal"},{"amount",.075}}},
             {"fluid_ports",{pipe(1,-.5,1.5,"water","input"),pipe(1,3.5,1.5,"water","input"),pipe(2,1.5,-.5,"steam","output")}}});

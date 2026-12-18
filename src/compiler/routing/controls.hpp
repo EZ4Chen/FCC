@@ -1,6 +1,7 @@
 #pragma once
 #include "placement/power.hpp"
 #include "placement/place.hpp"
+#include "routing/fluids.hpp"
 
 namespace physical {
 
@@ -34,7 +35,7 @@ int sharedReserve(const Problem& p,const FactoryState& s,int id){
 }
 
 bool paced(const Problem& p,const FactoryState& s,int id){
-    if(sharedReserve(p,s,id)>=0)return true;
+    if(s.fluidPaced.contains(id)||sharedReserve(p,s,id)>=0)return true;
     if(!p.quota)return false;
     auto& m=p.module(id);
     return s.machines[id].load<s.machines[id].capacity(m)-eps&&ranges::any_of(m.pins,[&](auto& pin){
@@ -63,7 +64,7 @@ set<Point> controlSpace(const Problem& p,const FactoryState& s,Board& occupied){
 }
 
 void placeClocks(const Problem& p,FactoryState& s,Board& occupied,bool planPower){
-    if(!p.quota&&ranges::none_of(p.reserves,[](auto& r){return r.release&&!r.consumers.empty();}))return;
+    if(!p.quota&&s.fluidPaced.empty()&&ranges::none_of(p.reserves,[](auto& r){return r.release&&!r.consumers.empty();}))return;
     auto powered=controlSpace(p,s,occupied);
     struct Slot {int cost;Point a;int dir;};
     using Entry=pair<int,vector<Slot>>;
@@ -122,7 +123,7 @@ void placeClocks(const Problem& p,FactoryState& s,Board& occupied,bool planPower
                     int clock=put(a),debit=put(b);
                     occupied.claim(c);
                     int supply=s.add(c,"constant-combinator");
-                    auto [inc,cost]=clockRatio(s.machines[id].load*(1+m.bonus)*(reserve>=0?1.:p.pace));
+                    auto [inc,cost]=clockRatio(s.machines[id].load*(1+m.bonus)*(reserve>=0||s.fluidPaced.contains(id)?1.:p.pace));
                     int phase=int(int64_t(cost)*(id-m.first)/m.count);
                     int test=gate?put(*gate,"decider-combinator"):-1;
                     s.quotas.push_back({id,clock,debit,supply,inc,cost,phase,reserve,test});
@@ -136,6 +137,7 @@ void placeClocks(const Problem& p,FactoryState& s,Board& occupied,bool planPower
 }
 
 void reviewClocks(const Problem& p,const FactoryState& s,set<int>& used){
+    require(FluidGraph::competing(p,s)==s.fluidPaced,"fluid control does not match installed branches");
     set<int> expected;
     for(int i=0;i<int(s.machines.size());++i)if(paced(p,s,i))expected.insert(i);
     for(auto& q:s.quotas){
@@ -154,7 +156,7 @@ void reviewClocks(const Problem& p,const FactoryState& s,set<int>& used){
         auto& m=p.module(q.id);
         int rule=sharedReserve(p,s,q.id);
         require(q.reserve==rule&&(q.gate>=0)==(rule>=0),"invalid branch clock");
-        auto [inc,cost]=clockRatio(s.machines[q.id].load*(1+m.bonus)*(rule>=0?1.:p.pace));
+        auto [inc,cost]=clockRatio(s.machines[q.id].load*(1+m.bonus)*(rule>=0||s.fluidPaced.contains(q.id)?1.:p.pace));
         auto a=check(q.credit),b=check(q.debit);
         auto& c=s.assets.at(q.constant);
         Point center=s.machines[q.id].origin*2+m.extent(s.machines[q.id].turn);

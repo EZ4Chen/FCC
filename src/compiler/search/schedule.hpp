@@ -9,7 +9,7 @@ namespace physical {
 // each pulse and can starve a small consumer between two full swings.
 map<int,int> freePickups(const Problem& p,const FactoryState& s,const Circuit& c){
     auto it=p.feeds.find(c.key);
-    if(it==p.feeds.end()||c.through||c.output||p.retention.contains(c.key))return {};
+    if(it==p.feeds.end()||c.fluid||c.through||c.output||p.retention.contains(c.key))return {};
     struct Bank {int arms=0;double planned=0,peak=0;set<int> tracks;};
     map<fcc::sharing::Delivery,Bank> groups;
     for(int id:c.tracks)for(auto& tap:s.tracks[id].taps)if(tap.amount<0&&tap.machine>=0){
