@@ -73,6 +73,7 @@ struct Operation {
 struct Reader {
     const J& snap;
     map<string,string> kinds;
+    map<string,set<double>> temperatures;
     J nets=J::object();
     Rates objectives;
     vector<Operation> operations;
@@ -91,15 +92,44 @@ struct Reader {
         if(!snap.contains("fluids")||!snap.at("fluids").contains(k))return nullptr;
         return &snap.at("fluids").at(k);
     }
-    void temperature(const string& k,double t){
+    // FP keeps the selected temperature on the recipe for inputs, on the
+    // product for outputs and on the fuel for thermal generators. Discover
+    // variants before naming any boundary or intermediate network.
+    void indexTemperatures(const J& floor,const string& path){
+        int ordinal=0;
+        for(auto& row:list(floor.at("lines"))){
+            auto id=path+"/"+to_string(ordinal++);
+            if(row.value("class","")=="Floor"){indexTemperatures(row,id);continue;}
+            if(!row.value("active",true)||row.at("machine").value("amount",0.)==0)continue;
+            auto& recipe=row.at("recipe");
+            auto& data=snap.at("evaluated").at(id);
+            auto& raw=data.contains("operation")?data.at("operation"):snap.at("recipes").at(str(recipe.at("proto").at("name")));
+            if(recipe.contains("temperatures"))for(auto& [k,t]:recipe.at("temperatures").items())
+                temperatures[k].insert(t.get<double>());
+            if(raw.contains("input_temperature"))for(auto& v:list(raw.at("ingredients")))
+                if(v.value("type","")=="fluid")temperatures[str(v.at("name"))].insert(raw.at("input_temperature").get<double>());
+            for(auto& v:list(raw.at("products")))if(v.value("type","")=="fluid"){
+                auto k=str(v.at("name"));
+                if(v.contains("temperature")||fluid(k))
+                    temperatures[k].insert(v.contains("temperature")?v.at("temperature").get<double>():fluid(k)->at("default_temperature").get<double>());
+            }
+        }
+    }
+    string temperature(const string& name,double t){
+        const bool split=temperatures.contains(name)&&temperatures.at(name).size()>1;
+        auto k=split?format("{}|{}",name,t):name;
+        ensure(!split||!fluid(k),fcc::tr("流体标识与原型名称冲突 ","Fluid network ID conflicts with a prototype: ")+k);
         auto& net=material(k,"fluid");
-        if(auto p=fluid(k))ensure(t>=p->at("default_temperature").get<double>()-1e-6&&
+        if(split)net["prototype"]=name;
+        if(auto p=fluid(name))ensure(t>=p->at("default_temperature").get<double>()-1e-6&&
             t<=p->at("max_temperature").get<double>()+1e-6,fcc::tr("流体温度超过原型范围 ","Fluid temperature exceeds prototype range: ")+k);
         ensure(isfinite(t)&&(!net.contains("temperature")||nearly(net.at("temperature"),t)),
                fcc::tr("同一管网不能混用多个温度 ","A single fluid network cannot mix temperatures: ")+k);
         net["temperature"]=t;
+        return k;
     }
-    string fluidName(const string& name){
+    string fluidName(const string& name,const J* selected=nullptr){
+        if(selected&&selected->contains(name))return temperature(name,selected->at(name));
         auto at=name.rfind('|');
         if(at==string::npos||fluid(name)||kinds.contains(name))return name;
         string key=name.substr(0,at);
@@ -107,8 +137,7 @@ struct Reader {
         auto end=name.data()+name.size();
         auto [ptr,ec]=from_chars(name.data()+at+1,end,t);
         ensure(!key.empty()&&ptr==end&&ec==errc()&&fluid(key),fcc::tr("无法识别 Planner 流体或温度 ","Unknown Planner fluid or temperature: ")+name);
-        temperature(key,t);
-        return key;
+        return temperature(key,t);
     }
     Rates rates(const J& node,const string& field,bool boundary=false){
         Rates r;
@@ -123,7 +152,8 @@ struct Reader {
             ensure(quality(v)=="normal",fcc::tr("物料品质不支持 ","Unsupported material quality: ")+key);
             double value=amount(v.at("amount"),key,boundary);
             if(!value)continue;
-            if(kind=="fluid")key=fluidName(key);
+            if(kind=="fluid")key=fluidName(key,field=="ingredients"&&node.contains("recipe")&&node.at("recipe").contains("temperatures")?
+                                              &node.at("recipe").at("temperatures"):nullptr);
             material(key,kind);
             r[key]+=value;
         }
@@ -199,12 +229,17 @@ struct Reader {
         for(auto& [k,_]:objectives)outputs.erase(k);
         return outputs;
     }
-    Rates pins(J& ports,const J& raw,bool output,double bonus){
+    Rates pins(J& ports,const J& raw,bool output,double bonus,const J& selected){
         Rates values,exempt,chance;vector<string> order;
         map<string,vector<probability::Draw>> draws;
         Names variable;
         for(auto& p:list(raw)){
             string key=str(p.at("name")),kind=p.value("type","item");
+            if(kind=="fluid"){
+                if(!output&&selected.contains(key))key=temperature(key,selected.at(key));
+                else if(p.contains("temperature"))key=temperature(key,p.at("temperature"));
+                else if(output&&fluid(key))key=temperature(key,fluid(key)->at("default_temperature"));
+            }
             material(key,kind);
             auto draw=output?outputDraw(p,key):probability::Draw{};
             draw.independent=p.value("independent_probability",p.value("probability",1.));
@@ -220,8 +255,6 @@ struct Reader {
             }
             ensure(output||probability==1.,fcc::tr("原料消耗不能声明概率 ","Ingredients cannot specify a probability: ")+key);
             if(kind=="fluid"){
-                if(p.contains("temperature"))temperature(key,p.at("temperature"));
-                else if(output&&fluid(key))temperature(key,fluid(key)->at("default_temperature"));
                 auto& net=nets.at(key);
                 for(auto field:{"minimum_temperature","maximum_temperature"})if(p.contains(field)){
                     double t=p.at(field);
@@ -283,8 +316,16 @@ struct Reader {
             double bonus=data.value("productivity_bonus",0.);
             ensure(bonus>=0,fcc::tr("产能加成无效 ","Invalid productivity bonus: ")+recipe);
             J ports=J::array();
-            auto grossIn=pins(ports,raw.at("ingredients"),false,0.);
-            auto grossOut=pins(ports,raw.at("products"),true,bonus);
+            auto selected=row.at("recipe").value("temperatures",J::object());
+            if(raw.contains("input_temperature")){
+                auto& inlets=list(raw.at("ingredients"));
+                ensure(inlets.size()==1&&inlets[0].value("type","")=="fluid",fcc::tr("热力设备进液口不符 ","Thermal equipment inlet mismatch: ")+recipe);
+                auto k=str(inlets[0].at("name"));
+                ensure(!selected.contains(k)||nearly(selected.at(k),raw.at("input_temperature")),fcc::tr("设备进液温度不符 ","Equipment inlet temperature mismatch: ")+recipe);
+                selected[k]=raw.at("input_temperature");
+            }
+            auto grossIn=pins(ports,raw.at("ingredients"),false,0.,selected);
+            auto grossOut=pins(ports,raw.at("products"),true,bonus,selected);
             if(data.contains("perishable"))for(auto& [id,life]:data.at("perishable").items()){
                 ensure(life.is_object()&&life.contains("ticks"),fcc::tr("缺少易腐物料的过期去向，请重新采集 ","Missing expiry outcome. Capture a new snapshot for ")+id);
                 ensure(grossIn.contains(id)||grossOut.contains(id)||
@@ -306,16 +347,8 @@ struct Reader {
                     pin["freshness"]=rule;
                 }
             }
-            if(raw.contains("input_temperature")){
-                ensure(grossIn.size()==1&&kinds.at(grossIn.begin()->first)=="fluid",fcc::tr("热力设备进液口不符 ","Thermal equipment inlet mismatch: ")+recipe);
-                temperature(grossIn.begin()->first,raw.at("input_temperature"));
-            }
-            if(row.at("recipe").contains("temperatures")){
-                for(auto& [k,t]:row.at("recipe").at("temperatures").items()){
-                    ensure(grossIn.contains(k)&&kinds.at(k)=="fluid"&&t.is_number(),recipe+fcc::tr(" 输入温度与配方不符 "," has an input temperature outside the recipe range for ")+k);
-                    temperature(k,t.get<double>());
-                }
-            }
+            for(auto& [k,t]:selected.items())
+                ensure(t.is_number()&&grossIn.contains(temperature(k,t)),recipe+fcc::tr(" 输入温度与配方不符 "," has an input temperature outside the recipe range for ")+k);
             Rates in,out;
             for(auto [k,q]:grossIn){
                 double net=q-(grossOut.contains(k)?grossOut.at(k):0.);
@@ -323,8 +356,8 @@ struct Reader {
                 if(net>0)in[k]=net;
             }
             string first;
-            for(auto& v:raw.at("products")){
-                string k=str(v.at("name"));
+            for(auto& pin:ports)if(pin.at("side")=="out"){
+                auto k=str(pin.at("net"));
                 double net=grossOut.at(k)-(grossIn.contains(k)?grossIn.at(k):0.);
                 if(net>0){out[k]=net;if(first.empty())first=k;}
             }
@@ -333,7 +366,7 @@ struct Reader {
             auto ingredients=rates(row,"ingredients");
             if(proto.value("type","")=="generator"){
                 auto& fuel=machine.at("fuel");
-                auto k=str(fuel.at("proto").at("name"));
+                auto k=fluidName(str(fuel.at("proto").at("name")),&selected);
                 ensure(grossIn.contains(k)&&nearly(fuel.at("temperature"),raw.at("input_temperature")),
                        recipe+fcc::tr(" 发电介质或温度与实测不符"," uses a different working fluid or temperature than measured"));
                 ingredients[k]+=amount(fuel.at("amount"),k);
@@ -416,6 +449,7 @@ struct Reader {
     }
     J read(){
         auto& plan=snap.at("planner");auto& floor=plan.at("top_floor");
+        indexTemperatures(floor,"floor");
         auto inputs=rates(floor,"ingredients",true);
         auto outputs=deliveries(plan,floor,inputs);
         visit(floor,"floor");

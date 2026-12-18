@@ -260,7 +260,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         map<string,double> rates;
         result.summary["surplus_output"]=ir.at("surplus_output");
         for(auto& port:result.summary["ports"])if(port.at("role")=="output"){
-            auto k=str(port.at("item"));
+            auto k=port.value("net",str(port.at("item")));
             auto& net=ir.at("nets").at(k);
             if(!net.contains("surplus"))continue;
             int id=stoi(str(port.at("entity_id")));
@@ -367,7 +367,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         if(ir.value("input_layout","distributed")=="centralized"){
             double q=p.at("required_rate");
             ensure(q<=p.at("capacity").get<double>()+1.e-6,fcc::tr("取料量超过入口带速","Pickup rate exceeds inlet belt speed"));
-            groups[{str(p.at("item")),str(p.at("edge"))}].push_back(q);
+            groups[{p.value("net",str(p.at("item"))),str(p.at("edge"))}].push_back(q);
         }
     }
     for(auto& [key,ports]:groups)if(ports.size()>1){

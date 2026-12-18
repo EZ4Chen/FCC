@@ -650,7 +650,7 @@ function report(){
   if(r.surplus_output){
     nodes.push(node('h3',tr('副产物集中外排 · ','Grouped byproducts · ')+(r.surplus_output==='top-right'?tr('右上角','Top right'):tr('右下角','Bottom right'))),
       table([tr('物料','Material'),tr('出料边','Exit side'),tr('行','Row'),tr('列','Column'),tr('出口流量 / 秒','Outlet flow / s')],r.ports.filter(v=>v.surplus).map(v=>[
-        label(v.item)+(v.combined?tr('（含成品）',' (including products)'):''),sides[v.edge],v.row,v.column,fmt(v.required_rate)])),
+        label(v.net??v.item)+(v.combined?tr('（含成品）',' (including products)'):''),sides[v.edge],v.row,v.column,fmt(v.required_rate)])),
       node('p',tr('请按出口流量持续接收，避免副产物堵塞生产线。','Keep collecting at the outlet rate so byproducts cannot block production.'),'note'))
   }
   if(r.beacons){
@@ -671,7 +671,7 @@ function report(){
     ?tr(' · 第 '+v.row+' 行',' · row '+v.row)
     :tr(' · 第 '+v.column+' 列',' · column '+v.column))
   if(ports.length)nodes.push(node('h3',tr('原料入口','Material inlets')),table([tr('原料','Input'),tr('进料边','Entry side'),tr('计划 / 秒','Planned / s'),...(metered?[tr('实测 / 秒','Measured / s')]:[]),tr('单带运量','Belt capacity'),tr('续接','Continuation')],
-    ports.map(v=>[label(v.item),side(v),fmt(v.required_rate),...(metered?[v.measured_rate!=null?fmt(v.measured_rate):'—']:[]),v.capacity?fmt(v.capacity):tr('管道','Pipe'),
+    ports.map(v=>[label(v.net??v.item),side(v),fmt(v.required_rate),...(metered?[v.measured_rate!=null?fmt(v.measured_rate):'—']:[]),v.capacity?fmt(v.capacity):tr('管道','Pipe'),
       v.continuation?sides[v.continuation.edge]+tr('出 · ',' out · ')+v.continuation.copies+tr(' 座',' copies'):'—'])))
   if(r.adjustable_arms)nodes.push(node('p',tr('可调机械臂 ','Adjustable inserters: ')+r.adjustable_arms+tr(' 只，转角 ≤90° 的有 ',', of which ≤90°: ')+r.arms_le_90+tr(' 只，其中 ≤45° 的有 ',', including ≤45°: ')+r.arms_le_45+tr(' 只。','.')))
   if(r.direct_transfers){

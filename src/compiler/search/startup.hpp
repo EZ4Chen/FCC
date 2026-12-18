@@ -162,7 +162,7 @@ J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wi
             {"arm",first+c.arm},{"box",first+c.box},{"indicator",first+c.indicator},{"mode",p.requester?"request":"manual"}});
     }
     for(auto& c:s.fills){
-        J fluid={{"type","fluid"},{"name",c.key}};
+        J fluid={{"type","fluid"},{"name",p.prototype(c.key)}};
         mark(c.marker,fluid,c.threshold);
         // A latches after the tank crosses the threshold. B enables the
         // pump only after the controller is present and before it latches.

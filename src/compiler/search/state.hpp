@@ -241,6 +241,12 @@ struct Problem {
     // Boundary balance includes both requested and incidental production.
     // Only the latter bypasses storage when a corner has been selected.
     map<string,double> surplus;
+    map<string,string> fluidNames;
+    map<string,double> fluidTemperatures;
+    const string& prototype(const string& key)const{
+        auto it=fluidNames.find(key);
+        return it==fluidNames.end()?key:it->second;
+    }
     bool topSurplus=false;
     int limit, maxTier;
     bool lightning,inventory,quota,centralized;
@@ -288,6 +294,8 @@ struct Problem {
         require(corner.empty()||topSurplus||corner=="bottom-right","invalid surplus corner");
         for(auto& [k,n]:ir.at("nets").items()){
             require(n.at("kind")!="fluid"||hw.pipeReach>0,"missing fluid devices");
+            if(n.contains("prototype"))fluidNames.emplace(k,n.at("prototype").get<string>());
+            if(n.contains("temperature"))fluidTemperatures.emplace(k,n.at("temperature").get<double>());
             boundary[k]=n.at("supply").get<double>()-n.at("demand").get<double>();
             if(n.contains("spoil")){
                 auto& life=n.at("spoil");
@@ -406,7 +414,7 @@ struct Problem {
                         string flow=f.value("flow_direction",role);
                         auto& net=ir.at("nets").at(k);
                         double temp=net.value("temperature",25.);
-                        if(slot<0||f.value("filter",k)!=k||
+                        if(slot<0||f.value("filter",prototype(k))!=prototype(k)||
                            temp<f.value("minimum_temperature",-1e100)-eps||temp>f.value("maximum_temperature",1e100)+eps||
                            (flow!="input-output"&&flow!=(out?"output":"input"))||
                            (role!="input-output"&&role!=(out?"output":"input")))continue;
@@ -430,11 +438,11 @@ struct Problem {
             for(auto& f:v.at("fluid_ports")){
                 int slot=socket(f),box=f.value("index",-1-slot);
                 if(slot<0)continue;
-                auto key=f.value("filter",boxes.contains(box)?boxes.at(box):string{});
+                auto key=boxes.contains(box)?boxes.at(box):f.value("filter",string{});
                 if(key.empty())continue;
                 auto flow=f.value("flow_direction",f.value("role","input-output"));
                 require(flow=="input"||flow=="output"||flow=="input-output","invalid fluid direction");
-                if(boxes.contains(box))require(boxes.at(box)==key,"inconsistent fluid filter");
+                if(boxes.contains(box))require(f.value("filter",prototype(key))==prototype(key),"inconsistent fluid filter");
                 m.sockets.push_back({slot,move(key),box,flow!="output",flow!="input",hw.acceptsPipe(f),
                                      f.value("categories",vector<string>{"default"})});
             }

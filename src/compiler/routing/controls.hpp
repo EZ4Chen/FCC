@@ -205,7 +205,7 @@ J emitClocks(const Problem& p,const FactoryState& s,J& entities,int first){
         if(v.gate<0)wires.push_back({clock,4,mid,2});
         else{
             auto& rule=p.reserves.at(v.reserve);
-            J fluid={{"type","fluid"},{"name",rule.fluid}};
+            J fluid={{"type","fluid"},{"name",p.prototype(rule.fluid)}};
             J enable={{"type","virtual"},{"name","signal-C"}};
             J conditions=J::array({
                 J{{"first_signal",credit},{"constant",v.phase},{"comparator",">"}},

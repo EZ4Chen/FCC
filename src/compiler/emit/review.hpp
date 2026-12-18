@@ -560,7 +560,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                 port["marker_id"]=marker;
                 auto& label=entities.at(marker-1);
                 J signal={{"index",1},{"name",c.key},{"quality","normal"},{"comparator","="},{"count",1}};
-                if(c.fluid)signal["type"]="fluid";
+                if(c.fluid){signal["type"]="fluid";signal["name"]=p.prototype(c.key);}
                 J section={{"index",1},{"filters",J::array({signal})}};
                 label["control_behavior"]["sections"]["sections"]=J::array({section});
                 if(c.through){
@@ -572,7 +572,11 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                         {"remaining",max(0.,speed-required)},{"copies",copies}};
                 }
             }
-            if(c.fluid){port["material_type"]="fluid";port["rate"]=fluidPortRate;}
+            if(c.fluid){
+                port["material_type"]="fluid";port["rate"]=fluidPortRate;
+                port["net"]=c.key;port["item"]=p.prototype(c.key);
+                if(p.fluidTemperatures.contains(c.key))port["temperature"]=p.fluidTemperatures.at(c.key);
+            }
             else{auto& kit=p.hw.belts.at(c.tier);
                 port["loader"]=kit.loader;port["rate"]=floor(kit.loaderSpeed)==kit.loaderSpeed?J(int(kit.loaderSpeed)):J(kit.loaderSpeed);}
             ports.push_back(port);

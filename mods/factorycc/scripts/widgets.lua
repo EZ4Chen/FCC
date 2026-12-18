@@ -46,6 +46,12 @@ return Locale.view(function(tr)
     return ""
   end
   local function title(kind,n,temp)
+    if (kind=="fluid" or kind=="item") and not proto(kind,n) then
+      local base,suffix=n:match("^(.*)|([^|]+)$")
+      if base and tonumber(suffix) and prototypes.fluid[base] then
+        kind,n,temp="fluid",base,tonumber(suffix)
+      end
+    end
     if kind=="entity" and n=="custom-electric-power" then return tr("发电功率","Power output") end
     if kind=="entity" and n:match("^custom%-research%-%d+$") then
       return tr("研究点（基础周期 ","Research points (base cycle ")..number(tonumber(n:match("%d+$"))/60)..tr(" 秒）"," s)")

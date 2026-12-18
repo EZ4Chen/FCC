@@ -287,7 +287,7 @@ return Locale.view(function(tr,lang)
       label(parent,tr("副产物集中外排 · ","Grouped byproducts · ")..(m.surplus_output=="top-right" and tr("右上角","Top right") or tr("右下角","Bottom right")),GOLD)
       for _,port in ipairs(m.ports) do
         if port.surplus then
-          label(parent,{"",title(port.material_type or "item",port.item),"    "..directions[port.edge]..tr("出    第 "," out    Row ")..port.row..tr(" 行，第 ",", column ")..port.column..tr(" 列    ","    "),
+          label(parent,{"",title(port.material_type or "item",port.item,port.temperature),"    "..directions[port.edge]..tr("出    第 "," out    Row ")..port.row..tr(" 行，第 ",", column ")..port.column..tr(" 列    ","    "),
             port.combined and tr("与成品合计 ","Including products ") or "",number(port.required_rate)," /s"},BLUE,w)
         end
       end
@@ -312,7 +312,7 @@ return Locale.view(function(tr,lang)
         end
         local rate=port.capacity and tr("    单带 ","    Belt ")..number(port.capacity).." /s" or tr("    管道","    Pipe")
         local measured=port.measured_rate and tr("    实测 ","    Measured ")..number(port.measured_rate).." /s" or ""
-        label(parent,{"",title(port.material_type or "item",port.item),"    ",text,tr("    本座计划 ","    Local plan "),number(port.required_rate)," /s",out and "" or rate,measured},BLUE,w)
+        label(parent,{"",title(port.material_type or "item",port.item,port.temperature),"    ",text,tr("    本座计划 ","    Local plan "),number(port.required_rate)," /s",out and "" or rate,measured},BLUE,w)
         if out then
           local vertical=port.edge=="top" or port.edge=="bottom"
           count=math.min(count or out.copies,out.copies)

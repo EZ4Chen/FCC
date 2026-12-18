@@ -189,7 +189,7 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
             require(!entities.at(id).contains("control_behavior"),"competing machine controls");
             entities.at(id)["control_behavior"]={
                 {"circuit_enabled",true},
-                {"circuit_condition",{{"first_signal",{{"type","fluid"},{"name",r.fluid}}},
+                {"circuit_condition",{{"first_signal",{{"type","fluid"},{"name",p.prototype(r.fluid)}}},
                                       {"constant",r.minimum},{"comparator",">"}}}};
         }
         if(!ids.empty())rules.push_back({{"fluid",r.fluid},{"minimum",r.minimum},
@@ -200,7 +200,7 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
             auto& pump=entities.at(first+c.outletPump-1);
             pump["filter"]=r.fluid;
             pump["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
-                {"first_signal",{{"type","fluid"},{"name",r.fluid}}},{"constant",r.release},{"comparator",">"}}}};
+                {"first_signal",{{"type","fluid"},{"name",p.prototype(r.fluid)}}},{"constant",r.release},{"comparator",">"}}}};
             auto& rule=p.retention.at(r.fluid);
             controls.push_back({{"material",r.fluid},{"kind","fluid"},{"first",rule.first},
                 {"minimum",max(r.minimum,rule.minimum)},{"working",rule.working},{"margin",rule.margin},

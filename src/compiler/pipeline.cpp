@@ -83,7 +83,7 @@ void measuredInputs(J& summary,const J& windows){
         }
         if(seconds==0)continue;
         port["measured_rate"]=items/seconds;
-        groups[{str(port.at("item")),str(port.at("edge"))}].push_back(items/seconds);
+        groups[{port.value("net",str(port.at("item"))),str(port.at("edge"))}].push_back(items/seconds);
     }
     if(summary.contains("input_balance"))for(auto& row:summary.at("input_balance")){
         auto& rates=groups[{str(row.at("material")),str(row.at("edge"))}];

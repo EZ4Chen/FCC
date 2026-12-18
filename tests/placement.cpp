@@ -135,6 +135,25 @@ void exercise(const J& hw){
             return J{{"index",index},{"direction",0},{"filter",name},{"role",role},{"x",x},{"y",y},{"categories",{"default"}}};
         };
         {
+            auto split=ir;
+            auto a=op("cool",1,1.,1.,{pin("steam|165",-1),pin("water",1)});
+            auto b=op("hot",1,1.,1.,{pin("steam|500",-1),pin("ash",1)});
+            a["fluid_ports"]=b["fluid_ports"]=J::array({pipe(1,1.5,-.5,"steam","input")});
+            auto low=steam;
+            low["supply"]=1.;low["prototype"]="steam";
+            auto high=low;high["temperature"]=500;
+            split["modules"]={a,b};
+            split["nets"]={{"steam|165",low},{"steam|500",high},{"water",item(0,1)},{"ash",item(0,1)}};
+            auto result=run(split);
+            int inlets=0;
+            for(auto& port:result.layout.at("ports"))if(port.at("role")=="input"){
+                auto& n=split.at("nets").at(fcc::str(port.at("net")));
+                check(port.at("item")=="steam"&&port.at("temperature")==n.at("temperature"),"lost inlet temperature");
+                ++inlets;
+            }
+            check(inlets==2&&result.summary.at("fluid_networks").size()==2,"merged independent steam networks");
+        }
+        {
             auto share=ir;
             auto source=op("melt",1,.5,1.,{pin("ore",-2),pin("liquid",4)});
             auto left=op("thin",1,.25,1.,{pin("liquid",-2),pin("sheet",1)});

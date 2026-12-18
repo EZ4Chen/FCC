@@ -3,6 +3,7 @@
 #include <fcc/model/beacons.hpp>
 #include <fcc/model/probability.hpp>
 #include <thread>
+#include <format>
 
 namespace fcc {
 namespace {
@@ -244,6 +245,9 @@ void validate(const J& ir){
         bool fluid=v.at("kind")=="fluid";
         ensure(!k.empty()&&(fluid||v.at("kind")=="item"),fcc::tr("未知物料类型 ","Unknown material type: ")+k);
         if(v.contains("temperature"))ensure(fluid&&v.at("temperature").is_number(),fcc::tr("无效的流体温度 ","Invalid fluid temperature: ")+k);
+        if(v.contains("prototype"))ensure(fluid&&v.contains("temperature")&&!str(v.at("prototype")).empty()&&
+             k==std::format("{}|{}",str(v.at("prototype")),v.at("temperature").get<double>()),
+             fcc::tr("温度管网与流体原型不符 ","Temperature network does not match the fluid prototype: ")+k);
         if(v.contains("stack_size")){
             ensure(!fluid,fcc::tr("流体不能设置物品堆叠数 ","Fluids cannot have an item stack size: ")+k);
             number(v.at("stack_size"),1,1000000,fcc::tr("物品堆叠数 ","Item stack size: ")+k);

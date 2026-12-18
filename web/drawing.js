@@ -45,6 +45,8 @@ const names={
 export const sides={left:tr('左','Left'),right:tr('右','Right'),top:tr('上','Top'),bottom:tr('下','Bottom')}
 export function label(name){
   if(Object.hasOwn(names,name))return names[name]
+  const fluid=/^(.+)\|(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)$/i.exec(name)
+  if(fluid)return label(fluid[1])+' '+fmt(+fluid[2])+' °C'
   const module=/^(speed|productivity|efficiency|quality)-module(?:-([23]))?$/.exec(name)
   if(module){
     const type={speed:tr('速度','Speed'),productivity:tr('产能','Productivity'),efficiency:tr('节能','Efficiency'),quality:tr('品质','Quality')}
@@ -223,7 +225,7 @@ export class Board{
       if(path.direct){add(path.direct[0],path.key);add(path.direct[1],path.key)}
       for(const [n,,a] of path.taps){add(n,path.key);add(a,path.key)}
     }
-    for(const p of summary.ports)add(p.marker_id,p.item)
+    for(const p of summary.ports)add(p.marker_id,p.net??p.item)
     for(const rule of summary.reserves)add(rule.reader,rule.fluid)
     const priming=new Map()
     for(const v of summary.startup||[]){
@@ -607,7 +609,7 @@ export class Board{
     const bySide={left:[],right:[],top:[],bottom:[]}
     for(const v of summary.startup||[])if(v.port)bySide.top.push({role:'start',item:v.material,position:layout.entities[v.port-1].position})
     if(this.item!=='@startup')for(const p of summary.ports){
-      bySide[p.edge].push(p)
+      bySide[p.edge].push(p.net?{...p,item:p.net}:p)
       if(p.continuation)bySide[p.continuation.edge].push({...p.continuation,role:'next',item:p.item})
     }
     c.setTransform(this.ratio,0,0,this.ratio,0,0)
