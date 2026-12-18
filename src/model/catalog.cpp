@@ -163,8 +163,17 @@ J Catalog::resolve(const J& ir,const J& groups)const{
                   one(key,{"pipes","buried_pipes"})?fluids:true;
         auto& dst=result[key]=J::array();
         if(!need&&!allowed.contains(key))continue;
-        if(need&&groups.at(key).empty())throw Issue("TECH_REQUIRED",
-            fcc::tr("当前阵营缺少已解锁且可用的设备，请检查科技 ","This force has no unlocked supported equipment for ")+key);
+        if(need&&groups.at(key).empty()){
+            const map<string,string> devices{
+                {"arms",fcc::tr("电动机械臂","electric inserters")},{"belts",fcc::tr("传送带","belts")},
+                {"poles",fcc::tr("电线杆","electric poles")},{"chests",fcc::tr("交付箱","delivery chests")},
+                {"pipes",fcc::tr("管道","pipes")},{"buried_pipes",fcc::tr("地下管道","underground pipes")},
+                {"tanks",fcc::tr("储液罐","storage tanks")}};
+            throw Issue("TECH_REQUIRED",fcc::localizedFormat(
+                "当前阵营没有已解锁且适用的{}。请检查相关科技后重新同步规划。",
+                "This force has no unlocked supported {}. Check the required technologies and sync the plan again.",
+                devices.at(key)));
+        }
         const auto& names=allowed.contains(key)?allowed.at(key):defaults.at(key);
         ensure(names.is_array()&&!names.empty(),fcc::tr("请至少选择一种设备 ","Select at least one device for ")+key);
         if(!one(key,{"arms","poles","belts"}))ensure(names.size()==1,fcc::tr("该类别只允许一种设备 ","Select only one device for ")+key);

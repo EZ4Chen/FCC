@@ -24,7 +24,9 @@ FCC 的输入是已经求解的生产计划。物理搜索需要决定机组怎�
 
 **搜索预算**　[合同分析](../src/model/contract.cpp)记录机器、占地和端口，另列设备与分组选择、回流和共享输入等约束。[分轮分配](../src/compiler/search/budget.hpp)扣除首轮与已用额度，再分配给不同起点。每一轮按固定顺序汇总成功率、失败原因与改进量，不让线程返回的先后顺序参与决策。
 
-**流体**　[游戏采集](../mods/factorycc/scripts/fluid_ports.lua)分别保存设备角色、接口方向、流体箱序号、连接类别和温度约束。[设备排布](../src/compiler/placement/fluid_rows.hpp)可以并列串接具有贯通流体箱的设备，在端部或机列间接管。[连通复核](../src/compiler/routing/fluids.hpp)合并双向连通域，单向口保留方向。每个独立网络都要能按方向把实际供应分配给对应负载。
+**流体与供热**　[游戏采集](../mods/factorycc/scripts/fluid_ports.lua)分别保存设备角色、接口方向、流体箱序号、连接类别和温度约束。不同温度的同种流体分别建网，实体过滤器和信号仍使用流体原型。[设备排布](../src/compiler/placement/fluid_rows.hpp)可以并列串接具有贯通流体箱的设备，在端部或机列间接管。[连通复核](../src/compiler/routing/fluids.hpp)合并双向连通域，单向口保留方向。每个独立网络都要能按方向把实际供应分配给对应负载。[供热](../src/compiler/routing/heat.hpp)从厂界接入，核对换热和防冻所需热功率、连接与覆盖。预热时间和停供后的恢复需要实测。
+
+**设备与交付**　[合同](../src/model/contract.cpp)区分净产出、净消耗和厂内回流，保留实际设备品质和末端产物的品质分布。[回收机](../src/compiler/placement/discharge.hpp)在出料格接箱分拣，或占住出料格并从机器直接取货。[并联中转](../src/compiler/placement/staging.hpp)把皮带取放和箱间搬运分别核算。复核将同一中转箱的两条带合计到一台机械臂，并检查两侧过滤条件。火箭组件只在井内装配，卫星发射与着陆平台按每次交付量配平。
 
 **保质期**　[新鲜度估算](../src/compiler/routing/freshness.hpp)按易腐原料数量加权，考虑工时、刷新和固定腐烂比例。设目标满鲜当量为 R、入口新鲜度为 f、寿命为 L、运输时间为 t、平均额外排队件数为 B。外供农业科技包的实际输入量为 `(R + B/L) / (f - t/L)`，分母必须为正。按修正后的实际件数复核物流与限额。设计中的生产合同仍保留原规划。[过滤清理](../src/compiler/routing/cleanup.hpp)为机器和物流末端设置独立出口，逐段核对取放点、供电和占格。
 

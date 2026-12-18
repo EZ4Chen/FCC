@@ -233,6 +233,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         }
         if(cause=="storage bank capacity")cause=fcc::tr("按当前箱容量和堆叠上限，缓冲区无法容纳所需库存","The chosen chests and stack limits cannot hold the required inventory");
         if(cause=="occupied exit")cause=fcc::tr("预留的传送带出口被占用","A reserved belt outlet is occupied");
+        if(cause=="routing access")cause=fcc::tr("没有可接入物流端点的通道","A transport endpoint has no accessible path");
+        if(cause=="routing congestion")cause=fcc::tr("物流通道相互阻挡","Transport routes block each other");
+        if(cause=="insufficient boundary space")cause=fcc::tr("指定厂界放不下所有独立进出口","The selected edge has too little space for the separate inlets and outlets");
         if(cause=="machine spoil outlet"||cause=="transport spoil outlet")cause=fcc::tr("缺少可达厂区边界的过期产物清理路径","No route to the factory boundary for expired products");
         if(cause=="spoils before research"||cause=="spoils in transit")cause=fcc::tr("在到达用料工位前已过期","Material expires before reaching the consumer");
         if(cause=="spoils during craft")cause=fcc::tr("产物在加工结束前已过期","Product expires before crafting finishes");

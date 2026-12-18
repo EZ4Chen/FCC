@@ -76,13 +76,25 @@ Some loops accumulate their own initial charge. For uranium processing, the defa
 
 Random output is planned at its long-term mean. The report estimates inventory variation, extreme fill and drain times and samples with starvation, blockage or recovery. Finite buffers can run empty even when average supply equals demand. Event simulation estimates transport and waiting time. It excludes incomplete samples from the statistics and does not resolve every belt collision.
 
+### Ground factories, recycling and launches
+
+Solve the FP factory with the current force's research. Check that the recipes, machines and logistics equipment are unlocked. A manual productivity override that differs from the measured research bonus stops compilation. Pollution and spores appear in the report and need no output belts.
+
+FP may omit the region. Check the selected planet when several match the recipes and equipment. Fulgora needs lightning protection. Connect an external heat source to heat exchangers and to heating pipes on Aquilo. Preheat a frozen factory before relying on the steady heat budget.
+
+- **Recycling and supply**. Connect every parallel input and output. Empty transfer chests can feed several belts. Recycling loops use gross rates for transport and net consumption for targets. When a factory makes and imports the same item, supply the external share specified in FP.
+- **Quality**. Build machines, modules and beacons at the specified quality. Final products can share an output across quality tiers. All tiers count toward the total and must be collected. Random upgrades feeding an intermediate step or a loop with a fixed quality requirement are unsupported.
+- **Rockets**. Plan rocket part production inside the same silo. Once a rocket is ready, part production waits for launch. For a base game satellite launch, include rocket assembly and the satellite supply. Leave room for the cargo landing pad. The first batch of space science may take hours to arrive.
+
 ### Power, research and perishables
 
-Generator ratings are gross capacity. Electric inserters need startup power. Actual generation depends on demand, fuel and steam. For labs, select a technology matching the planned research cycle and science packs.
+Check gross generation, internal demand and net export separately. Electric inserters need startup power. A shortfall in the report can mean a shutdown after external power is removed. Check the FP fuel budget before disconnecting. Keep steam inputs at different temperatures on separate networks. For labs, select a technology matching the planned research cycle and science packs.
 
 External inlet freshness is optional. Enter a percentage above 0 and up to 100. A blank field assumes full freshness for layout and shows the assumption in the report. For agricultural science, the report compares supply requirements and shows the minimum inlet freshness. A target equivalent to 10 fresh packs per second needs about 20 per second at 50% freshness before transport and waiting losses. FCC keeps the research target and reports insufficient capacity.
 
-Keep spoilage removal outlets clear. Expired items do not count toward delivery. Natural conversions such as bacteria turning into ore are handled as production. Items that trigger events such as hatching on expiry are rejected.
+Keep spoilage removal outlets clear. Expired items do not count toward delivery. Natural conversions such as bacteria turning into ore count as production. Follow the startup list to prime biochambers that burn their own nutrients.
+
+Pentapod and biter eggs can hatch during a power failure or a blockage. Limiting intake reduces the number at risk. Before a long stop, cut the supply and clear all eggs from machines, containers and belts. Spoilage outlets cannot prevent hatching.
 
 ## Troubleshooting
 
