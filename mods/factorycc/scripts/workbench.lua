@@ -241,6 +241,11 @@ return Locale.view(function(tr,lang)
         label(parent,tr("请选择相应研究周期和科技包的科技。研究点随研究进度交付，实际耗包取决于当前科技。","Select a technology with matching research time and packs. Research points accrue as research progresses. Actual pack use depends on the technology."),DIM,w)
       end
     end
+    for k,q in pairs(m.consumption or {}) do
+      local checked=entry.static and entry.static.inputs and entry.static.inputs[k]
+      label(parent,{"",title(prototypes.fluid[k] and "fluid" or "item",k),tr("    净消耗目标 ","    Net intake target "),number(q)," /s",
+        checked and tr("    核对 ","    Checked ")..number(checked).." /s" or ""},GREEN,w)
+    end
     for k,q in pairs(m.targets) do
       local checked=entry.static and entry.static.outputs and entry.static.outputs[k]
       local extra=m.surplus and m.surplus[k] or 0

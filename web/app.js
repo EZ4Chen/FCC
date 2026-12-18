@@ -578,6 +578,8 @@ function report(){
     node('p',tr('编译构建 ','Compiler build ')+(author?.build||tr('未记录','Not recorded'))+tr(' · 复核构建 ',' · Verification build ')+assessment.compiler.build,'note'),
     table([tr('对外输出','Outputs'),tr('目标 / 秒','Target / s'),tr('副产物 / 秒','Byproduct / s'),tr('合计核对 / 秒','Total checked / s')],Object.entries(r.targets).map(([name,q])=>{const extra=r.surplus?.[name]||0;return [label(name),fmt(q-extra),fmt(extra),fmt(stats.outputs[name])]})),
     node('p',tr('按装机负载逐台核对配方、燃料、供需与实际供货路径。最大流量残差 ','Recipes, fuel, supply, demand and routes checked by installed machine load. Maximum flow residual ')+stats.max_residual.toExponential(2)+tr('/s。','/s.'),'note')]
+  if(r.consumption)nodes.push(table([tr('原料','Input'),tr('净消耗目标 / 秒','Net intake target / s'),tr('核对 / 秒','Checked / s')],
+    Object.entries(r.consumption).map(([k,q])=>[label(k),fmt(q),fmt(stats.inputs[k])])))
   if(r.input_limits)nodes.push(table([tr('原料','Input'),tr('设计用量 / 秒','Planned use / s'),tr('指定上限 / 秒','Input limit / s')],
     Object.entries(r.inputs).map(([name,q])=>[label(name),fmt(q),Object.hasOwn(r.input_limits,name)?fmt(r.input_limits[name]):tr('不限','Unlimited')])))
   if(r.services){

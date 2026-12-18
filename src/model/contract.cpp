@@ -262,6 +262,11 @@ void validate(const J& ir){
         }
         double supply=positive(v.at("supply"),k,true),demand=positive(v.at("demand"),k,true);
         ensure(!supply||!demand,fcc::tr("同一物料不能同时进出厂 ","A material cannot be both imported and exported: ")+k);
+        if(v.contains("consumption_target")){
+            ensure(supply>0&&nearly(supply,positive(v.at("consumption_target"),k),1.e-5),
+                   fcc::tr("净消耗目标与进厂量不一致 ","Consumption target differs from external intake for ")+k);
+            outputs=true;
+        }
         if(v.contains("surplus")){
             ensure(positive(v.at("surplus"),k)<=demand,fcc::tr("副产物超过总输出 ","Byproduct exceeds total output: ")+k);
             hasSurplus=true;
@@ -271,7 +276,7 @@ void validate(const J& ir){
         delta[k]=supply;outputs|=demand>0;
     }
     ensure(!grouped||hasSurplus,fcc::tr("计划没有需要集中外排的副产物","No byproducts to route to a common outlet"));
-    if(!outputs&&objectives.empty())throw Issue("IR_NO_DEMAND",fcc::tr("生产 IR 中没有对外输出。请为至少一种成品设置大于零的每秒需求量（nets 中的 demand）。","Production IR has no external output. Set a positive demand per second for at least one product in nets."));
+    if(!outputs&&objectives.empty())throw Issue("IR_NO_DEMAND",fcc::tr("生产计划中没有正的交付或消耗目标。","The plan has no positive delivery or consumption target."));
     if(ir.contains("freshness")){
         ensure(ir.at("freshness").is_object(),fcc::tr("入口新鲜度必须逐项声明","Specify inlet freshness separately for each material"));
         for(auto& [k,v]:ir.at("freshness").items())
@@ -386,7 +391,7 @@ void validate(const J& ir){
         }
         if(m.contains("fuel")){
             auto& f=m.at("fuel");string k=str(f.at("net"));
-            ensure(nets.at(k).at("kind")=="item"&&(!pins.contains({"out",k})||ir.at("delivery")=="chest"),fcc::tr("无效的燃料 ","Invalid fuel: ")+k);
+            ensure(nets.at(k).at("kind")=="item",fcc::tr("无效的燃料 ","Invalid fuel: ")+k);
             delta[k]-=positive(f.at("amount"),k)*crafts;used.insert(k);
         }
     }

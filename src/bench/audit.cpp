@@ -149,10 +149,15 @@ void auditRates(const J& ir,J& observation){
         };
         if(ir.contains("input_limits"))for(auto& [key,cap]:ir.at("input_limits").items())
             if(!rates::atMost(w.at("supplied").at(key),cap))fail(key,fcc::tr("实测取料超过限额","Measured input exceeds the limit"));
-        for(auto& [key,net]:ir.at("nets").items())if(net.at("demand")>0)
+        for(auto& [key,net]:ir.at("nets").items()){
+            if(net.contains("consumption_target")&&
+               !rates::atMost(net.at("consumption_target"),-w.at("net_manufactured").value(key,0.)))
+                fail(key,fcc::tr("缺少达标的实测净消耗量","Measured net consumption is missing or below target"));
+            if(net.at("demand")==0)continue;
             for(auto field:{"net_manufactured","delivered"})
                 if(!rates::atMost(net.at("demand"),w.at(field).value(key,0.)))
                     fail(key,string_view(field)=="delivered"?fcc::tr("交付速率不足","Delivery rate is too low"):fcc::tr("净产速率不足","Net production rate is too low"));
+        }
     }
 }
 
@@ -242,6 +247,7 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
     for(auto& [key,net]:ir.at("nets").items()){
         if(net.at("supply")>0){
             double q=actual[{0,key,true}];
+            if(net.contains("consumption_target"))ratio=min(ratio,q/net.at("consumption_target").get<double>());
             if(ir.contains("input_limits")&&ir.at("input_limits").contains(key))
                 ensure(rates::atMost(q,ir.at("input_limits").at(key)),fcc::tr("实际取料超过限额 ","Actual input exceeds the limit: ")+key);
             supplied[key]=q;

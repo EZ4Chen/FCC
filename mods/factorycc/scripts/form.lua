@@ -239,7 +239,7 @@ return Locale.view(function(tr,lang)
       local n=c.form.supplies[k]
       local rule=c.rules[k]
       local value=rule and rule.edge..(rule.through and "+" or "") or ""
-      local r=field(parent,{"",title(n.kind,k),"  ",number(n.supply)," /s"})
+      local r=field(parent,{"",title(n.kind,k),n.consumption_target and tr("  净消耗目标 ","  Net intake target ") or "  ",number(n.supply)," /s"})
       select_one(r,nil,edges,value,{cc="edge",key=k},n.kind=="item" and #edges or 5)
       local limit=r.add{type="textfield",numeric=true,allow_decimal=true,allow_negative=false,
         text=c.limits[k] or "",tags={cc="input_limit",key=k},tooltip={"",title(n.kind,k),tr(" 每秒进料上限，留空不限"," input limit per second, blank for unlimited")}}

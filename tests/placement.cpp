@@ -64,6 +64,20 @@ void exercise(const J& hw){
           {"modules",{
             op("split",4,1.,4.,{pin("feed",-1),pin("seed",.1,.1),pin("salt",.9,.9)}),
             op("convert",6,.3,20.,{pin("seed",-6),pin("seed",7),pin("salt",-5),pin("salt",2)})}}};
+    {
+        auto disposal=ir;
+        disposal["modules"]=J::array({op("consume",1,1.,1.,J::array({pin("feed",-1)}))});
+        disposal["nets"]={{"feed",item(1.)}};
+        auto& target=disposal["nets"]["feed"]["consumption_target"];
+        target=1.;
+        auto done=run(disposal);
+        check(done.summary.at("targets").empty()&&done.summary.at("consumption").at("feed")==1.,
+              "net disposal must be audited without manufacturing an output");
+        target=2.;
+        bool rejected=false;
+        try{compiler.prepare(disposal);}catch(const std::exception&){rejected=true;}
+        check(rejected,"unchecked consumption target");
+    }
     auto linked=ir;
     auto& drops=linked["modules"][0]["ports"];
     drops[1]["draws"]=J::array({fcc::probability::Draw{1,1,0,0,1,0,.1}.encode()});

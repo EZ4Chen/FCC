@@ -129,7 +129,7 @@ struct Reader {
         }
         return r;
     }
-    Rates deliveries(const J& plan,const J& floor){
+    Rates deliveries(const J& plan,const J& floor,const Rates& inputs){
         // FP stores the requested quantity in definition and the solved flow
         // in amount. Never substitute a requested rate for a missing flow.
         // Since FP 2.1.20 the factory item list specifies goals in either
@@ -137,13 +137,15 @@ struct Reader {
         const bool directed=plan.contains("items");
         auto field=directed?"items":"products";
         Rates outputs=directed?rates(floor,"products",true):Rates{};
-        Rates goals;
+        Rates goals,intake;
         string zero,virtualGoal;
         if(plan.contains(field))for(auto& row:list(plan.at(field))){
+            bool consumes=false;
             if(directed){
                 auto role=str(row.at("category"));
                 ensure(one(role,{"product","ingredient"}),fcc::tr("FP 工厂目标方向无效","Invalid FP factory target direction"));
-                if(role=="ingredient"||!row.value("active",true))continue;
+                if(!row.value("active",true))continue;
+                consumes=role=="ingredient";
             }
             auto& proto=row.at("proto");
             auto key=str(proto.at("name")),kind=proto.value("category","item");
@@ -151,10 +153,12 @@ struct Reader {
             if(kind=="fluid")key=fluidName(key);
             if(row.contains("amount")&&row.at("amount")!=0){
                 double solved=amount(row.at("amount"),key);
-                if(directed&&(!outputs.contains(key)||!nearly(outputs.at(key),solved,1.e-5)))
-                    throw Issue("FP_FLOW_MISMATCH",fcc::tr("FP 目标与顶层求解产量不一致 ","FP target differs from the top-level solution for ")+key+fcc::tr("，请重新求解。",". Solve the plan again."),
-                                {{"material",key},{"item",solved},{"output",outputs.contains(key)?outputs.at(key):0.}});
-                goals[key]=solved;
+                const auto& flow=consumes?inputs:outputs;
+                if(directed&&(!flow.contains(key)||!nearly(flow.at(key),solved,1.e-5)))
+                    throw Issue("FP_FLOW_MISMATCH",fcc::tr("FP 目标与顶层求解流量不一致 ","FP target differs from the top-level solution for ")+key+fcc::tr("，请重新求解。",". Solve the plan again."),
+                                {{"material",key},{"item",solved},{consumes?"input":"output",flow.contains(key)?flow.at(key):0.}});
+                if(consumes)intake[key]=solved;
+                else goals[key]=solved;
                 continue;
             }
             auto d=row.value("definition",J::object());
@@ -187,9 +191,10 @@ struct Reader {
             }
             if(q-target>1.e-7)nets.at(k)["surplus"]=q-target;
         }
-        if(outputs.empty()){
+        for(auto& [k,q]:intake)nets.at(k)["consumption_target"]=q;
+        if(outputs.empty()&&intake.empty()){
             if(!zero.empty())throw Issue("FP_ZERO_TARGET",fcc::tr("目标 ","Target ")+zero+fcc::tr(" 的产量为零。请在 FP 中填写大于零的目标产量并求解。"," has zero output. Enter a positive target in FP and solve again."),{{"material",zero}});
-            throw Issue("FP_NO_TARGET",fcc::tr("FP 未导出成品或可交付的副产物。请检查当前工厂顶部的产品列表并重新求解。","FP exported no products or deliverable byproducts. Check the product list at the top of the factory and solve again."));
+            throw Issue("FP_NO_TARGET",fcc::tr("FP 未导出产物或消耗目标。请检查工厂目标并重新求解。","FP exported no products or consumption targets. Check the factory targets and solve again."));
         }
         for(auto& [k,_]:objectives)outputs.erase(k);
         return outputs;
@@ -341,7 +346,7 @@ struct Reader {
                        recipe+fcc::tr(" 缺少对应的交付目标 "," lacks a matching delivery target for ")+k);
                 out[k]=amount(goal.at("amount"),k)*(1+bonus);
                 crafts=products.at(k)/out.at(k);
-            }else if(grossOut.empty()){
+            }else if(out.empty()){
                 // A disposal recipe has no product to set its throughput.
                 // Use the solved intake, then check every port as usual.
                 ensure(!in.empty()&&ingredients.contains(in.begin()->first),recipe+fcc::tr(" 缺少处理量"," has no throughput"));
@@ -411,9 +416,9 @@ struct Reader {
     }
     J read(){
         auto& plan=snap.at("planner");auto& floor=plan.at("top_floor");
-        auto outputs=deliveries(plan,floor);
-        visit(floor,"floor");
         auto inputs=rates(floor,"ingredients",true);
+        auto outputs=deliveries(plan,floor,inputs);
+        visit(floor,"floor");
         Names ready;
         for(auto& [k,q]:inputs){
             if(kinds.at(k)=="fluid"&&fluid(k)&&!nets.at(k).contains("temperature"))temperature(k,fluid(k)->at("default_temperature"));
@@ -429,10 +434,7 @@ struct Reader {
         // supply can start at a row whose required materials are available.
         while(!operations.empty()){
             Names pending;
-            for(auto& op:operations)for(auto& k:op.produces){
-                ensure(!inputs.contains(k),fcc::tr("暂不支持同一中间品与外部输入混供 ","Mixing internal and external supply is unsupported for ")+k);
-                pending.insert(k);
-            }
+            for(auto& op:operations)pending.insert(op.produces.begin(),op.produces.end());
             vector<Operation> blocked;
             auto before=operations.size();
             for(auto& op:operations){
@@ -509,7 +511,7 @@ static J startingCharges(const J& ir,J& accumulation){
                 }
             }else op.needs[k]=p.at("amount");
         }
-        if(m.contains("fuel"))op.needs[str(m.at("fuel").at("net"))]=m.at("fuel").at("amount");
+        if(m.contains("fuel"))op.needs[str(m.at("fuel").at("net"))]+=m.at("fuel").at("amount").get<double>();
         rows.push_back(move(op));
     }
     auto loops=retention::circulation(ir);

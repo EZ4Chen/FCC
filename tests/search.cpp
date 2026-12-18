@@ -721,6 +721,15 @@ void rateBoundaries(J ir){
     J report={{"unit","per_second"},{"passed",true},{"windows",{window,window,window}}};
     auditRates(ir,report);
     ensure(report.at("passed")==true,"exact measured rate rejected");
+    auto intake=ir;
+    intake["nets"]["iron-plate"]["consumption_target"]=9.e-7;
+    auto unchecked=report;
+    auditRates(intake,unchecked);
+    ensure(!unchecked.at("passed").get<bool>(),"supply alone cannot prove consumption");
+    auto consumed=report;
+    for(auto& w:consumed["windows"])w["net_manufactured"]["iron-plate"]=-9.e-7;
+    auditRates(intake,consumed);
+    ensure(consumed.at("passed")==true,"measured consumption rejected");
     auto idle=report;
     idle["windows"][1]["delivered"]["iron-gear-wheel"]=0.;
     auditRates(ir,idle);

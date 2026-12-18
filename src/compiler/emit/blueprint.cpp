@@ -235,6 +235,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         }
     }
     if(ir.contains("input_limits"))result.summary["input_limits"]=ir.at("input_limits");
+    if(auto intake=boundary(ir,"consumption_target");!intake.empty())result.summary["consumption"]=move(intake);
     if(layout.contains("feed_shares"))result.summary["feed_shares"]=layout.at("feed_shares");
     if(layout.contains("fluid_networks"))result.summary["fluid_networks"]=layout.at("fluid_networks");
     if(layout.contains("cleanup"))result.summary["cleanup"]=layout.at("cleanup");
