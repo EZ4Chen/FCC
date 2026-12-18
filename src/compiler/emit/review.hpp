@@ -40,16 +40,6 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     }
     require(powered.size()==1,"missing electrical anchor");
     auto at=[&](Point q){return b.surface.at(b.index(q));};
-    for(int i=0;i<int(s.machines.size());++i){
-        auto& mod=p.module(i);auto& m=s.machines[i];
-        for(auto& socket:mod.sockets){
-            int id=at(m.origin+mod.face(socket.slot,m.turn));
-            if(id<0)continue;
-            auto& a=s.assets[id];
-            if(a.name==p.hw.pipe||(a.name==p.hw.buried&&a.dir==socket.towardMachine(mod.size,m.turn)))
-                require(a.net==socket.key,"unexpected machine fluid contact");
-        }
-    }
     for(auto [i,j]:wires){
         auto& src=s.assets.at(i);auto& dst=s.assets.at(j);
         auto a=p.hw.pole(src.name);auto z=p.hw.pole(dst.name);
@@ -238,7 +228,6 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         if(c.fluid){
             bool controlled=c.output&&p.retention.contains(c.key);
             require(controlled==(c.outletPump>=0),"missing outlet isolation");
-            set<int> wet;vector<int> stack{c.path.at(controlled?1:0)};
             if(controlled){
                 auto& valve=s.assets.at(c.outletPump);
                 auto d=delta[c.inward];
@@ -254,33 +243,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     if(neighbor.name==p.hw.pipe||(neighbor.name==p.hw.buried&&neighbor.p+delta[neighbor.dir]==c.boundary))
                         throw Blocked("outlet bypass",-1,c.key);
                 }
-                wet.insert(c.path.front());
             }
-            while(!stack.empty()){
-                int id=stack.back();stack.pop_back();if(!wet.insert(id).second)continue;
-                auto& a=s.assets.at(id);
-                for(int d=0;d<4;d++){
-                    if(a.name!=p.hw.pipe&&a.dir!=d)continue;
-                    int j=at(a.p+delta[d]);if(j<0)continue;
-                    auto& o=s.assets[j];
-                    if(o.name==p.hw.pipe||(o.name==p.hw.buried&&o.dir==(d+2)%4)){
-                        if(o.net!=c.key)throw Blocked("pipe mixing",-1,c.key);
-                        stack.push_back(j);
-                    }
-                }
-                if(a.name==p.hw.buried){
-                    bool paired=false;
-                    for(int n=1;n<=p.hw.pipeReach;++n){
-                        int j=at(a.p-delta[a.dir]*n);if(j<0)continue;
-                        auto& o=s.assets[j];
-                        if(o.name!=p.hw.buried||o.dir!=(a.dir+2)%4)continue;
-                        if(o.net!=c.key)throw Blocked("pipe pairing",-1,c.key);
-                        stack.push_back(j);paired=true;break;
-                    }
-                    require(paired,"orphan pipe-to-ground");
-                }
-            }
-            require(ranges::all_of(c.path,[&](int id){return wet.contains(id);}),"disconnected pipe");
         }else{
             if(c.opposedOutput){
                 require(c.output>0&&!c.input&&partner<0,"invalid two-lane output");
@@ -390,12 +353,11 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             auto& m=s.machines.at(tap.machine);
             auto& mod=p.module(tap.machine);
             if(c.fluid){
-                bool ok=false;
-                for(auto& pin:mod.pins)if(pin.fluid&&pin.key==c.key){
-                    Point local=mod.face(pin.slot,m.turn);
-                    if(m.origin+local==tap.p&&abs(pin.amount*m.load-tap.amount)<=eps)ok=true;
-                }
-                require(ok,"fluid face mismatch");continue;
+                if(!ranges::any_of(mod.sockets,[&](auto& port){
+                    return port.pipe&&port.key==c.key&&(tap.amount>0?port.emits:port.accepts)&&
+                           m.origin+mod.face(port.slot,m.turn)==tap.p;
+                }))throw Blocked("fluid face mismatch",-1,c.key);
+                continue;
             }
             require(index[q]>previous,"unreachable downstream tap");previous=index[q];
             auto& a=s.assets.at(tap.arm);supply(a.p);
@@ -446,6 +408,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         auto& a=s.shipments[i];auto& v=verified.shipments[i];
         require(a.key==v.key&&a.from==v.from&&a.to==v.to&&abs(a.rate-v.rate)<=eps,"shipment mismatch");
     }
+    FluidGraph(p,s).audit(s,verified.shipments);
     Footprint geometry(p,s);
     return {score(p,s,geometry.body.area()),move(verified),geometry};
 }
@@ -511,6 +474,9 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     for(auto& u:s.deposits)filter(u,s.assets.at(u.chest).net);
     for(auto [a,b]:wires)links.push_back({a+first,5,b+first,5});
     for(auto& f:s.shipments)flows.push_back({f.key,f.from+1,f.to+1,f.rate});
+    vector<Shipment> liquids;
+    auto networks=FluidGraph(p,s).audit(s,liquids);
+    for(auto& f:liquids)flows.push_back({f.key,f.from+1,f.to+1,f.rate});
     J stock=J::array();
     map<int,size_t> boxes;
     auto deposit=[&](const Tap& u){
@@ -623,6 +589,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             {"quota_wires",move(controls)},{"entities",move(entities)},{"machines",move(loads)},{"ports",move(ports)},{"copper",move(links)},
             {"stock",move(stock)},{"shipments",move(flows)},{"paths",move(paths)},{"width",s.width},{"height",s.height},
             {"anchor",s.anchor},{"watts",int64_t(ceil(installed))}};
+    if(!networks.empty())layout["fluid_networks"]=move(networks);
     emitFeedMeters(p,s,first,layout);
     return layout;
 }

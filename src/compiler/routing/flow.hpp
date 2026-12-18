@@ -82,7 +82,7 @@ Balance solve_static(ProductionView v){
             double q=s.machines.at(i).load;
             if(!fcc::rates::atMost(q,s.machines[i].capacity(m)))throw Blocked("machine capacity "+m.key);
             total+=q;
-            for(auto& pin:m.pins)required[i][pin.key]+=pin.amount*q;
+            for(auto& pin:m.pins)if(!pin.fluid)required[i][pin.key]+=pin.amount*q;
             for(auto& [k,amount]:m.draw)returns[i][k]=amount*q;
         }
         require(abs(total-m.crafts)<=eps,"module load "+m.key);
@@ -115,6 +115,17 @@ Balance solve_static(ProductionView v){
             double rate=max(c.input,c.output);
             if(rate>fluidPortRate+eps)throw Blocked("fluid port capacity",-1,c.key);
             result.peak=max(result.peak,rate/fluidPortRate);
+            // A tap can serve a series of connected machines. The installed
+            // boxes and pipes determine their flows at physical review.
+            double net=c.input-c.output;
+            for(int id:c.tracks){
+                auto& t=s.tracks.at(id);
+                require(!seen[id]&&t.key==c.key&&t.dir<0,"invalid fluid header");
+                seen[id]=true;
+                net+=t.rate();
+            }
+            result.residual=max(result.residual,abs(net));
+            continue;
         }
         double level=0;
         deque<pair<int,double>> sources;

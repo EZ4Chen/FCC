@@ -25,7 +25,7 @@ struct Partition {
     string directKey,feedKey;
     vector<int> feedOrder;
     string powerPrototype;
-    bool tailQuota=false,balanced=false,beaconRows=false;
+    bool tailQuota=false,balanced=false,beaconRows=false,fluidRows=false;
     auto operator<=>(const Partition&) const = default;
 };
 struct Netlist {
@@ -225,6 +225,7 @@ struct Pose {
 };
 struct Bank {
     Point size{};
+    vector<Point> serviceStrip;
     vector<pair<int,Machine>> devices;
     vector<Asset> assets;
     vector<Track> tracks;
@@ -303,6 +304,7 @@ struct Bank {
         return t;
     }
     void append(const Problem& p,const Bank& next,Pose pose,bool sharedEdge=false){
+        for(auto q:next.serviceStrip)serviceStrip.push_back(next.position(pose,q));
         require(next.deposits.empty(),"cannot join a bank with external storage");
         int offset=int(assets.size()),first=int(tracks.size());
         for(auto& [id,m]:next.devices)devices.emplace_back(id,next.placed(p,id,m,pose));
@@ -320,6 +322,7 @@ struct Bank {
         size={max(size.x,end.x),max(size.y,end.y)};
     }
     void bind(const Problem& p,FactoryState& s,int group,const Pose& pose)const{
+        for(auto q:serviceStrip)s.serviceStrip.push_back(position(pose,q));
         for(auto& [id,m]:devices)s.machines[id]=placed(p,id,m,pose);
         int offset=int(s.assets.size()),first=int(s.tracks.size());
         for(auto& a:assets)s.assets.push_back(placed(p,a,pose));
@@ -364,6 +367,7 @@ struct Mapping {
     int clearance;
     bool balanced;
     vector<int> pairBeacons(int depth,const Partition& choice);
+    void pairFluids(vector<int>& paired,int depth,const Partition& choice);
     optional<Bank> recycleRow(const Row& row,int first,int n,bool narrow)const;
     void addCharge(Bank& b,int id,const string& key,int amount,int f,Point hand,Point box,Point marker,Point end)const{
         const Hardware::Arm* arm=nullptr;
@@ -422,6 +426,7 @@ struct Mapping {
          direct{p,sites},clearance(max(1,gap)),balanced(choice.balanced){
         vector<int> paired;
         if(choice.beaconRows&&!p.beacons.empty())paired=pairBeacons(min(p.limit,depth),choice);
+        if(choice.fluidRows)pairFluids(paired,min(p.limit,depth),choice);
         for(auto& row:graph.rows)try{
             int begin=paired.empty()?0:paired[row.devices.front()];
             if(begin==int(row.devices.size()))continue;
@@ -1537,3 +1542,4 @@ struct Mapping {
 
 #include "placement/recycle_rows.hpp"
 #include "placement/beacon_rows.hpp"
+#include "placement/fluid_rows.hpp"

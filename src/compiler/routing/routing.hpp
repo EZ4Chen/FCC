@@ -1,6 +1,7 @@
 #pragma once
 #include <span>
 #include "placement/place.hpp"
+#include "routing/fluids.hpp"
 #include "cuda/guide.hpp"
 #include <queue>
 namespace physical {
@@ -167,7 +168,9 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
         for(int id:c.tracks){
             auto& t=s.tracks[id];
             for(auto& tap:t.taps){
-                if(t.bypass==Point{})put(c,tap.p);
+                if(t.bypass==Point{}){
+                    if(!c.input||c.inlet()!=tap.p)put(c,tap.p);
+                }
                 else{
                     int d=0;
                     while(d<4&&delta[d]*2!=t.bypass)++d;
@@ -186,6 +189,7 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
     for(int i=0;i<int(s.machines.size());++i){
         auto& mod=p.module(i);auto& m=s.machines[i];
         for(auto& socket:mod.sockets){
+            if(!socket.pipe)continue;
             int cell=b.index(m.origin+mod.face(socket.slot,m.turn));
             int face=socket.towardMachine(mod.size,m.turn);
             sockets[cell][face]=&socket.key;
@@ -200,6 +204,7 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
         }
     }
     auto mouths=placeTanks(p,s,b,fluid,put);
+    FluidGraph installed(p,s);
     int begin=int(s.assets.size());
     for(auto& c:s.circuits)if(c.fluid){
         // Only a *different* fluid can make a cell unsafe. While growing
@@ -223,6 +228,7 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
         };
         vector<int> tree;
         vector<unsigned char> goal(b.n);
+        map<int,vector<int>> headers;
         int remaining=0;
         for(int id:c.path){
             auto& asset=s.assets[id];
@@ -230,9 +236,16 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
             bool plain=asset.name==p.hw.pipe;
             if(!safe(i,plain?-1:asset.dir))throw Blocked("mixed fluid", -1,c.key);
             if(!plain||external[i])continue;
-            if(tree.empty())tree.push_back(i);
-            else if(!goal[i]){goal[i]=1;++remaining;}
+            headers[installed.root(installed.pipes.at(id))].push_back(i);
+            if(!goal[i]){goal[i]=1;++remaining;}
         }
+        auto connect=[&](int i){
+            auto& group=headers.at(installed.root(installed.pipes.at(fluid[i])));
+            for(int other:group)if(goal[other]){
+                goal[other]=0;--remaining;tree.push_back(other);
+            }
+        };
+        if(remaining)connect(headers.begin()->second.front());
         // Surface segments cost 1. Underground segments cost more on
         // external feeds than on internal networks (initial fluid fill).
         // Generate arrivals in increasing cost order so nearby targets
@@ -299,11 +312,11 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
                 sort(arrivals.rbegin(),arrivals.rend());
             }
             if(target<0)throw Blocked("pipe access", -1,c.key);
-            goal[target]=0;--remaining;
+            connect(target);
             for(int at=target;prev[at]>=0;at=prev[at]){
                 auto q=b.point(at),r=b.point(prev[at]);
-                int d=dir[at];tree.push_back(at);
-                if(at!=target)put(c,q);
+                int d=dir[at];
+                if(at!=target){put(c,q);tree.push_back(at);}
                 if(distance(q,r)>1){
                     put(c,r+delta[d],(d+2)%4);put(c,q-delta[d],d);
                     for(auto z=r+delta[d];z!=q;z=z+delta[d])

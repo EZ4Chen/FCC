@@ -371,7 +371,7 @@ struct FitWorkspace : SearchWork {
         auto key=choice;
         // Reserving a different pole does not change the row geometry
         // until a row acquires service strips for that pole's reach.
-        if(key.spaced.empty())key.powerPrototype.clear();
+        if(key.spaced.empty()&&!key.fluidRows)key.powerPrototype.clear();
         return banks.try_emplace(tuple{depth,opposed,gap,key},p,depth,opposed,gap,key,&sites).first->second;
     }
     void prepare(const Arrangement& d,const Mapping& m,Trial& trial,int version){
@@ -1286,6 +1286,10 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 }
                 d.opposed=starts%4!=0;
                 d.partition.beaconRows=!p.beacons.empty()&&d.opposed&&(cfg.shareBeacons!=varyCover);
+                d.partition.fluidRows=(island+starts)%2==1&&ranges::any_of(p.modules,[](auto& m){
+                    return ranges::any_of(m.pins,[](auto& pin){return pin.fluid&&pin.amount>0;});
+                });
+                if(d.partition.fluidRows&&starts==1)d.depth=p.limit;
                 d.partition.balanced=p.hw.adjustable?(start==Start::Dense||island%2==1||starts>1):(start==Start::Dense&&island%2==1);
                 if(p.hw.adjustable&&(start==Start::Dense||island%2==1||starts%3==2)){
                     for(auto& row:p.modules)if(row.pins.size()>=2&&row.pins.size()<=min(size_t(3),size_t(row.size))&&

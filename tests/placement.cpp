@@ -78,6 +78,29 @@ void exercise(const J& hw){
             check(rotated.layout.at("machines").size()==18&&rotated.profile.at("attempts")<=128,
                   "rectangular machine search changed the fleet or exceeded its trial budget");
         }
+        auto connected=electric;
+        for(auto& m:connected["modules"])for(auto& f:m["fluid_ports"])
+            f["flow_direction"]=f.at("role")=="output"?"output":"input-output";
+        auto compact=run(connected);
+        int steamNets=0,waterNets=0;
+        for(auto& n:compact.summary.at("fluid_networks")){
+            if(n.at("key")=="steam"){
+                ++steamNets;
+                check(n.at("machines").size()==3&&n.at("direct")==2&&
+                      std::abs(n.at("supply").get<double>()-1000./18)<1e-6,
+                      "steam series has the wrong transfer or machine count");
+            }else if(n.at("key")=="water")++waterNets;
+        }
+        check(steamNets==6&&waterNets==1&&compact.summary.at("body_area")<power.summary.at("body_area"),
+              "independent steam columns should not require a common header");
+        for(auto& f:connected["modules"][1]["fluid_ports"])f["flow_direction"]="input";
+        auto valves=run(connected);
+        for(auto& n:valves.summary.at("fluid_networks"))if(n.at("key")=="steam")
+            check(n.at("direct")==0,"used an input-only box as a through connection");
+        for(auto& f:connected["modules"][1]["fluid_ports"])f["minimum_temperature"]=166.;
+        bool cold=false;
+        try{run(connected);}catch(const std::exception&){cold=true;}
+        check(cold,"cold steam reached an incompatible socket");
         electric["objectives"]["custom-electric-power"]=11000000;
         bool unmet=false;
         try{compiler.prepare(electric);}catch(const std::invalid_argument&){unmet=true;}

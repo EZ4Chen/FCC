@@ -174,6 +174,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     }
     if(ir.contains("input_limits"))result.summary["input_limits"]=ir.at("input_limits");
     if(layout.contains("feed_shares"))result.summary["feed_shares"]=layout.at("feed_shares");
+    if(layout.contains("fluid_networks"))result.summary["fluid_networks"]=layout.at("fluid_networks");
     for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization"})result.summary[k]=metrics.at(k);
     if(metrics.contains("exchange"))result.summary["exchange"]=metrics.at("exchange");
     result.summary.update(J{{"machines",layout.at("machines").size()},{"entities",layout.at("entities").size()},

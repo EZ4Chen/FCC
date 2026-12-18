@@ -61,7 +61,29 @@ struct PowerGrid {
         pending.push_back(id);
         return id;
     }
-    void root(){
+    void root(bool coverEntry){
+        // Let the external connection share a pole with local loads. Keep
+        // the same top-edge reach as compactEntry and the fixture.
+        if(coverEntry&&!s.serviceStrip.empty()){
+            const Pole* best=nullptr;
+            Point pos{};
+            int score=0;
+            for(auto& pole:options){
+                vector<int> gain(4*s.width);
+                demand([&](auto load){
+                    int reach=int(ceil(pole.radius))+pole.size;
+                    for(int y=max(0,load.pos.y-reach);y<min(4,s.height);++y)
+                    for(int x=max(0,load.pos.x-reach);x<min(s.width,load.pos.x+load.side+load.tail.x+reach);++x)
+                        if(load.served({x,y},pole))++gain[y*s.width+x];
+                });
+                for(auto q:s.serviceStrip)if(q.y<4){
+                    int i=q.y*s.width+q.x;
+                    if(!gain[i]||(best&&gain[i]*best->weight<=score*pole.weight))continue;
+                    if(fits(q,pole.size)){best=&pole;pos=q;score=gain[i];}
+                }
+            }
+            if(best){s.anchor=pos;add(pos,*best);return;}
+        }
         // The external supply is outside the top edge. The placement pass
         // reserves this footprint before it gives the board to the router.
         for(auto& pole:options)if(fits(s.anchor,pole.size)){
@@ -398,7 +420,7 @@ vector<array<int,2>> power(const Problem& p,FactoryState& s,Board& b,GridReport&
     if(policy==GridPolicy::Reserve){
         // Board::reserve already owns every tile of the inlet.
         grid.pending.push_back(s.add(s.anchor,grid.options.front().name));
-    }else grid.root();
+    }else grid.root(policy==GridPolicy::Cover);
     if(policy==GridPolicy::Local&&p.beacons.empty())grid.supply();
     else grid.cover();
     // Pre-routing reservations do not yet have a readable return belt.

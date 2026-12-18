@@ -164,7 +164,7 @@ J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,TransportDemand
             {"area",t.value.area},{"bill",t.value.bill},{"width",t.s.width},{"height",t.s.height},
             {"power",{{"poles",poles},{"relays",t.grid.relays},{"removed",t.grid.removed},{"bill",powerCost}}},
             {"residual",audit.balance.residual},{"utilization",audit.balance.peak},
-            {"shipments",t.s.shipments.size()},{"verified",true}};
+            {"shipments",audit.balance.shipments.size()},{"verified",true}};
     result["power"]["installed"]=installed;
     if(t.value.beacons)result["tower_count"]=t.value.beacons;
     if(p.optimizeBeacons)result["machine_count"]=p.owner.size();
@@ -269,6 +269,7 @@ struct Arrangement {
         if(!partition.powerPrototype.empty())row["power_prototype"]=partition.powerPrototype;
         if(partition.balanced)row["balanced"]=true;
         if(partition.beaconRows)row["beacon_rows"]=true;
+        if(partition.fluidRows)row["fluid_rows"]=true;
         if(partition.tailQuota)row["tail_quota"]=true;
         if(partition.directSink>=0)row["direct_focus"]={partition.directSink,partition.directKey};
         if(!partition.feedOrder.empty())row["inlet_order"]={partition.feedKey,partition.feedOrder};
@@ -661,6 +662,7 @@ J replayFit(const Problem& p,const J& placement){
     }
     d.partition.balanced=placement.value("balanced",false);
     d.partition.beaconRows=placement.value("beacon_rows",false);
+    d.partition.fluidRows=placement.value("fluid_rows",false);
     d.partition.tailQuota=placement.value("tail_quota",false);
     if(placement.contains("direct_focus")){
         auto& v=placement.at("direct_focus");

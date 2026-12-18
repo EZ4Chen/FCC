@@ -1,0 +1,169 @@
+#pragma once
+#include "search/state.hpp"
+
+namespace physical {
+// Pipe and box identities come from the installed geometry. Only two-way
+// contacts are free passages for the router. Valves remain directed edges.
+struct FluidGraph {
+    struct Contact {int node;const Socket* socket;};
+    struct Terminal {int node,machine;double rate;};
+    vector<int> parent;
+    vector<pair<int,int>> valves,joins;
+    vector<Terminal> terminals;
+    vector<string> keys;
+    map<int,int> pipes;
+    int node(const string& key){
+        keys.push_back(key);
+        int i=int(parent.size());parent.push_back(i);return i;
+    }
+    int root(int i){
+        while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
+        return i;
+    }
+    void attach(int a,int b,bool forward=true,bool back=true){
+        if(!forward&&!back)return;
+        if(keys[a]!=keys[b])throw Blocked("mixed fluid contact",-1,keys[a]);
+        if(forward&&back)parent[root(a)]=root(b);
+        else valves.emplace_back(forward?a:b,forward?b:a);
+    }
+    FluidGraph(const Problem& p,const FactoryState& s){
+        if(ranges::none_of(p.modules,[](auto& m){return !m.sockets.empty();}))return;
+        map<Point,int> tiles;
+        for(auto& c:s.circuits)if(c.fluid)for(int id:c.path){
+            auto& a=s.assets.at(id);
+            if(!tiles.emplace(a.p,id).second||a.net!=c.key)throw Blocked("duplicate fluid asset",-1,c.key);
+            pipes[id]=node(c.key);
+        }
+        for(auto [pt,id]:tiles){
+            auto& a=s.assets[id];
+            for(int d=0;d<4;++d)if(a.name==p.hw.pipe||a.dir==d){
+                auto it=tiles.find(pt+delta[d]);
+                if(it==tiles.end()||it->second<id)continue;
+                auto& b=s.assets[it->second];
+                if(b.name==p.hw.pipe||b.dir==(d+2)%4)attach(pipes.at(id),pipes.at(it->second));
+            }
+            if(a.name==p.hw.buried){
+                int peer=-1;
+                for(int n=1;n<=p.hw.pipeReach;++n){
+                    auto it=tiles.find(pt-delta[a.dir]*n);
+                    if(it==tiles.end())continue;
+                    auto& b=s.assets[it->second];
+                    if(b.name==p.hw.buried&&b.dir==(a.dir+2)%4){peer=it->second;break;}
+                }
+                if(peer<0)throw Blocked("orphan pipe-to-ground",-1,a.net);
+                attach(pipes.at(id),pipes.at(peer));
+            }
+        }
+        map<pair<Point,Point>,Contact> faces;
+        for(int i=0;i<int(s.machines.size());++i){
+            auto& mod=p.module(i);auto& m=s.machines[i];
+            map<int,int> boxes;
+            for(auto& port:mod.sockets){
+                if(!boxes.contains(port.box))boxes[port.box]=node(port.key);
+                int box=boxes.at(port.box);
+                int d=port.towardMachine(mod.size,m.turn);
+                Point q=m.origin+mod.face(port.slot,m.turn),inside=q+delta[d];
+                if(auto it=tiles.find(q);it!=tiles.end()){
+                    auto& a=s.assets[it->second];
+                    if(port.pipe&&(a.name==p.hw.pipe||a.dir==d))
+                        attach(box,pipes.at(it->second),port.emits,port.accepts);
+                }
+                if(auto it=faces.find({q,inside});it!=faces.end()){
+                    auto [other,socket]=it->second;
+                    if(!port.fits(*socket))continue;
+                    bool forward=port.emits&&socket->accepts,back=port.accepts&&socket->emits;
+                    if(forward||back){
+                        attach(box,other,forward,back);
+                        joins.emplace_back(box,other);
+                    }
+                }else faces.emplace(pair{inside,q},Contact{box,&port});
+            }
+            for(auto& pin:mod.pins)if(pin.fluid){
+                int box=boxes.at(mod.socket(pin.slot).box);
+                terminals.push_back({box,i,pin.amount*m.load});
+            }
+        }
+        for(auto& c:s.circuits)if(c.fluid&&(c.input||c.output)){
+            int tap=pipes.at(c.path.at(c.outletPump>=0?1:0));
+            terminals.push_back({tap,-1,c.input-c.output});
+        }
+    }
+    // A one-way port may serve several loads. Match only reachable pairs
+    // and reroute earlier allocations when a later sink has fewer choices.
+    J audit(const FactoryState& s,vector<Shipment>& flows){
+        if(terminals.empty())return J::array();
+        for(auto& c:s.circuits)if(c.fluid){
+            int first=c.outletPump>=0?1:0;
+            int start=root(pipes.at(c.path.at(first)));
+            for(int i=first;i<int(c.path.size());++i)
+                if(root(pipes.at(c.path[i]))!=start)throw Blocked("disconnected pipe",-1,c.key);
+            if(first&&root(pipes.at(c.path[0]))==start)throw Blocked("outlet bypass",-1,c.key);
+        }
+        map<int,vector<int>> arrows;
+        for(auto [a,b]:valves)arrows[root(a)].push_back(root(b));
+        for(auto& t:terminals)t.node=root(t.node);
+        // Weak components are for reporting. Reachability uses only the
+        // directed graph above, even when a component balances in aggregate.
+        for(auto [a,b]:valves)parent[root(a)]=root(b);
+        struct Network {vector<Terminal> src,dst;int direct=0;};
+        map<int,Network> networks;
+        for(auto t:terminals){
+            auto& net=networks[root(t.node)];
+            if(t.rate>0)net.src.push_back(t);
+            if(t.rate<0)net.dst.push_back(t);
+        }
+        for(auto [a,b]:joins)++networks[root(a)].direct;
+        J report=J::array();
+        for(auto& [id,net]:networks){
+            auto& key=keys[id];
+            auto& src=net.src;auto& dst=net.dst;
+            double supply=0,demand=0;
+            set<int> members;
+            for(auto& t:src){supply+=t.rate;if(t.machine>=0)members.insert(t.machine+1);}
+            for(auto& t:dst){demand-=t.rate;if(t.machine>=0)members.insert(t.machine+1);}
+            if(abs(supply-demand)>eps)throw Blocked("unbalanced fluid component",-1,key);
+            if(!supply&&!demand)continue;
+            report.push_back({{"key",key},{"machines",members},{"supply",supply},{"demand",demand},{"direct",net.direct}});
+            map<int,set<int>> reach;
+            for(auto& t:src)if(!reach.contains(t.node)){
+                auto& known=reach[t.node];vector<int> queue{t.node};
+                for(size_t i=0;i<queue.size();++i){
+                    int at=queue[i];
+                    if(known.insert(at).second&&arrows.contains(at))
+                        for(int next:arrows.at(at))queue.push_back(next);
+                }
+            }
+            vector<map<int,double>> sent(src.size());
+            for(int j=0;j<int(dst.size());++j){
+                while(dst[j].rate< -eps){
+                    vector<int> via(dst.size(),-1),back(src.size(),-1),queue{j};
+                    int free=-1;via[j]=-2;
+                    for(size_t k=0;k<queue.size()&&free<0;++k){
+                        int d=queue[k];
+                        for(int i=0;i<int(src.size());++i){
+                            if(back[i]>=0||!reach.at(src[i].node).contains(dst[d].node))continue;
+                            back[i]=d;
+                            if(src[i].rate>1e-10){free=i;break;}
+                            for(auto [to,rate]:sent[i])if(rate>1e-10&&via[to]==-1){
+                                via[to]=i;queue.push_back(to);
+                            }
+                        }
+                    }
+                    if(free<0)throw Blocked("unreachable fluid demand",-1,key);
+                    double q=min(-dst[j].rate,src[free].rate);
+                    for(int d=back[free];d!=j;d=back[via[d]])q=min(q,sent[via[d]][d]);
+                    src[free].rate-=q;dst[j].rate+=q;
+                    for(int i=free;;){
+                        int d=back[i];sent[i][d]+=q;
+                        if(d==j)break;
+                        i=via[d];sent[i][d]-=q;
+                    }
+                }
+            }
+            for(int i=0;i<int(src.size());++i)for(auto [j,q]:sent[i])if(q>1e-10)
+                flows.push_back({key,src[i].machine,dst[j].machine,q});
+        }
+        return report;
+    }
+};
+}

@@ -17,7 +17,7 @@ local function socket(entity,box,port)
   error("无法匹配流体接口 "..entity.name.." "..x.."/"..y)
 end
 
-return function(entity,ports)
+return function(entity,ports,recipe)
   local direction=entity.direction
   local w,h=entity.prototype.tile_width,entity.prototype.tile_height
   if direction==4 or direction==12 then w,h=h,w end
@@ -28,7 +28,20 @@ return function(entity,ports)
       if port.connection_type=='normal' then
         local groups,role=socket(entity,box,port)
         local target=port.target_position
-        ports[#ports+1]={role=port.flow_direction=='input-output' and role or port.flow_direction,
+        local lo,hi
+        if role~='output' then
+          if entity.type=='boiler' then
+            lo,hi=entity.prototype.minimum_input_temperature,entity.prototype.maximum_input_temperature
+          end
+          for _,v in pairs(recipe.ingredients or {}) do
+            if v.type=='fluid' and filter and filter.name==v.name then
+              lo=v.minimum_temperature or lo
+              hi=v.maximum_temperature or hi
+            end
+          end
+        end
+        ports[#ports+1]={role=role,flow_direction=port.flow_direction,connection_type=port.connection_type,
+          minimum_temperature=lo,maximum_temperature=hi,
           filter=filter and filter.name,index=i,direction=direction,categories=groups,
           x=target.x-entity.position.x+w/2,y=target.y-entity.position.y+h/2}
       end

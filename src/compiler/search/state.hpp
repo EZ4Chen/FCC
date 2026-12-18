@@ -59,6 +59,12 @@ struct Pin { string key; double amount; bool fluid; int slot; };
 struct Socket {
     int slot;
     string key;
+    int box;
+    bool accepts,emits,pipe;
+    vector<string> categories;
+    bool fits(const Socket& other)const{
+        return ranges::any_of(categories,[&](auto& k){return ranges::find(other.categories,k)!=other.categories.end();});
+    }
     int towardMachine(int size,int turn)const{
         return (array{2,0,1,3}[slot/size]+turn)%4;
     }
@@ -114,6 +120,11 @@ struct Module {
     }
     vector<Pin> pins;
     vector<Socket> sockets;
+    const Socket& socket(int slot)const{
+        auto it=ranges::find(sockets,slot,&Socket::slot);
+        require(it!=sockets.end(),"missing fluid socket");
+        return *it;
+    }
     bool single=false,electric=false;
     map<string,double> draw; // local catalyst withdrawals per craft
     map<string,int> charge;
@@ -343,7 +354,7 @@ struct Problem {
                 m.fuel=fuel.at("net");
             }
             auto socket=[&](const J& f){
-                if(f.at("direction")!=0||!hw.acceptsPipe(f))return -1;
+                if(f.at("direction")!=0||f.value("connection_type","normal")!="normal")return -1;
                 int x=int(floor(f.at("x").get<double>())), y=int(floor(f.at("y").get<double>()));
                 int z=m.size;
                 if(x>=0&&x<m.dimensions.x&&(y==-1||y==m.dimensions.y))return y<0?x:z+x;
@@ -361,12 +372,17 @@ struct Problem {
                     for(auto& f:v.at("fluid_ports")){
                         int slot=socket(f);
                         string role=f.value("role","input-output");
+                        string flow=f.value("flow_direction",role);
+                        auto& net=ir.at("nets").at(k);
+                        double temp=net.value("temperature",25.);
                         if(slot<0||f.value("filter",k)!=k||
+                           temp<f.value("minimum_temperature",-1e100)-eps||temp>f.value("maximum_temperature",1e100)+eps||
+                           (flow!="input-output"&&flow!=(out?"output":"input"))||
                            (role!="input-output"&&role!=(out?"output":"input")))continue;
-                        int box=f.value("index",-1);
-                        if(box>=0&&boxes.contains(box)&&boxes.at(box)!=k)continue;
+                        int box=f.value("index",-1-slot);
+                        if(boxes.contains(box)&&boxes.at(box)!=k)continue;
                         if(!occupied.insert(slot).second)continue;
-                        if(box>=0)boxes[box]=k;
+                        boxes[box]=k;
                         m.pins.push_back({k,qty,true,slot});found=true;break;
                     }
                     if(!found)throw Blocked("unmapped fluid port "+m.key+" "+k,-1,k);
@@ -378,17 +394,18 @@ struct Problem {
                     else same->amount+=qty; // fuel and ingredients can share a pickup
                 }
             }
-            // An unused outlet can still inject fluid into a passing pipe.
-            // Filtered input-only boxes draw solely their assigned ingredient.
+            // Production role selects the box. Flow direction belongs to each
+            // individual connection, including the unselected side of a box.
             for(auto& f:v.at("fluid_ports")){
-                int slot=socket(f),box=f.value("index",-1);
+                int slot=socket(f),box=f.value("index",-1-slot);
                 if(slot<0)continue;
                 auto key=f.value("filter",boxes.contains(box)?boxes.at(box):string{});
-                bool emits=ranges::any_of(m.pins,[&](auto& pin){
-                    return pin.fluid&&pin.key==key&&pin.amount>0;
-                });
-                if(emits||(!key.empty()&&(m.thermal||f.value("role","")=="input-output")))
-                    m.sockets.push_back({slot,move(key)});
+                if(key.empty())continue;
+                auto flow=f.value("flow_direction",f.value("role","input-output"));
+                require(flow=="input"||flow=="output"||flow=="input-output","invalid fluid direction");
+                if(boxes.contains(box))require(boxes.at(box)==key,"inconsistent fluid filter");
+                m.sockets.push_back({slot,move(key),box,flow!="output",flow!="input",hw.acceptsPipe(f),
+                                     f.value("categories",vector<string>{"default"})});
             }
             // Send the net surplus downstream. Keep the gross withdrawal as
             // an explicit ordered tap, so both the arm and the cut are sized.
@@ -700,6 +717,7 @@ struct Fill {
 struct FactoryState {
     int version=0,width=0,height=0;
     vector<Machine> machines;
+    vector<Point> serviceStrip;
     vector<Asset> assets;
     vector<Track> tracks;
     vector<Circuit> circuits;

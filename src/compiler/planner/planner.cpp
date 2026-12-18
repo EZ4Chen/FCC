@@ -217,10 +217,15 @@ struct Reader {
             }
             ensure(output||probability==1.,"原料消耗不能声明概率 "+key);
             if(kind=="fluid"){
-                ensure(!p.contains("minimum_temperature")&&!p.contains("maximum_temperature")&&
-                       (output||!p.contains("temperature")),"暂不支持温控流体网络 "+key);
                 if(p.contains("temperature"))temperature(key,p.at("temperature"));
                 else if(output&&fluid(key))temperature(key,fluid(key)->at("default_temperature"));
+                auto& net=nets.at(key);
+                for(auto field:{"minimum_temperature","maximum_temperature"})if(p.contains(field)){
+                    double t=p.at(field);
+                    if(net.contains(field))t=string_view(field)=="minimum_temperature"
+                        ?max(t,net.at(field).get<double>()):min(t,net.at(field).get<double>());
+                    net[field]=t;
+                }
             }
             if(!values.contains(key)){order.push_back(key);chance[key]=probability;}
             else if(probability!=1||chance.at(key)!=1){
@@ -413,6 +418,10 @@ struct Reader {
             nets.at(k)["supply"]=q;ready.insert(k);
         }
         for(auto& [k,q]:outputs)nets.at(k)["demand"]=q;
+        for(auto& [k,n]:nets.items())if(n.contains("minimum_temperature")||n.contains("maximum_temperature")){
+            ensure(n.contains("temperature")&&n.at("temperature").get<double>()>=n.value("minimum_temperature",-1e100)-1e-6&&
+                   n.at("temperature").get<double>()<=n.value("maximum_temperature",1e100)+1e-6,"实际温度不符合配方 "+k);
+        }
         J rows=J::array();
         // Keep same-floor ordering within each topological layer. Cyclic fluid
         // supply can start at a row whose required materials are available.

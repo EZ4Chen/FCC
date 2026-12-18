@@ -387,7 +387,7 @@ function Snapshot.capture(packed, force, config)
           local ports={}
           for _,direction in ipairs(operation and {0} or {0,4,8,12}) do
             machine.direction=direction
-            capture_ports(machine,ports)
+            capture_ports(machine,ports,recipe)
           end
           local effects=machine.effects or {}; local consumption=effects.consumption or 0
           local peak=proto.get_max_energy_usage(quality)*60*math.max(0.2,1+consumption)
