@@ -235,6 +235,7 @@ struct Problem {
         optional<double> entry;
         double limit;
         double supply;
+        J hatch;
     };
     map<string,Life> perish;
     bool stochastic=false;
@@ -301,7 +302,8 @@ struct Problem {
             if(n.contains("spoil")){
                 auto& life=n.at("spoil");
                 Life info{life.at("ticks").get<double>()/60.,life.value("result",""),nullopt,
-                          ir.value("input_limits",J::object()).value(k,numeric_limits<double>::infinity()),n.at("supply")};
+                          ir.value("input_limits",J::object()).value(k,numeric_limits<double>::infinity()),n.at("supply"),
+                          life.value("hatch",J{})};
                 if(ir.contains("freshness")&&ir.at("freshness").contains(k))info.entry=ir.at("freshness").at(k).get<double>();
                 perish.emplace(k,move(info));
             }

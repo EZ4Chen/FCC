@@ -346,6 +346,24 @@ local function native_process(tr,line,proto,quality)
   end
 end
 
+-- A direct, guaranteed hostile spawn is different from a spoil product.
+-- Unknown or compound expiry actions must remain unsupported.
+local function hatch_result(expiry)
+  if not expiry or not expiry.items_per_trigger then return end
+  local function single(list) return list and #list==1 and list[1] end
+  local action=single(expiry.trigger)
+  if not action or action.type~="direct" or action.probability~=1 or action.repeat_count~=1 then return end
+  local delivery=single(action.action_delivery)
+  if not delivery or delivery.type~="instant" or delivery.target_effects then return end
+  local effect=single(delivery.source_effects)
+  if not effect or effect.type~="create-entity" or not effect.as_enemy or effect.probability~=1
+     or effect.repeat_count~=1 or effect.repeat_count_deviation~=0 then return end
+  local unit=prototypes.entity[effect.entity_name]
+  if unit and unit.type=="unit" then
+    return {entity=unit.name,items_per_trigger=expiry.items_per_trigger}
+  end
+end
+
 function Snapshot.capture(packed, force, tr, config)
   if not packed or not packed.top_floor then error(tr("请先选中并求解 Factory Planner 工厂。","Select and solve a Factory Planner factory first."),0) end
   config=config or {}; storage.task_sequence=(storage.task_sequence or 0)+1
@@ -391,8 +409,9 @@ function Snapshot.capture(packed, force, tr, config)
             local ticks=item.get_spoil_ticks("normal")
             if ticks>0 then
               local result=item.spoil_result
+              local expiry=item.spoil_to_trigger_result
               perishable[id]={ticks=ticks,result=result and result.name,result_stack=result and result.stack_size,
-                trigger=item.spoil_to_trigger_result~=nil}
+                trigger=expiry~=nil,hatch=hatch_result(expiry)}
             end
           end
           for _,list in ipairs{recipe.ingredients,recipe.products} do

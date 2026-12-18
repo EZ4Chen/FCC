@@ -115,6 +115,15 @@ return Locale.view(function(tr,lang)
         label(parent,{"",title("item",k),t.conditional and tr(" · 未填入口按满鲜估算"," · Unspecified inlets assumed fresh") or "",
           (tr("  起点 %.2f%%，抵达 %.2f%%，剩余 %.2f 秒","  Start %.2f%%, arrival %.2f%%, %.2f s left")):format(100*t.start,100*t.arrival,t.remaining_seconds)},BLUE,w)
         label(parent,(tr("运输 %.2f 秒，批量等待 %.2f 秒，满带约 %.2f 秒。","Travel %.2f s, batch wait %.2f s, full belt about %.2f s.")):format(t.travel_seconds,t.waiting_seconds,t.full_belt_seconds),DIM,w)
+        local h=t.hatch
+        if h then
+          label(parent,{"",tr("过期会孵化敌对单位 ","Expiry spawns hostile "),title("entity",h.entity),
+            (tr("。同堆每 %d 件触发一次，不足一组也会触发。起点新鲜度需高于 %.2f%%。停机前切断供料、排空库存并做好防御。",
+            ". Each group of up to %d expiring together in a stack triggers a spawn. Starting freshness must exceed %.2f%%. Stop supply, drain stock and secure the area before shutdown.")):format(h.items_per_trigger,100*h.minimum_start)},RED,w)
+          for _,v in ipairs(h.intakes or {}) do
+            label(parent,(tr("设备 %d 的待用库存低于 %d 时补料。","Machine %d requests a refill below %d unused items.")):format(v.machine,v.below),DIM,w)
+          end
+        end
         for _,c in ipairs(t.controls or {}) do
           label(parent,(tr("设备 %d 读取整条传送带，库存低于 %d 时开机。","Machine %d reads the entire belt and runs below %d items.")):format(c.machine,c.below),DIM,w)
         end
@@ -163,6 +172,7 @@ return Locale.view(function(tr,lang)
       end
       if t.restart then
         local q=t.restart
+        if q.hatch_risk then label(parent,tr("停机试验出现孵化风险，无法确认安全恢复。","The pause exposed a hatching risk. Safe recovery is unverified."),RED,w) end
         label(parent,(tr("另测暂停取料 %.1f 秒。","Additional pickup pause of %.1f s. ")):format(q.pause_seconds)..(q.truncated and tr("未完成恢复观察。","Recovery observation incomplete.") or
           tr("过期约 ","About ")..number(q.expired)..tr(" 件，恢复需求后"," items expired. When demand resumed, ")..(q.restarted and tr("已重新取料。","pickup restarted.") or tr("未观察到全部恢复。","full recovery was not observed."))),DIM,w)
       end

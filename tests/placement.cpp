@@ -367,6 +367,19 @@ void exercise(const J& hw){
         bool hatches=false;
         try{compiler.prepare(farm);}catch(const fcc::Issue& e){hatches=e.code=="SPOIL_TRIGGER";}
         check(hatches,"egg hatching treated as a trash stream");
+        auto incubator=ir;
+        incubator["nets"]={{"egg",item(.5)},{"food",item(0,.5)}};
+        incubator["nets"]["egg"]["spoil"]={{"ticks",54000},{"trigger",true},
+            {"hatch",{{"entity","hostile-unit"},{"items_per_trigger",25}}}};
+        incubator["modules"]=J::array({op("cook",1,.5,2.,{pin("egg",-1),pin("food",1)})});
+        auto guarded=run(incubator);
+        auto& warning=guarded.summary.at("freshness").at("egg").at("hatch");
+        check(!guarded.summary.contains("cleanup")&&warning.at("items_per_trigger")==25&&
+              warning.at("minimum_start")>0&&warning.at("entity")=="hostile-unit",
+              "lost the hatch hazard or created a fictitious waste outlet");
+        auto& stress=guarded.summary.at("simulation").at("restart");
+        check(stress.at("expired")>0&&stress.at("hatch_risk")==true&&stress.at("restarted")==false,
+              "post-hatch recovery incorrectly certified");
         using namespace fcc::freshness;
         check(fcc::nearly(Exposure{3600,0,0}.required(10,.5),20)&&
               fcc::nearly(Exposure{3600,60,0}.required(10,.5),600./29)&&

@@ -151,6 +151,11 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
                 {"production",move(production)},{"start",initial},{"arrival",usable},{"remaining_seconds",usable*life.seconds},
                 {"travel_seconds",r.seconds},{"waiting_seconds",r.queued/rate},{"queued_items",r.queued},
                 {"full_belt_seconds",r.slots/rate},{"direct",r.direct}});
+            if(!life.hatch.is_null()){
+                row["hatch"]=life.hatch;
+                row["hatch"]["minimum_start"]=exposure.minimum(0,rate);
+                row["hatch"]["backlog_seconds"]=initial*life.seconds-r.seconds-r.slots/rate;
+            }
             pending.erase(key);
         }
         if(before==int(pending.size()))throw Blocked("unresolved freshness cycle",-1,*pending.begin());
@@ -164,6 +169,31 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
 void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layout){
     if(s.freshness.empty()||p.signalMode=="minimal"||p.signalMode=="none")return;
     auto& entities=layout.at("entities");
+    // A hatching item has no waste to extract. Request the next lot only
+    // while the free ingredients fall below one craft. Do not combine the
+    // reader with catalyst, fuel or other existing control networks.
+    for(auto& c:s.circuits)if(c.input&&p.perish.contains(c.key)&&!p.perish.at(c.key).hatch.is_null()){
+        for(int id:c.tracks)if(s.tracks[id].mate<0)for(auto& u:s.tracks[id].taps){
+            if(u.amount>=0||u.machine<0||u.arm<0)continue;
+            auto& m=p.module(u.machine);
+            auto& box=entities.at(u.machine);
+            auto& inlet=entities.at(first+u.arm-1);
+            if(m.draw.contains(c.key)||m.laboratory||m.maturation||!p.hw.circuitReach.contains(m.name)||
+               box.contains("control_behavior")||inlet.contains("control_behavior"))continue;
+            auto& at=s.machines[u.machine];
+            auto& arm=s.assets[u.arm];
+            auto d=at.origin*2+m.extent(at.turn)-arm.p*2-Point{1,1};
+            if(.5*hypot(double(d.x),double(d.y))>min(p.hw.circuitReach.at(m.name),p.hw.at(arm.name).wire)+eps)continue;
+            int target=max(1,int(ceil(-u.amount/at.load-eps)));
+            box["control_behavior"]={{"read_contents",true},{"include_in_crafting",false}};
+            inlet["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
+                {"first_signal",{{"type","item"},{"name",c.key},{"quality","normal"}}},
+                {"constant",target},{"comparator","<"}}}};
+            layout["freshness_wires"].push_back({first+u.arm,1,u.machine+1,1});
+            layout["freshness"][c.key]["hatch"]["intakes"].push_back(
+                {{"machine",u.machine+1},{"arm",first+u.arm},{"below",target}});
+        }
+    }
     for(auto& c:s.circuits)if(!c.input&&s.freshness.contains(c.key)&&c.branches.empty()&&!p.retention.contains(c.key)){
         auto& info=layout.at("freshness").at(c.key);
         double rate=0,batch=0;

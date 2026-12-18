@@ -606,6 +606,13 @@ function report(){
     for(const [key,t] of Object.entries(r.freshness)){
       const percent=v=>fmt(100*v)+'%'
       nodes.push(node('h4',label(key)+(t.conditional?tr(' · 未填入口按满鲜估算',' · Unspecified inlets assumed fresh'):'')))
+      if(t.hatch){
+        const h=t.hatch
+        nodes.push(node('p',tr('过期会孵化敌对单位 ','Expiry spawns hostile ')+label(h.entity)+tr('。同堆每 ','. Each group of up to ')+h.items_per_trigger+
+          tr(' 件触发一次，不足一组也会触发。起点新鲜度需高于 ',' expiring together in a stack triggers a spawn. Starting freshness must exceed ')+percent(h.minimum_start)+
+          tr('。停机前切断供料、排空库存并做好防御。','. Stop supply, drain stock and secure the area before shutdown.'),'warn'))
+        if(h.intakes?.length)nodes.push(table([tr('设备编号','Machine ID'),tr('进料臂编号','Intake arm ID'),tr('待用库存低于此值时补料','Refill below this stock')],h.intakes.map(v=>[v.machine,v.arm,v.below])))
+      }
       nodes.push(node('p',tr('起点 ','Start ')+percent(t.start)+tr('，抵达 ',', arrival ')+percent(t.arrival)+tr('，剩余 ',', time left ')+fmt(t.remaining_seconds)+tr(' 秒。运输 ',' s. Travel ')+fmt(t.travel_seconds)+tr(' 秒，批量等待 ',' s, batch wait ')+fmt(t.waiting_seconds)+tr(' 秒，满带约 ',' s, full belt about ')+fmt(t.full_belt_seconds)+tr(' 秒。',' s. ')))
       if(t.controls?.length)nodes.push(table([tr('按需生产设备编号','On-demand machine ID'),tr('读带位置编号','Belt reader ID'),tr('低于此库存时开机','Run below this stock')],t.controls.map(c=>[c.machine,c.reader,c.below])))
       const q=t.research
@@ -637,6 +644,7 @@ function report(){
     if(t.steady)nodes.push(node('p',tr('有断料 ','Starvation ')+t.shortage+tr(' 次，堵料 ',', blockage ')+t.blocked+tr(' 次，过期 ',', spoilage ')+t.spoiled+tr(' 次。发生恢复 ','. Recovery ')+t.recovered+tr(' 次，结束时仍有等待 ',', still waiting at end ')+t.pending+tr(' 次。均按样本计。','. Counts are per sample.')),
       table([tr('物料','Material'),tr('断料样本','Starved samples'),tr('堵料样本','Blocked samples'),tr('最长等待（秒）','Longest wait (s)'),tr('峰值库存','Peak stock'),tr('模拟交付 / 秒','Simulated delivery / s')],
         Object.entries(t.materials).map(([k,v])=>[label(k),v.shortage,v.blocked,fmt(v.longest_seconds),fmt(v.peak),v.delivered_per_second==null?'—':fmt(v.delivered_per_second)])))
+    if(t.restart?.hatch_risk)nodes.push(node('p',tr('停机试验出现孵化风险，无法确认安全恢复。','The pause exposed a hatching risk. Safe recovery is unverified.'),'warn'))
     if(t.restart)nodes.push(node('p',tr('另测暂停取料 ','Additional pickup pause of ')+fmt(t.restart.pause_seconds)+tr(' 秒。',' s. ')+
       (t.restart.truncated?tr('未完成恢复观察。','Recovery observation incomplete.'):tr('过期约 ','About ')+fmt(t.restart.expired)+tr(' 件，恢复需求后',' items expired. When demand resumed, ')+(t.restart.restarted?tr('已重新取料。','pickup restarted.'):tr('未观察到全部恢复。','full recovery was not observed.')))))
     if(u)nodes.push(node('p',tr('复核 ','Checked ')+count(u.compared.length,' 个候选','candidate')+tr('。','. ')+(u.changed?tr('按启动和库存表现调整了推荐。','Recommendation adjusted for startup and inventory.'):tr('保留面积和工时综合推荐。','Kept the area and gathering time recommendation.')),'note'))

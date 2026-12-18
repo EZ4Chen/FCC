@@ -1173,7 +1173,12 @@ struct Mapping {
                 // free adjacent pickup. Reserve its real tiles, not a side.
                 auto free=[&](Point q){
                     return ranges::none_of(b.assets,[&](auto& a){return a.p==q;})&&
-                           ranges::none_of(b.tracks,[&](auto& t){return ranges::any_of(t.taps,[&](auto& u){return u.p==q;});})&&
+                           ranges::none_of(b.tracks,[&](auto& t){
+                               // The closed return belt has fixed clearance
+                               // at both ends even when its taps are free.
+                               if(t.ordered&&(t.start()==q||t.end()==q))return true;
+                               return ranges::any_of(t.taps,[&](auto& u){return u.p==q;});
+                           })&&
                            ranges::none_of(b.charges,[&](auto& c){return ranges::any_of(c.equipment,[&](auto& a){return a.p==q;});});
                 };
                 bool placed=false;

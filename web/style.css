@@ -1,4 +1,5 @@
 *{box-sizing:border-box}
+.warn{color:#8b351d;background:#fff1df;border-left:3px solid #c86625;padding:8px 12px;line-height:1.55}
 :root{font-family:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#163039;background:#f4f6f6;--line:#dfe6e6;--muted:#5d7177;--ink:#163039;--teal:#087663;--mint:#e6f5f1;--board:#11232f;font-size:14px;font-variant-numeric:tabular-nums}
 body{margin:0}button,input,select{font:inherit;color:inherit}button,select,input[type=checkbox],input[type=range]{cursor:pointer}button{background:none;border:0;display:inline-flex;align-items:center;justify-content:center;gap:7px;border-radius:7px;padding:8px 12px;white-space:nowrap;font-weight:550;line-height:20px;transition:color .12s,background .12s}
 button:hover{background:#edf2f2}button:disabled{opacity:.44;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible,canvas:focus-visible,summary:focus-visible{outline:2px solid #17b899;outline-offset:2px}

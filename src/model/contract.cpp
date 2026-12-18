@@ -272,14 +272,20 @@ void validate(const J& ir){
         }
         if(v.contains("spoil")){
             auto& life=v.at("spoil");
-            keys(life,{"ticks","result","result_stack","trigger"},fcc::tr("易腐物料 ","Perishable material: ")+k);
+            keys(life,{"ticks","result","result_stack","trigger","hatch"},fcc::tr("易腐物料 ","Perishable material: ")+k);
             ensure(!fluid&&life.at("trigger").is_boolean(),fcc::tr("无效的过期行为 ","Invalid expiry behavior: ")+k);
             number(life.at("ticks"),1,INT_MAX,fcc::tr("保质期 ","Shelf life: ")+k);
             if(life.contains("result")){
                 ensure(!str(life.at("result")).empty()&&life.at("result")!=k,fcc::tr("腐烂去向无效 ","Invalid spoil result: ")+k);
                 number(life.at("result_stack"),1,1000000,fcc::tr("过期产物堆叠数 ","Spoil result stack size: ")+k);
             }
-            if(life.at("trigger")==true)
+            if(life.contains("hatch")){
+                auto& effect=life.at("hatch");
+                keys(effect,{"entity","items_per_trigger"},k);
+                ensure(life.at("trigger")==true&&!life.contains("result")&&!life.contains("result_stack")&&
+                       !str(effect.at("entity")).empty(),fcc::tr("孵化与腐烂结果冲突 ","Conflicting hatch and spoil results for ")+k);
+                number(effect.at("items_per_trigger"),1,INT_MAX,k);
+            }else if(life.at("trigger")==true)
                 throw Issue("SPOIL_TRIGGER",fcc::tr("物料 ","Material ")+k+fcc::tr(" 过期会触发事件，不能按普通腐烂物清理。"," triggers an event on expiry and cannot use normal spoilage removal."));
         }
         double supply=positive(v.at("supply"),k,true),demand=positive(v.at("demand"),k,true);

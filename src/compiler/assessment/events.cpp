@@ -31,7 +31,7 @@ struct Channel {
     // committed circulating stock. It still includes any excess.
     double pipeline=0,credit=0,held=0;
     double stock=0,flying=0,serviceWait=-1;
-    bool automatic=false,seen=false,maturation=false,served=false;
+    bool automatic=false,seen=false,maturation=false,served=false,hatches=false;
     bool primed()const{
         if(order>0&&!seen)return false;
         // A single completed wave can precede sustained operation by
@@ -111,6 +111,7 @@ struct Model {
             if(n.contains("spoil")){
                 relevant.insert(key);
                 f.life=n.at("spoil").at("ticks").get<double>()/60.;
+                f.hatches=n.at("spoil").contains("hatch");
                 longestLife=max(longestLife,f.life);
                 f.entry=ir.value("freshness",J::object()).value(key,1.);
             }
@@ -436,17 +437,21 @@ struct Trial {
             for(auto& w:workers)begin(w);
             advance(m,start+150000,now+4*m.settle+1.);
         }
-        bool restored=true;
+        bool restored=true,hazard=false;
         double expired=0;
         int controls=0;
         for(auto& f:nets)if(f.life&&!f.maturation){
             expired+=f.stats.expired;
             restored&=f.served;
+            hazard|=f.hatches&&f.stats.expired>eps;
             controls+=f.stats.controls;
         }
         J test={{"pause_seconds",lifetime+m.settle},{"observation_seconds",4*m.settle+1.},
                 {"events",events-start},{"truncated",truncated}};
-        if(!truncated)test.update(J{{"expired",expired},{"restarted",restored},{"controls",controls}});
+        // This inventory simulation cannot resolve hostile entities or
+        // damage. New pickups alone are not evidence of a safe restart.
+        if(hazard)test["hatch_risk"]=true;
+        if(!truncated)test.update(J{{"expired",expired},{"restarted",restored&&!hazard},{"controls",controls}});
         return test;
     }
 };
@@ -484,7 +489,8 @@ J simulate(const J& ir,const J& layout,const Routes& routes,stop_token stop){
             auto& s=t.nets[k].stats;
             stats[k].add(s);
             anyDry|=s.stops>0;anyBlock|=s.blocks>0;loss|=s.expired>0;
-            stuck|=s.recoveries<s.stops+s.blocks;restored|=s.recoveries>0;
+            stuck|=s.recoveries<s.stops+s.blocks||(t.nets[k].hatches&&s.expired>eps);
+            restored|=s.recoveries>0;
         }
         dry+=anyDry;blocked+=anyBlock;spoiled+=loss;unresolved+=stuck;recovered+=restored;
         if(ready==1&&m.longestLife>0)restart=t.restart(m);
