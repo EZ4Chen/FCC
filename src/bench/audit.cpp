@@ -190,7 +190,7 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         int n=number(row.at(1),0,m.at("count").get<int>()-1,key);
         ensure(instances.emplace(key,n).second,fcc::tr("设备编号重复 ","Duplicate equipment ID: ")+key);
         const auto& entity=entities.at(index++);
-        ensure(entity.at("name")==m.at("machine")&&
+        ensure(entity.at("name")==m.at("machine")&&entity.at("quality")==m.value("quality","normal")&&
                (m.contains("landing")?!entity.contains("recipe"):entity.at("recipe")==m.at("recipe"))&&
                entity.value("launch_to_orbit_automatically",false)==(m.contains("silo")&&m.at("silo").contains("payload")),
                fcc::tr("机器与原工序不一致 ","Machine does not match the original step: ")+key);

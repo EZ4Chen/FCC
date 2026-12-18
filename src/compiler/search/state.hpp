@@ -89,7 +89,7 @@ struct Beacon {
 };
 struct Module {
     int beacon=-1,beaconCount=0;
-    string key,name,recipe,fuel;
+    string key,name,recipe,fuel,quality;
     int count,size,first;
     Point dimensions{};
     bool thermal=false,launch=false,landing=false;
@@ -357,6 +357,7 @@ struct Problem {
             Module m{};
             m.bonus=v.at("bonus");
             m.key=v.at("id");m.name=v.at("machine");m.recipe=v.at("recipe");
+            m.quality=v.value("quality","normal");
             m.count=v.at("count");m.first=int(owner.size());
             m.dimensions={v.at("size").at(0),v.at("size").at(1)};
             m.size=max(m.dimensions.x,m.dimensions.y);
@@ -385,7 +386,7 @@ struct Problem {
             fixtureRating+=m.watts*m.count;
             m.requests=upgradeRequests(v);
             if(joint){
-                machinePurchases[{m.name,"normal",true}]+=m.count;
+                machinePurchases[{m.name,m.quality,true}]+=m.count;
                 for(int i=0;i<m.count;++i)fcc::economy::addModules(machinePurchases,m.requests);
             }
             if(v.contains("beacon")){

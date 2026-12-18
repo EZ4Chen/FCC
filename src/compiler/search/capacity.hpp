@@ -22,7 +22,7 @@ int sizeRow(const Hardware& hw,J& row,const J& nets,int index){
         row.erase("exposure");
         for(auto k:{"machine","speed","watts","size","upgrades","inventory","fluid_ports","bonus"})
             row[k]=chosen.at(k);
-        for(auto k:{"module_slots","electric","machine_type"}){
+        for(auto k:{"module_slots","electric","machine_type","quality"}){
             if(chosen.contains(k))row[k]=chosen.at(k);
             else row.erase(k);
         }

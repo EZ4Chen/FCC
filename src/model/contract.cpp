@@ -33,6 +33,7 @@ void checkModules(const J& m,const string& key){
 void machine(const J& m,const string& key,bool burner){
     auto type=m.value("machine_type","assembling-machine");
     const bool pad=type=="cargo-landing-pad";
+    if(m.contains("quality"))ensure(!str(m.at("quality")).empty(),fcc::tr("缺少设备品质 ","Missing machine quality: ")+key);
     ensure(!str(m.at("machine")).empty()&&one(type,{"assembling-machine","furnace","generator","boiler","lab","container","rocket-silo","cargo-landing-pad"}),
            fcc::tr("无效的机器类型 ","Invalid machine type: ")+key);
     bool heated=m.contains("heat");

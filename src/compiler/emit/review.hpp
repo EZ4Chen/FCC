@@ -495,7 +495,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         e["position"]["y"]=m.origin.y+extent.y/2.-s.height/2;
         if(!v.landing)e["recipe"]=v.recipe;
         if(v.launch)e["launch_to_orbit_automatically"]=true;
-        e["quality"]="normal";
+        e["quality"]=v.quality;
         if(!v.requests.empty())e["items"]=v.requests;
         loads.push_back({v.key,i-v.first,m.load});
     }

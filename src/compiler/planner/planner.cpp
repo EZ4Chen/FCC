@@ -323,7 +323,7 @@ struct Reader {
             bool towers=row.contains("beacon")&&!row.at("beacon").is_null()&&row.at("beacon").value("amount",0.)!=0;
             if(towers!=data.contains("beacon"))
                 throw Issue("BEACON_CAPTURE",recipe+fcc::tr(" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。"," lacks beacon measurements matching the plan. Export a new snapshot with the current mod."),{{"line",key}});
-            ensure(proto.at("name")==machine.at("proto").at("name")&&quality(machine)=="normal"&&
+            ensure(proto.at("name")==machine.at("proto").at("name")&&quality(machine)==proto.value("quality","normal")&&
                    !data.value("quality_probability",0.),
                    recipe+fcc::tr(" 机器或品质与采集结果不符"," has a different machine or quality from the snapshot"));
             if(raw.contains("special_mechanics"))for(auto& s:list(raw.at("special_mechanics")))
@@ -432,6 +432,7 @@ struct Reader {
                  {"size",{proto.at("width"),proto.at("height")}},{"upgrades",modules(machine,data,recipe)},
                  {"inventory",data.value("module_inventory",J(nullptr))},{"fluid_ports",proto.value("fluid_ports",J::array())},
                  {"machine_type",proto.value("type","assembling-machine")},{"electric",proto.at("electric")},{"ports",move(ports)}};
+            if(quality(machine)!="normal")m["quality"]=quality(machine);
             if(data.contains("module_slots"))m["module_slots"]=data.at("module_slots");
             if(proto.contains("ejection"))m["ejection"]=proto.at("ejection");
             if(proto.contains("silo"))m["silo"]=proto.at("silo");
@@ -552,7 +553,7 @@ struct Reader {
                 launcher["machine"]=pad.at("name");launcher["machine_type"]=pad.at("type");launcher["size"]=pad.at("size");
                 launcher["speed"]=launcher.at("speed").get<double>()*count;
                 launcher["count"]=1;launcher["electric"]=false;launcher["watts"]=0;
-                for(auto k:{"silo","module_slots","idle_watts","fp_watts","exposure"})launcher.erase(k);
+                for(auto k:{"silo","quality","module_slots","idle_watts","fp_watts","exposure"})launcher.erase(k);
                 auto& pins=launcher.at("ports");
                 pins.erase(remove_if(pins.begin(),pins.end(),[](auto& p){return p.at("side")=="in";}),pins.end());
                 flight->needs.clear();

@@ -397,6 +397,9 @@ function Snapshot.capture(packed, force, tr, config)
         elseif line.active~=false and line.machine.amount>0 then
           local name=line.recipe.proto.name
           local quality=line.machine.quality_proto and line.machine.quality_proto.name or "normal"
+          if quality~="normal" and not force.is_quality_unlocked(quality) then
+            error(tr("当前阵营尚未解锁设备品质 ","The force has not unlocked the machine quality: ")..quality,0)
+          end
           local proto=prototypes.entity[line.machine.proto.name]
           if not proto then error(tr("设备原型已失效 ","Machine prototype unavailable: ")..line.machine.proto.name,0) end
           local operation=native_process(tr,line,proto,quality)
@@ -503,7 +506,7 @@ function Snapshot.capture(packed, force, tr, config)
             quality_probability=math.max(0,effects.quality or 0),planets=planets,module_slots=proto.module_inventory_size,
             module_inventory=lab and defines.inventory.lab_modules or defines.inventory.crafter_modules,
             peak_power_watts=peak,joules_per_craft=peak*recipe.energy/speed,
-            prototype={name=proto.name,type=proto.type,width=proto.tile_width,height=proto.tile_height,idle_power_watts=drain,
+            prototype={name=proto.name,quality=machine.quality.name,type=proto.type,width=proto.tile_width,height=proto.tile_height,idle_power_watts=drain,
               silo=silo,ejection=eject and {math.floor(proto.tile_width/2+eject[1]),math.floor(proto.tile_height/2+eject[2])} or nil,
               fluid_ports=ports,blueprint_modules=modules,electric=proto.electric_energy_source_prototype~=nil}}
           for _,t in ipairs(towers) do t.destroy() end

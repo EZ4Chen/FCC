@@ -65,6 +65,18 @@ void exercise(const J& hw){
             op("split",4,1.,4.,{pin("feed",-1),pin("seed",.1,.1),pin("salt",.9,.9)}),
             op("convert",6,.3,20.,{pin("seed",-6),pin("seed",7),pin("salt",-5),pin("salt",2)})}}};
     {
+        auto high=ir;
+        high["modules"]=J::array({op("part",1,1.,1.,{pin("feed",-1),pin("part",1)})});
+        high["modules"][0]["quality"]="rare";
+        high["nets"]={{"feed",item(1.)},{"part",item(0,1.)}};
+        auto built=run(high);
+        check(built.layout.at("entities").at(0).at("quality")=="rare","machine quality lost on installation");
+        high["modules"][0]["quality"]="";
+        bool invalid=false;
+        try{compiler.prepare(high);}catch(const std::exception&){invalid=true;}
+        check(invalid,"empty machine quality accepted");
+    }
+    {
         auto disposal=ir;
         disposal["modules"]=J::array({op("consume",1,1.,1.,J::array({pin("feed",-1)}))});
         disposal["nets"]={{"feed",item(1.)}};
