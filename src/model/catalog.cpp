@@ -201,10 +201,11 @@ J Catalog::resolve(const J& ir,const J& groups)const{
     // A single inlet that exceeds a whole belt can use several pickups
     // feeding an empty staging chest. It needs no signal equipment.
     const auto& stock=catalog.at("items");
-    bool staging=stock.contains("wooden-chest")&&!stock.at("wooden-chest").value("locked",false)&&
+    bool staging=stock.contains("wooden-chest")&&!stock.at("wooden-chest").value("locked",false)&&(
+        ranges::any_of(ir.at("modules"),[](const J& m){return m.value("machine_type","")=="container";})||
         ranges::any_of(ir.at("nets"),[&](const J& n){
             return n.at("kind")=="item"&&n.at("supply")>result.at("belts").back().at("speed");
-        });
+        }));
     if(ir.contains("startup")||valve||buffer||sharing||eject||staging){
         auto& items=source(ir).at("items");
         auto put=[&](string name,const string& kind,int height,int weight){

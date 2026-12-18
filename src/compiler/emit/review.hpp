@@ -448,9 +448,11 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             if(tap.relay>=0){
                 int box=at(dst);
                 auto& feed=s.assets.at(tap.relay);
-                require(tap.amount<0&&box>=0&&s.assets.at(box).name=="wooden-chest"&&
-                        s.assets[box].net==c.key&&feed.pickup(p.hw)==dst&&feed.net==c.key,
-                        "incorrect ingredient handoff");
+                Point nearBox=feed.pickup(p.hw),nearMachine=feed.drop(p.hw);
+                if(tap.amount>0)swap(nearBox,nearMachine);
+                require(box>=0&&s.assets.at(box).name=="wooden-chest"&&
+                        s.assets[box].net==c.key&&nearBox==dst&&feed.net==c.key,
+                        "incorrect staging transfer");
                 double& combined=relayLoads[tap.relay];
                 if(!combined){
                     require(used.insert(tap.relay).second&&used.insert(box).second,"shared staging chest");
@@ -458,7 +460,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 }
                 combined+=needed;
                 if(combined>feed.armRate(p.hw,true,c.key)+eps)throw Blocked("inserter capacity",-1,c.key);
-                dst=feed.drop(p.hw);
+                dst=nearMachine;
             }
             require(src==tap.p&&reaches(dst,tap.machine,tap.amount>0),
                     "wrong inserter face");
@@ -580,7 +582,14 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             }
         }
     };
-    for(auto& t:s.tracks)for(auto& tap:t.taps)if(t.mate<0)filter(tap,t.key);
+    for(auto& t:s.tracks)for(auto& tap:t.taps)if(t.mate<0){
+        filter(tap,t.key);
+        if(tap.relay>=0){
+            auto direct=tap;
+            direct.arm=tap.relay;
+            filter(direct,t.key);
+        }
+    }
     for(auto& u:s.deposits){
         auto& key=s.assets.at(u.chest).net;
         filter(u,key);

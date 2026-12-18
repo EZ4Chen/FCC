@@ -374,7 +374,7 @@ struct Mapping {
     void pairFluids(vector<int>& paired,int depth,const Partition& choice);
     optional<Bank> recycleRow(const Row& row,int first,int n,bool narrow)const;
     Bank discharge(int id)const;
-    optional<Bank> stageInputs(int id,const vector<string>& keys)const;
+    optional<Bank> stageTransfers(int id,const vector<string>& keys)const;
     void addCharge(Bank& b,int id,const string& key,int amount,int f,Point hand,Point box,Point marker,Point end)const{
         const Hardware::Arm* arm=nullptr;
         for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.filters>0&&(!p.requester||a.wire>=sqrt(1.25))){
@@ -1007,7 +1007,7 @@ struct Mapping {
     // outer belts only after all four near belts have been allocated.
     Bank cell(int id,const vector<string>& pins)const{
         if(pins.size()>8)return terminalCell(id,pins);
-        if(auto staged=stageInputs(id,pins))return move(*staged);
+        if(auto staged=stageTransfers(id,pins))return move(*staged);
         Bank b;
         int z=p.module(id).size;
         b.size={z+6,z+6};

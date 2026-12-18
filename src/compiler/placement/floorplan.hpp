@@ -139,12 +139,13 @@ public:
             clearance.push_back(pad);
         }
         map<string,set<int>> adj;
-        map<string,int> inlets;
+        map<string,int> inlets,outlets;
         set<string> fluids;
         for(int i=0;i<count;i++)for(auto& t:m.banks[i].tracks){
             adj[t.key].insert(i);
             if(t.dir<0)fluids.insert(t.key);
             else if(t.separateInlet&&t.rate()<0)++inlets[t.key];
+            else if(t.separateOutlet)++outlets[t.key];
         }
         // Reserve access on the physical edges, and include *both* fixed
         // borders of every pass-through in the wire-length estimate.
@@ -179,11 +180,11 @@ public:
                 int d=(m.p.outDir(key)+2)%4;
                 space[d]=max(space[d],m.p.retention.contains(key)&&fluids.contains(key)?5:3);
                 side=1<<d;
-                if(m.p.surplus.contains(key)){
-                    side|=8|(m.p.topSurplus?4:1);
+                if(m.p.surplus.contains(key)||outlets.contains(key)){
+                    if(m.p.surplus.contains(key))side|=8|(m.p.topSurplus?4:1);
                     bool pipe=fluids.contains(key);
                     int n=max(1,int(ceil((m.p.outgoing(key)-eps)/(pipe?fluidPortRate:m.p.hw.lane()))));
-                    mouths[d]+=pipe?2*n:n;
+                    mouths[d]+=pipe?2*n:max(n,outlets[key]);
                 }
             }
             if(terminals.size()>2||(edge<0&&side!=2)||(edge>0&&side!=8)){

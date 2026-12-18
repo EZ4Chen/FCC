@@ -566,7 +566,7 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 // Several independent pickups sustain a single fast chest
                 // transfer. A tap parallel to a belt end cannot gather as
                 // quickly as one across a straight belt.
-                if(tap.relay>=0&&both&&-tap.amount>arm.armRate(p.hw,false,k)+eps)tier=maxTier;
+                if(tap.relay>=0&&abs(tap.amount)>arm.armRate(p.hw,false,k)+eps)tier=maxTier;
                 while(tier<maxTier&&abs(tap.amount)>arm.movingRate(p.hw,k,tier,both&&tap.amount<0)+eps)++tier;
             }
             for(int i:tracks)s.tracks[i].tier=tier;
@@ -635,11 +635,16 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 // Local supply follows the station order. In a common strip a
                 // later stop can use spare capacity on any earlier feeder.
                 size_t next=feeds.size();
-                if(boundary<0&&p.surplus.contains(k)){
-                    for(size_t j=0;j<feeds.size();++j)if(feeds[j].rate+q<=cap+eps&&
-                            (next==feeds.size()||feeds[j].rate>feeds[next].rate))next=j;
-                }else if(next&&!t.separateInlet&&!s.tracks[feeds.back().tracks.front()].separateInlet&&
-                         feeds.back().rate+q<=cap+eps)--next;
+                auto fits=[&](const Feed& feed){
+                    auto& first=s.tracks[feed.tracks.front()];
+                    return !first.separateInlet&&!first.separateOutlet&&feed.rate+q<=cap+eps;
+                };
+                if(!t.separateInlet&&!t.separateOutlet){
+                    if(boundary<0&&p.surplus.contains(k)){
+                        for(size_t j=0;j<feeds.size();++j)if(fits(feeds[j])&&
+                                (next==feeds.size()||feeds[j].rate>feeds[next].rate))next=j;
+                    }else if(next&&fits(feeds.back()))--next;
+                }
                 if(next==feeds.size())feeds.emplace_back();
                 feeds[next].tracks.push_back(id);
                 feeds[next].rate+=q;

@@ -697,7 +697,7 @@ struct Tap {
     // This pickup and its partner are the two mouths under a shared field.
     // Machine identity survives rotating a bank and reversing its track.
     int across=-1;
-    int relay=-1; // a shared direct arm between an input chest and this machine
+    int relay=-1; // a shared direct arm between a staging chest and this machine
     bool bridges(const Tap& z)const{
         return machine>=0&&z.machine>=0&&(across==z.machine||z.across==machine);
     }
@@ -729,7 +729,7 @@ struct Track {
     // In a three-belt face the long arm stands on the near lane.
     // The two tiles next to the pickups are its underground mouths.
     bool underArms=false;
-    bool separateInlet=false;
+    bool separateInlet=false,separateOutlet=false;
     bool tunnel(Point a,Point z)const{return underArms&&distance(a,z)>=4;}
     double rate()const{double v=0;for(auto& t:taps)v+=t.amount;return v;}
     Point start()const{return mate>=0?feed:enterOnTap?taps.front().p:taps.front().p-delta[dir];}

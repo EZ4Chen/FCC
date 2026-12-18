@@ -74,6 +74,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
     for(auto& c:s.circuits)if(!c.fluid){
         map<Point,double> taps;
         map<Point,int> requiredGrade;
+        bool stagedOutput=false;
         double downstream=c.output;
         int sources=0;
         bool exporting=c.output>0&&!c.input&&!p.retention.contains(c.key)&&
@@ -140,7 +141,10 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
                 auto& grade=requiredGrade[u.p];
                 grade=max(1,grade);
                 bool intake=c.input>0&&s.tracks[id].mate<0&&u.amount<0;
-                if(intake&&u.relay>=0)grade=c.tier;
+                if(u.relay>=0){
+                    grade=c.tier;
+                    stagedOutput|=u.amount>0;
+                }
                 while(grade<c.tier&&abs(u.amount)>arm.movingRate(p.hw,c.key,grade,intake)+eps)++grade;
             }
         }
@@ -170,7 +174,9 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
                     else load-=it->second;
                 }
                 // Reserve the installed inlet speed all the way to the next site.
-                if(through||((c.input||c.output)&&a.p==c.boundary))grade=portTier;
+                // A slower belt just after a chest backs a whole grab
+                // up onto the drop tile and stalls both parallel arms.
+                if(through||stagedOutput||((c.input||c.output)&&a.p==c.boundary))grade=portTier;
                 if(auto it=requiredGrade.find(a.p);it!=requiredGrade.end())grade=max(grade,it->second);
                 demand[id]=max(demand[id],grade);
                 if(a.kind==1){

@@ -40,6 +40,11 @@ inline Bank Mapping::discharge(int id)const{
     auto pickup=p.hw.pick(input,intake,1,false,m.filtered.contains(input));
     int count=max(1,int(ceil(intake/pickup.rate-eps)));
     if(!m.freshness.empty()||(m.draw.empty()&&(count>m.dimensions.y||(outputs.size()>2&&!transferFor(2,2))))){
+        if(m.draw.empty()&&m.freshness.empty()){
+            vector<string> keys;
+            for(auto& pin:m.pins)keys.push_back(pin.key);
+            if(auto staged=stageTransfers(id,keys))return move(*staged);
+        }
         // Avoid holding perishable products in a sorting queue. High
         // transfer rates also need independent runs instead of a relay.
         struct Run {string key;double rate;int hands;Hardware::Pick pick;};

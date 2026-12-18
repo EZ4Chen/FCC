@@ -181,6 +181,16 @@ void exercise(const J& hw){
             }
         }
         check(pickups>=2,"parallel discharge must divide high-rate products");
+        rapid["ports"]={pin("feed",-2),pin("a",50),pin("b",25),pin("c",50),pin("d",50)};
+        split["nets"]={{"feed",item(2.)},{"a",item(0,50.)},{"b",item(0,25.)},{"c",item(0,50.)},{"d",item(0,50.)}};
+        auto staged=run(split);
+        boxes=outputs=0;
+        for(auto& e:staged.layout.at("entities")){
+            boxes+=e.at("name")=="wooden-chest";
+            outputs+=e.value("use_filters",false);
+        }
+        check(boxes==7&&outputs>=3*boxes&&staged.layout.at("startup").empty(),
+              "parallel output chests must filter both sides without any initial stock");
         rapid["crafts"]=.8;
         rapid["ports"]={pin("feed",-1),pin("feed",.25,.25)};
         split["nets"]={{"feed",item(.6)}};
@@ -587,6 +597,14 @@ void exercise(const J& hw){
         auto fast=run(aging);
         check(fast.layout.at("machines").size()==1&&!fast.summary.contains("cleanup")&&
               fast.summary.at("targets").at("ore")==20,"multi-face maturation lost the conversion target");
+        aging["nets"]["culture"]["supply"]=40.;
+        aging["nets"]["ore"]["demand"]=40.;
+        aging["modules"][0]["crafts"]=40.;
+        auto full=run(aging);
+        int mixed=0;
+        for(auto& e:full.layout.at("entities"))if(e.contains("filters")&&e.at("filters").size()==2)++mixed;
+        check(full.layout.at("machines").size()==1&&mixed==6&&!full.summary.contains("cleanup")&&
+              full.summary.at("targets").at("ore")==40,"matured items must also pass the inlet relay filters");
     }
     {
         auto heavy=ir;
