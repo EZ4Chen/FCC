@@ -148,6 +148,19 @@ void exercise(const J& hw){
             return J{{"index",index},{"direction",0},{"filter",name},{"role",role},{"x",x},{"y",y},{"categories",{"default"}}};
         };
         {
+            auto fast=ir;
+            auto process=op("expand",1,1.,1.,{pin("liquid",-2000),pin("vapor",4000)});
+            process["fluid_ports"]={pipe(1,1.5,-.5,"liquid","input"),pipe(2,1.5,3.5,"vapor","output")};
+            fast["modules"]=J::array({process});
+            fast["nets"]={{"liquid",water},{"vapor",steam}};
+            fast["nets"]["liquid"]["supply"]=2000;
+            fast["nets"]["vapor"]["demand"]=4000;
+            auto fastResult=run(fast);
+            check(fastResult.layout.at("ports").size()==6,"parallel external fluid mouths");
+            for(auto& port:fastResult.layout.at("ports"))
+                check(port.at("required_rate")==1000&&port.at("rate")==1200,"header must respect each inlet rating");
+        }
+        {
             auto split=ir;
             auto a=op("cool",1,1.,1.,{pin("steam|165",-1),pin("water",1)});
             auto b=op("hot",1,1.,1.,{pin("steam|500",-1),pin("ash",1)});
@@ -157,14 +170,14 @@ void exercise(const J& hw){
             auto high=low;high["temperature"]=500;
             split["modules"]={a,b};
             split["nets"]={{"steam|165",low},{"steam|500",high},{"water",item(0,1)},{"ash",item(0,1)}};
-            auto result=run(split);
+            auto splitResult=run(split);
             int inlets=0;
-            for(auto& port:result.layout.at("ports"))if(port.at("role")=="input"){
+            for(auto& port:splitResult.layout.at("ports"))if(port.at("role")=="input"){
                 auto& n=split.at("nets").at(fcc::str(port.at("net")));
                 check(port.at("item")=="steam"&&port.at("temperature")==n.at("temperature"),"lost inlet temperature");
                 ++inlets;
             }
-            check(inlets==2&&result.summary.at("fluid_networks").size()==2,"merged independent steam networks");
+            check(inlets==2&&splitResult.summary.at("fluid_networks").size()==2,"merged independent steam networks");
         }
         {
             auto share=ir;
@@ -201,11 +214,11 @@ void exercise(const J& hw){
             self["nets"]["ore"]=item(.5);
             self["nets"]["plate"]=item(0,.5);
             self["objectives"]["custom-electric-power"]=9925000.;
-            auto result=run(self);
-            auto& grid=result.summary.at("services").at("custom-electric-power");
+            auto selfResult=run(self);
+            auto& grid=selfResult.summary.at("services").at("custom-electric-power");
             check(grid.at("internal")==75000&&grid.at("planned")==9925000&&
                   std::abs(grid.at("gross").get<double>()-1e7)<.001&&grid.at("minimum_shortfall")>=2500&&
-                  result.summary.at("emissions_per_minute").at("custom-pollution")==2,
+                  selfResult.summary.at("emissions_per_minute").at("custom-pollution")==2,
                   "net generation, idle drain or emissions omitted");
         }
         // A rotated 3x5 engine can meet the bottom of a 13x36 floor.

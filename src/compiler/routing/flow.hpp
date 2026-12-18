@@ -112,7 +112,7 @@ Balance solve_static(ProductionView v){
         if(c.fluid){
             // A connected pipe is a shared volume. The ordering used by the
             // balance ledger does not define serial cuts as it does on a belt.
-            double rate=max(c.input,c.output);
+            double rate=max(c.input,c.output)/c.mouths();
             if(rate>fluidPortRate+eps)throw Blocked("fluid port capacity",-1,c.key);
             result.peak=max(result.peak,rate/fluidPortRate);
             // A tap can serve a series of connected machines. The installed
@@ -536,7 +536,6 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 };
                 for(int id:points){
                     double q=abs(s.tracks[id].rate());
-                    if(q>fluidPortRate+eps)throw Blocked("header exceeds fluid port rating",s.tracks[id].group,k);
                     if(!group.empty()&&load+q>fluidPortRate+eps)flush();
                     group.push_back(id);load+=q;
                 }

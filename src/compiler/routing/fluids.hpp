@@ -85,7 +85,14 @@ struct FluidGraph {
         }
         for(auto& c:s.circuits)if(c.fluid&&(c.input||c.output)){
             int tap=pipes.at(c.path.at(c.outletPump>=0?1:0));
-            terminals.push_back({tap,-1,c.input-c.output});
+            require(c.parallel.size()+1==size_t(c.mouths()),"missing fluid boundary mouths");
+            double rate=(c.input-c.output)/c.mouths();
+            terminals.push_back({tap,-1,rate});
+            for(auto q:c.parallel){
+                int other=pipes.at(tiles.at(q));
+                require(root(other)==root(tap),"isolated fluid boundary mouth");
+                terminals.push_back({other,-1,rate});
+            }
         }
     }
     // Balancing the planned flows is insufficient when a faster consumer

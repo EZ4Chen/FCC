@@ -486,8 +486,7 @@ struct Mapping {
                         if(abs(p.boundary.at(x.key))>fluidPortRate+eps){
                             double peak=0;
                             for(int id:ids)peak=max(peak,abs(graph.fluidRate(p,id,x)));
-                            if(peak>fluidPortRate+eps)throw Blocked("fluid port capacity",-1,x.key);
-                            if(peak>eps)length=min(length,int(min(double(length),(fluidPortRate+eps)/peak)));
+                            if(peak>eps)length=min(length,max(1,int(min(double(length),(fluidPortRate+eps)/peak))));
                         }
                         continue;
                     }
@@ -928,33 +927,47 @@ struct Mapping {
     Bank terminalCell(int id,vector<string> keys)const{
         auto& m=p.module(id);
         if(m.size<3||!m.draw.empty()||!m.charge.empty()||feeds.split(id)||keys.size()>12||
-           ranges::any_of(m.pins,[](auto& pin){return pin.fluid||pin.amount>0;}))
+           ranges::any_of(m.pins,[](auto& pin){return pin.fluid;}))
             throw Blocked("face capacity",-1,m.key);
         auto dedicated=[&](auto& k){
-            return p.perish.contains(k)||p.entry(k).through||p.retention.contains(k)||graph.consumers.at(k)>1;
+            return graph.rate(p,id,k)>0||p.perish.contains(k)||p.entry(k).through||p.retention.contains(k)||graph.consumers.at(k)>1;
         };
-        stable_partition(keys.begin(),keys.end(),dedicated);
+        stable_partition(keys.begin()+4,keys.end(),dedicated);
         Bank b;
         int z=m.size,n=int(keys.size());
         b.size={z+8,z+8};
         b.devices.push_back({id,{{4,4},0,graph.load[id]}});
+        vector<int> outer;
         for(int face=0;face<4;++face){
-            Point pos=b.position({{},face},{4,3});
             auto& key=keys[face];
             double q=graph.rate(p,id,key);
-            int arm=int(b.assets.size());
-            b.assets.push_back(Asset::straight(pos,p.hw.pick(key,q,1,false,m.filtered.contains(key)),face,key));
-            b.tracks.push_back({key,-1,(face+1)%4,0,{{id,pos+delta[face],q,arm}}});
-            pos=b.position({{},face},{3+z,3});
+            auto pick=p.hw.pick(key,q,1,false,m.filtered.contains(key));
+            int count=max(1,int(ceil(abs(q)/pick.rate-eps)));
+            if(count>z)throw Blocked("face capacity",-1,key);
+            if(count<z)outer.push_back(face);
+            auto& track=b.tracks.emplace_back(Track{key,-1,(face+1)%4,0,{}});
+            for(int i=0;i<count;i++){
+                auto pos=b.position({{},face},{4+i,3});
+                track.taps.push_back({id,pos+delta[face],q/count,int(b.assets.size())});
+                b.assets.push_back(Asset::straight(pos,pick,(face+(q>0?2:0))%4,key));
+            }
+        }
+        int lanes=int(outer.size()),paired=n-4-lanes;
+        if(paired>lanes)throw Blocked("face capacity",-1,m.key);
+        for(int i=0;i<lanes;++i){
+            int face=outer[i];
+            Point pos=b.position({{},face},{3+z,3});
             Point tap=pos+delta[face]*2;
-            arm=int(b.assets.size());
-            auto& a=keys[4+face];double qa=graph.rate(p,id,a);
-            if(face>=n-8){
-                b.assets.push_back(Asset::straight(pos,p.hw.pick(a,qa,2,false,m.filtered.contains(a)),face,a));
+            int arm=int(b.assets.size());
+            auto& a=keys[4+i];double qa=graph.rate(p,id,a);
+            if(i<lanes-paired){
+                auto pick=p.hw.pick(a,qa,2,false,m.filtered.contains(a));
+                if(abs(qa)>pick.rate+eps)throw Blocked("face capacity",-1,a);
+                b.assets.push_back(Asset::straight(pos,pick,(face+(qa>0?2:0))%4,a));
                 b.tracks.push_back({a,-1,(face+1)%4,0,{{id,tap,qa,arm}}});
                 continue;
             }
-            auto& c=keys[8+face];double qc=graph.rate(p,id,c);
+            auto& c=keys[4+paired+i];double qc=graph.rate(p,id,c);
             auto pick=Asset::sharedPickup(p.hw,a,qa,c,qc);
             if(dedicated(a)||dedicated(c)||!pick.arm)throw Blocked("no feasible terminal pair",-1,m.key);
             b.assets.push_back(Asset::straight(pos,pick,face,a));
@@ -1040,7 +1053,8 @@ struct Mapping {
                     face=part%4;far=part>=4;
                     if(occupied[face]==z)continue;
                     arm=p.hw.pick(key,partRate,far?2:1,false,filtered);
-                    count=arm.taps(partRate,z-occupied[face]);
+                    int needed=max(1,int(ceil(abs(partRate)/arm.rate-eps)));
+                    count=(pieces>1||pins.size()>4||part>=4)?min(z-occupied[face],needed):arm.taps(partRate,z-occupied[face]);
                     if(count>=1&&abs(partRate)<=count*arm.rate+eps)break;
                 }
                 if(part>=8)throw Blocked("face capacity",-1,key);
@@ -1059,7 +1073,26 @@ struct Mapping {
         for(auto& [key,amount]:m.charge){
             int f=0;
             while(f<4&&occupied[f])++f;
-            if(f>=4)throw Blocked("no free face for startup charge",-1,key);
+            if(f>=4){
+                // A fluid socket or a partial belt face may still have a
+                // free adjacent pickup. Reserve its real tiles, not a side.
+                auto free=[&](Point q){
+                    return ranges::none_of(b.assets,[&](auto& a){return a.p==q;})&&
+                           ranges::none_of(b.tracks,[&](auto& t){return ranges::any_of(t.taps,[&](auto& u){return u.p==q;});})&&
+                           ranges::none_of(b.charges,[&](auto& c){return ranges::any_of(c.equipment,[&](auto& a){return a.p==q;});});
+                };
+                bool placed=false;
+                for(int d=0;d<4&&!placed;++d)for(int i=0;i<z&&!placed;++i){
+                    auto pos=[&](int x,int y){return b.position({{},d},{3+x,y});};
+                    auto hand=pos(i,2),box=pos(i,1),mark=pos(i,0),end=pos(i,1);
+                    if(p.requester){mark=pos(i?i-1:1,1);end=pos(i?i-1:1,2);}
+                    if(!free(hand)||!free(box)||!free(mark)||!free(end))continue;
+                    addCharge(b,id,key,amount,d,hand,box,mark,end);
+                    placed=true;
+                }
+                if(!placed)throw Blocked("no free face for startup charge",-1,key);
+                continue;
+            }
             occupied[f]=z;
             auto point=[&](int x,int y){return b.position({{},f},{x,y});};
             Point hand=point(3,2),box=point(3,1),marker=point(4,1);
@@ -1388,8 +1421,9 @@ struct Mapping {
             return cell(ids[first],solids);
         }
         if(n==1&&row.via.empty()&&z>=3&&feeds.split(ids[first]))return cell(ids[first],solids);
-        if(n==1&&liquids==1&&z>=3&&(solids.size()>=4||(z>=4&&!solids.empty()&&
-           abs(graph.rate(p,ids[first],solids.front()))>min(p.hw.lane()/2,4.8*z)+eps)))
+        if(n==1&&liquids==1&&z>=3&&(solids.size()>=4||(!solids.empty()&&
+           (abs(graph.rate(p,ids[first],solids.front()))>min(p.hw.lane()/2,4.8*z)+eps||
+            (solids.size()>1&&abs(graph.rate(p,ids[first],solids[1]))>p.hw.limit(2,solids[1])+eps)))))
             return cell(ids[first],solids);
         if(n==1&&!liquids&&row.via.empty()&&z>=3&&
            (solids.size()>4||abs(graph.rate(p,ids[first],solids.front()))>4.8+eps||

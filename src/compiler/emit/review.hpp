@@ -175,7 +175,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         auto* load=demand?&(*demand)[c.key]:nullptr;
         if(load){
             ++load->circuits;
-            if(c.fluid)load->peak=max(load->peak,max(c.input,c.output)/fluidPortRate);
+            if(c.fluid)load->peak=max(load->peak,max(c.input,c.output)/(c.mouths()*fluidPortRate));
         }
         map<int,int> index;
         int tail=c.tracks.back();
@@ -560,7 +560,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             int id=ids.at(c.boundary);
             J port={{"item",c.key},{"role",c.input?"input":"output"},{"edge",edgeName[c.input?c.inward:(c.inward+2)%4]},
                     {"entity_id",to_string(id)},{"position",entities.at(id-1).at("position")},
-                    {"required_rate",required+c.output}};
+                    {"required_rate",(required+c.output)/c.mouths()}};
             if(c.input){
                 if(c.marker>=0){
                     int marker=c.marker+first;
@@ -588,6 +588,13 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             else{auto& kit=p.hw.belts.at(c.tier);
                 port["loader"]=kit.loader;port["rate"]=floor(kit.loaderSpeed)==kit.loaderSpeed?J(int(kit.loaderSpeed)):J(kit.loaderSpeed);}
             ports.push_back(port);
+            for(auto q:c.parallel){
+                auto other=ids.at(q);
+                port["entity_id"]=to_string(other);
+                port["position"]=entities.at(other-1).at("position");
+                port.erase("marker_id");
+                ports.push_back(port);
+            }
         }
     }
     J startWires=J::array();

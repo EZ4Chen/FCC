@@ -164,6 +164,7 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
             put(c,c.boundary);
             put(c,c.boundary-delta[c.inward]*(c.outletPump>=0?3:1));
         }
+        for(auto q:c.parallel)for(int j=0;j<=(c.input?c.span+1:0);++j)put(c,q+delta[c.inward]*j);
         for(auto& fill:s.fills)if(fill.key==c.key)put(c,fill.tap);
         for(int id:c.tracks){
             auto& t=s.tracks[id];

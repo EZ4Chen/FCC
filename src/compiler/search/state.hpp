@@ -461,7 +461,7 @@ struct Problem {
             bool perishable=ranges::any_of(inputs,[&](auto& pin){return perish.contains(pin.key);})||!m.freshness.empty();
             for(const auto& pin:outputs)
                 if(perishable||outputs.size()>1||inventory||m.draw.contains(pin.key))m.filtered.insert(pin.key);
-            int faces=m.single?4:m.size>=3?(outputs.empty()?12:7):2;
+            int faces=m.single?4:m.size>=3?12-int(outputs.size()):2;
             int exports=int(ranges::count_if(outputs,[](auto& pin){return pin.amount>0;}));
             if((exports>1&&inputs.size()+outputs.size()>6)||int(inputs.size())>faces)
                 throw Blocked("unsupported solid faces "+m.key);
@@ -710,6 +710,15 @@ struct Circuit {
     // retains upstream and downstream connections, including a join.
     vector<Branch> branches;
     int outletPump=-1;
+    // The boundary rate applies per physical pipe mouth. The same header
+    // can serve several mouths even when it terminates at a single machine.
+    vector<Point> parallel;
+    int mouths()const{
+        if(!fluid)return 1;
+        auto n=ceil((max(input,output)-eps)/fluidPortRate);
+        if(n>4096)throw Blocked("insufficient boundary space",-1,key);
+        return max(1,int(n));
+    }
     const Branch* branchAt(int id)const{
         for(auto& v:branches)if(v.splitter==id)return &v;
         return nullptr;

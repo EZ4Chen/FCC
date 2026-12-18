@@ -438,6 +438,27 @@ struct Board {
         }
         protectOutletGaps(p,s);
         reserveInputs(p,s);
+        for(auto& c:s.circuits)if(c.fluid&&c.mouths()>1){
+            if(c.outletPump>=0)throw Blocked("fluid port capacity",-1,c.key);
+            c.parallel.clear();
+            int side=c.input?c.inward:(c.inward+2)%4;
+            int lane=laneAt(c.boundary,side);
+            int left=c.mouths()-1;
+            // Even a single extra inlet must join the plain pipe behind
+            // the primary underground pair. An outlet joins at the edge.
+            for(int sign:{1,-1})for(int i=1;left;i++){
+                int line=lane+sign*i;
+                if(line<1||line+1>=s.lanes(side))break;
+                auto q=s.edge(side,line);
+                int depth=c.input?c.span+1:0;
+                bool clear=true;
+                for(int j=0;j<=depth;++j)if(wall[index(q+delta[side]*j)]){clear=false;break;}
+                if(!clear)break;
+                for(int j=0;j<=depth;++j)claim(q+delta[side]*j);
+                c.parallel.push_back(q);--left;
+            }
+            if(left)throw Blocked("insufficient boundary space",-1,c.key);
+        }
         for(auto& [key,temperature]:p.primingFluids){
             auto circuit=ranges::find(s.circuits,key,&Circuit::key);
             require(circuit!=s.circuits.end()&&circuit->fluid&&circuit->input==0,"invalid priming network");
