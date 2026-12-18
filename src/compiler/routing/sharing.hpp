@@ -313,7 +313,7 @@ void emitFeedMeters(const Problem& p,const FactoryState& s,int first,J& layout){
     for(auto& m:s.meters){
         const auto& q=m.share;
         auto& key=s.assets.at(q.arrivals).net;
-        J item={{"type","item"},{"name",key}};
+        J item={{"type","item"},{"name",key},{"quality",p.itemQuality(key)}};
         for(auto [i,mode]:{pair{q.arrivals,0},pair{q.stock,1}})
             control(i)={{"circuit_read_hand_contents",true},{"circuit_contents_read_mode",mode}};
         for(auto [id,factor]:{pair{m.credit,q.part},pair{m.debit,-q.total}})

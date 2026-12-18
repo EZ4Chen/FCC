@@ -128,6 +128,7 @@ Plan Compiler::prepare(const J& snapshot)const{
         string name=n.value("prototype",key);
         n["stack_base"]=reference.contains(name)?reference.at(name):n.at("stack_size");
     }
+    resolveQualities(ir);
     validate(ir);
     if(report&&snapshot.contains("settings"))ir=fcc::apply(ir,snapshot.at("settings"));
     J form=prepareForm(ir,catalog);

@@ -2,6 +2,7 @@
 #include <fcc/model.hpp>
 #include <fcc/model/beacons.hpp>
 #include <fcc/model/probability.hpp>
+#include "quality.hpp"
 #include <thread>
 #include <format>
 
@@ -10,7 +11,7 @@ namespace {
 constexpr int machineLimit=4096;
 constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
     "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
-    "reliability","risk_horizon","planet","stack_multipliers","belt_stacks"};
+    "reliability","risk_horizon","planet","stack_multipliers","belt_stacks","material_qualities"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
     {"samples",2,2,32},{"workers",2,1,16},{"passes",32,1,512}};
@@ -227,7 +228,7 @@ void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
-             "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers","belt_stacks"},fcc::tr("生产 IR","Production IR"));
+             "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers","belt_stacks","material_qualities"},fcc::tr("生产 IR","Production IR"));
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
@@ -333,7 +334,7 @@ void validate(const J& ir){
         }
         if(v.contains("spoil")){
             auto& life=v.at("spoil");
-            keys(life,{"ticks","result","result_stack","trigger","hatch"},fcc::tr("易腐物料 ","Perishable material: ")+k);
+            keys(life,{"ticks","result","result_stack","result_quality","trigger","hatch"},fcc::tr("易腐物料 ","Perishable material: ")+k);
             ensure(!fluid&&life.at("trigger").is_boolean(),fcc::tr("无效的过期行为 ","Invalid expiry behavior: ")+k);
             number(life.at("ticks"),1,INT_MAX,fcc::tr("保质期 ","Shelf life: ")+k);
             if(life.contains("result")){
@@ -635,8 +636,10 @@ static J graphSize(const J& ir){
                 {"signal_mode",ir.value("signals","auto")}}},
             {"machines",machines},{"machine_limit",machineLimit},{"machine_ports",ports},{"machine_area",area}};
 }
+void resolveQualities(J& ir){MaterialGrades(ir).assign(ir);}
 J prepareForm(const J& ir,const Catalog& catalog){
     J form=catalog.describe(ir),settings=J::object();
+    MaterialGrades(ir).describe(form,ir);
     // Describe the actual set, including research configurations with
     // non-contiguous rings. "reach" is still the prototype default.
     for(auto& arm:form.at("options").at("arms"))if(arm.contains("vectors")){
@@ -735,6 +738,7 @@ J apply(const J& ir,const J& settings){
     else ensure(result.contains("limit"),fcc::tr("请填写每组机器上限","Specify the maximum machines per group"));
     if(result.contains("input_limits")&&result.at("input_limits")==J::object())result.erase("input_limits");
     if(!result.contains("packing"))result["packing"]=result.at("regulation")=="quota"?"standard":"topology";
+    resolveQualities(result);
     protectLiquids(result);
     validate(result);
     return result;

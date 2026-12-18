@@ -99,6 +99,24 @@ void exercise(const J& hw){
         high["modules"]=J::array({op("part",1,1.,1.,{pin("feed",-1),pin("part",1)})});
         high["modules"][0]["quality"]="rare";
         high["nets"]={{"feed",item(1.)},{"part",item(0,1.)}};
+        {
+            auto fixed=high;
+            for(auto& net:fixed.at("nets"))
+                net["quality_options"]={{"normal",{{"level",0}}},{"rare",{{"level",2}}}};
+            for(auto q:{"normal","rare"})
+                fixed["modules"][0]["quality_modes"][q]["items"]={{"feed",q},{"part",q}};
+            fixed["material_qualities"]={{"feed","rare"}};
+            auto rare=run(fixed);
+            check(rare.summary.at("material_qualities").at("part")=="rare"&&
+                  rare.layout.at("entities").at(0).at("recipe_quality")=="rare","recipe grade did not reach its product");
+            fixed["material_qualities"]["part"]="normal";
+            bool conflict=false;
+            try{run(fixed);}catch(const fcc::Issue& e){conflict=e.code=="QUALITY_CONFLICT";}
+            check(conflict,"inconsistent grades accepted on one material path");
+            fixed["modules"][0]["quality_modes"]["rare"]["items"]["part"]="normal";
+            auto converted=run(fixed);
+            check(!converted.summary.at("material_qualities").contains("part"),"converted level ignored its actual product grade");
+        }
         auto built=run(high);
         check(built.layout.at("entities").at(0).at("quality")=="rare","machine quality lost on installation");
         high["modules"][0]["ports"][1]["qualities"]={{"normal",.95},{"uncommon",.045},{"rare",.005}};
@@ -522,6 +540,18 @@ void exercise(const J& hw){
               half.summary.at("services")==research.summary.at("services")&&half.summary.at("signals").at("links")==0&&
               half.design.at("production").at("nets").at("automation-science-pack").at("supply")==.7,
               "research correction changed the plan or ignored time in transit");
+        auto rare=farm;
+        auto& food=rare["nets"]["automation-science-pack"];
+        food["quality_options"]={{"normal",{{"level",0},{"ticks",216000},{"capacity",1}}},
+                                 {"rare",{{"level",2},{"ticks",345600},{"capacity",3},{"result_quality","rare"}}}};
+        rare["material_qualities"]={{"automation-science-pack","rare"}};
+        rare["input_limits"]={{"automation-science-pack",.5}};
+        auto higher=run(rare);
+        auto& rareLife=higher.summary.at("freshness").at("automation-science-pack");
+        double draw=higher.summary.at("inputs").at("automation-science-pack");
+        check(higher.summary.at("services")==research.summary.at("services")&&rareLife.at("lifetime_seconds")==5760&&
+              fcc::nearly(3*draw*rareLife.at("arrival").get<double>(),.7)&&higher.layout.at("ports").at(0).at("quality")=="rare",
+              "pack quality applied twice, shelf life lost or research target changed");
         farm["input_limits"]={{"automation-science-pack",1.4}};
         bool shortage=false;
         try{run(farm);}catch(const fcc::Issue& e){shortage=e.code=="FRESH_SCIENCE_CAPACITY";}
@@ -680,7 +710,7 @@ void exercise(const J& hw){
         devices["steel-chest"]={{"kind","startup-box"},{"size",{1,1}},{"slots",48},{"wire",9},
             {"qualities",{{"legendary",{{"slots",120},{"wire",9}}}}}};
         devices["medium-electric-pole"]["qualities"]["rare"]={{"radius",5.5},{"wire",13},{"circuit",13}};
-        devices["fast-inserter"]["qualities"]["rare"]={{"rotation",.064},{"extension",.16}};
+        devices["fast-inserter"]["qualities"]["rare"]={{"rotation",.064},{"extension",.16},{"watts",345000}};
         graded["allowed_devices"]={{"buffers",{"steel-chest@legendary"}},{"poles",{"medium-electric-pole@rare"}},
                                    {"arms",{"fast-inserter@rare","long-handed-inserter"}}};
         auto built=run(graded);
@@ -693,6 +723,7 @@ void exercise(const J& hw){
             if(id=="medium-electric-pole"&&e.at("quality")=="rare")++poles;
         }
         check(chests&&arms&&poles,"installed logistics quality lost");
+        check(built.summary.at("rated_power").at("logistics")>=345000.*arms,"missing power for quality inserters");
         for(auto& r:built.summary.at("retention"))if(r.contains("boxes"))
             check(r.at("capacity")==r.at("boxes").size()*120*100,"incorrect graded slot count");
         graded["allowed_devices"]["buffers"].push_back("wooden-chest");
@@ -703,6 +734,16 @@ void exercise(const J& hw){
     auto smaller=run(small);
     for(auto& r:smaller.summary.at("retention"))if(r.at("material")=="salt")
         check(r.at("boxes").size()>=3&&r.at("stop_at")>=217,"storage ignored box capacity");
+    {
+        auto tiny=small;
+        tiny["stack_multipliers"]={{"salt",.3}};
+        auto bank=run(tiny);
+        bool expanded=false;
+        for(auto& r:bank.summary.at("retention"))if(r.at("material")=="salt")
+            expanded=r.at("boxes").size()>7&&r.at("chest").at("per_slot")==30&&
+                r.at("capacity")==r.at("boxes").size()*30&&r.at("stop_at")>=217;
+        check(expanded,"storage was capped at seven boxes or ignored the planned slot limit");
+    }
     // Both outputs first go through a conversion. The return path
     // starts with the usable seed, not the unprocessed rare ingredient.
     auto indirect=ir;

@@ -78,6 +78,9 @@ return Locale.view(function(tr,lang)
     end
     c.rules=f.input_rules or {}
     c.limits={}
+    c.grades={}
+    for k,g in pairs(c.form.quality_groups or {}) do c.grades[k]=g.selected end
+    c.show_grades=f.material_qualities~=nil
     c.stacks={}
     for k,q in pairs(f.stack_multipliers or {}) do c.stacks[k]=tostring(q) end
     c.layers={}
@@ -278,6 +281,26 @@ return Locale.view(function(tr,lang)
       end
     end
     label(parent,edge_hint(c.rules),W.DIM,w).name="edge_hint"
+    if c.form.quality_groups then
+      parent.add{type="checkbox",caption=tr("物料与配方品质","Material and recipe quality"),state=c.show_grades,tags={cc="show_grades"}}
+      if c.show_grades then
+        label(parent,tr("共用配方品质的物料一起选择，研究中心可逐种选择科技包品质。研究目标保持不变。","Linked items share recipe quality. Choose lab pack quality independently. Research targets stay fixed."),W.DIM,w)
+        for _,k in ipairs(keys(c.form.quality_groups)) do
+          local g=c.form.quality_groups[k]
+          local choices={}
+          for _,q in ipairs(g.choices) do choices[#choices+1]={q,title("quality",q)} end
+          local caption={"",title("item",k)}
+          if #g.items>1 then caption[#caption+1]="  +"..(#g.items-1) end
+          local e=select_one(parent,caption,choices,c.grades[k],{cc="material_grade",key=k})
+          e.enabled=not g.locked
+          if #g.items>1 then
+            local names={}
+            for _,id in ipairs(g.items) do names[#names+1]=id end
+            e.tooltip=table.concat(names,", ")
+          end
+        end
+      end
+    end
     if c.form.stacks then
       parent.add{type="checkbox",caption=tr("物品堆叠与传送带层数","Inventory and belt stacks"),state=c.show_stacks,tags={cc="show_stacks"}}
       if c.show_stacks then
@@ -436,6 +459,8 @@ return Locale.view(function(tr,lang)
     elseif a=="single" then c.devices[k]={[value]=true}
     elseif a=="limit" then f.limit=tonumber(e.text)
     elseif a=="input_limit" then c.limits[k]=e.text~="" and e.text or nil
+    elseif a=="show_grades" then c.show_grades=e.state refresh=true
+    elseif a=="material_grade" then c.grades[k]=value
     elseif a=="show_stacks" then c.show_stacks=e.state refresh=true
     elseif a=="belt_layers" then c.layers[k]=e.text~="" and e.text or nil
     elseif a=="stack_multiplier" then c.stacks[k]=e.text~="" and e.text or nil
@@ -510,6 +535,12 @@ return Locale.view(function(tr,lang)
       local seconds=tonumber(c.horizon)
       if not seconds or seconds<1 or seconds>86400 or seconds%1~=0 then error(tr("库存评估时长须为 1 到 86400 秒的整数。","Enter an assessment duration of 1 to 86400 whole seconds."),0) end
       out.risk_horizon=seconds
+    end
+    for k,q in pairs(c.grades) do
+      if q~="normal" and not c.form.quality_groups[k].locked then
+        out.material_qualities=out.material_qualities or {}
+        out.material_qualities[k]=q
+      end
     end
     for k,text in pairs(c.layers) do
       local v=tonumber(text)

@@ -105,7 +105,7 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
     for(auto& [key,r]:p.retention)if(!r.fluid){
         auto& v=result.at(key);
         require(!v.boxes.empty()&&r.exported==!v.external.empty(),"missing stock reader or outlet "+key);
-        int64_t capacity=int64_t(v.boxes.size())*p.buffer.slots*r.stack;
+        int64_t capacity=int64_t(v.boxes.size())*p.buffer.slots*p.hw.slotSizes.at(key);
         int protectedStock=r.grower.empty()?r.protectedCycle():r.margin;
         if(!r.grower.empty()){
             for(int i=0;i<int(s.machines.size());++i)if(p.module(i).key==r.grower)v.finish.insert(i+1);
@@ -186,7 +186,7 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
                 auto& arm=entities.at(id-1);
                 require(!arm.contains("control_behavior"),"competing stock controls "+key);
                 arm["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
-                    {"first_signal",{{"type","item"},{"name",key},{"quality","normal"}}},
+                    {"first_signal",{{"type","item"},{"name",key},{"quality",p.itemQuality(key)}}},
                     {"constant",value},{"comparator",cmp}}}};
             }
         };
@@ -196,7 +196,9 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
         gate(v.external,">",v.release);
         J rule={{"material",key},{"kind","item"},{"first",r.first},{"minimum",r.minimum},
                 {"cycle",r.cycle},{"working",r.working},{"margin",r.margin},{"reader",*v.boxes.begin()},{"boxes",v.boxes}};
-        rule["capacity"]=int64_t(v.boxes.size())*p.buffer.slots*r.stack;
+        rule["chest"]={{"name",p.hw.prototype(p.buffer.name)},{"quality",p.hw.quality(p.buffer.name)},
+                       {"slots",p.buffer.slots},{"per_slot",p.hw.slotSizes.at(key)}};
+        rule["capacity"]=int64_t(v.boxes.size())*p.buffer.slots*p.hw.slotSizes.at(key);
         if(!v.external.empty())rule.update(J{{"open_above",v.release},{"outlets",v.external}});
         if(!v.local.empty())rule.update(J{{"consume_above",v.threshold},{"consumers",v.local}});
         if(!v.recycle.empty())rule["recycle"]=v.recycle;
@@ -217,7 +219,7 @@ void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& contr
                     cb["read_recipe_finished"]=true;cb["recipe_finished_signal"]=event;
                 }
             }
-            J green={{"red",false},{"green",true}}, item={{"type","item"},{"name",key}};
+            J green={{"red",false},{"green",true}}, item={{"type","item"},{"name",key},{"quality",p.itemQuality(key)}};
             J enable={{"type","virtual"},{"name","signal-check"}};
             auto stock=[&](int q){
                 return J{{"first_signal",item},{"first_signal_networks",green},{"comparator",">"},{"constant",q}};

@@ -137,7 +137,10 @@ string blueprint(const J& ir,const J& layout){
     }
     size_t index=0;
     for(auto& row:layout.at("machines")){
-        if(automatic.contains(str(row.at(0))))entities.at(index).erase("recipe");
+        if(automatic.contains(str(row.at(0)))){
+            entities.at(index).erase("recipe");
+            entities.at(index).erase("recipe_quality");
+        }
         // Factorio snaps the pad on import. Shift the whole blueprint by
         // the same integral offset so its adjacent arms stay adjacent.
         if(grid>1&&row.at(0)==pad)for(auto axis:{"x","y"}){
@@ -169,11 +172,12 @@ J rating(const J& ir,const J& hardware,const J& layout,const J& towers){
     for(auto& m:ir.at("modules"))if(m.value("electric",false))
         machines+=m.at("watts").get<double>()*m.at("count").get<int>();
     if(!towers.is_null())machines+=towers.at("machine_delta_watts").get<double>();
-    map<string,double> ratings,idle;
-    for(auto group:{"arms","startup"})if(hardware.contains(group))for(auto& e:hardware.at(group))
+    map<pair<string,string>,double> ratings,idle;
+    for(auto group:{"arms","pumps","startup"})if(hardware.contains(group))for(auto& e:hardware.at(group))
         if(e.contains("watts")){
-            ratings[str(e.at("name"))]=e.at("watts");
-            idle[str(e.at("name"))]=e.value("idle_watts",0.);
+            auto key=pair{e.value("prototype",str(e.at("name"))),e.value("quality","normal")};
+            ratings[key]=e.at("watts");
+            idle[key]=e.value("idle_watts",0.);
         }
     double floor=beacons;
     // The inactive fraction of an installed machine still drains power.
@@ -188,7 +192,8 @@ J rating(const J& ir,const J& hardware,const J& layout,const J& towers){
     auto& entities=layout.at("entities");
     for(size_t i=layout.at("machines").size();i<entities.size();++i){
         auto name=str(entities[i].at("name"));
-        if(auto it=ratings.find(name);it!=ratings.end()){logistics+=it->second;floor+=idle.at(name);}
+        auto key=pair{name,entities[i].value("quality","normal")};
+        if(auto it=ratings.find(key);it!=ratings.end()){logistics+=it->second;floor+=idle.at(key);}
         else if(name=="arithmetic-combinator"||name=="decider-combinator"){
             if(ir.contains("construction")){
                 auto& placing=ir.at("construction").at("placing");
@@ -250,8 +255,13 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;
     result.summary["compiler"]=buildInfo();
-    for(auto& [k,n]:ir.at("nets").items())if(n.contains("stack_size"))
-        result.summary["stacks"][k]={{"measured",n.at("stack_size")},{"planned",retention::slotSize(ir,k)}};
+    for(auto& [k,n]:ir.at("nets").items())if(n.contains("stack_size")){
+        auto& stack=result.summary["stacks"][k];
+        stack={{"measured",n.at("stack_size")},{"planned",retention::slotSize(ir,k)}};
+        if(n.contains("stack_base"))stack["base"]=n.at("stack_base");
+        if(ir.contains("stack_multipliers")&&ir.at("stack_multipliers").contains(k))
+            stack["multiplier"]=ir.at("stack_multipliers").at(k);
+    }
     if(ir.contains("belt_stacks"))result.summary["belt_stacks"]=ir.at("belt_stacks");
     if(layout.contains("freshness"))result.summary["freshness"]=layout.at("freshness");
     if(layout.contains("heat"))result.summary["heat"]=layout.at("heat");
@@ -285,6 +295,8 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
             line["planned_machines"]=ref->at("count");
         }
     }
+    for(auto& [k,n]:ir.at("nets").items())if(n.contains("quality"))
+        result.summary["material_qualities"][k]=n.at("quality");
     map<string,map<string,double>> grades;
     for(auto& m:ir.at("modules"))for(auto& pin:m.at("ports"))
         if(pin.contains("qualities"))grades.try_emplace(str(pin.at("net")));
@@ -293,7 +305,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
             auto it=grades.find(str(pin.at("net")));
             if(it==grades.end()||pin.at("side")!="out")continue;
             double rate=m.at("crafts").get<double>()*pin.at("amount").get<double>();
-            if(!pin.contains("qualities"))it->second["normal"]+=rate;
+            if(!pin.contains("qualities"))it->second[ir.at("nets").at(it->first).value("quality","normal")]+=rate;
             else for(auto& [grade,chance]:pin.at("qualities").items())it->second[grade]+=rate*chance.get<double>();
         }
         result.summary["quality_rates"]=grades;

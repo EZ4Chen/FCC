@@ -212,7 +212,7 @@ void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layou
             int target=max(1,int(ceil(-u.amount/at.load-eps)));
             box["control_behavior"]={{"read_contents",true},{"include_in_crafting",false}};
             inlet["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
-                {"first_signal",{{"type","item"},{"name",c.key},{"quality","normal"}}},
+                {"first_signal",{{"type","item"},{"name",c.key},{"quality",p.itemQuality(c.key)}}},
                 {"constant",target},{"comparator","<"}}}};
             layout["freshness_wires"].push_back({first+u.arm,1,u.machine+1,1});
             layout["freshness"][c.key]["hatch"]["intakes"].push_back(
@@ -256,7 +256,7 @@ void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layou
             if(box.contains("control_behavior"))continue;
             entities.at(first+reader-1)["control_behavior"]={{"circuit_read_hand_contents",true},{"circuit_contents_read_mode",2}};
             box["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
-                {"first_signal",{{"type","item"},{"name",c.key}}},{"constant",target},{"comparator","<"}}}};
+                {"first_signal",{{"type","item"},{"name",c.key},{"quality",p.itemQuality(c.key)}}},{"constant",target},{"comparator","<"}}}};
             layout["freshness_wires"].push_back({first+reader,2,machine+1,2});
             info["controls"].push_back({{"machine",machine+1},{"reader",first+reader},{"below",target}});
         }

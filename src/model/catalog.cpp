@@ -259,7 +259,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
         if(box&&request)put("requester-chest","startup-box",1,2);
         if(buffer||eject||staging){
             for(auto& [key,r]:rules)if(!r.fluid)
-                ensure(r.stack>0,fcc::tr("库存反馈缺少物品堆叠数，请重新导出计划 ","Missing stack size for inventory feedback. Export the plan again for ")+key);
+                ensure(ir.at("nets").at(key).value("stack_size",0)>0,fcc::tr("库存反馈缺少物品堆叠数，请重新导出计划 ","Missing stack size for inventory feedback. Export the plan again for ")+key);
         }
         if(box&&request){
             put("passive-provider-chest","chest",1,2);

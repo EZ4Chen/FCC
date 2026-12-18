@@ -110,14 +110,14 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
     require(fluids.empty(),"missing priming valve");
 }
 
-J emitNetwork(const FactoryState& s,J& entities,int first){
+J emitNetwork(const Problem& p,const FactoryState& s,J& entities,int first){
     if(s.roboports.empty())return nullptr;
     J ports=J::array(),filters=J::array();
     for(int id:s.roboports)ports.push_back(first+id);
     map<string,int> required;
     for(auto& c:s.charges)required[c.key]+=c.count;
     for(auto& [key,n]:required)filters.push_back({{"index",filters.size()+1},{"name",key},
-        {"count",n},{"quality","normal"},{"comparator","="}});
+        {"count",n},{"quality",p.itemQuality(key)},{"comparator","="}});
     auto& tag=entities.at(first+s.providerMark-1);
     tag["control_behavior"]["sections"]["sections"]=J::array({J{{"index",1},{"filters",move(filters)}}});
     return {{"provider",s.provider+first},{"marker",s.providerMark+first},
@@ -127,7 +127,7 @@ J emitNetwork(const FactoryState& s,J& entities,int first){
 J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wires){
     J startup=J::array();
     auto mark=[&](int id,J item,int count){
-        item.update(J{{"index",1},{"count",count},{"comparator","="},{"quality","normal"}});
+        item.update(J{{"index",1},{"count",count},{"comparator","="}});
         auto& tag=entities.at(first+id-1);
         tag["control_behavior"]["sections"]["sections"]=J::array({J{{"index",1},{"filters",J::array({item})}}});
     };
@@ -137,8 +137,8 @@ J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wi
     for(auto& c:s.charges){
         auto& arm=entities.at(first+c.arm-1);
         auto& box=entities.at(first+c.box-1);
-        J item={{"name",c.key}};
-        J filter={{"index",1},{"name",c.key},{"quality","normal"},{"comparator","="}};
+        J item={{"name",c.key},{"quality",p.itemQuality(c.key)}};
+        J filter={{"index",1},{"name",c.key},{"quality",p.itemQuality(c.key)},{"comparator","="}};
         arm["use_filters"]=true;arm["filters"]=J::array({filter});
         if(!p.requester){
             mark(c.indicator,item,c.count);

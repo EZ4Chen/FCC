@@ -102,6 +102,7 @@ struct Catalog {
 struct Plan {
     J source, form;
 };
+void resolveQualities(J& ir);
 J prepareForm(const J& ir,const Catalog& catalog);
 J apply(const J& source,const J& settings);
 J searchSettings(const J& source);

@@ -375,6 +375,49 @@ local function hatch_result(expiry)
   end
 end
 
+local function spoil_quality(item,q)
+  local change=item.spoil_quality_change
+  for _=1,math.abs(change) do
+    local step=change>0 and q.next or nil
+    if change<0 then step=q.previous end
+    if not step then break end
+    q=step
+  end
+  if item.spoil_quality_max and q.level>item.spoil_quality_max.level then q=item.spoil_quality_max end
+  if item.spoil_quality_min and q.level<item.spoil_quality_min.level then q=item.spoil_quality_min end
+  return q.name
+end
+
+-- A recipe grade can differ from both the installed machine and the
+-- grades on individual ports. Keep the actual game projection for each.
+local function recipe_modes(grades,recipe,operation,proto,chance,force)
+  if #grades<2 or proto.type=="lab" then return end
+  local modes={}
+  for _,q in ipairs(grades) do
+    if q.name=="normal" or proto.type=="container" or (not operation and recipe.can_set_quality) then
+      local items,rolls={},{}
+      local valid=true
+      local function bind(k,name)
+        if items[k] and items[k]~=name then valid=false end
+        items[k]=name
+      end
+      for i,v in ipairs(recipe.ingredients) do
+        if v.type=="item" then bind(v.name,operation and q.name or recipe.get_ingredient_quality(i,q).name) end
+      end
+      for i,v in ipairs(recipe.products) do
+        if v.type=="item" then
+          local grade=operation and q.name or recipe.get_product_quality(i,q).name
+          if proto.type=="container" then grade=spoil_quality(prototypes.item[recipe.ingredients[1].name],q) end
+          bind(v.name,grade)
+          if chance>0 and v.affected_by_quality then rolls[v.name]=prototypes.quality[grade].get_roll_chances(chance,force) end
+        end
+      end
+      if valid and next(items) then modes[q.name]={items=items,rolls=next(rolls) and rolls or nil} end
+    end
+  end
+  return next(modes) and modes or nil
+end
+
 function Snapshot.capture(packed, force, tr, config)
   if not packed or not packed.top_floor then error(tr("请先选中并求解 Factory Planner 工厂。","Select and solve a Factory Planner factory first."),0) end
   config=config or {}; storage.task_sequence=(storage.task_sequence or 0)+1
@@ -390,6 +433,12 @@ function Snapshot.capture(packed, force, tr, config)
     table.sort(snapshot.ground_planets)
     for name,p in pairs(prototypes.fluid) do snapshot.fluids[name]={default_temperature=p.default_temperature,max_temperature=p.max_temperature} end
     local measure=fields(tr,packed.top_floor)
+    local grades={prototypes.quality.normal}
+    for name,q in pairs(prototypes.quality) do
+      if q.level>0 and not q.hidden and force.is_quality_unlocked(name) then grades[#grades+1]=q end
+    end
+    table.sort(grades,function(a,b) return a.level<b.level or (a.level==b.level and a.name<b.name) end)
+    if #grades>1 then snapshot.item_qualities={} end
     local function walk(floor,path)
       for index,line in ipairs(floor.lines or {}) do
         local here=path.."/"..(index-1)
@@ -421,6 +470,19 @@ function Snapshot.capture(packed, force, tr, config)
             local item=prototypes.item[id]
             snapshot.item_stack_sizes[id]=item.stack_size
             local ticks=item.get_spoil_ticks("normal")
+            if snapshot.item_qualities then
+              local info=snapshot.item_qualities[id] or {}
+              for _,q in ipairs(grades) do
+                local v=info[q.name] or {level=q.level}
+                if ticks>0 then
+                  v.ticks=item.get_spoil_ticks(q)
+                  if item.spoil_result then v.result_quality=spoil_quality(item,q) end
+                end
+                if proto.type=="lab" then v.capacity=item.get_durability(q) or item.science_capacity*q.science_capacity_multiplier end
+                info[q.name]=v
+              end
+              snapshot.item_qualities[id]=info
+            end
             if ticks>0 then
               local result=item.spoil_result
               if result then snapshot.item_stack_sizes[result.name]=result.stack_size end
@@ -503,12 +565,12 @@ function Snapshot.capture(packed, force, tr, config)
               capacity=proto.rocket_parts_storage_cap,platforms=proto.launch_to_space_platforms}
           end
           local chance=math.max(0,effects.quality or 0)
-          -- The force determines the highest unlocked tier. The recipe and
-          -- its inputs are normal even on a higher quality machine.
+          -- FP's unqualified balance uses the normal recipe as its basis.
           local chances=chance>0 and prototypes.quality.normal.get_roll_chances(chance,force) or nil
           snapshot.evaluated[here]={operation=operation,beacon=beacon,exposure=exposure,perishable=perishable,fuel=fuel,crafting_speed=speed,
             productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),research_bonus=research,
             quality_probability=chance,quality_chances=chances,planets=planets,module_slots=proto.module_inventory_size,
+            quality_modes=recipe_modes(grades,recipe,operation,proto,chance,force),
             module_inventory=lab and defines.inventory.lab_modules or defines.inventory.crafter_modules,
             peak_power_watts=peak,joules_per_craft=peak*recipe.energy/speed,
             prototype={name=proto.name,quality=machine.quality.name,type=proto.type,width=proto.tile_width,height=proto.tile_height,idle_power_watts=drain,
@@ -595,7 +657,7 @@ function Snapshot.capture(packed, force, tr, config)
   game.delete_surface(surface)
   if not ok then error(err,0) end
   snapshot.signature=helpers.encode_string(helpers.table_to_json({planner=packed,mods=script.active_mods,rules=snapshot.rules,
-    hardware=snapshot.hardware,evaluated=snapshot.evaluated,construction=snapshot.construction}))
+    hardware=snapshot.hardware,evaluated=snapshot.evaluated,item_qualities=snapshot.item_qualities,construction=snapshot.construction}))
   return snapshot
 end
 return Snapshot

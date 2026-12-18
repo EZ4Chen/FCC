@@ -268,7 +268,7 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
         auto& fill=entities.at(first+gate.refill-1);
         require(!fill.contains("control_behavior"),"competing fuel pickup controls");
         fill["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
-            {"first_signal",{{"type","item"},{"name",key},{"quality","normal"}}},
+            {"first_signal",{{"type","item"},{"name",key},{"quality",p.itemQuality(key)}}},
             {"constant",rule.minimum},{"comparator","≤"}}}};
         wires.push_back({first+gate.reader,1,first+gate.refill,1});
         if(gate.burner>=0){
@@ -280,7 +280,7 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
             // Start refuelling before the last unit is exhausted. Waiting
             // for zero costs a full pickup at every fuel change.
             inlet["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
-                {"first_signal",{{"type","item"},{"name",key},{"quality","normal"}}},
+                {"first_signal",{{"type","item"},{"name",key},{"quality",p.itemQuality(key)}}},
                 {"constant",1},{"comparator","≤"}}}};
             wires.push_back({gate.machine+1,2,first+gate.burner,2});
             // The fuel slot and the belt hold the same reserve. Reading
@@ -293,7 +293,7 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
             auto& hand=entities.at(first+id-1);
             require(!hand.contains("control_behavior"),"competing fuel outlet controls");
             hand["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
-                {"first_signal",{{"type","item"},{"name",key},{"quality","normal"}}},
+                {"first_signal",{{"type","item"},{"name",key},{"quality",p.itemQuality(key)}}},
                 {"constant",rule.minimum},{"comparator",">"}}}};
             wires.push_back({first+gate.reader,1,first+id,1});
             outlets.push_back(first+id);

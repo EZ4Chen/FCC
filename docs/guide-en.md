@@ -54,6 +54,15 @@ Select **Compile** to configure and submit a job. If the game is paused while wa
 - **Circuits** offers None, Minimal, Auto and Strict. None requires a physical split. Minimal prioritizes fewer circuit wires. Auto balances competing consumers and Strict also checks upstream branches. Set output limiting separately to restrict production by completion pulses.
 - **Inventory feedback** fixes the equipment list. Only selected consumers may use surplus above the tank reserve. For shared internal and external products, use the marked outlets so the reserve controls remain effective.
 
+### Stack sizes, chests and quality
+
+Sync again after changing mods or researching upgrades. The offline app uses measurements in the imported snapshot.
+
+- **Items per slot**. In Inputs, leave the multiplier blank to use the measured limit. A multiplier applies to the displayed base. The base comes from unmodified game data for known items and from the snapshot for mod-only items. If a mod raises iron plates from 100 to 2,000 per slot, blank and 20 both use 2,000. Enter 1 to budget 100. FCC rejects 21 and fractional item counts. These settings only affect planning.
+- **Transfer and buffer chests**. Select allowed one-tile containers and qualities under Devices. FCC compares candidates within the same search budget. Capacity, separate item streams, inserter throughput and wiring all affect the count. The report lists the installed chest, quality, slots and planned capacity. Delivery chests and requester chests have separate roles.
+- **Belt layers**. The default is one. Supply stacks as marked at the inlet and enable a suitable stack inserter for internal deposits. Research sets the upper limit. A yellow belt carries 15 items/s across both lanes with one layer or 60 items/s with four. Travel time per tile stays the same. Inserter hand size and items per inventory slot are calculated separately.
+- **Material and recipe quality**. Linked materials share a selector. FCC checks grades against the actual recipe ports. Each external science pack can have its own quality. A rare agricultural science pack has three times the research capacity and a 5,760 second lifetime. Supply rates account for freshness and waiting time. If a quality change leaves internally produced packs without a destination, revise that balance in FP.
+
 ## Search and verification
 
 Standard automatic search allows up to 128 tries. Quick allows 32 and Thorough allows 256. The first round counts. Later rounds use the success rate, unfinished branches and improvements to allocate the remaining budget. Search can finish early. The report lists the actual allocation, elapsed time and reason for each round.
@@ -68,7 +77,7 @@ Static checks cover installed machines, supply, demand, routing and available ca
 
 Use **Find startup charges** in the material menu. Supply only the listed amounts.
 
-- For manual startup, place the specified items in the marked wooden chests once.
+- For manual startup, place the specified items in the selected, marked buffer chests once. Match the indicated quality.
 - For requester chests, power the network, fill the marked passive provider chest and put one logistic robot in the indicated roboport. Keep this network separate from existing networks.
 - For starter fluid, supply the marked inlet until the pump locks. Disconnect the external source. The marked threshold measures tank contents only. The pipes and machines also need fluid.
 
@@ -83,7 +92,7 @@ Solve the FP factory with the current force's research. Check that the recipes, 
 FP may omit the region. Check the selected planet when several match the recipes and equipment. Fulgora needs lightning protection. Connect an external heat source to heat exchangers and to heating pipes on Aquilo. Preheat a frozen factory before relying on the steady heat budget.
 
 - **Recycling and supply**. Connect every parallel input and output. Empty transfer chests can feed several belts. Recycling loops use gross rates for transport and net consumption for targets. When a factory makes and imports the same item, supply the external share specified in FP.
-- **Quality**. Build machines, modules and beacons at the specified quality. Final products can share an output across quality tiers. All tiers count toward the total and must be collected. FCC does not yet support non-normal ingredients, separate targets per tier, or feeding upgraded products into another step or a loop.
+- **Quality**. Build machines, modules and beacons at the specified quality. Final products can share an output across quality tiers. All tiers count toward the total and must be collected. Fixed material quality is supported. Separate targets for each tier of the same item and routing randomly upgraded products into another step or a loop are unsupported.
 - **Rockets**. Plan rocket part production inside the same silo. Once a rocket is ready, part production waits for launch. For a base game satellite launch, include rocket assembly and the satellite supply. Leave room for the cargo landing pad. The first batch of space science may take hours to arrive.
 
 ### Power, research and perishables

@@ -721,14 +721,14 @@ struct Mapping {
         const Hardware::Arm* arm=nullptr;
         auto rank=[&](auto& a){return tuple{-p.hw.beltRate(a,key),a.weight,a.name};};
         for(auto& a:p.hw.arms)if(!a.full&&a.covers(1)&&a.wire>=1&&(!arm||rank(a)<rank(*arm)))arm=&a;
-        if(!arm||!p.buffer.slots||p.buffer.wire<1||rule.stack<=0)
+        if(!arm||!p.buffer.slots||p.buffer.wire<1||!p.hw.slotSizes.contains(key))
             throw Blocked("storage bank capacity",-1,key);
         auto ports=rule.ports();
         require(ports.size()>=2&&ports.size()<=4,"invalid storage balance "+key);
         int capacity=p.hw.hand(*arm,key);
         int count=1;
         for(auto [role,rate]:ports)count=max(count,int(ceil(abs(rate)/p.hw.beltRate(*arm,key)-1.e-9)));
-        int64_t size=int64_t(rule.stack)*p.buffer.slots;
+        int64_t size=int64_t(p.hw.slotSizes.at(key))*p.buffer.slots;
         // Keep space for simultaneous fresh deposits, returns and withdrawals.
         // Each extra parallel box adds both storage and active hands.
         int64_t needed=int64_t(max(rule.minimum,rule.protectedCycle()))+max(rule.working,rule.first);

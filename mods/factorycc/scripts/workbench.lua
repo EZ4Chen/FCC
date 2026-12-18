@@ -109,6 +109,20 @@ return Locale.view(function(tr,lang)
       for _,net in ipairs(m.fluid_networks) do joins=joins+net.direct end
       label(parent,tr("独立流体网络 ","")..W.count(#m.fluid_networks," 个","independent fluid network")..tr("，设备直连 "," and ")..W.count(joins," 处","direct connection")..tr("。已逐网核对流量。",". Flow verified in each network."),BLUE,w)
     end
+    local stackTitle=false
+    for key,v in pairs(m.stacks or {}) do
+      local layers=(m.belt_stacks or {})[key]
+      if v.multiplier or v.base~=v.measured or layers then
+        if not stackTitle then label(parent,tr("物品堆叠","Item stacks"),GOLD,w) stackTitle=true end
+        label(parent,{"",title("item",key),"    ",v.multiplier and v.base.." × "..v.multiplier or tr("自动","Auto"),
+          tr("    每格 ","    Per slot "),v.planned,tr("    实测上限 ","    Game limit "),v.measured,
+          tr("    带上层数 ","    Belt layers "),layers or 1},BLUE,w)
+      end
+    end
+    if m.material_qualities then
+      label(parent,tr("物料品质","Material quality"),GOLD,w)
+      for key,q in pairs(m.material_qualities) do label(parent,{"",title("item",key)," · ",title("quality",q)},BLUE,w) end
+    end
     if m.quality_rates then
       label(parent,tr("升品产物","Quality outputs"),GOLD,w)
       label(parent,tr("目标按各品质合计。各档在同一出口混合交付，以下为每秒期望产量。","The target counts all qualities together. Each outlet mixes grades. The figures below are expected rates per second."),DIM,w)
@@ -319,6 +333,11 @@ return Locale.view(function(tr,lang)
           policy=tr("每累计 ","Every ")..v.growth.period..tr(" 次完工可提前供应一手，库存高于 "," crafts, one hand can be supplied early. Above ")..number(v.open_above or v.consume_above)..tr(" 后放开供应"," allow unrestricted supply")
         end
         label(parent,{"",title(v.kind,v.material),"    ",where,"    ",policy},BLUE,w)
+        if v.chest then
+          label(parent,{"",title("entity",v.chest.name)," · ",title("quality",v.chest.quality)," × ",#v.boxes,
+            tr("    每箱 ","    Each chest "),v.chest.slots,tr(" 格，每格 "," slots of "),v.chest.per_slot,
+            tr(" 件，合计 "," items. Total "),v.capacity,tr(" 件"," items")},DIM,w)
+        end
         if v.belt_reader then
           label(parent,tr("回流带末端的机器先启动，其余 ","The machine at the end of the return belt starts first. The other ")..#v.stages..tr(" 台按箱内和带上库存依次取料。"," machines take turns based on chest and belt inventory."),DIM,w)
         end
@@ -326,7 +345,7 @@ return Locale.view(function(tr,lang)
           local a=v.accumulation
           label(parent,{"",tr("自动积累 ","Auto-accumulate "),title("item",a.material)," × ",a.batch,
             (tr("。目标 %.6f%%，%d 次抽取内攒够的概率为 %.6f%%。为 ",". Target %.6f%%. Chance of collecting enough in %d draws: %.6f%%. Reserve for ")):format(a.target*100,a.rolls,a.success*100),
-            title("item",v.material),tr(" 预留至少 "," · at least "),a.required,tr(" 件空间，共 "," slots in "),#v.boxes,tr(" 个缓冲箱。"," buffer chests.")},DIM,w)
+            title("item",v.material),tr(" 预留至少 "," · at least "),a.required,tr(" 件空间，共 "," items in "),#v.boxes,tr(" 个缓冲箱。"," buffer chests.")},DIM,w)
         end
         if v.stop_at then
           label(parent,tr("库存达到 ","At inventory ")..number(v.stop_at)..tr(" 时停止补料，降到该值以下自动恢复。",", replenishment stops and resumes below that level."),DIM,w)

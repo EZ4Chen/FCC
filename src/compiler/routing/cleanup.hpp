@@ -151,7 +151,7 @@ J emitCleanup(const FactoryState& s,J& entities,int first){
     for(auto& c:s.cleanup){
         auto& arm=entities.at(first+c.arm-1);
         arm["use_filters"]=true;
-        arm["filters"]=J::array({{{"index",1},{"name",c.result},{"quality","normal"},{"comparator","="}}});
+        arm["filters"]=J::array({{{"index",1},{"name",c.result}}});
         auto& end=s.assets[c.path.back()];
         J path=J::array();
         for(int id:c.path)path.push_back(id+first);

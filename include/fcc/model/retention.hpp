@@ -24,7 +24,7 @@ inline int slotSize(const nlohmann::json& ir,const std::string& key){
 enum class Port { none, incoming, returned, recycle, internal, dispatch };
 struct Rule {
     bool fluid=false,exported=false,returned=false,deficit=false;
-    int first=0,minimum=0,cycle=0,stack=0;
+    int first=0,minimum=0,cycle=0;
     int working=0,margin=0,fill=0;
     // A deterministic self-return can fund an early withdrawal from
     // completed crafts. A multi-step cycle still needs its whole pipeline.
@@ -102,7 +102,6 @@ inline Rules derive(const nlohmann::json& ir,const Loops& loops){
         if(!r.exported&&(r.fluid||!r.returned||(!r.deficit&&r.local==0&&r.fresh==0))){
             it=rules.erase(it);continue;
         }
-        r.stack=slotSize(ir,k);
         r.delivery=n.at("demand");
         // Reserve one additional, indivisible lot past the working
         // inventory. Pump delay and simultaneous picks are added later.

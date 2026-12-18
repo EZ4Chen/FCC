@@ -84,6 +84,11 @@
           <p data-en="Planned rates are for reference. Inlets for the same material share one limit per second. Leave blank for unlimited supply. Through belts count only local use." class="note">规划用量仅供参考。同种原料的所有入口共用每秒上限，留空不限。贯通带只计本厂取用量。</p>
           <div id="edges"></div>
           <p id="edgeHint" class="note"></p>
+          <details id="qualityPanel" hidden>
+            <summary data-en="Material and recipe quality">物料与配方品质</summary>
+            <p class="note" data-en="Linked items use the same recipe quality. Labs can use a different quality for each pack. Research targets stay fixed.">共用配方品质的物料一起选择，研究中心可逐种选择科技包品质。研究目标保持不变。</p>
+            <div id="gradeRows"></div>
+          </details>
           <details id="stackPanel" hidden>
             <summary data-en="Inventory and belt stacks">物品堆叠与传送带层数</summary>
             <p class="note" data-en="Leave blank to use the game limit. Each multiplier applies to the base size shown. For mod-only items the reference is their measured size. Values must give a whole number up to the limit. Belt layers are set separately.">留空使用游戏实测值。倍数按所示基数计算，模组独有物品以实测值为基数。每格数量须为正整数，不能超过实测上限。皮带层数另计。</p>

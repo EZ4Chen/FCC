@@ -150,7 +150,7 @@ function showInputs(plan,s){
     risk.append(row)
     for(const [stock,v] of Object.entries(plan.accumulation))risk.append(node('p',
       tr('自动积累 ','Auto-accumulate ')+label(v.material)+' × '+v.batch+tr('。初始设置 ','. At the initial setting of ')+Number((100*v.target).toPrecision(12))+
-      tr('% 时为 ','%, reserve space for ')+label(stock)+tr(' 预留至少 ',' · at least ')+v.required+tr(' 件空间。更改概率后按新值编译。',' slots. The compiler recalculates the buffer when you change the probability.'),'note'))
+      tr('% 时为 ','%, reserve space for ')+label(stock)+tr(' 预留至少 ',' · at least ')+v.required+tr(' 件空间。更改概率后按新值编译。',' items. The compiler recalculates the buffer when you change the probability.'),'note'))
   }
   if(s.risk_horizon!==undefined){
     const row=numeric(tr('持续生产库存评估时长（秒）','Inventory assessment (seconds)'),1,86400,'risk_horizon')
@@ -195,6 +195,16 @@ function showInputs(plan,s){
       $('edges').append(field)
     }
   }
+  $('qualityPanel').hidden=!plan.quality_groups
+  $('qualityPanel').open=!!s.material_qualities
+  $('gradeRows').replaceChildren()
+  for(const [key,g] of Object.entries(plan.quality_groups||{})){
+    const names=g.items.map(label).join(' · ')
+    const row=node('label',names),picker=node('select')
+    picker.dataset.materialGrade=key;picker.disabled=g.locked
+    options(picker,g.choices.map(q=>[q,label(q)]),g.selected)
+    row.title=names;row.append(picker);$('gradeRows').append(row)
+  }
   $('stackPanel').hidden=!plan.stacks
   $('stackPanel').open=!!s.stack_multipliers||!!s.belt_stacks
   $('layerNote').hidden=!(plan.belt_stack_limit>1)
@@ -204,6 +214,11 @@ function showInputs(plan,s){
     const input=field.lastChild
     input.dataset.stack=item;input.required=false;input.step='any'
     input.placeholder=tr('自动 · 每格 ','Auto · per slot ')+info.measured
+    input.oninput=()=>{
+      const size=input.valueAsNumber*info.base
+      const invalid=input.validity.badInput||(input.value!==''&&!(size>=1&&size<=info.measured+1e-8&&Math.abs(size-Math.round(size))<=1e-8))
+      input.setCustomValidity(invalid?label(item)+tr(' 每格数量须为正整数，游戏实测上限为 ',' needs a whole number of items per slot. The game limit is ')+info.measured:'')
+    }
     input.value=s.stack_multipliers?.[item]??''
     $('stackRows').append(field)
     if(plan.belt_stack_limit>1){
@@ -390,6 +405,9 @@ function settings(){
     fresh.push([el.dataset.fresh,el.valueAsNumber/100])
   }
   if(fresh.length)f.freshness=Object.fromEntries(fresh)
+  const materialGrades=[]
+  for(const el of $('gradeRows').querySelectorAll('select'))if(!el.disabled&&el.value!=='normal')materialGrades.push([el.dataset.materialGrade,el.value])
+  if(materialGrades.length)f.material_qualities=Object.fromEntries(materialGrades)
   const layers=[]
   for(const el of $('stackRows').querySelectorAll('[data-layers]'))if(el.value!==''||el.validity.badInput){
     const n=el.valueAsNumber,max=state.plan.belt_stack_limit
@@ -649,6 +667,12 @@ function report(){
     nodes.push(node('h3',tr('流体网络','Fluid networks')),table([tr('物料','Material'),tr('设备数','Machines'),tr('直接接触','Direct links'),tr('供给 / 秒','Supply / s'),tr('需求 / 秒','Demand / s')],
       r.fluid_networks.map(t=>[label(t.key),t.machines.length,t.direct,fmt(t.supply),fmt(t.demand)])))
   }
+  const stackRows=Object.entries(r.stacks||{}).filter(([k,v])=>v.multiplier!=null||v.base!==v.measured||r.belt_stacks?.[k])
+  if(stackRows.length)nodes.push(node('h3',tr('物品堆叠','Item stacks')),
+    table([tr('物品','Item'),tr('基数','Base'),tr('倍数','Multiplier'),tr('游戏上限','Game limit'),tr('规划每格','Planned per slot'),tr('带上层数','Belt layers')],
+      stackRows.map(([k,v])=>[label(k),v.base,v.multiplier??tr('自动','Auto'),v.measured,v.planned,r.belt_stacks?.[k]??1])))
+  if(r.material_qualities)nodes.push(node('h3',tr('物料品质','Material quality')),table([tr('物品','Item'),tr('品质','Quality')],
+    Object.entries(r.material_qualities).map(([k,q])=>[label(k),label(q)])))
   if(r.quality_rates){
     const names={normal:tr('普通','Normal'),uncommon:tr('精良','Uncommon'),rare:tr('稀有','Rare'),epic:tr('史诗','Epic'),legendary:tr('传说','Legendary')}
     const grades=[...new Set([...Object.keys(names),...Object.values(r.quality_rates).flatMap(Object.keys)])]
@@ -720,12 +744,16 @@ function report(){
       label(v.material),tr('第 ','Row ')+v.row+tr(' 行，第 ',', column ')+v.column+tr(' 列',''),v.open_above?fmt(v.minimum):'—',
       v.growth?tr('每累计 ','Every ')+v.growth.period+tr(' 次完工可提前供应一手，库存高于 ',' crafts, one hand can be supplied early. Above ')+fmt(v.open_above||v.consume_above)+tr(' 后放开供应',' allow unrestricted supply'):
       v.open_above?tr('库存 > ','Stock > ')+fmt(v.open_above):tr('回收优先，按需补料','Recycle first, replenish on demand')])))
+    const banks=r.retention.filter(v=>v.chest)
+    if(banks.length)nodes.push(node('h3',tr('缓冲箱','Buffer chests')),table(
+      [tr('物品','Item'),tr('箱子','Chest'),tr('数量','Count'),tr('每箱槽数','Slots per chest'),tr('每格件数','Items per slot'),tr('总容量','Total items')],
+      banks.map(v=>[label(v.material),label(v.chest.name)+' · '+label(v.chest.quality),v.boxes.length,v.chest.slots,v.chest.per_slot,v.capacity])))
     for(const v of r.retention){
       if(v.belt_reader)nodes.push(node('p',label(v.material)+tr(' 回流带末端的机器先启动，其余 ',' · The machine at the end of the return belt starts first. The other ')+v.stages.length+tr(' 台按箱内和带上库存依次取料。',' machines take turns based on chest and belt inventory.'),'note'))
       if(v.accumulation){
         const a=v.accumulation
         nodes.push(node('p',tr('自动积累 ','Auto-accumulate ')+label(a.material)+' × '+a.batch+tr('。目标 ','. Target ')+(100*a.target).toFixed(6)+tr('%，','%. ')+fmt(a.rolls)+
-          tr(' 次抽取内攒够的概率为 ',' draws give a startup probability of ')+(100*a.success).toFixed(6)+tr('%。为 ','%. Reserve for ')+label(v.material)+tr(' 预留至少 ',' · at least ')+fmt(a.required)+tr(' 件空间，共 ',' slots in ')+count(v.boxes.length,' 个缓冲箱','buffer chest','buffer chests')+tr('。','.'),'note'))
+          tr(' 次抽取内攒够的概率为 ',' draws give a startup probability of ')+(100*a.success).toFixed(6)+tr('%。为 ','%. Reserve for ')+label(v.material)+tr(' 预留至少 ',' · at least ')+fmt(a.required)+tr(' 件空间，共 ',' items in ')+count(v.boxes.length,' 个缓冲箱','buffer chest','buffer chests')+tr('。','.'),'note'))
       }
       if(v.stop_at)nodes.push(node('p',label(v.material)+tr(' 库存达到 ',' · At inventory ')+fmt(v.stop_at)+tr(' 时停止补料，降到该值以下自动恢复。',', replenishment stops and resumes below that level.'),'note'))
     }
@@ -876,7 +904,10 @@ for(const [key,name,w,h] of shapeList){
 $('ratio').oninput=()=>setShape(shapeList[+$('ratio').value][0])
 $('auto').onclick=()=>{setShape('auto');change()}
 $('settings').oninput=change
-$('settings').addEventListener('invalid',e=>{const section=e.target.closest('fieldset > section');if(section)openTab(section.id)},true)
+$('settings').addEventListener('invalid',e=>{
+  const section=e.target.closest('fieldset > section');if(section)openTab(section.id)
+  const panel=e.target.closest('details');if(panel)panel.open=true
+},true)
 $('settings').onsubmit=e=>{e.preventDefault();guard(()=>submit(false))}
 $('accept').onchange=()=>lock(state.busy)
 $('reset').onclick=()=>{fill();change();notify(tr('已还原导入时的编译设置','Restored the imported settings'))}

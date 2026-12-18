@@ -525,6 +525,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         auto& e=add(m.origin,v.name,m.turn,extent.x/2.);
         e["position"]["y"]=m.origin.y+extent.y/2.-s.height/2;
         if(!v.landing)e["recipe"]=v.recipe;
+        if(!v.landing&&v.recipeQuality!="normal")e["recipe_quality"]=v.recipeQuality;
         if(v.launch)e["launch_to_orbit_automatically"]=true;
         e["quality"]=v.quality;
         if(!v.requests.empty())e["items"]=v.requests;
@@ -565,7 +566,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     // product. A relay's blacklist must match exactly what its outlet takes.
     auto itemFilter=[&](int machine,const string& key,int index){
         J x={{"index",index},{"name",key}};
-        if(!p.module(machine).grades.contains(key))x.update(J{{"quality","normal"},{"comparator","="}});
+        if(!p.module(machine).grades.contains(key))x.update(J{{"quality",p.itemQuality(key)},{"comparator","="}});
         return x;
     };
     for(const auto& stage:s.sorters)if(stage.relay>=0&&!stage.reserved.empty()){
@@ -585,7 +586,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             if(m.maturation&&u.amount<0){
                 if(p.hw.at(s.assets[u.arm].name).filters<2)throw Blocked("missing maturation filter",-1,key);
                 entities.at(first-1+u.arm)["filters"].push_back({{"index",2},{"name",p.perish.at(key).result},
-                    {"quality","normal"},{"comparator","="}});
+                    {"quality",p.itemQuality(p.perish.at(key).result)},{"comparator","="}});
             }
         }
     };
@@ -684,7 +685,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                     int marker=c.marker+first;
                     port["marker_id"]=marker;
                     auto& label=entities.at(marker-1);
-                    J signal={{"index",1},{"name",c.key},{"quality","normal"},{"comparator","="},{"count",1}};
+                    J signal={{"index",1},{"name",c.key},{"quality",p.itemQuality(c.key)},{"comparator","="},{"count",1}};
                     if(c.fluid){signal["type"]="fluid";signal["name"]=p.prototype(c.key);}
                     J section={{"index",1},{"filters",J::array({signal})}};
                     label["control_behavior"]["sections"]["sections"]=J::array({section});
@@ -704,6 +705,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                 if(p.fluidTemperatures.contains(c.key))port["temperature"]=p.fluidTemperatures.at(c.key);
             }
             else{auto& kit=p.hw.belts.at(c.tier);
+                if(p.itemGrades.contains(c.key))port["quality"]=p.itemQuality(c.key);
                 if(p.hw.layers(c.key)>1)port["stack_height"]=p.hw.layers(c.key);
                 port["capacity"]=p.hw.capacity(c.key,c.tier,true);
                 port["loader"]=kit.loader;port["rate"]=floor(kit.loaderSpeed)==kit.loaderSpeed?J(int(kit.loaderSpeed)):J(kit.loaderSpeed);}
@@ -719,7 +721,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     }
     J startWires=J::array();
     auto startup=emitStartup(p,s,entities,first,startWires);
-    auto network=emitNetwork(s,entities,first);
+    auto network=emitNetwork(p,s,entities,first);
     J signalWires=J::array();
     J retention=J::array();
     auto reserves=emitReserves(p,s,entities,signalWires,retention);

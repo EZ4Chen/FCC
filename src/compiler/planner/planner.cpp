@@ -49,11 +49,6 @@ const J& list(const J& v){
 string quality(const J& v){
     return v.contains("quality_proto")&&!v.at("quality_proto").is_null()?v.at("quality_proto").value("name","normal"):"normal";
 }
-void materialQuality(const J& item,const string& key){
-    if(auto grade=quality(item);grade!="normal")throw Issue(Outcome::Unsupported,"MATERIAL_QUALITY",
-        fcc::tr("物料仅按普通品质规划，当前指定了 ","Material planning requires normal quality. Requested ")+key+" / "+grade,
-        {{"material",key},{"quality",grade}});
-}
 J modules(const J& machine,const J& measured,const string& key){
     using Key=pair<string,string>;
     map<Key,int64_t> want,got;
@@ -90,6 +85,19 @@ struct Reader {
                fcc::tr("物料类型不一致 ","Inconsistent material type: ")+key);
         if(!nets.contains(key))nets[key]={{"kind",kind},{"supply",0},{"demand",0}};
         return nets.at(key);
+    }
+    void materialQuality(const J& item,const string& key){
+        if(!item.contains("quality_proto")||item.at("quality_proto").is_null())return;
+        auto grade=quality(item);
+        if(grade!="normal"&&(!snap.contains("item_qualities")||!snap.at("item_qualities").contains(key)||
+                              !snap.at("item_qualities").at(key).contains(grade)))
+            throw Issue(Outcome::Unsupported,"MATERIAL_QUALITY",
+                fcc::tr("缺少指定物料品质的实测数据 ","No measured item data for ")+key+" / "+grade,
+                {{"material",key},{"quality",grade}});
+        auto& n=material(key,"item");
+        ensure(n.value("fixed_quality",grade)==grade,
+            fcc::tr("同一 FP 物料网络指定了多种品质 ","Multiple qualities specified for the same FP material network: ")+key);
+        n["fixed_quality"]=grade;
     }
     // Planner qualifies a fluid with a temperature suffix, e.g. light-oil|25.
     // Match against the measured prototype, never split a literal mod item ID.
@@ -164,7 +172,7 @@ struct Reader {
                 if(field!="ingredients")r[key]+=amount(v.at("amount"),key,boundary);
                 continue;
             }
-            materialQuality(v,key);
+            if(kind=="item")materialQuality(v,key);
             double value=amount(v.at("amount"),key,boundary);
             if(!value)continue;
             if(kind=="fluid")key=fluidName(key,field=="ingredients"&&node.contains("recipe")&&node.at("recipe").contains("temperatures")?
@@ -310,6 +318,7 @@ struct Reader {
                 for(auto& [grade,p]:grades.items())if(p>0)parts[grade]=share*p.get<double>();
                 if(share<1)parts["normal"]=parts.value("normal",0.)+(1-share);
                 if(parts.size()>1||!parts.contains("normal"))pin["qualities"]=move(parts);
+                if(share<1)pin["quality_share"]=share;
             }
             if(probability::randomPin(pin))for(auto& draw:draws.at(k))pin["draws"].push_back(draw.encode());
             ports.push_back(move(pin));
@@ -457,6 +466,8 @@ struct Reader {
                  {"inventory",data.value("module_inventory",J(nullptr))},{"fluid_ports",proto.value("fluid_ports",J::array())},
                  {"machine_type",proto.value("type","assembling-machine")},{"electric",proto.at("electric")},{"ports",move(ports)}};
             if(quality(machine)!="normal")m["quality"]=quality(machine);
+            if(data.contains("quality_modes"))m["quality_modes"]=data.at("quality_modes");
+            if(quality(row.at("recipe"))!="normal")m["fixed_quality"]=quality(row.at("recipe"));
             if(data.contains("module_slots"))m["module_slots"]=data.at("module_slots");
             if(proto.contains("ejection"))m["ejection"]=proto.at("ejection");
             if(proto.contains("silo"))m["silo"]=proto.at("silo");
@@ -655,12 +666,15 @@ struct Reader {
         if(!objectives.empty())doc["objectives"]=objectives;
         if(objectives.contains("custom-electric-power"))
             doc["grid_import"]=utility(floor,"ingredients","custom-electric-power");
+        if(snap.contains("item_qualities"))for(auto& [key,grades]:snap.at("item_qualities").items())
+            if(doc.at("nets").contains(key)&&doc.at("nets").at(key).at("kind")=="item")
+                doc["nets"][key]["quality_options"]=grades;
         if(snap.contains("item_stack_sizes"))for(auto& [key,size]:snap.at("item_stack_sizes").items())
             if(doc.at("nets").contains(key)&&doc.at("nets").at(key).at("kind")=="item")
                 doc["nets"][key]["stack_size"]=size;
         for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_tier","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
                     "regulation","signals","reserves","input_limits","optimize_beacons","optimization","freshness",
-                    "reliability","risk_horizon","stack_multipliers","belt_stacks"})if(snap.contains(k))doc[k]=snap.at(k);
+                    "reliability","risk_horizon","stack_multipliers","belt_stacks","material_qualities"})if(snap.contains(k))doc[k]=snap.at(k);
         return doc;
     }
 };

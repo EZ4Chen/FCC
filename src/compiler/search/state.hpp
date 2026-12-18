@@ -90,7 +90,7 @@ struct Beacon {
 };
 struct Module {
     int beacon=-1,beaconCount=0;
-    string key,name,recipe,fuel,quality;
+    string key,name,recipe,fuel,quality,recipeQuality;
     int count,size,first;
     Point dimensions{};
     bool thermal=false,launch=false,landing=false;
@@ -257,6 +257,11 @@ struct Problem {
     // Boundary balance includes both requested and incidental production.
     // Only the latter bypasses storage when a corner has been selected.
     map<string,double> surplus;
+    map<string,string> itemGrades;
+    string itemQuality(const string& key)const{
+        auto it=itemGrades.find(key);
+        return it==itemGrades.end()?"normal":it->second;
+    }
     map<string,string> fluidNames;
     map<string,double> fluidTemperatures;
     const string& prototype(const string& key)const{
@@ -332,6 +337,7 @@ struct Problem {
         require(corner.empty()||topSurplus||corner=="bottom-right","invalid surplus corner");
         for(auto& [k,n]:ir.at("nets").items()){
             require(n.at("kind")!="fluid"||hw.pipeReach>0,"missing fluid devices");
+            if(n.contains("quality"))itemGrades.emplace(k,n.at("quality").get<string>());
             if(n.contains("prototype"))fluidNames.emplace(k,n.at("prototype").get<string>());
             if(n.contains("temperature"))fluidTemperatures.emplace(k,n.at("temperature").get<double>());
             boundary[k]=n.at("supply").get<double>()-n.at("demand").get<double>();
@@ -376,6 +382,7 @@ struct Problem {
             m.bonus=v.at("bonus");
             m.key=v.at("id");m.name=v.at("machine");m.recipe=v.at("recipe");
             m.quality=v.value("quality","normal");
+            m.recipeQuality=v.value("recipe_quality","normal");
             m.count=v.at("count");m.first=int(owner.size());
             m.dimensions={v.at("size").at(0),v.at("size").at(1)};
             m.size=max(m.dimensions.x,m.dimensions.y);
