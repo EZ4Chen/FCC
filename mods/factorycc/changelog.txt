@@ -2,6 +2,8 @@
 Version: 0.2.8
 Date: 2026-12-19
   Changes:
+    - 设备页将同一型号的可用品质排成一行。点击品质图标选择，悬停查看该档参数。
+    - The equipment tab groups qualities in one row per model. Click a quality to select it or hover to see its stats.
     - 固定机器和插件时，布线受阻可重新分组、换用独立带、改变取放面或重新匹配流体口。厂内供应和外部补料按实际需求共同分配。
     - 双带道分配冲突会重新组合出料方向。排布时检查堆叠机械臂的工作距离、抓取量和筛选能力。
     - 插件塔挡路时可改选塔位。控制器找不到可供电位置时可与电网联合排布。

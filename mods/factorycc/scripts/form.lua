@@ -344,11 +344,7 @@ return Locale.view(function(tr,lang)
     if v.kind=="chest" or v.kind=="startup-box" then return v.size[1].." × "..v.size[2].."  ·  "..W.count(v.slots," 槽","slot") end
     return tr("四向连接","Four-way")
   end
-  local function device_title(v)
-    if v.quality then return {"",title("entity",v.prototype)," · ",title("quality",v.quality)} end
-    return title("entity",v.name)
-  end
-  local function device_text(box,v,adjustable)
+  local function device_tip(v,adjustable)
     local tip=v.name..(v.tunnel and "   "..v.tunnel or "")..(v.splitter and "   "..v.splitter or "")
     if v.kind=="arm" then
       tip=tip..tr("\n默认臂长 ","\nDefault reach ")..W.count(v.reach," 格","tile")..tr("，伸缩 ",", extension ")..number(v.extension*60)..tr(" 格/秒。"," tiles/s.")
@@ -357,33 +353,109 @@ return Locale.view(function(tr,lang)
       end
       tip=tip..tr("\n旋转与伸缩同时进行。实际搬运量还受供料、带速和抓取量影响。","\nRotation and extension happen together. Throughput also depends on supply, belt speed and hand size.")
     end
-    box.caption={"",device_title(v),"    ",description(v,adjustable)}
-    box.tooltip=tip
+    return tip
+  end
+  -- Keep the catalogue's model order and IDs. Prototype level, not the
+  -- spelling of an ID, determines the position of a quality button.
+  local function device_models(opts)
+    local models,by_name={},{}
+    for i,v in ipairs(opts) do
+      local name=v.prototype or v.name
+      if not by_name[name] then
+        by_name[name]={name=name}
+        models[#models+1]=by_name[name]
+      end
+      local model=by_name[name]
+      model[#model+1]=i
+    end
+    if #models==#opts then return end
+    for _,model in ipairs(models) do
+      table.sort(model,function(a,b)
+        local x=prototypes.quality[opts[a].quality or "normal"].level
+        local y=prototypes.quality[opts[b].quality or "normal"].level
+        if x==y then return a<b end
+        return x<y
+      end)
+    end
+    return models
+  end
+  local function device_text(box,v,adjustable)
+    box.caption={"",title("entity",v.name),"    ",description(v,adjustable)}
+    box.tooltip=device_tip(v,adjustable)
+  end
+  local function update_model(line,c,k)
+    local adjustable=c.form.settings.adjustable
+    local selected,n=nil,0
+    for _,b in pairs(line.grades.children) do
+      local v=c.form.options[k][b.tags.index]
+      b.toggled=c.devices[k][v.name] or false
+      if b.toggled then selected,n=v,n+1 end
+      b.tooltip={"",title("entity",v.prototype or v.name)," · ",title("quality",v.quality or "normal"),
+        "\n",description(v,adjustable),"\n",device_tip(v,adjustable)}
+    end
+    local text=""
+    if n==1 then text=description(selected,adjustable)
+    elseif n>1 then text=W.count(n," 档已选","quality selected","qualities selected") end
+    line.details.caption=text
+    line.details.tooltip=text
+  end
+  local function quality_rows(parent,c,k,models,multi,w)
+    local list=W.col(parent)
+    list.name="devices_"..k
+    list.style.vertical_spacing=2
+    local width=tr(190,218)
+    for _,model in ipairs(models) do
+      local line=row(list)
+      local name=label(line,title("entity",model.name),nil,width)
+      name.style.single_line=true
+      name.tooltip=name.caption
+      local cols=math.min(#model,math.floor((w-width-16)/32))
+      local strip=line.add{type="table",name="grades",column_count=cols}
+      strip.style.horizontal_spacing=0
+      strip.style.vertical_spacing=0
+      for _,i in ipairs(model) do
+        local v=c.form.options[k][i]
+        local b=strip.add{type="sprite-button",style="slot_button",sprite="quality/"..(v.quality or "normal"),
+          tags={cc="device_grade",key=k,index=i,multi=multi}}
+        b.style.size=32
+      end
+      local details=label(line,"",W.DIM)
+      details.name="details"
+      details.style.single_line=true
+      details.style.maximal_width=w-width-16-cols*32
+      update_model(line,c,k)
+    end
   end
   local function devices(parent,c,w)
     for _,group in ipairs(groups) do
       local k,caption,multi=group[1],group[2],group[3]
       if used(c,k) then
         local opts=c.form.options[k]
+        local models=device_models(opts)
         if #opts==0 then
           label(parent,tr("无可用","Unavailable: ")..caption,W.GOLD,w)
-        elseif multi then
+        elseif multi or models then
           local heading=row(parent)
           label(heading,caption,W.GOLD)
+          if models then label(heading,multi and tr("品质可多选","Multiple qualities") or tr("单选","Choose one"),W.DIM) end
           if k=="arms" and c.form.settings.adjustable~=nil then
             heading.add{type="checkbox",state=c.form.settings.adjustable,tags={cc="adjustable"},
               caption=tr("启用 Bob 可调取放","Enable Bob's Adjustable Inserters"),tooltip=tr("按队伍科技和各机型权限选择取放格，布局时一起考虑旋转角度、伸缩行程和落点。","Choose pickup and drop tiles within research and machine limits. Layout accounts for rotation, extension and drop position.")}
           end
-          for _,v in ipairs(opts) do
-            local e=parent.add{type="checkbox",state=c.devices[k][v.name] or false,tags={cc="device",key=k,name=v.name}}
-            device_text(e,v,c.form.settings.adjustable)
-            e.style.maximal_width=w
+          if models then
+            quality_rows(parent,c,k,models,multi,w)
+          else
+            for _,v in ipairs(opts) do
+              local e=parent.add{type="checkbox",state=c.devices[k][v.name] or false,tags={cc="device",key=k,name=v.name}}
+              device_text(e,v,c.form.settings.adjustable)
+              e.style.maximal_width=w
+            end
           end
         else
           local items,selected={}
           for _,v in ipairs(opts) do
             if c.devices[k][v.name] then selected=v.name end
-            items[#items+1]={v.name,{"",device_title(v),"  ",description(v)}}
+            items[#items+1]={v.name,{"",title("entity",v.name),"  ",description(v)}}
           end
           select_one(parent,caption,items,selected,{cc="single",key=k})
         end
@@ -461,6 +533,16 @@ return Locale.view(function(tr,lang)
     local f=c.form.settings
     local refresh=false
     if a=="device" then c.devices[k][t.name]=e.state or nil
+    elseif a=="device_grade" then
+      local name=c.form.options[k][t.index].name
+      local line=e.parent.parent
+      if t.multi then
+        c.devices[k][name]=not e.toggled or nil
+        update_model(line,c,k)
+      else
+        c.devices[k]={[name]=true}
+        for _,other in pairs(line.parent.children) do update_model(other,c,k) end
+      end
     elseif a=="single" then c.devices[k]={[value]=true}
     elseif a=="limit" then f.limit=tonumber(e.text)
     elseif a=="input_limit" then c.limits[k]=e.text~="" and e.text or nil
@@ -482,7 +564,9 @@ return Locale.view(function(tr,lang)
       local by_name={}
       for _,v in ipairs(c.form.options.arms) do by_name[v.name]=v end
       for _,box in pairs(e.parent.parent.children) do
-        if box.tags.cc=="device" and box.tags.key=="arms" then
+        if box.name=="devices_arms" then
+          for _,line in pairs(box.children) do update_model(line,c,"arms") end
+        elseif box.tags.cc=="device" and box.tags.key=="arms" then
           device_text(box,by_name[box.tags.name],f.adjustable)
         end
       end
@@ -511,7 +595,7 @@ return Locale.view(function(tr,lang)
     elseif a=="consumer" then c.stock[k].chosen[t.name]=e.state or nil refresh=true
     elseif a=="accept" then c.accept=value end
     local p=preferences(c.index)
-    if a=="device" or a=="single" then p.devices[k]=c.devices[k]
+    if a=="device" or a=="single" or a=="device_grade" then p.devices[k]=c.devices[k]
     elseif a=="adjustable" then p.adjustable=f.adjustable
     elseif a=="optimization" and k=="shape" then p.shape=value
     elseif a=="limit" and f.limit and f.limit>=1 and f.limit<=32 then p.limit=f.limit end

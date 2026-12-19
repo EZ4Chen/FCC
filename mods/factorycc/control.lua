@@ -74,9 +74,18 @@ local function init()
   storage.views={}
   for _,p in pairs(game.players) do UI[Locale.code(p)].close(p) setup(p) end
 end
+local function changed(e)
+  local element=e.element
+  if not element or not element.valid or not element.tags.cc or element.get_mod()~=script.mod_name then return end
+  local player=game.get_player(e.player_index)
+  local c=Client.players[e.player_index]
+  if not c or not c.form or Client.busy(c) then return end
+  if Form[Locale.code(player)].change(c,element) then UI[Locale.code(player)].draw(player,state(player)) end
+end
 local function click(event)
   local e=event.element
   if not e or not e.valid then return end
+  if e.tags.cc=="device_grade" and event.button==defines.mouse_button_type.left then return changed(event) end
   local a,id=e.tags.fcc,e.tags.id
   if not a or e.get_mod()~=script.mod_name then return end
   local player=game.get_player(event.player_index)
@@ -207,14 +216,6 @@ script.on_event({defines.events.on_player_display_resolution_changed,defines.eve
   end
 end)
 
-local function changed(e)
-  local element=e.element
-  if not element or not element.valid or not element.tags.cc or element.get_mod()~=script.mod_name then return end
-  local player=game.get_player(e.player_index)
-  local c=Client.players[e.player_index]
-  if not c or not c.form or Client.busy(c) then return end
-  if Form[Locale.code(player)].change(c,element) then UI[Locale.code(player)].draw(player,state(player)) end
-end
 script.on_event({defines.events.on_gui_checked_state_changed,defines.events.on_gui_selection_state_changed,
   defines.events.on_gui_text_changed},changed)
 local function advance(index,c,event)
