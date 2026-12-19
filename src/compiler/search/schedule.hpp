@@ -85,7 +85,7 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
             intake[t.intakeOrder]|=1<<i;
             if(t.mate>=0)for(auto& u:t.taps)
                 if(abs(u.amount)>s.assets[u.arm].armRate(p.hw,false,t.key)+eps)
-                    throw Blocked("paired pickup capacity",t.group,c.key);
+                    throw Blocked(Conflict::Capacity,"paired pickup capacity",t.group,c.key);
         }
         vector<int> dist(4*n*n);
         for(int u=0;u<n*2;u++)for(int v=0;v<n*2;v++)
@@ -149,7 +149,7 @@ void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
         }
         for(int i:{0,1})filled[i]+=side[i];
     }
-    if(max(filled[0],filled[1])>p.hw.lane(c.key)+eps)throw Blocked("deposit lane capacity",-1,c.key);
+    if(max(filled[0],filled[1])>p.hw.lane(c.key)+eps)throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
 }
 void assignPorts(const Problem& p,FactoryState& s){
     for(auto& c:s.circuits)if(!c.fluid){
@@ -163,7 +163,7 @@ void assignPorts(const Problem& p,FactoryState& s){
             // Routing can turn at a tap. Reserve the possible merged
             // lane here, then size each tile from its installed direction.
             c.tier=p.hw.tier(c.key,max(load.peak,min(combined,p.hw.lane(c.key))));
-            if(c.tier>p.hw.count())throw Blocked("deposit lane capacity",-1,c.key);
+            if(c.tier>p.hw.count())throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
             for(int id:c.tracks)s.tracks[id].tier=c.tier;
         }
         for(int i=0;i<int(c.tracks.size());i++){

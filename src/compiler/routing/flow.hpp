@@ -73,7 +73,7 @@ map<Point,double> installedLaneLoads(const Problem& p,const FactoryState& s,cons
         }
     }
     require(ports.empty()&&abs(lane.remaining-c.output)<=eps,"missing lane tap");
-    if(lane.peak>p.hw.capacity(c.key,c.tier)+eps)throw Blocked("deposit lane capacity",-1,c.key);
+    if(lane.peak>p.hw.capacity(c.key,c.tier)+eps)throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
     return loads;
 }
 Balance solve_static(ProductionView v){
@@ -101,7 +101,7 @@ Balance solve_static(ProductionView v){
         auto& key=s.assets.at(drop.chest).net;
         require(drop.amount>0,"invalid delivery to chest");
         if(drop.amount>s.assets.at(drop.arm).armRate(p.hw,true,key)+eps)
-            throw Blocked("chest inserter capacity",-1,key);
+            throw Blocked(Conflict::Capacity,"chest inserter capacity",-1,key);
         required.at(drop.machine).at(key)-=drop.amount;
         result.shipments.push_back({key,drop.machine,-1,drop.amount});
         boundary.at(key)+=drop.amount;
@@ -110,7 +110,7 @@ Balance solve_static(ProductionView v){
         auto& f=link.flow;
         require(f.from!=f.to&&f.rate>0,"invalid direct flow");
         if(f.rate>s.assets.at(link.arm).armRate(p.hw,true)+eps)
-            throw Blocked("direct inserter capacity",-1,f.key);
+            throw Blocked(Conflict::Capacity,"direct inserter capacity",-1,f.key);
         required.at(f.from).at(f.key)-=f.rate;
         required.at(f.to).at(f.key)+=f.rate;
         result.shipments.push_back(f);
@@ -123,7 +123,7 @@ Balance solve_static(ProductionView v){
             // A connected pipe is a shared volume. The ordering used by the
             // balance ledger does not define serial cuts as it does on a belt.
             double rate=max(c.input,c.output)/c.mouths();
-            if(rate>fluidPortRate+eps)throw Blocked("fluid port capacity",-1,c.key);
+            if(rate>fluidPortRate+eps)throw Blocked(Conflict::Capacity,"fluid port capacity",-1,c.key);
             result.peak=max(result.peak,rate/fluidPortRate);
             // A tap can serve a series of connected machines. The installed
             // boxes and pipes determine their flows at physical review.
@@ -141,8 +141,8 @@ Balance solve_static(ProductionView v){
         deque<pair<int,double>> sources;
         auto apply=[&](int i,double rate,int group,bool buffered=false){
             level+=rate;
-            if(!c.fluid&&level>cap+eps)throw Blocked("lane capacity",group,c.key);
-            if(c.through&&level>c.input+eps)throw Blocked("through belt capacity",group,c.key);
+            if(!c.fluid&&level>cap+eps)throw Blocked(Conflict::Capacity,"lane capacity",group,c.key);
+            if(c.through&&level>c.input+eps)throw Blocked(Conflict::Capacity,"through belt capacity",group,c.key);
             if(level< -eps)throw Blocked("unsupplied consumer",group,c.key);
             if(!c.fluid)result.peak=max(result.peak,level/cap);
             if(buffered&&rate>0){
@@ -176,7 +176,7 @@ Balance solve_static(ProductionView v){
             // material owns only one lane, at the grade of the shared belt.
             if(t.mate>=0){
                 cap=p.hw.capacity(c.key,t.tier);
-                if(level>cap+eps)throw Blocked("mixed lane capacity",t.group,c.key);
+                if(level>cap+eps)throw Blocked(Conflict::Capacity,"mixed lane capacity",t.group,c.key);
                 result.peak=max(result.peak,level/cap);
             }
             if(t.ordered){
@@ -187,7 +187,7 @@ Balance solve_static(ProductionView v){
             }
             for(auto& tap:t.taps){
                 if(c.laneSupply&&lanes.pass(s,tap,t.dir)>p.hw.capacity(c.key,c.tier)+eps)
-                    throw Blocked("deposit lane capacity",t.group,c.key);
+                    throw Blocked(Conflict::Capacity,"deposit lane capacity",t.group,c.key);
                 if(tap.sorted>=0){
                     auto& outlet=s.collection.outlets.at(tap.sorted);
                     require(tap.machine<0&&tap.arm<0&&tap.amount>0&&outlet.key.item==t.key,"invalid sorted supply");
@@ -204,7 +204,7 @@ Balance solve_static(ProductionView v){
                     auto& arm=s.assets.at(tap.arm);
                     double armRate=arm.movingRate(p.hw,t.key,t.tier,c.input>0&&t.mate<0&&tap.amount<0);
                     double needed=tap.machine>=0&&s.machines.at(tap.machine).hits>=0?peakRate(p,s,tap):abs(tap.amount);
-                    if(needed>armRate+eps)throw Blocked("inserter capacity",t.group,t.key);
+                    if(needed>armRate+eps)throw Blocked(Conflict::Capacity,"inserter capacity",t.group,t.key);
                 }
                 if(tap.chest>=0)boundary.at(t.key)-=tap.amount;
                 else if(tap.buffer<0){
@@ -391,7 +391,32 @@ vector<int> interleave(const Problem& p,const FactoryState& s,const string& key,
     if(!best.tracks.empty())return move(best.tracks);
     const Track* largest=nullptr;
     for(auto& t:s.tracks)if(t.key==key&&t.taps.size()>1&&(!largest||abs(t.rate())>abs(largest->rate())))largest=&t;
-    throw Blocked("no capacity-feasible supply order",largest?largest->group:-1,key);
+    throw Blocked(Conflict::Capacity,"no capacity-feasible supply order",largest?largest->group:-1,key);
+}
+// Find a balanced boundary made of whole stations. A fractional cut
+// requires separate pickups in the mapping, never a cloned track.
+vector<int> boundaryCut(const FactoryState& s,const vector<int>& stops,double target){
+    auto order=stops;
+    auto amount=[&](int id){return abs(s.tracks[id].rate());};
+    ranges::stable_sort(order,greater<>(),amount);
+    vector<int> take;
+    auto match=[&](auto&& self,size_t first,double left)->bool{
+        if(left<=eps)return true;
+        for(size_t i=first;i<order.size();++i){
+            double q=amount(order[i]);
+            if(q>left+eps)continue;
+            take.push_back(order[i]);
+            if(self(self,i+1,left-q))return true;
+            take.pop_back();
+        }
+        return false;
+    };
+    if(order.size()<=exactStops)match(match,0,target);
+    else{
+        for(int id:order)if(amount(id)<=target+eps){take.push_back(id);target-=amount(id);}
+        if(target>eps)take.clear();
+    }
+    return take;
 }
 // The first pass allocates supply. Once the order and orientation of the
 // stops are known, project their real access points onto the requested edges.
@@ -480,7 +505,7 @@ void stackDeposits(const Problem& p,FactoryState& s){
                    asset.stroke.rate(a,height)+eps<rate)continue;
                 if(!best||tie(a.weight,a.name)<tie(best->weight,best->name))best=&a;
             }
-            if(!best)throw Blocked("stack inserter capacity",t.group,t.key);
+            if(!best)throw Blocked(Conflict::Capacity,"stack inserter capacity",t.group,t.key);
             // An exact override also allows a four-layer arm to produce
             // two- or three-layer stacks without a partial final drop.
             asset.name=best->name;
@@ -506,7 +531,7 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 double rate=t.taps.front().amount;
                 int grade=p.hw.tier(k,rate);
                 if(grade>p.hw.count()){
-                    Blocked blocked("catalyst lane capacity",t.group,k);
+                    Blocked blocked(Conflict::Capacity,"catalyst lane capacity",t.group,k);
                     blocked.requiredRate=rate;blocked.availableRate=p.hw.lane(k);
                     throw blocked;
                 }
@@ -525,6 +550,52 @@ void allocate(const Problem& p,FactoryState& s,int variant){
             }
         };
         order(src);order(dst);
+        auto emit=[&](vector<int> tracks,double input,double output){
+            int ceiling=input>0?p.maxTier:p.hw.count();
+            bool both=input>0&&ranges::none_of(tracks,[&](int id){
+                return s.tracks[id].mate>=0||s.tracks[id].rate()>0;
+            });
+            double peak=input,total=input;
+            for(int i:tracks)for(auto& tap:s.tracks[i].taps){
+                total+=tap.amount;peak=max(peak,total);
+            }
+            int tier=min(ceiling,p.hw.tier(k,peak*1.07,both));
+            for(int i:tracks)for(auto& tap:s.tracks[i].taps)if(tap.arm>=0){
+                auto& arm=s.assets[tap.arm];
+                // Several independent pickups sustain a single fast chest
+                // transfer. A tap parallel to a belt end cannot gather as
+                // quickly as one across a straight belt.
+                if(tap.relay>=0&&abs(tap.amount)>arm.armRate(p.hw,false,k)+eps)tier=ceiling;
+                while(tier<ceiling&&abs(tap.amount)>arm.movingRate(p.hw,k,tier,both&&tap.amount<0)+eps)++tier;
+            }
+            for(int i:tracks)s.tracks[i].tier=tier;
+            s.circuits.push_back({k,false,tier,move(tracks),input,output,{},{}});
+        };
+        auto boundaryBelts=[&](const vector<int>& stations,double cap){
+            struct Feed {vector<int> tracks;double rate=0;};
+            vector<Feed> feeds;
+            for(int id:stations){
+                const auto& t=s.tracks[id];double q=abs(t.rate());
+                if(q>cap+eps)throw Blocked(Conflict::Capacity,"boundary belt capacity",t.group,k);
+                // Local supply follows the station order. In a common strip a
+                // later stop can use spare capacity on any earlier feeder.
+                size_t next=feeds.size();
+                auto fits=[&](const Feed& feed){
+                    auto& first=s.tracks[feed.tracks.front()];
+                    return !first.separateInlet&&!first.separateOutlet&&feed.rate+q<=cap+eps;
+                };
+                if(!t.separateInlet&&!t.separateOutlet){
+                    if(boundary<0&&p.surplus.contains(k)){
+                        for(size_t j=0;j<feeds.size();++j)if(fits(feeds[j])&&
+                                (next==feeds.size()||feeds[j].rate>feeds[next].rate))next=j;
+                    }else if(next&&fits(feeds.back()))--next;
+                }
+                if(next==feeds.size())feeds.emplace_back();
+                feeds[next].tracks.push_back(id);
+                feeds[next].rate+=q;
+            }
+            for(auto& f:feeds)emit(move(f.tracks),boundary>0?f.rate:0,boundary<0?f.rate:0);
+        };
         if(!fluid&&p.retention.contains(k)){
             using Port=retention::Port;
             auto& rule=p.retention.at(k);
@@ -549,9 +620,25 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 double input=role==Port::incoming?max(0.,boundary):0.;
                 double output=role==Port::dispatch?max(0.,-boundary):0.;
                 int maxTier=input?p.maxTier:p.hw.count();
+                if(role==Port::incoming&&!input&&s.tracks[path.front()].inletGroup>=0){
+                    map<int,vector<int>> lanes;
+                    for(int id:path)lanes[s.tracks[id].inletGroup].push_back(id);
+                    for(auto& [group,stops]:lanes){
+                        require(group>=0,"incomplete inventory supply partition");
+                        emit(move(stops),0,0);
+                    }
+                    continue;
+                }
+                // Keep the same readers and gated arms. Once released, a
+                // pure dispatch has the same lane choices as any other sale.
+                if(output>p.hw.lane(k)+eps&&abs(q-output)<=eps&&
+                   ranges::all_of(path,[&](int id){return s.tracks[id].rate()>0;})){
+                    boundaryBelts(path,p.hw.lane(k));
+                    continue;
+                }
                 bool lanes=!input&&!output&&abs(q)>p.hw.capacity(k,1)+eps&&
                     ranges::count_if(path,[&](int id){return s.tracks[id].rate()>0;})>1;
-                if(abs(q)>p.hw.capacity(k,maxTier,input>0||lanes)+eps)throw Blocked("inventory belt capacity",-1,k);
+                if(abs(q)>p.hw.capacity(k,maxTier,input>0||lanes)+eps)throw Blocked(Conflict::Capacity,"inventory belt capacity",-1,k);
                 int tier=min(maxTier,p.hw.tier(k,abs(q)*(lanes?1.:1.07),input>0||lanes));
                 for(int id:path)s.tracks[id].tier=tier;
                 s.circuits.push_back({k,false,tier,move(path),input,output,{},{}});
@@ -574,11 +661,10 @@ void allocate(const Problem& p,FactoryState& s,int variant){
             stable_partition(dst.begin(),dst.end(),[&](int id){return full(id)<available-eps;});
         }
         if(fluid){
-            if(abs(boundary)>fluidPortRate+eps){
+            if(abs(boundary)>fluidPortRate+eps&&(src.empty()||dst.empty())){
                 // A boundary consumes one real connection per rated 1200/s.
                 // Partition whole headers spatially. Each has a complete
                 // balance even without a cross-link to an adjacent header.
-                if(!src.empty()&&!dst.empty())throw Blocked("mixed fluid boundary exceeds port rating",-1,k);
                 auto& points=src.empty()?dst:src;
                 vector<int> group;
                 double load=0;
@@ -593,6 +679,8 @@ void allocate(const Problem& p,FactoryState& s,int variant){
                 }
                 if(!group.empty())flush();
             }else{
+                // A shared header has both deposits and withdrawals. Its
+                // physical mouths are sized for the net boundary flow.
                 src.insert(src.end(),dst.begin(),dst.end());
                 s.circuits.push_back({k,true,0,src,max(0.,boundary),max(0.,-boundary),{},{}});
             }
@@ -602,26 +690,26 @@ void allocate(const Problem& p,FactoryState& s,int variant){
         // The terminal merger delivers just one lane of each ingredient.
         // Size the inlet for that cut as well, before either path is routed.
         bool paired=ranges::any_of(dst,[&](int i){return s.tracks[i].mate>=0;});
-        if(paired&&boundary>0&&p.entry(k).through)throw Blocked("mixed terminal cannot continue",-1,k);
-        bool both=boundary>0&&!paired&&src.empty();
-        double cap=p.hw.capacity(k,maxTier,both);
-        auto emit=[&](vector<int> tracks,double input,double output){
-            double peak=input,total=input;
-            for(int i:tracks)for(auto& tap:s.tracks[i].taps){
-                total+=tap.amount;peak=max(peak,total);
+        if(paired&&boundary>0&&p.entry(k).through)throw Blocked(Conflict::Interface,"mixed terminal cannot continue",-1,k);
+        if(boundary!=0&&!src.empty()&&!dst.empty()&&!paired&&
+           ranges::none_of(ids,[&](int id){return s.tracks[id].ordered;})){
+            // Only the residual is external. InletPlan marks the physical
+            // cuts when the common lane cannot carry it. On a smaller
+            // network the other traversal can also try a whole-station cut.
+            auto& stops=boundary>0?dst:src;
+            vector<int> external;
+            if(boundary>0)for(int id:dst)if(s.tracks[id].inletGroup>=0)external.push_back(id);
+            if(external.empty()&&((variant&&!p.entry(k).through)||-boundary>p.hw.lane(k)+eps))
+                external=boundaryCut(s,stops,abs(boundary));
+            if(!external.empty()){
+                set<int> marked(external.begin(),external.end());
+                erase_if(stops,[&](int id){return marked.contains(id);});
+                emit(interleave(p,s,k,src,dst,p.hw.lane(k)),0.,0.);
+                src.clear();dst.clear();
+                stops=move(external);
             }
-            int tier=min(maxTier,p.hw.tier(k,peak*1.07,both));
-            for(int i:tracks)for(auto& tap:s.tracks[i].taps)if(tap.arm>=0){
-                auto& arm=s.assets[tap.arm];
-                // Several independent pickups sustain a single fast chest
-                // transfer. A tap parallel to a belt end cannot gather as
-                // quickly as one across a straight belt.
-                if(tap.relay>=0&&abs(tap.amount)>arm.armRate(p.hw,false,k)+eps)tier=maxTier;
-                while(tier<maxTier&&abs(tap.amount)>arm.movingRate(p.hw,k,tier,both&&tap.amount<0)+eps)++tier;
-            }
-            for(int i:tracks)s.tracks[i].tier=tier;
-            s.circuits.push_back({k,false,tier,move(tracks),input,output,{},{}});
-        };
+        }
+        double cap=p.hw.capacity(k,maxTier,boundary>0&&!paired&&src.empty());
         // Alternate traversal proposals may use two independent belts at a
         // lower grade. Split only on complete matched station cuts: neither
         // branch may rely on an imaginary transfer from the other belt.
@@ -649,7 +737,7 @@ void allocate(const Problem& p,FactoryState& s,int variant){
             }
         }
         if(boundary>0&&!src.empty()){
-            if(boundary>cap+eps)throw Blocked("shared inlet capacity",-1,k);
+            if(boundary>cap+eps)throw Blocked(Conflict::Capacity,"shared inlet capacity",-1,k);
             // Reserve the entire continuation on every cut, even where
             // an internal producer replenishes an earlier withdrawal.
             double available=p.entry(k).through?boundary:cap;
@@ -674,33 +762,10 @@ void allocate(const Problem& p,FactoryState& s,int variant){
         }else if(boundary<0&&!dst.empty()){
             // A shop can export an intermediate after its local consumers.
             // Every takeoff and the residual outgoing flow share one circuit.
-            if(-boundary>cap+eps||paired)throw Blocked("shared output capacity",-1,k);
+            if(-boundary>cap+eps||paired)throw Blocked(Conflict::Capacity,"shared output capacity",-1,k);
             emit(interleave(p,s,k,src,dst,cap),0,-boundary);
-        }else if(boundary!=0){
-            struct Feed {vector<int> tracks;double rate=0;};
-            vector<Feed> feeds;
-            for(int id:boundary>0?dst:src){
-                const auto& t=s.tracks[id];double q=abs(t.rate());
-                if(q>cap+eps)throw Blocked("boundary belt capacity",t.group,k);
-                // Local supply follows the station order. In a common strip a
-                // later stop can use spare capacity on any earlier feeder.
-                size_t next=feeds.size();
-                auto fits=[&](const Feed& feed){
-                    auto& first=s.tracks[feed.tracks.front()];
-                    return !first.separateInlet&&!first.separateOutlet&&feed.rate+q<=cap+eps;
-                };
-                if(!t.separateInlet&&!t.separateOutlet){
-                    if(boundary<0&&p.surplus.contains(k)){
-                        for(size_t j=0;j<feeds.size();++j)if(fits(feeds[j])&&
-                                (next==feeds.size()||feeds[j].rate>feeds[next].rate))next=j;
-                    }else if(next&&fits(feeds.back()))--next;
-                }
-                if(next==feeds.size())feeds.emplace_back();
-                feeds[next].tracks.push_back(id);
-                feeds[next].rate+=q;
-            }
-            for(auto& f:feeds)emit(move(f.tracks),boundary>0?f.rate:0,boundary<0?f.rate:0);
-        }else emit(interleave(p,s,k,src,dst,cap),0,0);
+        }else if(boundary!=0)boundaryBelts(boundary>0?dst:src,cap);
+        else emit(interleave(p,s,k,src,dst,cap),0,0);
     }
     boundaryTargets(p,s,false);
 }

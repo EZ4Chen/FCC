@@ -174,10 +174,12 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
                 }
                 else{
                     int d=0;
-                    while(d<4&&delta[d]*2!=t.bypass)++d;
-                    require(d<4,"invalid manifold crossing");
+                    int span=distance(t.bypass,{});
+                    while(d<4&&delta[d]*span!=t.bypass)++d;
+                    require(d<4&&span>=2,"invalid manifold crossing");
+                    if(span>p.hw.pipeReach)throw Blocked(Conflict::Interface,"short pipe span",t.group,c.key);
                     put(c,tap.p,(d+2)%4);put(c,tap.p+t.bypass,d);
-                    for(int k=0;k<=2;k++)if(!claim(d%2,b.index(tap.p+delta[d]*k)))
+                    for(int k=0;k<=span;k++)if(!claim(d%2,b.index(tap.p+delta[d]*k)))
                         throw Blocked("pipe span collision",t.group,c.key);
                 }
             }
@@ -201,7 +203,7 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
             if(other.net==socket.key||(other.name==p.hw.buried&&other.dir!=face))continue;
             for(auto& track:s.tracks)if(track.key==socket.key&&
                     ranges::any_of(track.taps,[&](auto& u){return u.machine==i;}))
-                throw Blocked("fluid outlet contact",track.group,socket.key);
+                throw Blocked(Conflict::FluidContact,"fluid outlet contact",track.group,socket.key);
         }
     }
     auto mouths=placeTanks(p,s,b,fluid,put);

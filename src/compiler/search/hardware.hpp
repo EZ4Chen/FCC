@@ -15,12 +15,24 @@
 namespace physical {
 using namespace std;
 using J=nlohmann::json;
+// The text identifies a diagnostic. Search decisions depend on the physical
+// constraint and on stable device ids, even before a bank has been built.
+enum class Conflict { Other, Capacity, Interface, FluidContact };
+struct Alternative {
+    int first;
+    string mode;
+    enum Kind { Transfer, Faces, Sockets } kind=Transfer;
+    vector<int> slots;
+};
 struct Blocked : runtime_error {
     int group; string net;
+    Conflict conflict=Conflict::Other;
+    int first=-1, count=0;
     int release=-1; // consumer module whose direct partition cannot be built
-    vector<pair<int,string>> transfers; // untried alternatives at a blocked machine
+    vector<Alternative> alternatives;
     double requiredRate=0,availableRate=0;
     Blocked(string reason,int g=-1,string k=""):runtime_error(reason),group(g),net(k){}
+    Blocked(Conflict type,string reason,int g=-1,string k=""):Blocked(move(reason),g,move(k)){conflict=type;}
 };
 void require(bool ok,string_view msg){if(!ok)throw runtime_error(string(msg));}
 
@@ -377,8 +389,8 @@ struct Hardware {
         };
         const Arm* best=nullptr;
         for(auto& a:arms)if(!a.full&&a.covers(reach)&&(!filtered||a.filters>0)&&(!best||rank(a)<rank(*best)))best=&a;
-        if(!best&&filtered)throw Blocked("no filtered inserter");
-        if(!best)throw Blocked("no allowed inserter with reach "+to_string(reach));
+        if(!best&&filtered)throw Blocked(Conflict::Interface,"no filtered inserter",-1,key);
+        if(!best)throw Blocked(Conflict::Interface,"no allowed inserter with reach "+to_string(reach),-1,key);
         return {best,reach,beltRate(*best,key)};
     }
 };

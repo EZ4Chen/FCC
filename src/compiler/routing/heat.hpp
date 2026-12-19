@@ -154,7 +154,7 @@ J review(const Problem& p,const FactoryState& s,set<int>* used=nullptr){
     if(abs(process-h.process)>1.e-5*max(1.,h.process))throw Blocked("heat balance");
     J inlets=J::array();
     for(auto& source:supplies){
-        if(!source.served||source.watts>h.capacity+eps||source.minimum>=h.maximum)throw Blocked("heat capacity");
+        if(!source.served||source.watts>h.capacity+eps||source.minimum>=h.maximum)throw Blocked(Conflict::Capacity,"heat capacity");
         inlets.push_back({{"entity_id",first+ids.at(source.inlet)},{"edge",edgeName[source.edge]},
                           {"watts",source.watts},{"minimum_temperature",source.minimum},{"served",source.served}});
     }

@@ -441,14 +441,14 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 if(!ranges::any_of(mod.sockets,[&](auto& port){
                     return port.pipe&&port.key==c.key&&(tap.amount>0?port.emits:port.accepts)&&
                            m.origin+mod.face(port.slot,m.turn)==tap.p;
-                }))throw Blocked("fluid face mismatch",-1,c.key);
+                }))throw Blocked(Conflict::Interface,"fluid face mismatch",-1,c.key);
                 continue;
             }
             require(index[q]>previous,"unreachable downstream tap");previous=index[q];
             auto& a=s.assets.at(tap.arm);supply(a.p);
             double needed=m.hits>=0?peakRate(p,s,tap):abs(tap.amount);
             if(needed>a.movingRate(p.hw,c.key,beltGrade(p,s.assets.at(q)),c.input>0&&s.tracks[t].mate<0&&tap.amount<0)+eps)
-                throw Blocked("inserter capacity",-1,c.key);
+                throw Blocked(Conflict::Capacity,"inserter capacity",-1,c.key);
             if(p.hw.at(a.name).full&&tap.amount<0){
                 auto pin=ranges::find(mod.pins,c.key,&Pin::key);
                 require(tap.amount<0&&s.tracks[t].mate<0&&!s.tracks[t].ordered&&c.input>0&&a.stack>1&&
@@ -471,7 +471,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     supply(feed.p);
                 }
                 combined+=needed;
-                if(combined>feed.armRate(p.hw,true,c.key)+eps)throw Blocked("inserter capacity",-1,c.key);
+                if(combined>feed.armRate(p.hw,true,c.key)+eps)throw Blocked(Conflict::Capacity,"inserter capacity",-1,c.key);
                 dst=nearMachine;
             }
             require(src==tap.p&&reaches(dst,tap.machine,tap.amount>0),
@@ -614,7 +614,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         filter(u,key);
         if(u.machine>=0&&p.module(u.machine).grades.contains(key)){
             int slots=p.module(u.machine).grades.at(key);
-            if(slots>p.hw.chestSlots)throw Blocked("storage bank capacity",-1,key);
+            if(slots>p.hw.chestSlots)throw Blocked(Conflict::Capacity,"storage bank capacity",-1,key);
             entities.at(first-1+u.chest)["bar"]=slots;
         }
     }

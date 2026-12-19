@@ -7,7 +7,7 @@ namespace physical {
 // actual withdrawals at equal intervals, before constructing any rows.
 // The cut has a physical consequence: a straddling machine gets two arms.
 struct InletPlan {
-    struct Share {int inlet; double rate;};
+    struct Share {int inlet; double rate;}; // -1 draws from local producers
     using Shares=vector<Share>;
     vector<map<string,Shares>> shares;
     map<string,int> counts;
@@ -59,10 +59,17 @@ struct InletPlan {
     InletPlan(const Problem& p,const vector<double>& load,const vector<int>& order,
               const string& material={},const vector<int>& priority={}){
         require(material.empty()==priority.empty()&&(p.centralized||priority.empty()),"invalid inlet grouping");
-        if(!p.centralized)return;
+        set<string> local;
+        for(auto& m:p.modules)for(auto& x:m.pins)
+            if(!x.fluid&&x.amount>0&&p.boundary.at(x.key)>eps)local.insert(x.key);
+        if(!p.centralized&&local.empty())return;
         map<string,vector<pair<int,double>>> jobs;
         for(int id:order)for(auto& x:p.module(id).pins){
-            if(x.fluid||x.amount>=0||p.boundary.at(x.key)<=p.hw.capacity(x.key,p.maxTier,true)+eps||p.retention.contains(x.key))continue;
+            if(x.fluid||x.amount>=0||p.retention.contains(x.key))continue;
+            // A local deposit and an external belt can share one lane.
+            // Above it, allocate a real pickup for each source of supply.
+            bool shared=local.contains(x.key);
+            if((!p.centralized&&!shared)||p.boundary.at(x.key)<=p.hw.capacity(x.key,p.maxTier,!shared)+eps)continue;
             jobs[x.key].emplace_back(id,-x.amount*load[id]);
         }
         if(!priority.empty()){
@@ -91,13 +98,17 @@ struct InletPlan {
             int inlet=0;
             double free=target;
             for(auto i=items.begin();i!=items.end();++i){
-                if(i->second>free+eps){
+                if(inlet<n&&i->second>free+eps){
                     auto fit=find_if(i+1,items.end(),[&](auto& v){return abs(v.second-free)<=eps;});
                     if(fit!=items.end())iter_swap(i,fit);
                 }
                 auto [machine,rate]=*i;
                 while(rate>eps){
-                    if(inlet>=n)throw Blocked("external supply mismatch",-1,key);
+                    if(inlet>=n){
+                        if(!local.contains(key))throw Blocked("external supply mismatch",-1,key);
+                        shares[machine][key].push_back({-1,rate});
+                        break;
+                    }
                     double take=min(rate,free);
                     shares[machine][key].push_back({inlet,take});
                     rate-=take;

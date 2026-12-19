@@ -140,7 +140,7 @@ void reviewCollection(const Problem& p,const FactoryState& s,set<int>& used,map<
                 int tier=a.branchSide?p.hw.splitters.at(a.name):p.hw.grades.at(a.name);
                 auto& spec=p.hw.belts[tier];
                 if((burden[id][lane]+=rate)>spec.speed/2+eps)
-                    throw Blocked("mixed lane capacity",-1,key.item);
+                    throw Blocked(Conflict::Capacity,"mixed lane capacity",-1,key.item);
                 if(auto end=grid.outlets.find(id);end!=grid.outlets.end()){
                     require(end->second.key.accepts(key),"sorting contamination");
                     received.at(id)[machine]+=rate;

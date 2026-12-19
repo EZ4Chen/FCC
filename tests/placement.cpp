@@ -376,6 +376,15 @@ void exercise(const J& hw){
             check(fastResult.layout.at("ports").size()==6,"parallel external fluid mouths");
             for(auto& port:fastResult.layout.at("ports"))
                 check(port.at("required_rate")==1000&&port.at("rate")==1200,"header must respect each inlet rating");
+            auto onsite=op("supply",1,1.,1.,{pin("feed",-1),pin("liquid",200)});
+            onsite["fluid_ports"]=J::array({pipe(1,1.5,-.5,"liquid","output")});
+            fast["modules"].push_back(onsite);
+            fast["nets"]["feed"]=item(1);
+            fast["nets"]["liquid"]["supply"]=1800;
+            auto shared=run(fast);
+            int incoming=0;
+            for(auto& port:shared.layout.at("ports"))if(port.at("role")=="input"&&port.at("required_rate")==900)++incoming;
+            check(incoming==2,"shared fluid header lost its local production or parallel inlets");
         }
         {
             auto split=ir;

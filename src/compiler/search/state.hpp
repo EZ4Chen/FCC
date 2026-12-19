@@ -124,7 +124,61 @@ struct Module {
         return hits<0||hits==beaconCount?Reading{cap,watts}:measured.at(hits);
     }
     vector<Pin> pins;
-    vector<Socket> sockets;
+    vector<Socket> ports,sockets;
+    vector<vector<int>> candidates;
+    vector<int> slots()const{
+        vector<int> result;
+        for(auto& pin:pins)if(pin.fluid)result.push_back(pin.slot);
+        return result;
+    }
+    // Fluid pins precede solid pins. Solve all of them together. A change
+    // at one pin may need to displace another, even on a different face.
+    vector<int> match(vector<int> preferred={},int fixed=-1)const{
+        vector<int> order(candidates.size());
+        iota(order.begin(),order.end(),0);
+        ranges::stable_sort(order,{},[&](int i){return i==fixed?size_t(0):candidates[i].size();});
+        vector<int> result(order.size(),-1);
+        map<int,int> boxes;
+        auto assign=[&](auto&& self,size_t at)->bool{
+            if(at==order.size())return true;
+            int i=order[at];
+            auto options=candidates[i];
+            if(!preferred.empty()){
+                auto first=ranges::find_if(options,[&](int j){return ports[j].slot==preferred[i];});
+                if(first==options.end())return false;
+                rotate(options.begin(),first,first+1);
+                if(i==fixed)options.resize(1);
+            }
+            for(int j:options){
+                auto& port=ports[j];
+                if(ranges::find(result,port.slot)!=result.end())continue;
+                auto [it,added]=boxes.emplace(port.box,i);
+                if(!added&&pins[it->second].key!=pins[i].key)continue;
+                result[i]=port.slot;
+                if(self(self,at+1))return true;
+                result[i]=-1;
+                if(added)boxes.erase(it);
+            }
+            return false;
+        };
+        if(!assign(assign,0))result.clear();
+        return result;
+    }
+    void bind(const vector<int>& selected){
+        map<int,string> boxes;
+        for(size_t i=0;i<selected.size();++i){
+            pins[i].slot=selected[i];
+            auto it=ranges::find(ports,selected[i],&Socket::slot);
+            require(it!=ports.end(),"unknown fluid socket");
+            boxes[it->box]=pins[i].key;
+        }
+        // Keep every connection on each bound box, including through ports.
+        sockets.clear();
+        for(auto port:ports){
+            if(boxes.contains(port.box))port.key=boxes.at(port.box);
+            if(!port.key.empty())sockets.push_back(move(port));
+        }
+    }
     const Socket& socket(int slot)const{
         auto it=ranges::find(sockets,slot,&Socket::slot);
         require(it!=sockets.end(),"missing fluid socket");
@@ -450,8 +504,19 @@ struct Problem {
                 if(y>=0&&y<m.dimensions.y&&(x==-1||x==m.dimensions.x))return (x<0?2:3)*z+y;
                 return -1;
             };
-            set<int> occupied;
-            map<int,string> boxes;
+            vector<const J*> definitions;
+            map<int,string> filters;
+            for(auto& f:v.at("fluid_ports")){
+                int slot=socket(f),box=f.value("index",-1-slot);
+                if(slot<0)continue;
+                auto flow=f.value("flow_direction",f.value("role","input-output"));
+                require(flow=="input"||flow=="output"||flow=="input-output","invalid fluid direction");
+                auto filter=f.value("filter",string{});
+                if(!filter.empty())require(filters.emplace(box,filter).first->second==filter,"inconsistent fluid filter");
+                definitions.push_back(&f);
+                m.ports.push_back({slot,filter,box,flow!="output",flow!="input",hw.acceptsPipe(f),
+                                   f.value("categories",vector<string>{"default"})});
+            }
             for(auto& p:ports){
                 string k=p.at("net"); bool out=p.at("side")=="out";
                 if(p.contains("qualities")){
@@ -475,24 +540,21 @@ struct Problem {
                     }
                 }
                 if(ir.at("nets").at(k).at("kind")=="fluid"){
-                    bool found=false;
-                    for(auto& f:v.at("fluid_ports")){
-                        int slot=socket(f);
+                    auto& options=m.candidates.emplace_back();
+                    double temp=ir.at("nets").at(k).value("temperature",25.);
+                    for(int j=0;j<int(m.ports.size());++j){
+                        auto& f=*definitions[j];
+                        auto& port=m.ports[j];
                         string role=f.value("role","input-output");
-                        string flow=f.value("flow_direction",role);
-                        auto& net=ir.at("nets").at(k);
-                        double temp=net.value("temperature",25.);
-                        if(slot<0||f.value("filter",prototype(k))!=prototype(k)||
+                        if((filters.contains(port.box)&&filters.at(port.box)!=prototype(k))||
                            temp<f.value("minimum_temperature",-1e100)-eps||temp>f.value("maximum_temperature",1e100)+eps||
-                           (flow!="input-output"&&flow!=(out?"output":"input"))||
+                           !(out?port.emits:port.accepts)||
                            (role!="input-output"&&role!=(out?"output":"input")))continue;
-                        int box=f.value("index",-1-slot);
-                        if(boxes.contains(box)&&boxes.at(box)!=k)continue;
-                        if(!occupied.insert(slot).second)continue;
-                        boxes[box]=k;
-                        m.pins.push_back({k,qty,true,slot});found=true;break;
+                        options.push_back(j);
                     }
-                    if(!found)throw UnsupportedPorts(m.key,k);
+                    if(options.empty())throw UnsupportedPorts(m.key,k);
+                    stable_partition(options.begin(),options.end(),[&](int j){return m.ports[j].pipe;});
+                    m.pins.push_back({k,qty,true,-1});
                     m.single=true;
                 }else{
                     auto& side=out?outputs:inputs;
@@ -501,19 +563,9 @@ struct Problem {
                     else same->amount+=qty; // fuel and ingredients can share a pickup
                 }
             }
-            // Production role selects the box. Flow direction belongs to each
-            // individual connection, including the unselected side of a box.
-            for(auto& f:v.at("fluid_ports")){
-                int slot=socket(f),box=f.value("index",-1-slot);
-                if(slot<0)continue;
-                auto key=boxes.contains(box)?boxes.at(box):f.value("filter",string{});
-                if(key.empty())continue;
-                auto flow=f.value("flow_direction",f.value("role","input-output"));
-                require(flow=="input"||flow=="output"||flow=="input-output","invalid fluid direction");
-                if(boxes.contains(box))require(f.value("filter",prototype(key))==prototype(key),"inconsistent fluid filter");
-                m.sockets.push_back({slot,move(key),box,flow!="output",flow!="input",hw.acceptsPipe(f),
-                                     f.value("categories",vector<string>{"default"})});
-            }
+            auto selected=m.match();
+            if(selected.size()!=m.candidates.size())throw UnsupportedPorts(m.key,m.pins.back().key);
+            m.bind(selected);
             // Send the net surplus downstream. Keep the gross withdrawal as
             // an explicit ordered tap, so both the arm and the cut are sized.
             for(auto& pin:outputs){
@@ -580,7 +632,7 @@ struct Problem {
                             (requester?hw.requesterSlots:buffer.slots)>0,"invalid priming chest");
                     int count=v.at("count");
                     if(hw.slotSizes.contains(key)&&count>int64_t(requester?hw.requesterSlots:buffer.slots)*hw.slotSizes.at(key))
-                        throw Blocked("storage bank capacity",-1,key);
+                        throw Blocked(Conflict::Capacity,"storage bank capacity",-1,key);
                     require(count>=1&&it->charge.emplace(key,count).second&&
                         (it->draw.contains(key)||ranges::any_of(it->pins,[&](auto& pin){
                             return pin.key==key&&pin.amount<0&&!pin.fluid;

@@ -83,7 +83,7 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
             if(!p.hw.slotSizes.contains(k))throw Blocked("missing stack size",-1,k);
             slots+=1+(n-1)/p.hw.slotSizes.at(k);
         }
-        if(slots>p.hw.providerSlots)throw Blocked("storage bank capacity");
+        if(slots>p.hw.providerSlots)throw Blocked(Conflict::Capacity,"storage bank capacity");
     }else require(s.provider<0&&s.providerMark<0&&s.roboports.empty(),"unexpected startup network");
     auto fluids=p.primingFluids;
     for(auto& c:s.fills){

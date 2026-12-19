@@ -37,7 +37,10 @@ bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed){
         if(p.hw.twoTiles(a.name))fixed.insert(secondCell(a.p,a.dir));
     }
     for(auto& t:bank.tracks){
-        for(auto& u:t.taps)fixed.insert(u.p);
+        for(auto& u:t.taps){
+            fixed.insert(u.p);
+            if(t.bypass!=Point{})fixed.insert(u.p+t.bypass);
+        }
         for(auto q:t.manifold)fixed.insert(q);
         if(t.mate>=0){fixed.insert(t.feed);fixed.insert(t.feed+delta[t.entry]);}
         if(t.dir<0||t.taps.empty())continue;
@@ -352,10 +355,10 @@ void bindBeacons(const Problem& p,FactoryState& s){
         auto& arm=s.assets.at(tap.arm);
         double peak=peakRate(p,s,tap);
         if(arm.armRate(p.hw,false,t.key)+eps>=peak)continue;
-        if(t.mate>=0||p.hw.at(arm.name).full)throw Blocked("shared arm capacity",t.group,t.key);
+        if(t.mate>=0||p.hw.at(arm.name).full)throw Blocked(Conflict::Capacity,"shared arm capacity",t.group,t.key);
         auto choices=receiverArms(p,p.module(tap.machine),arm,t.key);
         auto it=ranges::find_if(choices,[&](auto& v){return v.first+eps>=peak;});
-        if(it==choices.end())throw Blocked("mixed coverage arm capacity",t.group,t.key);
+        if(it==choices.end())throw Blocked(Conflict::Capacity,"mixed coverage arm capacity",t.group,t.key);
         arm=move(it->second);
     }
 }

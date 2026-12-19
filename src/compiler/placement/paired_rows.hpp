@@ -109,7 +109,7 @@ struct PairedRows {
             for(int id:ids)q-=s.tracks[id].rate();
             int level=p.hw.tier(t.key,q,true);
             level=t.key==primary?min(p.maxTier,t.tier):min({level,p.maxTier,t.tier});
-            if(level>p.maxTier)throw Blocked("boundary belt capacity",-1,t.key);
+            if(level>p.maxTier)throw Blocked(Conflict::Capacity,"boundary belt capacity",-1,t.key);
             auto& c=s.circuits.emplace_back(Circuit{t.key,false,level,move(ids),q,0,start,{}});
             c.inward=dir;
             c.span=dir==1?2:3;
@@ -157,7 +157,7 @@ struct PairedRows {
                     auto& edge=row.edges.at(index);
                     Point base{u,y(4)};
                     auto* arm=sites.at(edge,s.machines[src].origin,s.machines[id].origin,base);
-                    if(!arm)throw Blocked("unreachable paired handoff",-1,row.via);
+                    if(!arm)throw Blocked(Conflict::Interface,"unreachable paired handoff",-1,row.via);
                     s.direct.push_back({edge,int(s.assets.size())});
                     auto& installed=s.assets.emplace_back(*arm);
                     installed.p=base;installed.net=row.via;
@@ -198,7 +198,7 @@ struct PairedRows {
                 double q=0;
                 for(int id:ids)q-=s.tracks[id].rate();
                 int level=p.hw.tier(t.key,q,true);
-                if(level>p.maxTier)throw Blocked("boundary belt capacity",-1,t.key);
+                if(level>p.maxTier)throw Blocked(Conflict::Capacity,"boundary belt capacity",-1,t.key);
                 s.circuits.push_back({t.key,false,level,move(ids),q,0,{},{}});
             };
             for(auto& t:s.tracks)if(t.dir==3)ranges::reverse(t.taps);

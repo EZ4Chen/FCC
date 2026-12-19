@@ -505,6 +505,82 @@ void sharedIntermediate(const J& hw){
     ir["nets"]={{"mid",item(3)},{"A",item(0,3)}};
     ensure(!run(ir).layout.contains("feed_shares"),"split rows serving one output competed with each other");
 }
+void fluidChoices(const J& hw){
+    auto ir=plant(hw);
+    ir["fixed_machines"]=true;
+    ir["optimization"]={{"islands",1},{"workers",1},{"rounds",0},{"samples",2},{"passes",24}};
+    J fluid={{"kind","fluid"},{"supply",1.},{"demand",0},{"temperature",25}};
+    ir["nets"]={{"one",fluid},{"two",fluid},{"solid",item(1)},{"out",item(0,1)}};
+    auto row=device(2,1,0,150000);
+    row.update(J{{"id","combine"},{"recipe","combine"},{"count",1},{"crafts",1.},{"cycle",1.},
+                  {"ports",{pin("one",-1),pin("two",-1),pin("solid",-1),pin("out",1)}}});
+    // The first socket is the only inlet for "two". Of the remaining
+    // choices for "one" only the opposite side leaves both belt faces free.
+    auto inlet=[](int box,double x,double y){
+        return J{{"direction",0},{"role","input"},{"index",box},{"x",x},{"y",y}};
+    };
+    auto side=inlet(2,3.5,1.5),bottom=inlet(3,1.5,3.5);
+    side["filter"]=bottom["filter"]="one";
+    row["fluid_ports"]={inlet(1,1.5,-.5),side,bottom};
+    ir["modules"]=J::array({row});
+    Physical problem(ir);
+    auto found=problem.search();
+    auto it=ranges::find_if(found.at("archive"),[](auto& r){return r.at("placement").contains("sockets");});
+    ensure(found.at("attempts")<=24&&it!=found.at("archive").end(),"lost a feasible fluid assignment");
+    auto layout=it->at("placement");
+    ensure(layout.at("sockets").at(0).at(1)==J::array({4,1}),"wrong fluid face binding");
+    problem.replay(layout);
+    layout["sockets"][0][1]={1,1};
+    bool refused=false;
+    try{problem.replay(layout);}catch(const exception&){refused=true;}
+    ensure(refused,"accepted two fluids on one socket");
+    {
+        // Two solid streams exceed the combined long arm. Independent
+        // near belts and a far output must cross the real fluid headers.
+        auto wet=ir;
+        auto& line=wet["modules"][0];
+        line["count"]=line["crafts"]=2;
+        line["ports"]={pin("one",-1),pin("two",-1),pin("a",-3),pin("b",-3),pin("out",1)};
+        line["fluid_ports"]={inlet(1,1.5,-.5),bottom};
+        fluid["supply"]=2;
+        wet["nets"]={{"one",fluid},{"two",fluid},{"a",item(6)},{"b",item(6)},{"out",item(0,2)}};
+        fluid["supply"]=1;
+        Physical belts(wet);
+        auto archive=belts.search().at("archive");
+        auto separate=ranges::find_if(archive,[](auto& entry){
+            auto& d=entry.at("placement");
+            return d.contains("faces")&&d.at("faces")[0][1]=="separate";
+        });
+        ensure(separate!=archive.end(),"independent belts did not compete with the mixed terminal");
+        auto result=belts.replay(separate->at("placement"));
+        ensure(result.summary.at("machines")==2&&result.summary.at("targets").at("out")==2,
+               "independent feeds changed production");
+    }
+    // Fill every outside tile. The repeated grouping must not consume
+    // the 24 pose trials, and the exported error must identify its row.
+    row["size"]={2,2};
+    row["ports"]={pin("solid",-1),pin("out",1)};
+    row["fluid_ports"]=J::array();
+    ir["nets"]={{"solid",item(1)},{"out",item(0,1)}};
+    for(int j=0;j<8;++j){
+        string key="liquid-"+to_string(j);
+        double x=.5+j%2,y=j%4<2?-.5:2.5;
+        if(j>=4)swap(x,y);
+        auto socket=inlet(j+1,x,y);
+        socket["filter"]=key;
+        row["fluid_ports"].push_back(socket);
+        row["ports"].push_back(pin(key.c_str(),-1));
+        ir["nets"][key]=fluid;
+    }
+    ir["modules"]=J::array({row});
+    ir["limit"]=1;
+    bool explained=false;
+    try{run(ir);}catch(const Issue& e){
+        explained=e.code=="NO_LAYOUT"&&e.details.at("skipped_mappings")>0&&e.details.at("attempts")<24&&
+            e.details.at("mapping_failures").at("combine").at(0).at("constraint")=="interface";
+    }
+    ensure(explained,"repeated interface conflict lost its cause or consumed the trial budget");
+}
 void mixedSupply(const J& hw){
     // One cable assembler makes 3/s, the external belt adds another 1.5/s.
     // The circuit and its dedicated iron input are tied at 1.5/s.
@@ -586,6 +662,47 @@ void mixedSupply(const J& hw){
     ir["modules"][1]["ports"][0]["amount"]=4.5;
     ir["modules"][2]["ports"][0]["amount"]=4.5;
     ensure(transfers()==vector<double>{-4.5,4.5,-4.5},"lost a balanced through connection");
+    ir.erase("input_rules");
+    ir["input_tier"]=1;
+    ir["optimization"]={{"workers",1},{"islands",1},{"rounds",0},{"passes",24},{"samples",2}};
+    for(int inlets:{1,2}){
+        // One consumer uses local output. Each pair of other consumers
+        // requires 9/s: too much for a shared lane but within a whole belt.
+        ir["input_layout"]=inlets==1?"distributed":"centralized";
+        ir["modules"][2]["count"]=ir["modules"][2]["crafts"]=2*inlets;
+        ir["nets"]["mid"]=item(9*inlets);
+        ir["nets"]["out-B"]=item(0,2*inlets);
+        ir["input_limits"]["mid"]=9*inlets;
+        auto actual=run(ir);
+        int imports=0,local=0;
+        for(auto& port:actual.layout.at("ports"))if(port.at("item")=="mid"){
+            ensure(port.at("required_rate")==9,"on-site production counted as an import");
+            ++imports;
+        }
+        for(auto& path:actual.layout.at("paths"))if(path.at("key")=="mid"){
+            double net=0;
+            for(auto& t:path.at("taps"))net+=t.at(3).get<double>();
+            if(abs(net)<1.e-6)++local;
+        }
+        ensure(imports==inlets&&local==1,"lost the independent internal supply");
+    }
+    // Reverse the cut. Two deposits can leave separately while the
+    // third serves the only internal consumer.
+    ir["modules"].erase(2);
+    ir["modules"][0]["count"]=ir["modules"][0]["crafts"]=3;
+    ir["nets"]={{"feed",item(3)},{"mid",item(0,9)},{"out-A",item(0,1)}};
+    ir["input_limits"]={{"feed",3}};
+    auto shipped=run(ir);
+    int exitsMid=0;
+    double exported=0;
+    for(auto& port:shipped.layout.at("ports"))if(port.at("item")=="mid"){
+        double rate=port.at("required_rate");
+        ensure(rate>0&&rate<=7.5,"external deposit exceeds a lane");
+        exported+=rate;
+        ++exitsMid;
+    }
+    ensure(exitsMid==2&&nearly(exported,9)&&!shipped.summary.at("retention").empty(),
+           "external delivery lost stock control or a release lane");
 }
 void directTree(J ir){
     ir["fixed_machines"]=true;
@@ -755,6 +872,18 @@ void rateBoundaries(J ir){
     auditRates(ir,report);
     ensure(report.at("passed")==false&&report.at("errors").size()==3,"small measured input cap ignored");
 }
+void shortFaces(const J& example){
+    auto plan=Compiler({}).prepare(example);
+    auto settings=plan.form.at("settings");
+    settings["allowed_devices"]["arms"]={"inserter","fast-inserter","bulk-inserter"};
+    settings["fixed_machines"]=true;
+    settings["optimization"].update(J{{"mode","auto"},{"auto_limit",true},{"shape","wide"},{"guide","off"}});
+    auto result=run(fcc::apply(plan.source,settings));
+    ensure(result.profile.at("attempts")<=128&&result.summary.at("machines")==10&&
+           result.summary.at("inputs").at("iron-plate")==22.5&&result.summary.at("targets").at("transport-belt")==15.,
+           "short-arm grouping changed production");
+    for(auto& e:result.layout.at("entities"))ensure(e.at("name")!="long-handed-inserter","used a disabled arm");
+}
 void transferChoices(const J& hw){
     auto ir=plant(hw);
     ir["fixed_machines"]=true;
@@ -798,6 +927,26 @@ void transferChoices(const J& hw){
         else sorter=boxes==2&&relays==1&&outputs==3;
     }
     ensure(sorter&&parallel,"automatic furnace discharge alternatives did not both survive replay");
+    // Two unrelated processes must be able to change their transfer modes
+    // in one branch. A choice made at the first device survives the next.
+    auto second=row;
+    second["id"]="second";
+    second["recipe"]="another";
+    for(auto& port:second["ports"]){
+        auto name=str(port.at("net"));
+        port["net"]="other-"+name;
+        ir["nets"]["other-"+name]=ir.at("nets").at(name);
+    }
+    ir["modules"].push_back(second);
+    ir["optimization"]["passes"]=64;
+    Physical pair(ir);
+    auto combined=pair.search();
+    auto both=ranges::find_if(combined.at("archive"),[](const J& entry){
+        auto modes=entry.at("placement").at("transfers").get<map<int,string>>();
+        return modes[0]=="parallel"&&modes[1]=="parallel";
+    });
+    ensure(combined.at("attempts")<=64&&both!=combined.at("archive").end(),"could not combine two independent transfer choices");
+    pair.replay(both->at("placement"));
 }
 void transferBounds(const J& hw){
     auto ir=plant(hw);
@@ -1071,6 +1220,7 @@ int main(){
         }
         supplies(example.at("hardware"));
         limitedEquipment(example);
+        shortFaces(example);
         transferChoices(example.at("hardware"));
         transferBounds(example.at("hardware"));
         equipment(example.at("hardware"));
@@ -1082,6 +1232,7 @@ int main(){
         boundedSites(example);
         neighborhoods(example);
         sharedIntermediate(example.at("hardware"));
+        fluidChoices(example.at("hardware"));
         mixedSupply(example.at("hardware"));
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

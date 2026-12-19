@@ -448,7 +448,7 @@ struct Board {
         protectOutletGaps(p,s);
         reserveInputs(p,s);
         for(auto& c:s.circuits)if(c.fluid&&c.mouths()>1){
-            if(c.outletPump>=0)throw Blocked("fluid port capacity",-1,c.key);
+            if(c.outletPump>=0)throw Blocked(Conflict::Capacity,"fluid port capacity",-1,c.key);
             c.parallel.clear();
             int side=c.input?c.inward:(c.inward+2)%4;
             int lane=laneAt(c.boundary,side);

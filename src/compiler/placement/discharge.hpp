@@ -22,7 +22,7 @@ inline Bank Mapping::discharge(int id){
         if(q<=eps)continue;
         auto arm=p.hw.pick(key,q,1,false,true);
         int count=max(1,int(ceil(q/min(arm.rate,p.hw.lane(key))-eps)));
-        if(count>32)throw Blocked("inserter capacity",-1,key);
+        if(count>32)throw Blocked(Conflict::Capacity,"inserter capacity",-1,key);
         for(int j=0;j<count;++j)outputs.push_back({key,q/count});
     }
     if(outputs.empty()||!intake||!m.charge.empty()||feeds.split(id))throw Blocked("unsupported automatic discharge",-1,m.key);
@@ -56,7 +56,7 @@ inline Bank Mapping::discharge(int id){
     int minRuns=1+int(ranges::count_if(m.pins,[](auto& v){return v.amount>0;}));
     if((m.draw.empty()||!m.freshness.empty())&&minRuns<=min(8,2*(m.dimensions.x+m.dimensions.y)))
         modes.push_back("parallel");
-    if(modes.empty())throw Blocked("inserter capacity",-1,input);
+    if(modes.empty())throw Blocked(Conflict::Capacity,"inserter capacity",-1,input);
     auto mode=transfer(id,modes);
     if(mode=="staged")return move(*staged);
     if(mode=="parallel"){
@@ -75,7 +75,7 @@ inline Bank Mapping::discharge(int id){
             double speed=p.hw.movingRate(*pick.arm,key,external?p.maxTier:p.hw.count(),external);
             double limit=external?p.hw.capacity(key,p.maxTier,true):p.hw.lane(key);
             if(q>0||(!p.centralized&&!p.entry(key).through))limit=min(limit,2*speed);
-            if(abs(q)>8*limit+eps)throw Blocked("face capacity",-1,key);
+            if(abs(q)>8*limit+eps)throw Blocked(Conflict::Capacity,"face capacity",-1,key);
             int n=max(1,int(ceil(abs(q)/limit-eps)));
             int hands=max(1,int(ceil(abs(q)/(speed*n)-eps)));
             for(int j=0;j<n;++j)runs.push_back({key,q/n,hands,pick});
@@ -120,7 +120,7 @@ inline Bank Mapping::discharge(int id){
             runs.push_back(*first);
             slots-=2;
         }
-        if(slots<0)throw Blocked("face capacity",-1,m.key);
+        if(slots<0)throw Blocked(Conflict::Capacity,"face capacity",-1,m.key);
         Bank line;
         Point origin{3,3};
         line.size={w+6,h+6};
@@ -141,7 +141,7 @@ inline Bank Mapping::discharge(int id){
             }
             return false;
         };
-        if(runs.size()>sides.size()||!assign(assign,0))throw Blocked("face capacity",-1,m.key);
+        if(runs.size()>sides.size()||!assign(assign,0))throw Blocked(Conflict::Capacity,"face capacity",-1,m.key);
         groups.fill(0);
         for(int j=0;j<int(runs.size());++j){
             auto& run=runs[j];
@@ -163,7 +163,7 @@ inline Bank Mapping::discharge(int id){
             if(!intakeRun)ranges::reverse(t.taps);
         }
         if(ranges::find(line.assets,origin+*m.ejection,&Asset::p)==line.assets.end())
-            throw Blocked("face capacity",-1,m.key);
+            throw Blocked(Conflict::Capacity,"face capacity",-1,m.key);
         return line;
     }
     int height=2*((int(outputs.size())+1)/2);
@@ -201,9 +201,9 @@ inline Bank Mapping::discharge(int id){
             if(!later.contains(key))reserved.insert(key);
         }
         if(later.empty())continue;
-        if(int(later.size()+reserved.size())>p.buffer.slots)throw Blocked("storage bank capacity",-1,m.key);
+        if(int(later.size()+reserved.size())>p.buffer.slots)throw Blocked(Conflict::Capacity,"storage bank capacity",-1,m.key);
         auto transfer=transferFor(i+2,int(reserved.size()));
-        if(!transfer||onward<=0)throw Blocked("inserter capacity",-1,m.key);
+        if(!transfer||onward<=0)throw Blocked(Conflict::Capacity,"inserter capacity",-1,m.key);
         stage.reserved.assign(reserved.begin(),reserved.end());
         stage.relay=int(b.assets.size());
         b.assets.push_back(Asset::straight(box+delta[0],{transfer,1},2,m.key));

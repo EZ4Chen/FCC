@@ -82,7 +82,7 @@ struct MixedBank {
                     auto pick=p.hw.pick({},total);
                     // A mixed hand may have just one item. Never rely on
                     // filling it with different products on the same swing.
-                    if(pick.arm->swings+eps<total)throw Blocked("inserter capacity",-1,m.key);
+                    if(pick.arm->swings+eps<total)throw Blocked(Conflict::Capacity,"inserter capacity",-1,m.key);
                     arm=int(bank.assets.size());
                     bank.assets.push_back(Asset::straight({x+sign,y},pick,inward,m.key));
                 }
@@ -94,7 +94,7 @@ struct MixedBank {
                     double q=graph.rate(p,id,t.key);
                     ++reach;
                     auto pick=p.hw.pick(t.key,-q,reach,false,m.filtered.contains(t.key));
-                    if(pick.rate+eps< -q)throw Blocked("inserter capacity",-1,t.key);
+                    if(pick.rate+eps< -q)throw Blocked(Conflict::Capacity,"inserter capacity",-1,t.key);
                     Point base{near+sign*size.x,origin.y+reach-1};
                     t.taps.push_back({id,base+delta[inward]*reach,q,int(bank.assets.size())});
                     bank.assets.push_back(Asset::straight(base,pick,inward,t.key));
@@ -229,7 +229,7 @@ inline bool Mapping::collect(const Row& row,int depth,const Partition& choice,bo
     }
     if(local&&!separate)alternatives.emplace_back(first,"local");
     if(mode!="mix"&&mode!="mix-rows"&&mode!="mix-near"&&mode!="mix-wide"&&mode!="mix-groups")
-        throw Blocked("unavailable transfer",-1,sample.key);
+        throw Blocked(Conflict::Interface,"unavailable transfer",-1,sample.key);
     if(mode=="mix-near"){
         ranges::stable_sort(order,[&](auto& a,auto& b){
             return graph.consumers.contains(a.item)>graph.consumers.contains(b.item);
@@ -282,7 +282,7 @@ inline bool Mapping::collect(const Row& row,int depth,const Partition& choice,bo
         int len=stop-i;
         vector<CollectionRow> part(rows.begin()+i,rows.begin()+i+len);
         auto plan=sortingPlan(part,order,kit.speed,true);
-        if(plan.empty())throw Blocked("mixed lane capacity",-1,sample.key);
+        if(plan.empty())throw Blocked(Conflict::Capacity,"mixed lane capacity",-1,sample.key);
         map<int,Stream> live;
         for(int j=0;j<len;++j){
             auto& rowPart=part[j];

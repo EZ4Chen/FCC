@@ -177,6 +177,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         map<string,int> affected;
         map<string,map<string,int>> byReason;
         J lane,exit,closest;
+        J mappings=J::object();
         int reversed=0,routed=0;
         for(auto& e:search.at("trace")){
             if(e.at("phase")=="unsupported"){
@@ -202,6 +203,19 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
             if(e.value("reason","")=="machine footprint")throw Issue(Outcome::Infeasible,"AREA_LIMIT",fcc::tr("仅生产机器的占地已超过面积上限","Production machines alone exceed the area limit"),
                 {{"machine_area",e.at("machine_area")},{"limit",e.at("limit")}});
             if(e.contains("error"))++failures[str(e.at("error"))];
+            if(e.contains("row")&&e.value("stage","")=="mapping"){
+                auto row=e.at("row");
+                auto& module=mappings[str(row.at("module"))];
+                row.erase("module");
+                row["error"]=e.at("error");
+                row["constraint"]=e.value("constraint","other");
+                row["request"]=e.at("request");
+                if(!e.value("net","").empty())row["net"]=e.at("net");
+                // One example per distinct failure and local decision.
+                auto key=J::array({row.at("error"),row.value("faces",""),row.value("transfer",""),
+                                  row.value("sockets",J{})}).dump();
+                if(!module.contains(key))module[key]=move(row);
+            }
             if(e.at("phase")=="incomplete"&&e.value("feasible_seen",0)>0&&
                (closest.is_null()||e.at("feasible_seen")>closest.at("feasible_seen")))closest=e;
             if(e.contains("exit_conflict")&&(exit.is_null()||(!exit.at("queued").get<bool>()&&
@@ -245,6 +259,10 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
             }
         }
         J details={{"failures",failures},{"affected",affected},{"by_reason",byReason},{"search",config}};
+        for(auto& [id,choices]:mappings.items())for(auto& row:choices)
+            details["mapping_failures"][id].push_back(move(row));
+        for(auto key:{"rejected_mappings","skipped_mappings"})
+            if(search.at("profile").contains(key))details[key]=search.at("profile").at(key);
         for(auto k:{"attempts","feasible_seen","unique_layouts","equipment_limited"})details[k]=search.at(k);
         string remaining=search.at("equipment_limited").get<bool>()?fcc::tr("搜索预算内还有未试排的设备或机数组合。","Some equipment or machine counts were not tried within the search budget."):"";
         if(!closest.is_null()){

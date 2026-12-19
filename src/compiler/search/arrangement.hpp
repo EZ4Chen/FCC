@@ -308,6 +308,8 @@ struct Arrangement {
         if(partition.fluidRows)row["fluid_rows"]=true;
         if(partition.headerInlet)row["header_inlet"]=true;
         if(!partition.transfers.empty())row["transfers"]=partition.transfers;
+        if(!partition.faces.empty())row["faces"]=partition.faces;
+        if(!partition.sockets.empty())row["sockets"]=partition.sockets;
         if(partition.tailQuota)row["tail_quota"]=true;
         if(partition.directSink>=0)row["direct_focus"]={partition.directSink,partition.directKey};
         if(!partition.feedOrder.empty())row["inlet_order"]={partition.feedKey,partition.feedOrder};
@@ -730,6 +732,8 @@ J replayFit(const Problem& p,const J& placement){
     d.partition.fluidRows=placement.value("fluid_rows",false);
     d.partition.headerInlet=placement.value("header_inlet",false);
     d.partition.transfers=placement.value("transfers",map<int,string>{});
+    d.partition.faces=placement.value("faces",map<int,string>{});
+    d.partition.sockets=placement.value("sockets",map<int,vector<int>>{});
     for(auto& [id,mode]:d.partition.transfers)
         require(id>=0&&id<int(p.owner.size())&&!mode.empty(),"invalid transfer selection");
     require(!d.partition.headerInlet||d.partition.fluidRows,"header inlet requires a fluid row");
@@ -769,9 +773,10 @@ J replayFit(const Problem& p,const J& placement){
     require(exact==placement,"unknown physical decisions");
     Mapping m(p,d.depth,d.opposed,d.gap,d.partition);
     require(m.transfers==d.partition.transfers,"inconsistent transfer decisions");
+    require(m.faces==d.partition.faces,"inconsistent machine face decisions");
     RouteFeedback feedback;
-    d.prepare(m,t,0);d.realize(p,t,feedback);compactEntry(p,t,&placement);
-    return {{"metrics",check(p,t)},{"layout",materialize(p,t.s,t.wires)}};
+    d.prepare(m,t,0);d.realize(m.p,t,feedback);compactEntry(m.p,t,&placement);
+    return {{"metrics",check(m.p,t)},{"layout",materialize(m.p,t.s,t.wires)}};
 }
 
 }
