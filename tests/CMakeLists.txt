@@ -2,6 +2,8 @@ add_test(NAME app.version COMMAND powershell.exe -NoProfile -NonInteractive -Fil
   "${CMAKE_CURRENT_SOURCE_DIR}/version.ps1" -App "$<TARGET_FILE:FactoryCC>"
   -Identity "${generated}/build.json" -Distribution "${dist}")
 set_tests_properties(app.version PROPERTIES TIMEOUT 45)
+add_test(NAME mod.upload_contract COMMAND powershell.exe -NoProfile -NonInteractive -File
+  "${CMAKE_CURRENT_SOURCE_DIR}/publish.ps1")
 add_executable(economy_test economy.cpp)
 target_link_libraries(economy_test PRIVATE fcc_economy)
 add_test(NAME compiler.economy COMMAND economy_test)
