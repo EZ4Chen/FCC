@@ -131,7 +131,7 @@ void placeClocks(const Problem& p,FactoryState& s,Board& occupied,bool planPower
                 }
             }
         }
-        throw Blocked("no powered clock site",-1,p.module(id).key);
+        throw Blocked(Conflict::Controls,"no powered clock site",-1,p.module(id).key);
     };
     for(auto& [id,slots]:needs)install(id,slots);
 }

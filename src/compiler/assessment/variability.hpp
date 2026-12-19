@@ -7,6 +7,9 @@ struct Route {
     double capacity()const{return boxes>0?boxes:belt;}
 };
 using Routes=map<string,Route>;
+// Search and delivery simulate actual pack rates. The FP plan stays in
+// equivalent units and is never mutated by this conversion.
+void applyResearchFlows(J& ir,const J& layout);
 Routes measuredRoutes(const J& ir,const J& layout);
 J variability(const J& ir,const Routes& routes);
 }

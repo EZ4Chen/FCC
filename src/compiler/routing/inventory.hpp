@@ -168,7 +168,7 @@ void placeGrowth(const Problem& p,FactoryState& s,Board& board,const set<Point>&
                 int cost=max(a.x*a.x+a.y*a.y,b.x*b.x+b.y*b.y);
                 if(cost<score&&cost<=4*reach*reach){score=cost;direction=dir;chosen=q;}
             }
-            if(score==INT_MAX)throw Blocked("growth control reach",-1,key);
+            if(score==INT_MAX)throw Blocked(Conflict::Controls,"growth control reach",-1,key);
             id=s.add(chosen,"decider-combinator",direction);
             board.claim(chosen,id);board.claim(secondCell(chosen,direction),id);
         }

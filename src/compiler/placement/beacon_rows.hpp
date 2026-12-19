@@ -183,7 +183,7 @@ vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
         Bank joint;
         joint.append(p,*one,{{0,(height-one->size.y)/2}});
         joint.append(p,*two,{{strip+width,(height-two->size.y)/2},2});
-        if(!placeBeacons(p,joint,true,strip,true)||!placeArms(joint,strip,width))return false;
+        if(!placeBeacons(p,joint,choice.avoid,true,strip,true)||!placeArms(joint,strip,width))return false;
         if(p.hw.fullHands)assignBatches(joint);
         bindInlets(joint);
         banks.push_back(move(joint));

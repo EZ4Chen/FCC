@@ -95,7 +95,7 @@ void connectReserves(const Problem& p,FactoryState& s){
                     }
                 }
             }
-            if(!target)throw Blocked("reserve signal reach",-1,key);
+            if(!target)throw Blocked(Conflict::Controls,"reserve signal reach",-1,key);
             for(int node=target;parent.at(node)[0];){
                 auto [a,b]=parent.at(node);
                 node=a;

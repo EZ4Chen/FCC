@@ -285,6 +285,7 @@ struct Arrangement {
     bool opposed=true,exchange=false,alignInlet=false,batchInputs=false,pruneGrid=false;
     GridPolicy grid=GridPolicy::Local;
     Partition partition;
+    set<string> expedited;
     Floorplan floor;
     vector<vector<int>> chains;
     optional<ForkSite> supplyFork;
@@ -300,6 +301,7 @@ struct Arrangement {
         if(exchange)row["exchange"]=true;
         if(routeLeg)row["route_leg"]=*routeLeg;
         if(batchInputs)row["batch_inputs"]=true;
+        if(!expedited.empty())row["expedited"]=expedited;
         if(pruneGrid)row["prune_grid"]=true;
         if(alignInlet)row["align_inlet"]=true;
         if(!partition.powerPrototype.empty())row["power_prototype"]=partition.powerPrototype;
@@ -310,6 +312,7 @@ struct Arrangement {
         if(!partition.transfers.empty())row["transfers"]=partition.transfers;
         if(!partition.faces.empty())row["faces"]=partition.faces;
         if(!partition.sockets.empty())row["sockets"]=partition.sockets;
+        if(!partition.avoid.empty())row["avoid_beacons"]=partition.avoid;
         if(partition.tailQuota)row["tail_quota"]=true;
         if(partition.directSink>=0)row["direct_focus"]={partition.directSink,partition.directKey};
         if(!partition.feedOrder.empty())row["inlet_order"]={partition.feedKey,partition.feedOrder};
@@ -421,7 +424,7 @@ struct Arrangement {
             }
             require(heads.empty(),"missing startup site");
         }
-        assignPorts(map.p,s);
+        assignPorts(map.p,s,expedited);
         s.shipments=solve_static({map.p,s}).shipments;
     }
 
@@ -430,7 +433,7 @@ struct Arrangement {
         s.fluidPaced=FluidGraph::competing(p,s);
         Timer sizing(work?&work->equipment:nullptr);
         int original=installedBill(p,s);
-        trial.sizing=sizeEquipment(p,s,batchInputs);
+        trial.sizing=sizeEquipment(p,s,batchInputs,expedited);
         evaluateFreshness(p,s);
         require(original-installedBill(p,s)==trial.sizing.saving,"equipment bill mismatch");
         // Access clearances are needed while routing. A terminal's empty
@@ -459,7 +462,7 @@ struct Arrangement {
         }
         // The cover proposal allocates the control footprints and their
         // signal endpoints in the same solve as the production loads.
-        bool joint=grid==GridPolicy::Cover&&(!p.feeds.empty()||p.quota||!p.reserves.empty());
+        bool joint=grid==GridPolicy::Cover&&(!p.feeds.empty()||p.quota||!p.reserves.empty()||!s.fluidPaced.empty());
         if(joint){
             Board sites=occupied;
             int side=p.hw.supply(s.powerPrototype).front().size;
@@ -719,6 +722,11 @@ J replayFit(const Problem& p,const J& placement){
         d.routeLeg=placement.at("route_leg").get<int>();
     }
     d.batchInputs=placement.value("batch_inputs",false);
+    d.expedited=placement.value("expedited",set<string>{});
+    for(auto& key:d.expedited)require(p.perish.contains(key)||(p.stochastic&&p.boundary.contains(key)&&
+        ranges::any_of(p.modules,[&](auto& mod){return ranges::any_of(mod.pins,[&](auto& pin){
+            return !pin.fluid&&pin.key==key;
+        });})),"invalid timed material");
     d.pruneGrid=placement.value("prune_grid",false);
     d.alignInlet=placement.value("align_inlet",false);
     d.chains=placement.at("chains").get<vector<vector<int>>>();
@@ -734,6 +742,15 @@ J replayFit(const Problem& p,const J& placement){
     d.partition.transfers=placement.value("transfers",map<int,string>{});
     d.partition.faces=placement.value("faces",map<int,string>{});
     d.partition.sockets=placement.value("sockets",map<int,vector<int>>{});
+    d.partition.avoid=placement.value("avoid_beacons",BeaconExclusions{});
+    for(auto& [id,sites]:d.partition.avoid){
+        require(id>=0&&id<int(p.owner.size())&&p.module(id).beacon>=0&&!sites.empty(),"invalid beacon receiver");
+        auto& m=p.module(id);
+        auto& tower=p.beacons[m.beacon];
+        for(auto [x,y]:sites)
+            require(x> -tower.side-tower.radius&&y> -tower.side-tower.radius&&
+                    x<m.size+tower.radius&&y<m.size+tower.radius,"invalid excluded beacon position");
+    }
     for(auto& [id,mode]:d.partition.transfers)
         require(id>=0&&id<int(p.owner.size())&&!mode.empty(),"invalid transfer selection");
     require(!d.partition.headerInlet||d.partition.fluidRows,"header inlet requires a fluid row");

@@ -26,8 +26,7 @@ bool cudaAvailable() noexcept {
 namespace {
 void screen(Result& r,const Progress& progress){
     auto& ir=r.layout.at("ir");
-    if(!ir.contains("risk_horizon")&&!r.layout.contains("freshness")&&
-       !(r.layout.contains("sorting")&&r.layout.at("sorting").at("summary").at("by_quality")==true))return;
+    if(!assessment::needsSimulation(ir,r.layout))return;
     auto routes=assessment::measuredRoutes(ir,r.layout);
     r.summary["simulation"]=assessment::simulate(ir,r.layout,routes,progress.stop);
 }
@@ -388,12 +387,13 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                 screened.push_back(move(evidence));
             };
             record(next);
-            // These are existing closed layouts, not additional search
-            // passes. Compare the nearest economic alternatives first.
+            // Include the checked response to the simulation, then the
+            // nearest economic alternatives. The same risk test applies.
             vector<size_t> others;
             for(size_t i=0;i<candidates.size();++i)if(i!=chosen)others.push_back(i);
             ranges::stable_sort(others,{},[&](size_t i){
-                auto& q=options[i];return choice.balance.rank(q.body,q.effort,q.shape);
+                auto& q=options[i];
+                return pair{!candidates[i]->contains("runtime_of"),choice.balance.rank(q.body,q.effort,q.shape)};
             });
             for(auto i:others){
                 if(screened.size()>=3)break;
@@ -409,6 +409,11 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                 }
             }
             next.summary["runtime_selection"]={{"compared",move(screened)},{"changed",chosen!=choice.winner}};
+            for(auto& e:search.at("trace")){
+                if(e.contains("runtime_feedback"))next.summary["runtime_selection"]["feedback"]=e.at("runtime_feedback");
+                if(e.value("request","")=="reroute from simulation")
+                    next.summary["runtime_selection"]["reroute"]=e.at("phase");
+            }
         }
         auto& selected=*candidates[chosen];
         candidates.erase(candidates.begin()+chosen);

@@ -44,11 +44,14 @@ target_compile_options(fcc_options INTERFACE
 # delay-loads the exact DLL whose digest is embedded in its resources.
 add_library(fcc_economy STATIC src/model/economy.cpp)
 target_link_libraries(fcc_economy PUBLIC fcc_options)
+add_library(fcc_assessment STATIC src/compiler/assessment/variability.cpp src/compiler/assessment/events.cpp)
+target_include_directories(fcc_assessment PRIVATE src/compiler)
+target_link_libraries(fcc_assessment PUBLIC fcc_options)
 add_library(fcc_engine SHARED src/compiler/engine.cpp src/compiler/routing/channel.cpp cmake/Version.rc)
 add_dependencies(fcc_engine fcc_identity)
 set_target_properties(fcc_engine PROPERTIES OUTPUT_NAME factorycc)
 target_include_directories(fcc_engine PRIVATE src/compiler)
-target_link_libraries(fcc_engine PRIVATE fcc_options fcc_economy)
+target_link_libraries(fcc_engine PRIVATE fcc_options fcc_economy fcc_assessment)
 
 add_library(fcc_model STATIC src/model/catalog.cpp src/model/contract.cpp src/model/codec.cpp)
 target_link_libraries(fcc_model PUBLIC fcc_options PRIVATE fcc_zlib bcrypt crypt32)
@@ -59,14 +62,12 @@ add_library(fcc_factorio STATIC src/factorio/evaluation.cpp)
 target_link_libraries(fcc_factorio PUBLIC fcc_model)
 
 add_library(fcc_compiler STATIC
-  src/compiler/assessment/variability.cpp
-  src/compiler/assessment/events.cpp
   src/compiler/planner/planner.cpp
   src/compiler/emit/blueprint.cpp
   src/compiler/pipeline.cpp)
 target_include_directories(fcc_compiler PRIVATE src/compiler)
 add_dependencies(fcc_compiler fcc_identity)
-target_link_libraries(fcc_compiler PUBLIC fcc_model fcc_factorio PRIVATE fcc_engine fcc_bench fcc_economy)
+target_link_libraries(fcc_compiler PUBLIC fcc_model fcc_factorio PRIVATE fcc_engine fcc_bench fcc_economy fcc_assessment)
 
 set(web "${CMAKE_CURRENT_SOURCE_DIR}/web")
 set(data "${CMAKE_CURRENT_SOURCE_DIR}/resources/prototypes")

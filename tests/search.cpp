@@ -275,6 +275,23 @@ void boundedSites(const J& example){
         ensure(bounded.summary.at("body_area")<=area&&bounded.profile.at("attempts")<=128,
                "could not deliver under an attainable area bound");
         Physical limited(ir);
+        if(area==323){
+            auto open=ir;
+            open["optimization"].erase("max_area");
+            Physical towers(open);
+            auto experiment=towers.search();
+            auto& archive=experiment.at("archive");
+            auto changed=ranges::find_if(archive,[](const J& a){return a.at("placement").contains("avoid_beacons");});
+            ensure(changed!=archive.end()&&experiment.at("attempts")<=128&&
+                   ranges::any_of(experiment.at("trace"),[](const J& e){return e.contains("cover_change");}),
+                   "blocked route did not reopen local beacon coverage");
+            J plan=changed->at("placement");
+            towers.replay(plan);
+            plan["avoid_beacons"][0][0]=-1;
+            bool invalid=false;
+            try{towers.replay(plan);}catch(const invalid_argument&){invalid=true;}
+            ensure(invalid,"replay accepted an unknown beacon receiver");
+        }
         limited.replay(free.design.at("placement").at("physical"));
         if(area==323){
             ir["optimization"]["max_area"]=322;
@@ -458,6 +475,26 @@ void sharedIntermediate(const J& hw){
     };
     ir["modules"]={line("producer","input","mid",2),line("a","mid","A",1),line("b","mid","B",1)};
     auto internal=run(ir);
+    {
+        auto tight=ir;
+        tight["regulation"]="quota";
+        for(auto& row:tight["hardware"]["items"])if(row.value("kind","")=="pole")row["radius"]=2.5;
+        Physical controlled(tight);
+        auto trial=controlled.search();
+        auto& trace=trial.at("trace");
+        auto repaired=ranges::find_if(trace,[](const J& e){
+            return e.value("request","")=="place controls and power"&&e.contains("repair_of")&&
+                   e.at("phase")=="screened"&&e.at("power").value("policy","")=="cover";
+        });
+        ensure(repaired!=trace.end()&&trial.at("attempts")<=128&&ranges::any_of(trace,[&](const J& e){
+            return e.at("island")==repaired->at("island")&&e.at("generation")==repaired->at("generation")&&
+                   e.at("version")==repaired->at("repair_of")&&e.value("constraint","")=="controls";
+        }),"controller site did not trigger joint power placement");
+        auto& archive=trial.at("archive");
+        auto winner=ranges::find_if(archive,[](const J& entry){return entry.at("placement").value("grid","")=="cover";});
+        ensure(winner!=archive.end(),"no checked joint placement");
+        controlled.replay(winner->at("placement"));
+    }
     auto& counters=internal.layout.at("feed_shares");
     ensure(counters.size()==1&&counters[0].at("watermark")==3&&counters[0].at("item")=="mid"&&
            counters[0].at("part")==1&&counters[0].at("total")==2,"missing internal belt share");

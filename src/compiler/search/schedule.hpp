@@ -60,7 +60,7 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
             Point last=c.input?s.edge(c.inward,s.lanes(c.inward)/2):Point{0,s.height/2};
             for(int id:order){
                 auto& t=s.tracks[id];
-                if(t.mate<0&&!t.ordered&&distance(last,t.end())<distance(last,t.start())){
+                if(t.mate<0&&!t.ordered&&!t.sortedStart()&&distance(last,t.end())<distance(last,t.start())){
                     ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
                 }
                 last=t.end();
@@ -100,7 +100,7 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
             for(int group:intake)if(next&group){next&=group;break;}
             for(int v=0;v<2*n;v++){
                 int bit=1<<(v/2);
-                if(!(bit&next)||(track(v).ordered&&v%2)||(track(v).mate>=0&&(v%2||(used|bit)!=mask)))continue;
+                if(!(bit&next)||((track(v).ordered||track(v).sortedStart())&&v%2)||(track(v).mate>=0&&(v%2||(used|bit)!=mask)))continue;
                 int penalty=(!(bit&src)&&full[v/2]>=available-eps&&(used|bit)!=mask)?1000:0;
                 auto& to=at(used|bit,v);
                 if(!used)to.cost=(c.input?edgeDistance(entry(v),c.inward,s.width,s.height):0)+noise()+penalty;
@@ -138,20 +138,21 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
 void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
     vector<int> deposits;
     for(int id:c.tracks)if(s.tracks[id].rate()>0)deposits.push_back(id);
-    ranges::stable_sort(deposits,greater{},[&](int id){return s.tracks[id].rate();});
-    double filled[2]{};
+    vector<DepositLoad> loads;
     for(int id:deposits){
         auto& t=s.tracks[id];
         double side[2]{};
-        for(auto& u:t.taps)addDeposit(side,s,u,t.dir);
-        if(!t.ordered&&max(filled[0]+side[1],filled[1]+side[0])+eps<max(filled[0]+side[0],filled[1]+side[1])){
-            swap(side[0],side[1]);ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
-        }
-        for(int i:{0,1})filled[i]+=side[i];
+        for(auto& u:t.taps)if(u.amount>0)addDeposit(side,s,u,t.dir);
+        loads.push_back({side[0],side[1],!t.ordered&&t.mate<0&&!t.sortedStart()});
     }
-    if(max(filled[0],filled[1])>p.hw.lane(c.key)+eps)throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
+    auto flip=depositDirections(loads,p.hw.lane(c.key),eps);
+    if(!flip)throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
+    for(size_t i=0;i<deposits.size();++i)if((*flip)[i]){
+        auto& t=s.tracks[deposits[i]];
+        ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
+    }
 }
-void assignPorts(const Problem& p,FactoryState& s){
+void assignPorts(const Problem& p,FactoryState& s,const set<string>& expedited={}){
     for(auto& c:s.circuits)if(!c.fluid){
         if(c.laneSupply){
             LaneSupply load;
@@ -164,6 +165,10 @@ void assignPorts(const Problem& p,FactoryState& s){
             // lane here, then size each tile from its installed direction.
             c.tier=p.hw.tier(c.key,max(load.peak,min(combined,p.hw.lane(c.key))));
             if(c.tier>p.hw.count())throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
+        }
+        bool timed=expedited.contains(c.key);
+        if(timed)c.tier=c.input?p.maxTier:p.hw.count();
+        if(c.laneSupply||timed){
             for(int id:c.tracks)s.tracks[id].tier=c.tier;
         }
         for(int i=0;i<int(c.tracks.size());i++){

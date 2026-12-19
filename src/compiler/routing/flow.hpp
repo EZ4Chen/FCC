@@ -1,5 +1,6 @@
 #pragma once
 #include "search/state.hpp"
+#include "routing/lanes.hpp"
 #include <deque>
 namespace physical {
 // Each serial belt is a directed path. Prefix inventory is the exact flow on
@@ -255,7 +256,6 @@ struct SupplyOrder {
 // For the same bounded station count as the orientation scheduler, a
 // visited set fixes the inventory. No relative order of producers or
 // consumers is prescribed. Retain the cheapest route to each last stop.
-constexpr int exactStops=14;
 SupplyOrder mixedSupply(const FactoryState& s,const Withdrawals& demand,vector<int> ids,
                         const vector<int>& sinks,double cap,double inlet){
     int sources=(1<<ids.size())-1;
@@ -492,22 +492,27 @@ void stackDeposits(const Problem& p,FactoryState& s){
         int height=p.hw.layers(t.key);
         if(height==1)continue;
         for(auto& tap:t.taps)if(tap.amount>0){
+            if(tap.arm<0)throw Blocked(Conflict::Interface,"stacked deposit requires an inserter",t.group,t.key);
             auto& asset=s.assets.at(tap.arm);
             const auto& old=p.hw.at(asset.name);
             // Primed returns must never wait for the rest of a hand.
             if(t.ordered||p.localFuel.contains(t.key))throw Blocked("stacked return requires full hand",t.group,t.key);
-            const Hardware::Arm* best=nullptr;
             bool filter=tap.machine>=0&&p.module(tap.machine).filtered.contains(t.key);
             double rate=abs(tap.amount);
+            if(asset.stack==height&&p.hw.stacks(old,t.key)&&(!filter||old.filters)&&
+               asset.armRate(p.hw,false,t.key)+eps>=rate)continue;
+            const Hardware::Arm* best=nullptr;
             for(auto& a:p.hw.arms){
-                if(!a.full||a.beltStack<height||p.hw.hand(a,t.key)<height||(filter&&!a.filters)||
-                   (!asset.stroke.active()&&old.reach!=a.reach)||!asset.stroke.legal(a,asset.dir)||
+                if(!p.hw.stacks(a,t.key)||(filter&&!a.filters)||
+                   (!asset.stroke.active()&&!a.covers(old.reach))||!asset.stroke.legal(a,asset.dir)||
                    asset.stroke.rate(a,height)+eps<rate)continue;
                 if(!best||tie(a.weight,a.name)<tie(best->weight,best->name))best=&a;
             }
             if(!best)throw Blocked(Conflict::Capacity,"stack inserter capacity",t.group,t.key);
             // An exact override also allows a four-layer arm to produce
             // two- or three-layer stacks without a partial final drop.
+            if(!asset.stroke.active()&&old.reach!=best->reach)
+                asset.stroke=Asset::straight(asset.p,{best,old.reach},asset.dir,t.key).stroke;
             asset.name=best->name;
             asset.stack=height;
         }

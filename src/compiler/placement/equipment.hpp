@@ -66,12 +66,14 @@ int exportStack(const Problem& p,const FactoryState& s,const Track& t,const Tap&
     }
     return 0;
 }
-EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=false){
+EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=false,
+                              const set<string>& expedited={}){
     EquipmentChange changes;
     vector<int> demand(s.assets.size());
     struct Span {int input,output,length,grade;};
     vector<Span> spans;
     for(auto& c:s.circuits)if(!c.fluid){
+        bool timed=expedited.contains(c.key);
         map<Point,double> taps;
         map<Point,int> requiredGrade;
         bool stagedOutput=false;
@@ -121,7 +123,23 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
             auto& arm=s.assets[u.arm];
             // Only slow an unshared arm whose peak demand at nameplate speed
             // remains well below a single-item swing rate.
-            if(u.buffer<0&&!p.hw.at(arm.name).full&&!arm.stroke.active()&&p.hw.at(arm.name).reach==1&&!p.hw.at(arm.name).bulk&&s.tracks[id].mate<0&&
+            if(timed&&u.buffer<0&&u.machine>=0&&s.tracks[id].mate<0&&!s.tracks[id].ordered&&!p.hw.at(arm.name).full){
+                auto& old=p.hw.at(arm.name);
+                auto* best=&old;
+                for(auto& a:p.hw.arms){
+                    if(a.full||a.reach!=old.reach||!arm.stroke.legal(a,arm.dir)||arm.stack>a.hand||
+                       (p.module(u.machine).filtered.contains(c.key)&&!a.filters))continue;
+                    double peak=peakRate(p,s,u);
+                    if(arm.stroke.rate(a,arm.stack?arm.stack:p.hw.hand(a,c.key))+eps<peak||
+                       (!arm.stroke.active()&&p.hw.movingRate(a,c.key,c.tier,c.input&&u.amount<0,arm.stack)+eps<peak))continue;
+                    if(arm.stroke.swings(a)>arm.stroke.swings(*best))best=&a;
+                }
+                if(best!=&old){
+                    changes.saving+=old.weight-best->weight;
+                    ++changes.arms;arm.name=best->name;
+                }
+            }
+            if(!timed&&u.buffer<0&&!p.hw.at(arm.name).full&&!arm.stroke.active()&&p.hw.at(arm.name).reach==1&&!p.hw.at(arm.name).bulk&&s.tracks[id].mate<0&&
                peakRate(p,s,u)<=.45+eps){
                 auto cheaper=p.hw.pick(c.key,peakRate(p,s,u),1,true,u.machine>=0&&p.module(u.machine).filtered.contains(c.key));
                 int saving=p.hw.at(arm.name).weight-cheaper.arm->weight;
@@ -133,7 +151,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
             int before=arm.stack;
             // On a shared feed, competing pickups of one machine must still
             // take recipe-aligned lots. Leave independent single arms free.
-            if(dedicated&&(intakes.size()==1||intakes.at(u.machine)>1)&&
+            if(dedicated&&(!timed||!p.perish.contains(c.key))&&(intakes.size()==1||intakes.at(u.machine)>1)&&
                !s.tracks[id].intakeOrder&&!p.hw.at(arm.name).full)
                 arm.stack=intakeStack(p,s,s.tracks[id],u);
             if(exporting&&drops.at(u.machine)>1)arm.stack=exportStack(p,s,s.tracks[id],u);
@@ -153,7 +171,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
         // batches at a constant rate when its lane exactly matches the
         // deterministic row at full speed. Never narrow the merge itself.
         int portTier=c.tier;
-        if(exporting&&!c.opposedOutput&&c.tracks.size()==1&&!c.path.empty()){
+        if(!timed&&exporting&&!c.opposedOutput&&c.tracks.size()==1&&!c.path.empty()){
             auto& last=s.assets.at(c.path.back());
             int grade=p.hw.tier(c.key,c.output);
             if(grade<c.tier&&abs(p.hw.capacity(c.key,grade)-c.output)<=eps&&
@@ -179,6 +197,7 @@ EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=
                 // up onto the drop tile and stalls both parallel arms.
                 if(through||stagedOutput||((c.input||c.output)&&a.p==c.boundary))grade=portTier;
                 if(auto it=requiredGrade.find(a.p);it!=requiredGrade.end())grade=max(grade,it->second);
+                if(timed)grade=max(grade,c.tier);
                 demand[id]=max(demand[id],grade);
                 if(a.kind==1){
                     int out=path.at(i+1);

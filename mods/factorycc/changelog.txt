@@ -1,4 +1,16 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.2.8
+Date: 2026-12-19
+  Changes:
+    - 固定机器和插件时，布线受阻可重新分组、换用独立带、改变取放面或重新匹配流体口。厂内供应和外部补料按实际需求共同分配。
+    - 双带道分配冲突会重新组合出料方向。排布时检查堆叠机械臂的工作距离、抓取量和筛选能力。
+    - 插件塔挡路时可改选塔位。控制器找不到可供电位置时可与电网联合排布。
+    - 易腐物流可尝试提速或缩短路线。库存模拟发现断料、阻塞或腐烂时，可在原搜索额度内重排相关物流。
+    - Fixed-machine plans can revisit grouping, mixed or separate belts, transfer positions and fluid connections. Internal production and external supply are allocated together.
+    - Reconsider deposit directions when belt lanes overload. Check inserter reach, stack size and filters during placement.
+    - Reconsider beacon sites after routing conflicts and place controllers together with power poles when coverage is insufficient.
+    - Try faster or shorter routes for perishables. Simulated shortages, blockages and spoilage can trigger another layout within the same search budget.
+---------------------------------------------------------------------------------------------------
 Version: 0.2.7
 Date: 2026-12-18
   Info:

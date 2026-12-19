@@ -3,6 +3,7 @@
 #include "routing/transfer.hpp"
 #include "placement/beacons.hpp"
 #include "routing/inputs.hpp"
+#include "routing/lanes.hpp"
 #include "routing/direct.hpp"
 
 namespace physical {
@@ -22,6 +23,7 @@ struct Row {
 struct Topology {
     map<int,string> transfers,faces;
     map<int,vector<int>> sockets;
+    BeaconExclusions avoid;
     auto operator<=>(const Topology&) const = default;
 };
 struct Partition : Topology {
@@ -523,7 +525,7 @@ struct Mapping {
                 for(;begin<int(row.devices.size());++begin){
                     auto b=discharge(row.devices[begin]);
                     bindInlets(b);
-                    if(!placeBeacons(p,b,opposed))throw Blocked("beacon coverage",-1,m.key);
+                    if(!placeBeacons(p,b,choice.avoid,opposed))throw Blocked(Conflict::Beacon,"beacon coverage",-1,m.key);
                     banks.push_back(move(b));
                 }
                 continue;
@@ -557,7 +559,7 @@ struct Mapping {
                 if(p.hw.adjustable)assignTransfers(b);
                 if(p.hw.fullHands)assignBatches(b);
                 bindInlets(b);
-                if(!placeBeacons(p,b,opposed))throw Blocked("beacon coverage",-1,m.key);
+                if(!placeBeacons(p,b,choice.avoid,opposed))throw Blocked(Conflict::Beacon,"beacon coverage",-1,m.key);
                 banks.push_back(move(b));
                 continue;
             }
@@ -614,16 +616,19 @@ struct Mapping {
             const int items=int(m.pins.size())-liquids;
             const bool ordinary=row.via.empty()&&m.draw.empty()&&m.charge.empty()&&!m.maturation;
             const bool hasLong=p.hw.limit(2)>0;
+            const bool stacked=ranges::any_of(m.pins,[&](auto& pin){
+                return !pin.fluid&&pin.amount>0&&p.hw.layers(pin.key)>1;
+            });
             // An upper bound on grouping is not a requirement to line up the
             // whole row. Only two near belts fit along a pair of dry faces.
             if(ordinary&&!hasLong&&items>2)length=1;
             string form;
-            if(ordinary&&items>=2){
+            if(ordinary&&(items>=2||stacked)){
                 if(choice.faces.contains(firstId))form=choice.faces.at(firstId);
                 vector<string> modes{""};
                 if(total>1&&length>1&&(liquids||items>=3))modes.push_back("individual");
-                if(items<=4&&(liquids<=1||parallel)&&(items<=2||hasLong)&&
-                   (liquids||items>=3))modes.push_back("separate");
+                if(items<=4&&(liquids<=1||parallel)&&(items<=2||hasLong||stacked)&&
+                   (liquids||items>=3||stacked))modes.push_back("separate");
                 if(m.size>=3&&items<=4&&(liquids||items>2)&&hasLong)modes.push_back("perimeter");
                 if(ranges::find(modes,form)==modes.end())throw Blocked(Conflict::Interface,"unavailable face plan",-1,m.key);
                 for(auto& candidate:modes)if(candidate!=form)
@@ -703,8 +708,8 @@ struct Mapping {
                         int joined=shareCells(b,row,i,min(depth,p.limit),liquids,choice);
                         if(joined>1){count=joined;break;}
                     }
-                    if(placeBeacons(p,b,opposed,-1,choice.beaconRows&&!split))break;
-                    if(count==1)throw Blocked("beacon coverage",-1,m.key);
+                    if(placeBeacons(p,b,choice.avoid,opposed,-1,choice.beaconRows&&!split))break;
+                    if(count==1)throw Blocked(Conflict::Beacon,"beacon coverage",-1,m.key);
                     // A continuous pickup face can leave no tower site for
                     // the middle machines. Keep the two belt sections aligned
                     // and solve their common end before separating the banks.
@@ -714,7 +719,7 @@ struct Mapping {
                         auto head=section(i,left),tail=section(i+left,count-left);
                         if(head.tracks.size()+tail.tracks.size()<=32){
                             head.append(p,tail,{{0,head.size.y}});
-                            if(placeBeacons(p,head,opposed,-1,true)){
+                            if(placeBeacons(p,head,choice.avoid,opposed,-1,true)){
                                 b=move(head);
                                 break;
                             }
@@ -784,7 +789,7 @@ struct Mapping {
             bindInlets(cell);
             joint.append(p,cell,pose(n));
         }
-        if(n<2||!placeBeacons(p,joint,true,-1,choice.beaconRows))return 1;
+        if(n<2||!placeBeacons(p,joint,choice.avoid,true,-1,choice.beaconRows))return 1;
         auto towers=ranges::count_if(joint.assets,[](const Asset& a){return a.beacon>=0;});
         if(towers>=n*m.beaconCount)return 1;
         first=move(joint);
@@ -858,6 +863,13 @@ struct Mapping {
                 if(it==incoming.end())incoming.push_back(0.);
                 incoming[id]+=q;
                 assigned.push_back(id);
+            }
+            // A first-fit packing can open a third station when two lanes
+            // still suffice. Leave those rows together for the real lane solve.
+            if(incoming.size()>2&&required<=2&&assigned.size()==sources.size()){
+                vector<DepositLoad> loads;
+                for(auto t:sources)loads.push_back({t->rate(),0,true});
+                if(depositDirections(loads,cap,eps))incoming.clear();
             }
             if(incoming.size()>2&&int64_t(incoming.size())>=required&&assigned.size()==sources.size()&&
                abs(accumulate(incoming.begin(),incoming.end(),0.)-rule.fresh)<=eps){
@@ -1085,7 +1097,9 @@ struct Mapping {
                     if(far&&abs(rate)>2.5+eps)return false;
                     int ay=y+(far?(i?0:2):1);
                     Point pos{x+(dir<0?-1:3),ay};
-                    auto arm=p.hw.pick(t.key,rate,far?2:1,false,mod.filtered.contains(t.key));
+                    if(rate>0&&p.hw.layers(t.key)>1&&
+                       p.hw.stackLimit(t.key,far?2:1,mod.filtered.contains(t.key))+eps<rate)return false;
+                    auto arm=p.hw.beltPick(t.key,rate,far?2:1,mod.filtered.contains(t.key));
                     t.taps.push_back({id,pos+Point{dir*(far?2:1),0},rate,int(b.assets.size())});
                     b.assets.push_back(Asset::straight(pos,arm,(rate>0)==(dir>0)?3:1,t.key));
                 }
@@ -1114,7 +1128,7 @@ struct Mapping {
         for(int face=0;face<4;++face){
             auto& key=keys[face];
             double q=graph.rate(p,id,key);
-            auto pick=p.hw.pick(key,q,1,false,m.filtered.contains(key));
+            auto pick=p.hw.beltPick(key,q,1,m.filtered.contains(key));
             int count=max(1,int(ceil(abs(q)/pick.rate-eps)));
             if(count>z)throw Blocked(Conflict::Capacity,"face capacity",-1,key);
             if(count<z)outer.push_back(face);
@@ -1134,7 +1148,7 @@ struct Mapping {
             int arm=int(b.assets.size());
             auto& a=keys[4+i];double qa=graph.rate(p,id,a);
             if(i<lanes-paired){
-                auto pick=p.hw.pick(a,qa,2,false,m.filtered.contains(a));
+                auto pick=p.hw.beltPick(a,qa,2,m.filtered.contains(a));
                 if(abs(qa)>pick.rate+eps)throw Blocked(Conflict::Capacity,"face capacity",-1,a);
                 b.assets.push_back(Asset::straight(pos,pick,(face+(qa>0?2:0))%4,a));
                 b.tracks.push_back({a,-1,(face+1)%4,0,{{id,tap,qa,arm}}});
@@ -1206,7 +1220,7 @@ struct Mapping {
                 auto& k=pins[j];
                 auto [a,f]=sites[j];
                 double q=graph.rate(p,id,k);
-                auto pick=p.hw.pick(k,q,1,false,m.filtered.contains(k));
+                auto pick=p.hw.beltPick(k,q,1,m.filtered.contains(k));
                 auto& t=b.tracks.emplace_back(Track{k,-1,(f+(q<0?2:0))%4,0,{}});
                 t.separateInlet=q<0;
                 t.taps.push_back({id,a+delta[f],q,int(b.assets.size())});
@@ -1214,8 +1228,19 @@ struct Mapping {
             }
             return b;
         }
+        auto byReach=pins;
+        if(!p.hw.beltStacks.empty()){
+            // Fill constrained near positions before flexible transfers.
+            // Leave far-only deposits until the outer belt pass.
+            auto reach=[&](const string& key){
+                if(graph.rate(p,id,key)<=0||p.hw.layers(key)==1)return 1;
+                bool filter=m.filtered.contains(key);
+                return !p.hw.stackLimit(key,1,filter)?2:!p.hw.stackLimit(key,2,filter)?0:1;
+            };
+            ranges::stable_sort(byReach,{},reach);
+        }
         int part=0,unassigned=int(pins.size());
-        for(auto& key:pins){
+        for(auto& key:byReach){
             --unassigned;
             double rate=graph.rate(p,id,key);
             if(auto loop=m.draw.find(key);loop!=m.draw.end()){
@@ -1284,21 +1309,25 @@ struct Mapping {
             // pickup margin can use spare slots, but cannot require a belt.
             const bool filtered=m.filtered.contains(key);
             bool intake=rate<0&&p.boundary.at(key)>0;
+            bool stacked=rate>0&&p.hw.layers(key)>1;
+            bool near=!stacked||p.hw.stackLimit(key,1,filtered)>0;
+            double farLimit=stacked?p.hw.stackLimit(key,2,filtered):p.hw.limit(2,key);
+            if(!near)part=max(part,4);
             auto pick=[&](double q,int reach){
-                auto a=p.hw.pick(key,q,reach,false,filtered);
-                if(reach==1&&a.arm->reach==1)a.rate=p.hw.movingRate(*a.arm,key,intake?p.maxTier:p.hw.count(),intake);
+                auto a=p.hw.beltPick(key,q,reach,filtered);
+                if(reach==1&&a.arm->reach==1)a.rate=p.hw.movingRate(*a.arm,key,intake?p.maxTier:p.hw.count(),intake,a.stack);
                 return a;
             };
             int pieces=int(cuts.size()),across=0,radials=0;
             double tail=0;
             if(!pieces){
-                double perFace=z*pick(rate,1).rate;
-                if(part>=4&&p.hw.limit(2,key)>0){
+                double perFace=z*pick(rate,near?1:2).rate;
+                if(part>=4&&farLimit>0){
                     int available=0;
                     for(int f=part;f<8;++f)available=max(available,z-occupied[f%4]);
                     if(available){
-                        perFace=available*p.hw.limit(2,key);
-                        if(terminal&&(!intake||!p.centralized))perFace=max(perFace,pick(rate,1).rate);
+                        perFace=available*farLimit;
+                        if(near&&terminal&&(!intake||!p.centralized))perFace=max(perFace,pick(rate,1).rate);
                     }
                 }
                 limit=min(limit,perFace);
@@ -1309,7 +1338,7 @@ struct Mapping {
                         // Fill the straight feeds first. Additional inputs
                         // can fit on individual exposed tiles of those faces.
                         tail=-rate-across*limit;
-                        auto a=pick(tail,1);
+                        auto a=pick(-tail,1);
                         radials=int(ceil(tail/p.hw.movingRate(*a.arm,key,p.maxTier,false)-eps));
                         pieces=across+radials;
                     }
@@ -1328,7 +1357,7 @@ struct Mapping {
                 for(;part<8;part++){
                     face=part%4;far=part>=4;
                     if(occupied[face]==z)continue;
-                    if(far&&terminal&&occupied[face]>0&&cuts.empty()&&(!intake||!p.centralized)){
+                    if(far&&near&&terminal&&occupied[face]>0&&cuts.empty()&&(!intake||!p.centralized)){
                         arm=pick(partRate,1);
                         Point tap=b.position({{},face},{3+occupied[face],1});
                         bool reserved=ranges::any_of(b.tracks,[&](auto& t){
@@ -1614,7 +1643,7 @@ struct Mapping {
                 int y=yAt(devices,i)+(offset==2?(z==3&&i==0&&(count(devices)>1||top==0)?2:0):1)+shift;
                 double q=graph.rate(p,id,key);
                 int d=sign<0?3:1;
-                auto pick=p.hw.pick(key,q,offset,false,p.module(id).filtered.contains(key));
+                auto pick=p.hw.beltPick(key,q,offset,p.module(id).filtered.contains(key));
                 // Split a high-rate transfer over distinct adjacent taps.
                 // Each arm owns its own pickup/drop tile and share of the cut.
                 int base=yAt(devices,i);
@@ -1746,11 +1775,20 @@ struct Mapping {
             }
             vector<int> order(solids.size());
             iota(order.begin(),order.end(),0);
+            // A far-only arm can require an empty near belt position.
+            // Empty slots are interchangeable, so there are still at most 4! orders.
+            if(ranges::any_of(solids,[&](auto& k){return graph.rate(p,ids[first],k)>0&&p.hw.layers(k)>1;}))
+                order.resize(4,int(solids.size()));
             int height=b.size.y;
             do{
                 b=Bank{};
-                int lanes[2]={(int(order.size())+1)/2,int(order.size())/2};
-                if(lanes[0]+int(wet[0]!=nullptr)>z||lanes[1]+int(wet[1]!=nullptr)>z)continue;
+                int lanes[2]{},hands[2]{};
+                for(int i=0;i<int(order.size());++i)if(order[i]<int(solids.size())){
+                    lanes[i%2]=i/2+1;
+                    ++hands[i%2];
+                }
+                if(hands[0]+int(wet[0]!=nullptr)>z||hands[1]+int(wet[1]!=nullptr)>z)continue;
+                if((wet[0]&&lanes[0]+1>p.hw.pipeReach)||(wet[1]&&lanes[1]+1>p.hw.pipeReach))continue;
                 auto width=[&](int side){return 1+lanes[side]+2*int(wet[side]!=nullptr);};
                 int left=width(0);
                 b.size={left+z+width(1),height};
@@ -1759,10 +1797,9 @@ struct Mapping {
                     auto& pin=*wet[side];
                     auto q=fluidFace(pin.slot,turn,z);
                     int span=1+lanes[side],sign=side?1:-1;
-                    if(span>p.hw.pipeReach)throw Blocked(Conflict::Interface,"pipe span collision",-1,pin.key);
                     auto& t=makeTrack(pin.key,-1);
-                    t.bypass={sign*span,0};
-                    int x=left+q.x+sign*(span+1);
+                    if(lanes[side])t.bypass={sign*span,0};
+                    int x=left+q.x+sign*(lanes[side]?span+1:1);
                     for(int y=top+q.y;y<=top+q.y+z*(n-1);++y)t.manifold.push_back({x,y});
                     for(int j=0;j<n;++j){
                         int id=ids[first+j];
@@ -1770,7 +1807,7 @@ struct Mapping {
                     }
                 }
                 try{
-                    for(int i=0;i<int(order.size());++i){
+                    for(int i=0;i<int(order.size());++i)if(order[i]<int(solids.size())){
                         int side=i%2,reach=i/2+1;
                         belt(ids,left,side?1:-1,reach,solids[order[i]],0,lanes[side]-reach);
                     }
@@ -1879,7 +1916,7 @@ struct Mapping {
                         int id=ids[first+i];
                         double q=graph.rate(p,id,solids[k]);
                         Point pos{left+(sign<0?-1:z),top+z*i+((k?c.y:a.y)==1?0:1)};
-                        auto arm=p.hw.pick(solids[k],q,offset,false,m.filtered.contains(solids[k]));
+                        auto arm=p.hw.beltPick(solids[k],q,offset,m.filtered.contains(solids[k]));
                         int aid=addArm(pos,(q>0)==(sign>0)?3:1,solids[k],arm);
                         lane.taps.push_back({id,pos+Point{sign*offset,0},q,aid});
                     }
@@ -1914,7 +1951,7 @@ struct Mapping {
                 for(int i=0;i<n;i++){
                     int id=ids[first+i];double q=graph.rate(p,id,key);
                     int y=top+z*i+(socket.y==1?(i==0&&n>1?2:0):1);
-                    int arm=addArm({left-1,y},q<0?3:1,key,p.hw.pick(key,q,2,false,m.filtered.contains(key)));
+                    int arm=addArm({left-1,y},q<0?3:1,key,p.hw.beltPick(key,q,2,m.filtered.contains(key)));
                     lane.taps.push_back({id,{left-3,y},q,arm});
                 }
             }

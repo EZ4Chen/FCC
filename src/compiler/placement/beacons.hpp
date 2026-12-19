@@ -9,10 +9,14 @@ bool illuminates(Point q,const Beacon& b,Point origin,int size){
            q.y<origin.y+size+b.radius&&q.y+b.side+b.radius>origin.y;
 }
 
+// A forbidden footprint is local to a receiver, before floor rotation.
+// This keeps the choice stable across repacking, bank merges and replay.
+using BeaconExclusions=map<int,set<pair<int,int>>>;
+
 // A bank poses and rotates machines, inserters and their effect sources as
 // one unit. Its local solution is not a certificate for a placed factory.
 template<class Bank>
-bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed){
+bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed,const BeaconExclusions& avoid){
     if(p.beacons.empty())return true;
     const int n=int(bank.devices.size());
     vector<int> need;
@@ -75,6 +79,11 @@ bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed){
             for(int i=0;i<n;++i){
                 auto& [id,m]=bank.devices[i];
                 if(!illuminates(q,b,m.origin,p.module(id).size))continue;
+                if(!avoid.empty()){
+                    auto it=avoid.find(id);
+                    auto d=q-m.origin;
+                    if(it!=avoid.end()&&it->second.contains({d.x,d.y})){hit=0;break;}
+                }
                 if(p.module(id).beacon!=type){
                     // Incidental receivers do not request a tower. Only the
                     // complete placed field determines the incidental effect.
@@ -214,22 +223,22 @@ bool openFace(const Problem& p,Bank& b,int track,int side){
 }
 
 template<class Bank>
-bool placeBeacons(const Problem& p,Bank& bank,bool align,int stripX=-1,bool mixed=false){
+bool placeBeacons(const Problem& p,Bank& bank,const BeaconExclusions& avoid,bool align,int stripX=-1,bool mixed=false){
     if(!mixed||!p.optimizeBeacons||stripX>=0||bank.devices.size()<4||!bank.direct.empty()||
        !bank.charges.empty()||!bank.deposits.empty())
-        return coverBank(p,bank,align,stripX,mixed);
+        return coverBank(p,bank,align,stripX,mixed,avoid);
     int kind=p.module(bank.devices.front().first).beacon;
     if(kind<0||ranges::any_of(bank.devices,[&](auto& v){return p.module(v.first).beacon!=kind;}))
-        return coverBank(p,bank,align,stripX,mixed);
+        return coverBank(p,bank,align,stripX,mixed,avoid);
     Bank best=bank;
-    bool found=coverBank(p,best,align,stripX,mixed);
+    bool found=coverBank(p,best,align,stripX,mixed,avoid);
     auto rank=[](const Bank& b){
         return pair{ranges::count_if(b.assets,[](auto& a){return a.beacon>=0;}),b.size.x*b.size.y};
     };
     for(int i=0;i<int(bank.tracks.size());++i){
         if(bank.tracks[i].taps.size()<4)continue;
         Bank candidate=bank;
-        if(!openFace(p,candidate,i,p.beacons[kind].side)||!coverBank(p,candidate,align,stripX,mixed))continue;
+        if(!openFace(p,candidate,i,p.beacons[kind].side)||!coverBank(p,candidate,align,stripX,mixed,avoid))continue;
         if(!found||rank(candidate)<rank(best)){best=move(candidate);found=true;}
     }
     if(found)bank=move(best);
@@ -271,13 +280,13 @@ vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,vector<F
                 if(!illuminates(q,b,s.machines[i].origin,m.size))continue;
                 // Import and measurement account for towers within one
                 // blueprint. A neighbour copy must not change its effects.
-                if(k||(!p.optimizeBeacons&&m.beacon!=a.beacon))throw Blocked("beacon interference",-1,m.key);
+                if(k||(!p.optimizeBeacons&&m.beacon!=a.beacon))throw Blocked(Conflict::Beacon,"beacon interference",-1,m.key);
                 if(fields)fields->back().receivers.push_back(i);
                 count[i].push_back(a.beacon);
                 ++hits;
             }
         }
-        if(!hits)throw Blocked("unused beacon");
+        if(!hits)throw Blocked(Conflict::Beacon,"unused beacon");
     }
     for(auto& field:count)ranges::sort(field);
     return count;
@@ -289,7 +298,7 @@ void checkBeacons(const Problem& p,const FactoryState& s){
     for(int i=0;i<int(count.size());++i){
         auto& m=p.module(i);
         if(int(count[i].size())!=s.machines[i].coverage(m)||m.effect(count[i])!=s.machines[i].rating(m))
-            throw Blocked("beacon coverage",-1,m.key);
+            throw Blocked(Conflict::Beacon,"beacon coverage",-1,m.key);
     }
 }
 
@@ -342,7 +351,7 @@ void bindBeacons(const Problem& p,FactoryState& s){
     vector<bool> changed(count.size());
     for(int i=0;i<int(count.size());++i){
         auto& m=p.module(i);
-        if(!supports(i,count[i]))throw Blocked("beacon interference",-1,m.key);
+        if(!supports(i,count[i]))throw Blocked(Conflict::Beacon,"beacon interference",-1,m.key);
         auto& machine=s.machines[i];
         if(int(count[i].size())==machine.coverage(m)&&!machine.actual&&
            (count[i].empty()||(count[i].front()==m.beacon&&count[i].back()==m.beacon)))continue;

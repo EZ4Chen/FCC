@@ -89,6 +89,15 @@ void exercise(const J& hw){
         for(auto& e:built.layout.at("entities"))if(e.at("name")=="stack-inserter")
             drop|=e.at("override_stack_size")==3;
         check(inlet&&drop,"belt stack contract or physical deposit missing");
+        auto far=layered;
+        auto& stack=far["hardware"]["items"]["stack-inserter"];
+        stack["pickup"]={0,-2};stack["drop"]={0,2.2};
+        auto moved=run(far);
+        bool placed=false;
+        for(auto& e:moved.layout.at("entities"))if(e.at("name")=="stack-inserter")
+            placed|=e.at("override_stack_size")==3;
+        check(placed&&moved.design.at("placement").at("physical").contains("faces"),
+              "stacked output did not get an eligible far belt");
         layered["belt_stacks"].erase("part");
         auto ordinary=run(layered);
         for(auto& v:ordinary.layout.at("ports"))if(v.at("role")=="output")
@@ -322,6 +331,10 @@ void exercise(const J& hw){
     }
     auto& risk=result.summary.at("variability");
     auto& simulation=result.summary.at("simulation");
+    auto& selection=result.summary.at("runtime_selection");
+    check(selection.at("feedback").at("materials")==J::array({"seed"})&&
+          selection.at("feedback").at("shortage")>0&&selection.at("reroute")=="screened"&&
+          result.profile.at("attempts")<=128,"simulation did not drive a checked layout inside the budget");
     check(simulation.at("trials")==8&&simulation.at("steady")>0&&simulation.at("first_batch_seconds")>0&&
           !simulation.at("requires_charge").get<bool>()&&result.summary.at("runtime_selection").at("compared").size()<=3,
           "automatic accumulation or final candidate screening failed");
@@ -560,6 +573,15 @@ void exercise(const J& hw){
               half.summary.at("services")==research.summary.at("services")&&half.summary.at("signals").at("links")==0&&
               half.design.at("production").at("nets").at("automation-science-pack").at("supply")==.7,
               "research correction changed the plan or ignored time in transit");
+        auto tight=farm;
+        tight["nets"]["automation-science-pack"]["spoil"]["ticks"]=6000;
+        tight["input_limits"]={{"automation-science-pack",1.46}};
+        auto rushed=run(tight);
+        auto& timed=rushed.summary.at("freshness").at("automation-science-pack");
+        check(rushed.design.at("placement").at("physical").contains("expedited")&&
+              timed.at("research").at("required_rate")<=1.46&&
+              rushed.summary.at("services")==research.summary.at("services"),
+              "research must accelerate a short-lived input within the supply limit");
         auto rare=farm;
         auto& food=rare["nets"]["automation-science-pack"];
         food["quality_options"]={{"normal",{{"level",0},{"ticks",216000},{"capacity",1}}},

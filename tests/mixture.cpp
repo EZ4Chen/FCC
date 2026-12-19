@@ -1,9 +1,26 @@
 #include "routing/mixture.hpp"
+#include "routing/lanes.hpp"
 #include <stdexcept>
 
 using namespace physical;
 void check(bool ok){if(!ok)throw std::runtime_error("mixed transport invariant");}
 int main(){
+    for(int mask=0;mask<32;++mask){
+        std::vector<DepositLoad> rows;
+        for(int i=0;i<5;++i){
+            double q=8-i;
+            rows.push_back(mask&(1<<i)?DepositLoad{0,q,true}:DepositLoad{q,0,true});
+        }
+        auto plan=depositDirections(rows,15,1.e-6);
+        check(plan.has_value());
+        double left=0;
+        for(int i=0;i<5;++i)left+=(*plan)[i]?rows[i].right:rows[i].left;
+        check(left==15);
+    }
+    auto locked=depositDirections({{9,1,false},{2,2,true},{7,1,true}},11,1.e-6);
+    check(!locked); // even the lighter side of the third row exceeds 11
+    locked=depositDirections({{9,1,false},{2,2,true},{7,1,true}},12,1.e-6);
+    check(locked&&!(*locked)[0]&&(*locked)[2]);
     SortKey a{"gear","normal"},b{"ore","normal"},rare{"gear","rare"};
     Mixture mix;
     mix.add(a,0,12);mix.add(rare,1,1);mix.add(b,0,20,2);

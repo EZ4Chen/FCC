@@ -737,7 +737,7 @@ struct Asset {
     Stroke stroke{};
     int beacon=-1; // index of a measured tower configuration, independent of the owning bank
     static Asset straight(Point base,Hardware::Pick pick,int dir,const string& key,int stack=0){
-        Asset a{base,pick.arm->name,dir,0,key,stack};
+        Asset a{base,pick.arm->name,dir,0,key,stack?stack:pick.stack};
         if(pick.distance!=pick.arm->reach){
             auto axis=delta[dir];
             a.stroke={axis*pick.distance,axis*(-pick.distance),axis*-1};

@@ -3,6 +3,7 @@
 #include <memory>
 #include <deque>
 #include <mutex>
+#include "assessment/events.hpp"
 #include "search/fit.hpp"
 #include "search/capacity.hpp"
 #include "placement/paired_rows.hpp"
@@ -61,7 +62,7 @@ struct Plant {
     J selection;
     Problem problem;
 };
-J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& elapsed,
+J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& elapsed,
            vector<FitWorkspace>& cache,J trace,J& selected){
     vector<Solution> done;
     int jobs=int(cache.size()),count=int(plants.size());
@@ -160,13 +161,36 @@ J optimize(const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& 
         gpu.close();
 #endif
     };
+    bool screened=false;
     for(int gen=0;jobs&&gen<=cfg.rounds;++gen){
         for(int i=0;i<cfg.islands;++i)scheduleIsland(i,gen);
+        // One simulation may steer the remaining trials. Choose its owner
+        // in stable schedule order, never by worker completion time.
+        int probe=-1;
+        if(cfg.feedback&&!screened)for(int id:ready){
+            int i=id%jobs;
+            auto& p=plants[i%count].problem;
+            if(passes[i]<=cfg.samples||(!p.stochastic&&p.perish.empty()))continue;
+            probe=i;
+            cache[i].simulate=[&,i](const J& layout)->J{
+                if(!fcc::assessment::needsSimulation(production,layout))return {};
+                auto& plant=plants[i%count];
+                auto ir=production;
+                if(!ir.value("fixed_machines",true))restoreMachines(ir,plant.problem.hw,plant.selection);
+                if(layout.contains("freshness"))fcc::assessment::applyResearchFlows(ir,layout);
+                return fcc::assessment::simulate(ir,layout,fcc::assessment::measuredRoutes(ir,layout));
+            };
+            break;
+        }
         auto start=Clock::now();
         vector<future<void>> threads;
         for(int k=1;k<min(jobs,cfg.workers);k++)threads.push_back(async(launch::async,work));
         work();
         for(auto& worker:threads)worker.get();
+        if(probe>=0){
+            screened=!cache[probe].simulate;
+            cache[probe].simulate={};
+        }
         allocation.observe(gen,batch,paired,cache,Clock::now()-start);
     }
     parallel.stop();
@@ -371,7 +395,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     for(auto& w:cache)w.observer=observer;
     WallTimes elapsed;
     J selected;
-    J report=optimize(plants,cfg,limit,elapsed,cache,move(trace),selected);
+    J report=optimize(production,plants,cfg,limit,elapsed,cache,move(trace),selected);
     report["equipment_limited"]=!exhaustive;
     if(!production.value("fixed_machines",true)&&!report.at("frontier").empty()){
         J sized=production;

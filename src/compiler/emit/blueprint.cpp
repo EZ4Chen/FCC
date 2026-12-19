@@ -218,21 +218,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     // The saved production plan remains in full-fresh research units.
     // Audit the physical ledger in actual items at the installed ports.
     if(layout.contains("freshness")){
-        for(auto& [k,row]:layout.at("freshness").items())if(row.contains("research")){
-            auto& lab=row.at("research");
-            double factor=lab.at("factor");
-            double extra=0;
-            for(auto& m:ir.at("modules"))if(m.value("machine_type","")=="lab")
-                for(auto& u:m.at("ports"))if(u.at("net")==k&&u.at("side")=="in"){
-                    double amount=u.at("amount");
-                    extra+=m.at("crafts").get<double>()*amount*(factor-1.);
-                    u["amount"]=amount*factor;
-                }
-            auto& supply=ir.at("nets").at(k).at("supply");
-            supply=supply.get<double>()+extra;
-            ensure(nearly(extra,lab.at("required_rate").get<double>()-lab.at("equivalent_rate").get<double>()),
-                   fcc::tr("农业科技包供给与有效研究量不符 ","Agricultural science supply does not match effective research: ")+k);
-        }
+        assessment::applyResearchFlows(ir,layout);
         validate(ir);
     }
     auto proof=audit(ir,hardware,layout,metrics);

@@ -12,6 +12,23 @@ struct FreshRoute {
     double labRate=0;
     int direct=0;
 };
+// A recipe can inherit age from a different material. Only speed up
+// routes which contribute to the failing product's remaining lifetime.
+set<string> ageSources(const Problem& p,const string& key){
+    set<string> keys{key};
+    vector<string> pending{key};
+    while(!pending.empty()){
+        auto output=move(pending.back());
+        pending.pop_back();
+        for(auto& m:p.modules)if(m.freshness.contains(output)){
+            auto& rule=m.freshness.at(output);
+            if(rule.value("always_fresh",false))continue;
+            for(auto& pin:m.pins)if((pin.amount<0||m.draw.contains(pin.key))&&pin.key!=m.fuel&&
+                    p.perish.contains(pin.key)&&keys.insert(pin.key).second)pending.push_back(pin.key);
+        }
+    }
+    return keys;
+}
 void evaluateFreshness(const Problem& p,FactoryState& s){
     if(p.perish.empty())return;
     map<string,FreshRoute> routes;
@@ -138,15 +155,19 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
                 double equivalent=r.labRate*entry;
                 double capacity=min(r.margin*r.labRate,life.limit-(life.supply-equivalent));
                 double needed=exposure.required(equivalent,initial);
-                if(!isfinite(needed))throw Blocked("spoils before research",-1,key);
+                if(!isfinite(needed))throw Blocked(Conflict::Freshness,"spoils before research",-1,key);
                 // Internally assigned supply cannot be multiplied by changing
                 // a shipment. The source must actually produce that amount.
                 if(!batches.empty()&&needed>r.labRate+eps){
-                    Blocked e("fresh science production deficit",-1,key);
+                    Blocked e(Conflict::Freshness,"fresh science production deficit",-1,key);
                     e.requiredRate=needed;e.availableRate=r.labRate;throw e;
                 }
                 if(needed>capacity+eps){
                     Blocked e(needed>life.limit-(life.supply-equivalent)+eps?"fresh science input limit":"fresh science logistics",-1,key);
+                    // No amount of transport optimization can beat zero
+                    // travel at the specified inlet freshness.
+                    if(!batches.empty()||life.limit-(life.supply-equivalent)>equivalent/entry+eps)
+                        e.conflict=Conflict::Freshness;
                     e.requiredRate=needed;e.availableRate=capacity;throw e;
                 }
                 rate+=needed-equivalent;
@@ -166,11 +187,11 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
             J production=J::array();
             for(auto& batch:batches){
                 double fresh=batch.result(usable,life.seconds);
-                if(fresh<=0)throw Blocked("spoils during craft",-1,key);
+                if(fresh<=0)throw Blocked(Conflict::Freshness,"spoils during craft",-1,key);
                 production.push_back({{"machine",batch.machine},{"craft_seconds",batch.seconds},
                     {"freshness",fresh},{"remaining_seconds",fresh*life.seconds}});
             }
-            if(usable<=0)throw Blocked("spoils in transit",-1,key);
+            if(usable<=0)throw Blocked(Conflict::Freshness,"spoils in transit",-1,key);
             delivered[key]=usable;conditional[key]=assumed;
             row.update(J{{"lifetime_seconds",life.seconds},{"result",life.result},{"conditional",assumed},
                 {"production",move(production)},{"start",initial},{"arrival",usable},{"remaining_seconds",usable*life.seconds},

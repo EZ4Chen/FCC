@@ -154,7 +154,7 @@ vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
                     queue.push_back(b);
                 }
             }
-            if(end<0)throw Blocked("pickup signal out of reach",-1,s.assets[start].net);
+            if(end<0)throw Blocked(Conflict::Controls,"pickup signal out of reach",-1,s.assets[start].net);
             for(int j=end;parent[j]!=j;j=parent[j]){
                 int a=parent[j];
                 wires.push_back({nodes[a],color+(output&&!a?2:0),nodes[j],color});
@@ -225,7 +225,7 @@ void placeFeedMeters(const Problem& p,FactoryState& s,Board& board,bool planPowe
                     nearby.push_back(&slot);
                 }
             }
-            throw Blocked("no powered pickup counter site",-1,s.assets[share.arrivals].net);
+            throw Blocked(Conflict::Controls,"no powered pickup counter site",-1,s.assets[share.arrivals].net);
         };
         place();
     }

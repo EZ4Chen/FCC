@@ -17,7 +17,18 @@ using namespace std;
 using J=nlohmann::json;
 // The text identifies a diagnostic. Search decisions depend on the physical
 // constraint and on stable device ids, even before a bank has been built.
-enum class Conflict { Other, Capacity, Interface, FluidContact };
+enum class Conflict { Other, Capacity, Interface, FluidContact, Beacon, Controls, Freshness };
+string_view constraintName(Conflict c){
+    switch(c){
+    case Conflict::Capacity:return "capacity";
+    case Conflict::Interface:return "interface";
+    case Conflict::FluidContact:return "fluid_contact";
+    case Conflict::Beacon:return "beacon";
+    case Conflict::Controls:return "controls";
+    case Conflict::Freshness:return "freshness";
+    default:return "other";
+    }
+}
 struct Alternative {
     int first;
     string mode;
@@ -67,6 +78,7 @@ struct Hardware {
         const Arm* arm;
         int distance;
         double rate;
+        int stack=0;
         // Prefer spare pickup capacity, up to the available bases. Callers
         // still have to check the actual rate or fit an angled stroke.
         int taps(double demand,int slots)const{
@@ -108,6 +120,16 @@ struct Hardware {
     }
     int hand(const Arm& a,const string& key)const{return min(a.hand,stackCap(key));}
     double beltRate(const Arm& a,const string& key)const{return min(a.rate,hand(a,key)*a.swings);}
+    bool stacks(const Arm& a,const string& key)const{
+        int height=layers(key);
+        return a.full&&a.beltStack>=height&&hand(a,key)>=height;
+    }
+    double stackLimit(const string& key,int reach,bool filtered)const{
+        double speed=0;
+        for(auto& a:arms)if(stacks(a,key)&&a.covers(reach)&&(!filtered||a.filters))
+            speed=max(speed,min(a.rate,layers(key)*a.swings));
+        return speed;
+    }
     // A bulk inserter can gather from both lanes of a full intake. An
     // unloading arm deposits onto one lane. Two items fit in the drop
     // window during the swing. The remaining items need belt advance.
@@ -392,6 +414,23 @@ struct Hardware {
         if(!best&&filtered)throw Blocked(Conflict::Interface,"no filtered inserter",-1,key);
         if(!best)throw Blocked(Conflict::Interface,"no allowed inserter with reach "+to_string(reach),-1,key);
         return {best,reach,beltRate(*best,key)};
+    }
+    // Signed flow is positive only for a real deposit on the belt.
+    // Pickups from a stacked belt need not wait for a full hand.
+    Pick beltPick(const string& key,double flow,int reach,bool filtered)const{
+        int height=layers(key);
+        if(flow<=0||height==1)return pick(key,flow,reach,false,filtered);
+        Pick best{};
+        auto rank=[&](const Pick& v){
+            bool small=v.rate+1.e-6<flow;
+            return tuple{small,small?-v.rate:0.,v.arm->weight,-v.rate,v.arm->name};
+        };
+        for(auto& a:arms)if(stacks(a,key)&&a.covers(reach)&&(!filtered||a.filters)){
+            Pick candidate{&a,reach,min(a.rate,height*a.swings),height};
+            if(!best.arm||rank(candidate)<rank(best))best=candidate;
+        }
+        if(!best.arm)throw Blocked(Conflict::Interface,"stack inserter reach",-1,key);
+        return best;
     }
 };
 }
