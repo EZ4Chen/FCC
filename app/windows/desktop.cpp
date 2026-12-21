@@ -1,0 +1,144 @@
+#include "desktop.hpp"
+#include <windows.h>
+#include <shellapi.h>
+#include <cstdio>
+#include <iostream>
+
+namespace fcc {
+namespace {
+bool redirected(DWORD channel){
+    auto type=GetFileType(GetStdHandle(channel));
+    return type==FILE_TYPE_PIPE||type==FILE_TYPE_DISK;
+}
+// Windows quotes backslashes immediately before a quote or closing delimiter.
+wstring quote(const wstring& s){
+    wstring out=L"\"";
+    size_t slashes=0;
+    for(auto c:s){
+        if(c==L'\\'){++slashes;continue;}
+        if(c==L'"')out.append(slashes+1,L'\\');
+        out.append(slashes,L'\\');slashes=0;out+=c;
+    }
+    out.append(2*slashes,L'\\');out+=L'"';
+    return out;
+}
+BOOL WINAPI stopServer(DWORD event){
+    if(event!=CTRL_C_EVENT&&event!=CTRL_BREAK_EVENT)return FALSE;
+    requestShutdown();return TRUE;
+}
+}
+void watchForShutdown(){
+    ensure(SetConsoleCtrlHandler(stopServer,TRUE)!=0,tr("无法监听退出信号","Could not register console handler"));
+}
+void openBrowser(const string& url){
+    ShellExecuteA(nullptr,"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+}
+int launchGame(const vector<string>& args){
+    auto wide=[](const string& s){
+        if(s.empty())return wstring{};
+        int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),int(s.size()),nullptr,0);
+        ensure(n>0,tr("启动参数编码无效","Invalid game argument encoding"));
+        wstring result(n,0);
+        MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),int(s.size()),result.data(),n);
+        return result;
+    };
+    wstring cmd;
+    for(auto& arg:args){
+        if(!cmd.empty())cmd+=L' ';
+        cmd+=quote(wide(arg));
+    }
+    STARTUPINFOW startup{};startup.cb=sizeof(startup);
+    PROCESS_INFORMATION p{};
+    ensure(CreateProcessW(wide(args[0]).c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&p)!=0,
+           fcc::tr("游戏启动失败，检查程序路径","Could not start the game. Check the executable path"));
+    CloseHandle(p.hThread);
+    DWORD code=0;
+    bool complete=WaitForSingleObject(p.hProcess,INFINITE)==WAIT_OBJECT_0&&GetExitCodeProcess(p.hProcess,&code);
+    CloseHandle(p.hProcess);
+    ensure(complete,fcc::tr("读取游戏退出状态失败","Could not read the game's exit status"));
+    return int(code);
+}
+// Only the manually started server needs a console for closing it.
+// Preserve redirected pipes used by command line tools and tests.
+void desktopConsole(bool open){
+    if(redirected(STD_OUTPUT_HANDLE))return;
+    if(!AttachConsole(ATTACH_PARENT_PROCESS)&&open&&!GetConsoleWindow()&&AllocConsole())
+        SetConsoleTitleW(L"FactoryCC " FCC_VERSION);
+    if(!GetConsoleWindow())return;
+    SetConsoleOutputCP(CP_UTF8);
+    FILE* f=nullptr;
+    freopen_s(&f,"CONOUT$","w",stdout);
+    if(!redirected(STD_ERROR_HANDLE))freopen_s(&f,"CONOUT$","w",stderr);
+}
+void failure(const char* error){
+    if(redirected(STD_ERROR_HANDLE)){
+        cerr<<"FactoryCC: "<<error<<endl;
+        return;
+    }
+    int len=MultiByteToWideChar(CP_UTF8,0,error,-1,nullptr,0);
+    wstring message(size_t(len),0);
+    MultiByteToWideChar(CP_UTF8,0,error,-1,message.data(),len);
+    MessageBoxW(nullptr,message.c_str(),fcc::tr(L"FactoryCC · 启动失败",L"FactoryCC · Startup failed"),MB_ICONERROR|MB_OK);
+}
+
+int desktopMain(int argc,wchar_t** argv){
+    if(argc>=2&&wstring_view(argv[1])==L"--install"){
+        ensure(argc==2||(argc==3&&wstring_view(argv[2])==L"--quiet"),tr("用法 FactoryCC.exe --install [--quiet]","Usage: FactoryCC.exe --install [--quiet]"));
+        if(argc==3)desktopConsole(false);
+        wstring path(32768,0);
+        auto length=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));
+        ensure(length>0&&length<path.size(),tr("无法定位程序","Could not locate the application"));
+        path.resize(length);
+        return install(path,argc==3);
+    }
+    vector<string> args;
+    for(int i=0;i<argc;++i)args.push_back(utf8(argv[i]));
+    return run(args);
+}
+void readyBanner(const ServerOptions& opts){
+    HANDLE out=GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    if(opts.quiet||!GetConsoleScreenBufferInfo(out,&info)){
+        cout<<"FactoryCC " FCC_VERSION " HTTP "<<opts.httpPort<<" UDP "<<opts.udpPort<<endl;
+        return;
+    }
+    const WORD normal=info.wAttributes;
+    auto ink=[&](WORD colour,wstring_view text){
+        DWORD written;
+        SetConsoleTextAttribute(out,colour);
+        WriteConsoleW(out,text.data(),DWORD(text.size()),&written,nullptr);
+    };
+    constexpr WORD cyan=11,green=10,gold=14,white=15,grey=7;
+    const bool wide=info.srWindow.Right-info.srWindow.Left+1>=68;
+    if(wide){
+        ink(cyan,L"\r\n   ███████╗ ██████╗ ██████╗");
+        ink(white,L"     FactoryCC  " FCC_VERSION L"\r\n");
+        ink(cyan,L"   ██╔════╝██╔════╝██╔════╝");
+        ink(grey,L"     FACTORIO  /  BLUEPRINT COMPILER\r\n");
+        ink(cyan,L"   █████╗  ██║     ██║      \r\n");
+        ink(green,L"   ██╔══╝  ██║     ██║     ");
+        ink(gold,L"     PLAN  >>>  ROUTE  >>>  BUILD\r\n");
+        ink(green,L"   ██║     ╚██████╗╚██████╗\r\n");
+        ink(green,L"   ╚═╝      ╚═════╝ ╚═════╝");
+        ink(gold,L"     [=]=>[=]=>[=]=>[=]=>[=]=>[=]\r\n\r\n");
+    }else ink(cyan,L"\r\n  FactoryCC  " FCC_VERSION L"\r\n");
+    ink(green,L"   READY    ");
+    ink(white,fcc::tr(L"等待客户端连接\r\n",L"Waiting for a client\r\n"));
+    if(opts.udpPort){
+        ink(cyan,L"   GAME     ");
+        ink(white,L"udp://127.0.0.1:"+to_wstring(opts.udpPort)+L"\r\n");
+    }
+    if(opts.httpPort){
+        ink(cyan,L"   WEB      ");
+        ink(white,L"http://127.0.0.1:"+to_wstring(opts.httpPort)+L"/\r\n");
+    }
+    ink(grey,L"\r\n   Press Ctrl+C to stop FactoryCC.\r\n\r\n");
+    SetConsoleTextAttribute(out,normal);
+}
+}
+int wmain(int argc,wchar_t** argv){
+    fcc::LanguageScope locale(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE
+        ?fcc::Language::Chinese:fcc::Language::English);
+    try{return fcc::desktopMain(argc,argv);}
+    catch(const std::exception& e){fcc::failure(e.what());return 1;}
+}

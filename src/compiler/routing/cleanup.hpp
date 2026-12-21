@@ -5,7 +5,7 @@ namespace physical {
 // Expired items are an intermittent stream. A cleanup outlet does not
 // count as planned production, delivery or catalyst makeup.
 using CleanupSite=tuple<int,int,string>;
-set<CleanupSite> cleanupSites(const Problem& p,const FactoryState& s){
+inline set<CleanupSite> cleanupSites(const Problem& p,const FactoryState& s){
     set<CleanupSite> sites;
     if(p.perish.empty())return sites;
     auto add=[&](int machine,int asset,const string& k){
@@ -31,7 +31,7 @@ set<CleanupSite> cleanupSites(const Problem& p,const FactoryState& s){
     return sites;
 }
 
-void routeCleanup(const Problem& p,FactoryState& s,Board& b,bool powered){
+inline void routeCleanup(const Problem& p,FactoryState& s,Board& b,bool powered){
     if(p.perish.empty())return;
     auto sites=cleanupSites(p,s);
     if(sites.empty())return;
@@ -119,7 +119,7 @@ void routeCleanup(const Problem& p,FactoryState& s,Board& b,bool powered){
 }
 
 template<class Supply,class Inside>
-void reviewCleanup(const Problem& p,const FactoryState& s,set<int>& used,Supply supply,Inside inside){
+inline void reviewCleanup(const Problem& p,const FactoryState& s,set<int>& used,Supply supply,Inside inside){
     auto sites=cleanupSites(p,s);
     for(auto& c:s.cleanup){
         auto& arm=s.assets.at(c.arm);
@@ -146,7 +146,7 @@ void reviewCleanup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
     require(sites.empty(),"missing spoil outlet");
 }
 
-J emitCleanup(const FactoryState& s,J& entities,int first){
+inline J emitCleanup(const FactoryState& s,J& entities,int first){
     J outlets=J::array();
     for(auto& c:s.cleanup){
         auto& arm=entities.at(first+c.arm-1);

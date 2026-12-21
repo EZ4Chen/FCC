@@ -1,6 +1,8 @@
 #include <fcc/language.hpp>
 #include <fcc/model.hpp>
 #include <fcc/model/beacons.hpp>
+#include <fcc/model/geometry.hpp>
+#include <fcc/model/pipeline.hpp>
 #include <fcc/model/probability.hpp>
 #include "quality.hpp"
 #include <thread>
@@ -10,7 +12,7 @@ namespace fcc {
 namespace {
 constexpr int machineLimit=4096;
 constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
-    "input_layout","input_tier","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
+    "input_layout","input_speed","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
     "reliability","risk_horizon","planet","stack_multipliers","belt_stacks","material_qualities","sort_qualities"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
@@ -31,7 +33,7 @@ void checkModules(const J& m,const string& key){
     if(sum)number(m.at("inventory"),1,INT_MAX,fcc::tr("插件库存 ","Module count: ")+key);
     ensure(sum<=65535&&(!m.contains("module_slots")||sum<=number(m.at("module_slots"),0,INT_MAX,key)),fcc::tr("插件超出槽位 ","Modules exceed available slots: ")+key);
 }
-void machine(const J& m,const string& key,bool burner){
+void machine(const J& m,const string& key,bool burner,bool fluid){
     auto type=m.value("machine_type","assembling-machine");
     const bool pad=type=="cargo-landing-pad";
     if(m.contains("quality"))ensure(!str(m.at("quality")).empty(),fcc::tr("缺少设备品质 ","Missing machine quality: ")+key);
@@ -39,17 +41,19 @@ void machine(const J& m,const string& key,bool burner){
            fcc::tr("无效的机器类型 ","Invalid machine type: ")+key);
     bool heated=m.contains("heat");
     if(m.contains("electric"))ensure(m.at("electric").is_boolean()&&m.at("electric")==(!burner&&!heated&&type!="container"&&!pad),fcc::tr("能源与燃料不符 ","Energy source and fuel disagree: ")+key);
-    ensure(burner||!one(str(m.at("machine")),{"steel-furnace","stone-furnace"}),fcc::tr("燃烧炉缺少燃料 ","Burner has no fuel: ")+key);
+    if(m.contains("circuit_reach"))positive(m.at("circuit_reach"),key,true);
+    if(m.contains("recipe_finished"))ensure(m.at("recipe_finished").is_boolean(),fcc::tr("完工信号能力无效 ","Invalid completion signal capability for ")+key);
     auto& size=m.at("size");
     ensure(size.is_array()&&size.size()==2,fcc::tr("设备尺寸无效 ","Invalid equipment dimensions: ")+key);
-    for(auto& side:size)number(side,type=="container"?1:2,type=="rocket-silo"?9:pad?8:7,key);
+    for(auto& side:size)number(side,1,geometry::axisLimit,key);
+    ensure(geometry::fits(size.at(0),size.at(1)),fcc::tr("设备占地超过布线网格 ","Machine footprint exceeds routing grid: ")+key);
     ensure(m.contains("silo")==bool(type=="rocket-silo")&&m.contains("landing")==pad,fcc::tr("发射井工序缺少实测参数 ","Mismatched rocket silo parameters: ")+key);
     bool thermal=one(type,{"boiler","generator"});
     if(m.contains("ejection")){
         const auto& at=m.at("ejection");
         ensure(type=="furnace"&&at.is_array()&&at.size()==2&&at[1]==-1&&at[0].is_number_integer()&&
                at[0]>=0&&at[0]<size[0]&&!burner,fcc::tr("自动出料位置与设备不符 ","Invalid automatic discharge position for ")+key);
-    }else ensure(thermal||size.at(0)==size.at(1),fcc::tr("设备尺寸无效 ","Invalid equipment dimensions: ")+key);
+    }
     if(heated){
         auto& h=m.at("heat");
         keys(h,{"x","y","direction","minimum","maximum","transfer"},key);
@@ -64,8 +68,11 @@ void machine(const J& m,const string& key,bool burner){
     if(thermal)ensure((type=="boiler")==bool(burner||heated)&&!m.contains("beacon")&&m.at("upgrades").empty()&&m.at("bonus")==0,
                       fcc::tr("热力设备的燃料或插件与实测不符 ","Thermal equipment fuel or modules differ from measurements: ")+key);
     positive(m.at("speed"),key);positive(m.at("watts"),key,true);positive(m.at("bonus"),key,true);
+    if(fluid&&(!m.contains("fluid_ports")||!m.at("fluid_ports").is_array()||m.at("fluid_ports").empty()))
+        PipelineBox::missing(m.at("machine"),"fluid_ports");
     ensure(m.at("fluid_ports").is_array()||(m.at("fluid_ports").is_object()&&m.at("fluid_ports").empty()),fcc::tr("流体接口格式不符 ","Invalid fluid port format: ")+key);
     for(auto& socket:m.at("fluid_ports")){
+        if(fluid)PipelineBox::socket(socket,m.at("machine"));
         number(socket.at("direction"),0,15,key);
         for(auto k:{"x","y"})ensure(socket.at(k).is_number()&&abs(socket.at(k).get<double>())<256,fcc::tr("管口位置无效 ","Invalid port position: ")+key);
     }
@@ -165,20 +172,17 @@ void reserves(const J& ir,const map<string,set<string>>& consumers){
     ensure(ir.at("fixed_machines")==true,fcc::tr("库存调节需要固定计划中的机器清单","Inventory control requires a fixed machine list"));
     auto& rs=ir.at("reserves");
     ensure(rs.is_array()&&!rs.empty(),fcc::tr("请选择可消耗余量的工序","Choose steps that can consume the surplus"));
-    set<string> controlled,used;
+    set<string> used;
     for(auto& r:rs){
         keys(r,{"fluid","minimum","consumers"},fcc::tr("库存规则","Inventory rule"));
         auto k=str(r.at("fluid"));
         ensure(consumers.contains(k)&&used.insert(k).second,fcc::tr("流体重复或没有消费者 ","Duplicate fluid or no consumer: ")+k);
         number(r.at("minimum"),1,INT_MAX,fcc::tr("库存保留量","Inventory reserve"));
         ensure(r.at("consumers").is_array()&&!r.at("consumers").empty(),fcc::tr("请选择消耗余量的工序 ","Select steps to consume the surplus of ")+k);
+        set<string> controlled;
         for(auto& key:r.at("consumers"))ensure(consumers.at(k).contains(str(key))&&controlled.insert(str(key)).second,
-                                             fcc::tr("工序重复受控或不消耗此流体 ","Step is already controlled or does not consume this fluid: ")+str(key));
+                                             fcc::tr("工序在此规则中重复或不消耗此流体 ","Duplicate step in this rule or no consumption of this fluid: ")+str(key));
     }
-    if(ir.value("regulation","off")=="quota")for(auto& m:ir.at("modules"))
-        if(controlled.contains(str(m.at("id")))&&m.at("crafts").get<double>()<m.at("count").get<int>()*(
-            m.at("speed").get<double>()/m.at("cycle").get<double>()-1e-6))for(auto& p:m.at("ports"))
-                ensure(p.at("side")!="out"||ir.at("nets").at(str(p.at("net"))).at("demand")==0,fcc::tr("同一台机器不能按库存和配额同时控制","A machine cannot use both inventory and quota control"));
 }
 }
 static J graphSize(const J& ir);
@@ -218,14 +222,14 @@ J searchSettings(const J& ir){
         c["samples"]=2;
     }
     if(c.at("auto_workers")==true)c["workers"]=clamp(int(thread::hardware_concurrency()),1,min(16,c.at("islands").get<int>()));
-    if(c.contains("max_area"))number(c.at("max_area"),1,300000,fcc::tr("面积上限","Area limit"));
+    if(c.contains("max_area"))number(c.at("max_area"),1,geometry::gridCells,fcc::tr("面积上限","Area limit"));
     c["feedback"]=c.value("feedback",true);
     ensure(one(c.value("shape","auto"),{"auto","tall","portrait","square","landscape","wide"}),fcc::tr("无效厂区外形","Invalid factory shape"));
     ensure(one(c.value("guide","off"),{"off","cpu","cuda"}),fcc::tr("未知寻路后端","Unknown pathfinding backend"));
     return c;
 }
 void validate(const J& ir){
-    keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_tier",
+    keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_speed",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
              "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers","belt_stacks","material_qualities","sort_qualities"},fcc::tr("生产 IR","Production IR"));
@@ -235,7 +239,9 @@ void validate(const J& ir){
     ensure(!ir.contains("optimize_beacons")||ir.at("optimize_beacons").is_boolean(),fcc::tr("插件塔自动优化开关无效","Invalid automatic beacon optimization switch"));
     if(ir.at("planet")=="platform")throw Issue(Outcome::Unsupported,"SPACE_PLATFORM",
         fcc::tr("当前仅支持地面工厂。","Only ground factories are supported."));
-    bool cold=ir.at("planet")=="aquilo";
+    auto world=str(ir.at("planet"));
+    bool cold=ir.contains("hardware")&&ir.at("hardware").contains("worlds")&&
+        ir.at("hardware").at("worlds").contains(world)&&ir.at("hardware").at("worlds").at(world).value("heating",false);
     double heat=0;
     if(ir.contains("heat")){
         auto& loads=ir.at("heat");
@@ -245,13 +251,13 @@ void validate(const J& ir){
         ensure(heating==cold&&(heating||heat>0)&&ir.contains("hardware")&&ir.at("hardware").contains("heat"),
                fcc::tr("热量与场地不符或缺少热管原型，请重新采集","Heat demand and surface disagree or pipe data is missing. Capture the plan again."));
         auto& pipe=ir.at("hardware").at("heat");
-        ensure(pipe.at("pipe")=="heat-pipe"&&pipe.at("loads").is_object()&&
+        ensure(!str(pipe.at("pipe")).empty()&&pipe.at("loads").is_object()&&
                (!cold||(!pipe.at("loads").empty()&&number(pipe.at("radius"),1,16,"heat-pipe")>0))&&
                positive(pipe.at("capacity"),"heat-pipe")>0&&positive(pipe.at("maximum"),"heat-pipe")>0,
                fcc::tr("无效的热管原型","Invalid heat pipe prototype"));
         positive(pipe.at("gradient"),"heat-pipe",true);
         for(auto& [key,q]:pipe.at("loads").items())positive(q,key);
-    }else ensure(!cold,fcc::tr("玄冥星需要防冻热量数据，请重新采集","Aquilo needs heating data. Capture the plan again."));
+    }else ensure(!cold,fcc::tr("该地面需要防冻热量数据，请重新采集","This surface needs heating data. Capture the plan again."));
     if(ir.contains("eligible_planets")){
         const auto& eligible=ir.at("eligible_planets");
         ensure(eligible.is_array(),fcc::tr("星球列表格式无效","Invalid planet list"));
@@ -268,7 +274,7 @@ void validate(const J& ir){
            (ir.at("delivery")=="belt"||ir.value("regulation","off")=="off"),fcc::tr("限产仅适用于带式交付","Output limiting requires belt delivery"));
     ensure(one(ir.value("input_layout","distributed"),{"distributed","centralized"}),fcc::tr("未知入口排列","Unknown inlet arrangement"));
     number(ir.at("limit"),1,32,fcc::tr("机列上限","Machines per row"));
-    if(ir.contains("input_tier"))number(ir.at("input_tier"),0,4,fcc::tr("输入带速","Input belt speed"));
+    if(ir.contains("input_speed"))positive(ir.at("input_speed"),fcc::tr("输入带速","Input belt speed"),true);
     auto& nets=ir.at("nets");
     ensure(nets.is_object()&&ir.at("modules").is_array()&&!ir.at("modules").empty(),fcc::tr("缺少工序或物料网络","Missing steps or material networks"));
     map<string,double> delta;
@@ -408,7 +414,10 @@ void validate(const J& ir){
         if(m.contains("fp_watts"))positive(m.at("fp_watts"),id);
         if(m.contains("emissions"))for(auto& [k,q]:m.at("emissions").items())
             ensure(one(k,{"custom-pollution","custom-spores"})&&q.is_number()&&isfinite(q.get<double>()),fcc::tr("排放统计无效 ","Invalid emissions: ")+id);
-        machine(m,id,m.contains("fuel"));
+        auto checkMachine=[&](const J& device){
+            machine(device,id,m.contains("fuel"),needsFluidSockets(ir.at("nets"),m.at("ports"),device));
+        };
+        checkMachine(m);
         if(m.contains("heat"))heat-=crafts*cycle/m.at("speed").get<double>()*m.at("watts").get<double>();
         auto type=m.value("machine_type","assembling-machine");
         if(type=="container"){
@@ -499,7 +508,7 @@ void validate(const J& ir){
         if(m.contains("equipment")){
             ensure(m.at("equipment").is_array(),fcc::tr("备选设备格式错误 ","Invalid equipment alternative: ")+id);
             for(auto& v:m.at("equipment")){
-                machine(v,id,m.contains("fuel"));
+                checkMachine(v);
                 ensure(v.value("beacon",J(nullptr))==m.value("beacon",J(nullptr)),fcc::tr("备选设备改变插件塔效果 ","Alternative equipment changes beacon effects: ")+id);
             }
         }
@@ -546,7 +555,16 @@ void validate(const J& ir){
             auto& f=m.at("fuel");string k=str(f.at("net"));
             consumed.insert(k);
             ensure(nets.at(k).at("kind")=="item",fcc::tr("无效的燃料 ","Invalid fuel: ")+k);
-            delta[k]-=positive(f.at("amount"),k)*crafts;used.insert(k);
+            const double quantity=positive(f.at("amount"),k);
+            if(f.contains("burnt_result")){
+                auto residue=str(f.at("burnt_result"));
+                ensure(nets.contains(residue)&&nets.at(residue).at("kind")=="item"&&
+                       ranges::any_of(m.at("ports"),[&](auto& port){
+                           return port.at("net")==residue&&port.at("side")=="out"&&
+                                  port.value("exempt",0.)>=quantity;
+                       }),fcc::tr("燃烧残留物与燃料用量不符 ","Burnt result does not match fuel consumption for ")+id);
+            }
+            delta[k]-=quantity*crafts;used.insert(k);
         }
     }
     for(auto& k:graded)if(consumed.contains(k)||nets.at(k).at("demand")<=0)
@@ -652,16 +670,18 @@ J prepareForm(const J& ir,const Catalog& catalog){
     // non-contiguous rings. "reach" is still the prototype default.
     for(auto& arm:form.at("options").at("arms"))if(arm.contains("vectors")){
         const auto& v=arm.at("vectors");
-        vector<int> rings;
-        int r=0,points=0;
-        for(auto key:{"short","long","extended"}){
-            ++r;
-            if(v.at(key)!=true)continue;
-            rings.push_back(r);
+        auto rings=v.at("rings").get<vector<int>>();
+        int points=0;
+        string range;
+        for(size_t i=0;i<rings.size();++i){
+            int r=rings[i];
             points+=4+(v.at("diagonal")==true?4:0)+(v.at("free")==true?8*(r-1):0);
+            if(i&&rings[i-1]+1==r){
+                if(i+1<rings.size()&&r+1==rings[i+1])continue;
+                range+="–";
+            }else if(i)range+=fcc::tr("、",", ");
+            range+=to_string(r);
         }
-        string range=to_string(rings.front());
-        if(rings.size()>1)range+=(rings==vector<int>{1,3}?fcc::tr("、",", "):"–")+to_string(rings.back());
         arm["adjustment"]=range+fcc::tr(" 格 · "," tiles · ")+to_string(points)+fcc::tr(" 个格点"," grid points");
     }
     form["graph"]=graphSize(ir);
@@ -670,8 +690,10 @@ J prepareForm(const J& ir,const Catalog& catalog){
     if(ir.contains("objectives")&&ir.at("objectives").contains("custom-electric-power"))
         form["power_balance"]={{"internal",plannedPowerLoad(ir)},{"import",ir.value("grid_import",0.)}};
     if(ir.contains("accumulation"))form["accumulation"]=ir.at("accumulation");
-    auto rules=retention::derive(ir);
-    bool protectFluid=retention::uses(rules,true);
+    auto rules=retention::assess(ir,retention::circulation(ir));
+    bool protectFluid=ranges::any_of(rules,[](const auto& v){
+        return v.second.fluid&&v.second.minimum>0;
+    });
     for(auto& [key,r]:rules)if(r.exported)
         form["outlet_rules"][key]={{"kind",r.fluid?"fluid":"item"},{"first",r.first},{"cycle",r.cycle},
                                    {"automatic",r.automatic()},{"margin",r.margin},{"working",r.working}};
@@ -697,14 +719,22 @@ J prepareForm(const J& ir,const Catalog& catalog){
     auto& allowed=settings["allowed_devices"];
     if(allowed.is_null())allowed=J::object();
     for(auto& [k,v]:form.at("defaults").items()){
-        bool needed=k=="buffers"?!form.at("options").at(k).empty():k=="pumps"?needsCharge(ir,"fluid")||protectFluid:
+        bool needed=k=="buffers"?!form.at("options").at(k).empty():k=="pumps"?needsCharge(ir,"fluid")||protectFluid||
+                     (form.at("boundary_fluids")==true&&!form.at("options").at(k).empty()):
                     k=="chests"?ir.at("delivery")=="chest":k=="tanks"?ir.contains("reserves")||needsCharge(ir,"fluid")||protectFluid:
                     one(k,{"pipes","buried_pipes"})?form.at("fluids")==true:true;
         if(!needed){allowed.erase(k);continue;}
-        if(allowed.contains(k))continue;
-        J names=J::array();
-        for(auto& option:form.at("options").at(k))if(ranges::find(v,option.at("name"))!=v.end())names.push_back(option.at("name"));
-        allowed[k]=move(names);
+        if(!allowed.contains(k)){
+            J names=J::array();
+            for(auto& option:form.at("options").at(k))if(ranges::find(v,option.at("name"))!=v.end())names.push_back(option.at("name"));
+            allowed[k]=move(names);
+        }
+        if(one(k,{"pipes","buried_pipes","tanks"})){
+            const auto& selected=allowed.at(k);
+            for(const auto& option:form.at("options").at(k))
+                if(ranges::find(selected,option.at("name"))!=selected.end())
+                    PipelineBox::read(option,option.at("name"));
+        }
     }
     J consumers=J::object(),supplies=J::object(),targets=J::object(),steps=J::array();
     for(auto& [k,n]:ir.at("nets").items()){
@@ -733,7 +763,7 @@ J prepareForm(const J& ir,const Catalog& catalog){
 }
 J apply(const J& ir,const J& settings){
     keys(settings,controls,fcc::tr("编译设置","Compilation settings"));
-    for(auto required:{"fixed_machines","delivery","regulation","input_layout","input_tier","allowed_devices","optimization"})
+    for(auto required:{"fixed_machines","delivery","regulation","input_layout","input_speed","allowed_devices","optimization"})
         ensure(settings.contains(required),string(fcc::tr("未确认编译设置 ","Unconfirmed compilation setting: "))+required);
     J result=ir;
     if(settings.contains("planet")&&!ir.contains("eligible_planets"))

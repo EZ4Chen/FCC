@@ -1,16 +1,33 @@
 #include <fcc/language.hpp>
 #include <fcc/model.hpp>
-#include <fcc/model/sharing.hpp>
+#include <fcc/model/geometry.hpp>
+#include <fcc/model/pipeline.hpp>
 
 namespace fcc {
 namespace {
 const map<string,string> types{{"arms","arm"},{"belts","belt"},{"poles","pole"},
     {"chests","chest"},{"buffers","startup-box"},{"pumps","startup-pump"},
     {"pipes","pipe"},{"buried_pipes","pipe-to-ground"},{"tanks","tank"}};
-const J defaults={{"belts",{"transport-belt","fast-transport-belt","express-transport-belt"}},
-    {"arms",{"inserter","long-handed-inserter","fast-inserter","bulk-inserter"}},
-    {"poles",{"medium-electric-pole"}},{"pipes",{"pipe"}},{"buried_pipes",{"pipe-to-ground"}},
-    {"chests",{"passive-provider-chest"}},{"buffers",{"wooden-chest"}},{"pumps",{"pump"}},{"tanks",{"storage-tank"}}};
+// Options have already been checked against the transport geometry. Only
+// unlocked, measured entries may become defaults. User choices bypass this.
+J selection(const J& groups){
+    J result=J::object();
+    for(auto& [category,kind]:types){
+        auto& names=result[category]=J::array();
+        const J* best=nullptr;
+        auto rank=[&](const J& v){
+            int side=v.at("size").at(0);
+            return tuple{side,-v.value("radius",0.),-v.value("span",0),-v.value("per_tick",0.),
+                         v.value("slots",0),-v.value("wire",0.),str(v.at("name"))};
+        };
+        for(auto& v:groups.at(category))if(!v.contains("quality")){
+            if(category=="arms"||category=="belts")names.push_back(v.at("name"));
+            else if(!best||rank(v)<rank(*best))best=&v;
+        }
+        if(best)names.push_back(best->at("name"));
+    }
+    return result;
+}
 J environment(J mods){
     ensure(mods.is_object()&&mods.contains("base"),fcc::tr("缺少游戏和 Mod 版本","Missing game and mod versions"));
     for(auto k:{"factoryplanner","factorio-bus","factorycc","factorybench"})mods.erase(k);
@@ -22,14 +39,15 @@ J device(const J& items,const string& name,J v){
     const J size=v.at("size");
     v["name"]=name;
     if(kind=="pole"){
-        ensure((size==J{1,1}||size==J{2,2})&&positive(v.at("radius"))&&positive(v.at("wire")),fcc::tr("电杆尺寸或范围不支持","Unsupported pole size or coverage"));
-        number(v.at("connections"),1,5,fcc::tr("最大接线数","Maximum wire connections"));
-        v["weight"]=size[0]==2?4:1;
+        int w=number(size.at(0),1,geometry::axisLimit,fcc::tr("电杆尺寸","Pole footprint"));
+        ensure(size==J{w,w}&&geometry::fits(w,w)&&positive(v.at("radius"))&&positive(v.at("wire")),fcc::tr("电杆尺寸或范围不支持","Unsupported pole size or coverage"));
+        number(v.at("connections"),1,INT_MAX,fcc::tr("最大接线数","Maximum wire connections"));
+        v["weight"]=w*w;
         return v;
     }
     if(kind=="tank"){
-        int w=number(size.at(0),1,15,fcc::tr("储罐尺寸","Storage tank size"));
-        ensure(size==J{w,w}&&w%2&&positive(v.at("wire"))&&positive(v.at("volume"))&&
+        int w=number(size.at(0),1,geometry::axisLimit,fcc::tr("储罐尺寸","Storage tank size"));
+        ensure(size==J{w,w}&&geometry::fits(w,w)&&w%2&&positive(v.at("wire"))&&positive(v.at("volume"))&&
                v.at("ports").is_array()&&!v.at("ports").empty(),fcc::tr("储罐需要奇数正方占地、管口、信号距离和容量","A storage tank requires an odd square footprint, ports, circuit reach and capacity"));
         int r=w/2;
         for(auto& port:v.at("ports")){
@@ -48,21 +66,30 @@ J device(const J& items,const string& name,J v){
     }
     if(kind=="chest"||kind=="startup-box"){
         if(kind=="startup-box")ensure(size==J{1,1},fcc::tr("中转箱需要单格占地","A transfer chest must occupy one tile"));
-        int side=number(size.at(0),1,15,fcc::tr("成品箱边长","Output chest side length"));
-        ensure(size==J{side,side},fcc::tr("成品箱需要正方形占地","An output chest must have a square footprint"));
+        int side=number(size.at(0),1,geometry::axisLimit,fcc::tr("成品箱边长","Output chest side length"));
+        ensure(size==J{side,side}&&geometry::fits(side,side),fcc::tr("成品箱需要正方形占地","An output chest must have a square footprint"));
         number(v.at("slots"),1,INT_MAX,fcc::tr("箱子容量","Chest capacity"));v["weight"]=2;
         return v;
     }
     ensure(size==J{1,1},fcc::tr("该物流设备需要单格占地","This transport device must occupy one tile"));
     if(kind=="belt"){
-        string tunnel=str(v.at("tunnel"));
-        const auto& buried=items.at(tunnel);
+        ensure(positive(v.at("speed")),fcc::tr("缺少有效带速","Invalid belt speed"));
         double speed=v.at("speed");
-        ensure(positive(v.at("speed"))&&buried.at("kind")=="tunnel"&&buried.at("size")==size&&
-               abs(speed-buried.at("speed").get<double>())<=1e-6,fcc::tr("缺少同速配套地下带","Missing an underground belt with matching speed"));
-        v["span"]=number(buried.at("span"),2,255,fcc::tr("地下带跨度","Underground belt span"));
-        if(buried.value("locked",false))v["span"]=0;
-        v["weight"]=max(1,int(ceil(speed/15.-1e-9)));
+        string tunnel=v.value("tunnel","");
+        v.erase("tunnel");
+        v["span"]=0;
+        if(auto i=items.find(tunnel);i!=items.end()){
+            const J& buried=*i;
+            if(buried.value("kind","")=="tunnel"&&!buried.value("locked",false)&&
+               buried.at("size")==size&&abs(speed-buried.at("speed").get<double>())<=1e-6&&
+               buried.at("span")>=2&&buried.at("span")<=255){
+                v["span"]=number(buried.at("span"),2,255,fcc::tr("地下带跨度","Underground belt span"));
+                v["tunnel"]=tunnel;
+            }
+        }
+        if(v.at("span")==0)v["open_inlet"]=true;
+        v["weight"]=1;
+        v.erase("loader");v.erase("loader_speed");
         v.erase("splitter");
         string loader;double maximum=1.e9;int fixtureLength=0;
         for(auto& [key,p]:items.items()){
@@ -78,11 +105,11 @@ J device(const J& items,const string& name,J v){
                 }
             }
         }
-        ensure(!loader.empty(),fcc::tr("没有满足带速的评测装卸机","No test loader matches the belt speed"));
-        v["loader"]=loader;v["loader_speed"]=maximum;
+        if(!loader.empty()){v["loader"]=loader;v["loader_speed"]=maximum;}
     }else if(kind=="arm"){
         const auto& a=v.at("pickup");const auto& b=v.at("drop");
-        ensure(a.size()==2&&b.size()==2&&a.at(0)==0&&b.at(0)==0&&(a.at(1)==-1||a.at(1)==-2)&&
+        ensure(a.size()==2&&b.size()==2&&a.at(0)==0&&b.at(0)==0&&a.at(1).is_number()&&
+            a.at(1)<=-1&&a.at(1)>=-geometry::axisLimit/2&&a.at(1).get<double>()==floor(a.at(1).get<double>())&&
             abs(b.at(1).get<double>()+a.at(1).get<double>())<.5&&v.at("full").is_boolean()&&
             positive(v.at("rotation"))&&positive(v.at("extension"))&&positive(v.at("watts"))&&
             v.at("bulk").is_boolean(),fcc::tr("仅支持电动、默认对称取放的机械臂","Only electric inserters with symmetric default pickup and drop positions are supported"));
@@ -90,11 +117,17 @@ J device(const J& items,const string& name,J v){
         v["reach"]=-a.at(1).get<int>();
         if(v.contains("vectors")){
             auto& m=v.at("vectors");
-            for(auto k:{"short","long","extended","diagonal","free","offset"})
-                ensure(m.contains(k)&&m.at(k).is_boolean(),fcc::tr("缺少机械臂研究状态","Missing inserter research data"));
-            ensure(m.at(a.at(1)==-1?"short":"long")==true,fcc::tr("机械臂行程与原型不符","Inserter reach differs from the prototype"));
+            ensure(m.contains("rings")&&m.at("rings").is_array(),
+                   fcc::tr("缺少可调机械臂距离，请重新采集","Missing adjustable distances. Refresh the hardware snapshot."));
+            for(auto k:{"diagonal","free","offset"})
+                ensure(m.contains(k)&&m.at(k).is_boolean(),fcc::tr("缺少机械臂取放权限","Missing inserter position permissions"));
+            set<int> rings;
+            for(auto& r:m.at("rings"))rings.insert(number(r,1,geometry::axisLimit/2,
+                fcc::tr("机械臂可调距离","Adjustable inserter distance")));
+            if(rings.empty())v.erase("vectors");
+            else m["rings"]=move(rings);
         }
-        v["weight"]=v.at("bulk")==true?4:(a.at(1)==-2||v.at("rotation")>.015?2:1);
+        v["weight"]=v.at("reach");
     }else if(kind=="pipe"&&v.at("links")==J{{"0","normal"},{"4","normal"},{"8","normal"},{"12","normal"}})v["weight"]=1;
     else if(kind=="pipe-to-ground"&&v.at("links")==J{{"0","normal"},{"8","underground"}}){
         number(v.at("span"),2,255,fcc::tr("地下管跨度","Pipe-to-ground span"));v["weight"]=5;
@@ -106,16 +139,22 @@ J device(const J& items,const string& name,J v){
     }
     return v;
 }
+bool boundaryFluid(const J& ir){
+    return ranges::any_of(ir.at("nets"),[](const J& net){
+        return net.at("kind")=="fluid"&&(net.at("supply")>0||net.at("demand")>0);
+    });
+}
 bool wet(const J& ir){
     for(auto& net:ir.at("nets"))if(net.at("kind")=="fluid")return true;
     return false;
 }
 }
-Catalog::Catalog():base(parse(resource(L"FCC_HARDWARE_BASE_JSON"))),
-    expansion(parse(resource(L"FCC_HARDWARE_SPACE_AGE_JSON"))){}
+Catalog::Catalog():base(parse(resource("FCC_HARDWARE_BASE_JSON"))),
+    expansion(parse(resource("FCC_HARDWARE_SPACE_AGE_JSON"))){}
 const J& Catalog::source(const J& ir)const{
     J mods=environment(ir.at("mods"));
-    auto& data=ir.contains("hardware")?ir.at("hardware"):mods.contains("space-age")?expansion:base;
+    ensure(ir.contains("hardware"),fcc::tr("缺少实测设备目录，请在游戏中重新导出","Missing measured equipment catalog. Export again in the game"));
+    const auto& data=ir.at("hardware");
     ensure(data.at("schema")=="factorycc.hardware.v1"&&data.at("items").is_object()&&!data.at("items").empty()&&
            environment(data.at("mods"))==mods,fcc::tr("设备目录与游戏或 Mod 版本不一致，请在相同环境中重新导出","Equipment catalog differs from the game or mod versions. Export again in the same environment"));
     return data;
@@ -131,13 +170,11 @@ J Catalog::describe(const J& ir)const{
             continue;
         }
         for(auto& [group,type]:types)if(type==v.value("kind","")){
-            try{
-                if(group=="buffers"&&name=="requester-chest")continue;
-                auto plain=v;
-                plain.erase("qualities");
-                auto add=[&](J spec,const string& grade){
+            auto plain=v;
+            plain.erase("qualities");
+            auto add=[&](J spec,const string& grade){
+                try{
                     auto entry=device(items,name,move(spec));
-                    if(type=="arm"&&!ir.at("mods").contains("bobinserters"))entry.erase("vectors");
                     if(type=="tank"&&needsCharge(ir,"fluid")){
                         for(int d:{0,8})ensure(ranges::any_of(entry.at("ports"),[&](auto& port){return port.at(2)==d;}),
                                                fcc::tr("启动储罐需要上、下两侧管口","The startup tank requires top and bottom ports"));
@@ -148,15 +185,14 @@ J Catalog::describe(const J& ir)const{
                         entry["prototype"]=name;entry["name"]=key;entry["quality"]=grade;
                     }
                     groups[group].push_back(move(entry));
-                };
-                add(plain,{});
-                if(v.contains("qualities"))for(auto& [grade,values]:v.at("qualities").items()){
-                    J spec=plain;
-                    spec.update(values);
-                    add(move(spec),grade);
-                }
+                }catch(const exception& e){rejected[grade.empty()?name:name+"@"+grade]=string(e.what());}
+            };
+            add(plain,{});
+            if(v.contains("qualities"))for(auto& [grade,values]:v.at("qualities").items()){
+                J spec=plain;
+                spec.update(values);
+                add(move(spec),grade);
             }
-            catch(const exception& e){rejected[name]=string(e.what());}
         }
     }
     // Both frontends render this sequence, keeping choices keyed by name.
@@ -165,30 +201,29 @@ J Catalog::describe(const J& ir)const{
         double x=a.at("speed"),y=b.at("speed");
         return x!=y?x<y:a.at("name")<b.at("name");
     });
-    J selected=defaults;
-    for(auto& [category,names]:selected.items()){
-        auto& options=groups.at(category);
-        for(auto it=names.begin();it!=names.end();)
-            if(items.contains(str(*it))&&items.at(str(*it)).value("locked",false))it=names.erase(it);
-            else ++it;
-        if((category=="buffers"||category=="pumps")&&!items.contains(str(defaults.at(category).front())))names.clear();
-        if(names.empty()&&!options.empty()&&one(category,{"poles","buffers","pumps"}))names.push_back(options.front().at("name"));
+    double last=0;
+    int tier=0;
+    for(auto& v:belts){
+        double speed=v.at("speed");
+        if(speed>last+1.e-6){++tier;last=speed;}
+        v["weight"]=tier;
     }
-    return {{"options",move(groups)},{"rejected",move(rejected)},{"defaults",move(selected)},{"fluids",wet(ir)},
+    J selected=selection(groups);
+    return {{"boundary_fluids",boundaryFluid(ir)},{"options",move(groups)},{"rejected",move(rejected)},{"defaults",move(selected)},{"fluids",wet(ir)},
             {"belt_stack_limit",source(ir).value("belt_stack_limit",1)}};
 }
 J Catalog::resolve(const J& ir,const J& groups)const{
     auto allowed=ir.value("allowed_devices",J::object());
+    const auto defaults=selection(groups);
     ensure(allowed.is_object(),fcc::tr("请按类别选择允许的物流设备","Select allowed transport equipment by category"));
     for(auto& [k,_]:allowed.items())ensure(types.contains(k),fcc::tr("不支持的物流设备组 ","Unsupported transport group: ")+k);
     J result=J::object();
     const auto rules=retention::derive(ir);
     const bool fluids=wet(ir),valve=retention::uses(rules,true),buffer=retention::uses(rules,false);
     const bool manual=needsCharge(ir,"item")&&ir.value("startup_mode","manual")!="request";
-    const bool eject=ranges::any_of(ir.at("modules"),[](auto& m){return m.contains("ejection");});
     for(auto& [key,_]:types){
         bool need=key=="buffers"?buffer||manual||!groups.at(key).empty():
-                  key=="pumps"?needsCharge(ir,"fluid")||valve:
+                  key=="pumps"?needsCharge(ir,"fluid")||valve||(boundaryFluid(ir)&&!groups.at(key).empty()):
                   key=="chests"?ir.at("delivery")=="chest":key=="tanks"?ir.contains("reserves")||needsCharge(ir,"fluid")||valve:
                   one(key,{"pipes","buried_pipes"})?fluids:true;
         auto& dst=result[key]=J::array();
@@ -214,14 +249,17 @@ J Catalog::resolve(const J& ir,const J& groups)const{
             const auto& options=groups.at(key);
             auto i=find_if(options.begin(),options.end(),[&](auto& v){return v.at("name")==name;});
             ensure(i!=options.end(),fcc::tr("不支持的设备 ","Unsupported device: ")+key+" / "+str(name));
-            if(need)dst.push_back(*i);
+            if(need){
+                if(one(key,{"pipes","buried_pipes","tanks"}))PipelineBox::read(*i,str(name));
+                dst.push_back(*i);
+            }
         }
         auto rank=[](const J& v){return tuple{v.value("speed",0.),v.at("weight").get<int>(),str(v.at("name"))};};
         sort(dst.begin(),dst.end(),[&](auto& a,auto& b){return rank(a)<rank(b);});
     }
     if(ir.value("adjustable",false)){
-        ensure(ir.at("mods").contains("bobinserters")&&ranges::any_of(result.at("arms"),[](const J& a){return a.contains("vectors");}),
-               fcc::tr("请启用 Bob 机械臂并重新导出当前科技和可调机械臂","Enable Bob's Adjustable Inserters and export research and adjustable inserters again"));
+        ensure(ranges::any_of(result.at("arms"),[](const J& a){return a.contains("vectors");}),
+               fcc::tr("所选机械臂缺少可调取放能力或科技数据","No selected inserter has measured adjustable vectors"));
     }else for(auto& a:result.at("arms"))a.erase("vectors");
     if(fluids){
         auto& pipe=result.at("pipes").at(0);
@@ -236,46 +274,63 @@ J Catalog::resolve(const J& ir,const J& groups)const{
     // Advertise the measured devices here. Only a routed, oversubscribed
     // pickup actually requires a counter.
     const auto& catalog=source(ir);
-    const bool sharing=ir.value("signals","auto")!="none"&&!fcc::sharing::feeds(ir).empty()&&catalog.at("items").contains("decider-combinator");
-    // A single inlet that exceeds a whole belt can use several pickups
-    // feeding an empty staging chest. It needs no signal equipment.
-    bool staging=!result.at("buffers").empty()&&(
-        ranges::any_of(ir.at("modules"),[](const J& m){return m.value("machine_type","")=="container";})||
-        ranges::any_of(ir.at("nets"),[&](const J& n){
-            return n.at("kind")=="item"&&n.at("supply")>result.at("belts").back().at("speed");
-        }));
-    if(!manual&&!buffer&&!eject&&!staging)result.at("buffers").clear();
-    if(ir.contains("startup")||valve||buffer||sharing||eject||staging){
-        auto& items=source(ir).at("items");
-        auto put=[&](string name,const string& kind,int height,int weight){
-            ensure(items.contains(name),fcc::tr("请重新导出含库存控制设备的快照，缺少 ","Export a snapshot with inventory control equipment. Missing ")+name);
-            J v=items.at(name);
-            v.erase("qualities");
-            ensure(v.at("kind")==kind&&v.at("size")==J{1,height},fcc::tr("投料设备与测量接口不符 ","Charge equipment does not match the measured port: ")+name);
-            v["name"]=name;v["weight"]=weight;
-            result["startup"].push_back(move(v));
+    const auto& items=catalog.at("items");
+    // Resolve physical roles once. A role names a behaviour, never a
+    // particular installed entity. Do not require optional control devices.
+    auto auxiliary=[&](const string& kind,int width,int height,bool required){
+        J choice;
+        auto rank=[](const J& v){
+            return tuple{-v.value("radius",0.),-v.value("wire",0.),-v.value("slots",0),v.value("watts",0.)};
         };
-        bool water=needsCharge(ir,"fluid"),box=needsCharge(ir,"item"),request=ir.value("startup_mode","manual")=="request";
-        if(box&&request)put("requester-chest","startup-box",1,2);
-        if(buffer||eject||staging){
+        for(auto& [name,item]:items.items()){
+            if(item.value("kind","")!=kind||item.value("locked",false))continue;
+            auto& dims=item.at("size");
+            if(width?dims!=J{width,height}:dims.at(0)!=dims.at(1))continue;
+            if(kind=="roboport"&&(!positive(item.at("radius"))||!positive(item.at("robots"))||!positive(item.at("watts"))))continue;
+            if(kind=="lightning-attractor"&&(!item.contains("radius")||!positive(item.at("radius"))))continue;
+            if(!choice.is_null()&&rank(choice)<=rank(item))continue;
+            choice=item;
+            choice["name"]=name;
+        }
+        if(choice.is_null()){
+            if(required)throw Issue(Outcome::Unsupported,"MISSING_DEVICE",
+                fcc::tr("缺少已解锁且符合接口要求的设备 ","Missing unlocked device with the required ports: ")+kind);
+            return false;
+        }
+        choice.erase("qualities");
+        choice["weight"]=choice.at("size")[0].get<int>()*choice.at("size")[1].get<int>();
+        result["startup"].push_back(move(choice));
+        return true;
+    };
+    bool marker=auxiliary("constant-combinator",1,1,ir.contains("startup"));
+    if(!marker)for(auto& belt:result.at("belts"))belt["open_inlet"]=true;
+    auxiliary("arithmetic-combinator",1,2,false);
+    bool growth=ranges::any_of(rules,[](auto& q){return !q.second.grower.empty();});
+    bool water=needsCharge(ir,"fluid"),box=needsCharge(ir,"item"),request=ir.value("startup_mode","manual")=="request";
+    auxiliary("decider-combinator",1,2,water||(box&&request)||growth);
+    auto world=str(ir.at("planet"));
+    if(catalog.contains("worlds")&&catalog.at("worlds").contains(world)&&catalog.at("worlds").at(world).value("lightning",false))
+        auxiliary("lightning-attractor",1,1,true);
+    if(ir.contains("heat")){
+        auto name=str(catalog.at("heat").at("pipe"));
+        result["startup"].push_back({{"kind","heat-pipe"},{"name",name},{"size",{1,1}},{"weight",1}});
+    }
+    // Preserve the eligible buffers until the physical planner knows the
+    // actual entry speed, stacks and withdrawals on each selected belt.
+    if((box&&request)||water||valve||buffer){
+        if(box&&request){
+            auxiliary("requester",1,1,true);
+            auxiliary("chest",1,1,true);
+            auxiliary("roboport",0,0,true);
+            auto robot=ranges::find_if(items,[](const J& v){return v.value("kind","")=="logistic-robot"&&!v.value("locked",false);});
+            if(robot==items.end())throw Issue(Outcome::Unsupported,"MISSING_DEVICE",
+                fcc::tr("缺少已解锁的物流机器人","Missing unlocked logistic robot"));
+            result["startup"].back()["robot"]=robot.key();
+        }
+        if(buffer){
             for(auto& [key,r]:rules)if(!r.fluid)
                 ensure(ir.at("nets").at(key).value("stack_size",0)>0,fcc::tr("库存反馈缺少物品堆叠数，请重新导出计划 ","Missing stack size for inventory feedback. Export the plan again for ")+key);
         }
-        if(box&&request){
-            put("passive-provider-chest","chest",1,2);
-            ensure(items.contains("roboport"),fcc::tr("请重新导出包含机器人指令平台的快照","Export a snapshot that includes a roboport"));
-            J hub=items.at("roboport");
-            int size=number(hub.at("size").at(0),1,15,fcc::tr("机器人指令平台边长","Roboport side length"));
-            ensure(hub.at("kind")=="roboport"&&hub.at("size")==J{size,size}&&positive(hub.at("radius"))&&
-                   positive(hub.at("watts"))&&positive(hub.at("robots")),fcc::tr("机器人指令平台缺少范围、功率或机器人槽","Roboport lacks coverage, power or robot slots"));
-            hub["name"]="roboport";hub["weight"]=size*size;
-            result["startup"].push_back(move(hub));
-        }
-        bool shared=ir.contains("reserves")&&ranges::any_of(ir.at("reserves"),[&](const J& r){
-            return rules.contains(str(r.at("fluid")));
-        });
-        bool growth=ranges::any_of(rules,[](auto& q){return !q.second.grower.empty();});
-        if(water||request||shared||sharing||growth)put("decider-combinator","startup-control",2,2);
         if(water||valve){
             auto& pump=result.at("pumps").at(0);
             auto& pipe=result.at("pipes").at(0);
@@ -302,36 +357,32 @@ J Catalog::resolve(const J& ir,const J& groups)const{
             }
         }
     }
-    if(catalog.contains("circuit_reach"))for(auto& m:ir.at("modules")){
+    auto collectReach=[&](const J& m){
         auto name=str(m.at("machine"));
-        auto& reach=catalog.at("circuit_reach");
-        if(reach.contains(name)&&positive(reach.at(name))&&ranges::any_of(m.at("ports"),[&](auto& pin){
-            return pin.at("side")=="out"&&ir.at("nets").at(str(pin.at("net"))).contains("spoil");
-        }))result["circuit_reach"][name]=reach.at(name);
+        const auto& reach=catalog.at("circuit_reach");
+        if(reach.contains(name)&&positive(reach.at(name)))result["circuit_reach"][name]=reach.at(name);
+    };
+    if(catalog.contains("circuit_reach"))for(auto& m:ir.at("modules")){
+        collectReach(m);
+        if(m.contains("equipment"))for(auto& alt:m.at("equipment"))collectReach(alt);
     }
-    if(!result.at("tanks").empty()||buffer||(sharing&&catalog.contains("circuit_reach"))){
-        const auto& reach=source(ir).at("circuit_reach");
-        set<string> controlled;
-        for(auto& [_,r]:rules)if(!r.grower.empty())controlled.insert(r.grower);
-        if(ir.contains("reserves"))for(auto& r:ir.at("reserves"))for(auto& k:r.at("consumers"))controlled.insert(str(k));
-        auto add=[&](const string& name){
-            ensure(reach.contains(name)&&positive(reach.at(name)),fcc::tr("缺少电路连接距离 ","Missing circuit wire reach: ")+name);
-            result["circuit_reach"][name]=reach.at(name);
-        };
-        for(auto& m:ir.at("modules"))if(controlled.contains(str(m.at("id"))))add(str(m.at("machine")));
-        for(auto& v:result.at("poles")){
-            auto name=str(v.at("name"));
-            if(v.contains("circuit")&&positive(v.at("circuit")))result["circuit_reach"][name]=v.at("circuit");
-            else if(!result.at("tanks").empty()||buffer||reach.contains(name))add(name);
+    for(auto& v:result.at("poles")){
+        auto name=str(v.at("name"));
+        if(v.contains("circuit")){
+            ensure(positive(v.at("circuit"))||v.at("circuit")==0,fcc::tr("电杆信号距离无效","Invalid pole circuit reach"));
+            if(v.at("circuit")>0)result["circuit_reach"][name]=v.at("circuit");
+        }else if(!v.contains("quality")&&catalog.contains("circuit_reach")&&catalog.at("circuit_reach").contains(name)){
+            const auto& wire=catalog.at("circuit_reach").at(name);
+            if(positive(wire))result["circuit_reach"][name]=wire;
         }
     }
     set<string> tubes;
-    for(auto& v:result.at("belts"))tubes.insert(str(v.at("tunnel")));
-    ensure(tubes.size()==result.at("belts").size()&&tubes.size()<=32,fcc::tr("地下带层必须相互独立且不超过 32 种","Underground belt layers must be independent, with at most 32 types"));
+    for(auto& v:result.at("belts"))if(v.contains("tunnel"))
+        ensure(tubes.insert(str(v.at("tunnel"))).second,fcc::tr("多条传送带共用地下带层 ","Shared underground belt layer: ")+str(v.at("tunnel")));
     ensure(ranges::any_of(result.at("arms"),[](const J& a){
-        return a.at("full")==false&&(a.at("reach")==1||(a.contains("vectors")&&a.at("vectors").at("short")==true));
-    }),fcc::tr("请至少选择一种无需满手且能取放相邻格的机械臂","Select an inserter that can move items between adjacent tiles without waiting for a full hand"));
-    int tier=ir.value("input_tier",0);
+        return a.at("full")==false;
+    }),fcc::tr("请至少选择一种无需等满手的机械臂","Select an inserter that need not wait for a full hand"));
+    double ceiling=ir.value("input_speed",0.);
     if(ir.contains("belt_stacks"))for(auto& [key,h]:ir.at("belt_stacks").items()){
         int layers=h,unlocked=catalog.value("belt_stack_limit",1);
         if(layers>unlocked)throw Issue(Outcome::Infeasible,"BELT_STACK_LIMIT",
@@ -351,7 +402,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
                 "{} needs an inserter able to pick up and drop {} layers. Check the item stack limit and enabled inserters.",key,layers),
             {{"item",key},{"requested",layers},{"stack_size",size}});
     }
-    ensure(!tier||result.at("belts").at(0).at("speed")<=15*tier+1.e-6,fcc::tr("原料带速与允许设备冲突","Input belt speed conflicts with the allowed equipment"));
+    ensure(!ceiling||result.at("belts").at(0).at("speed")<=ceiling+1.e-6,fcc::tr("原料带速与允许设备冲突","Input belt speed conflicts with the allowed equipment"));
     return result;
 }
 }

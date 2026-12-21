@@ -3,7 +3,7 @@
 namespace physical {
 // Match output and input faces before reserving pipe cells. Each column
 // keeps its own load. Only a through box can feed another column or stage.
-void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
+inline void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
     paired.resize(p.owner.size());
     auto freeRow=[&](const Row& row){
         int id=row.devices.front();
@@ -52,9 +52,9 @@ void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
                 int stages=int(dst.devices.size())/count;
                 if(stages>depth)continue;
                 auto& z=p.module(dst.devices.front());
-                if(z.pins.size()!=1)continue;
+                if(!fluidReceiver(p,z))continue;
                 auto& in=z.pins.front();
-                if(!in.fluid||in.key!=out.key||in.amount>=0)continue;
+                if(in.key!=out.key)continue;
                 auto& input=z.socket(in.slot);
                 if(!face.emits||!input.accepts||!face.fits(input))continue;
                 int rotation=(4-input.towardMachine(z.size,0))%4;
@@ -83,7 +83,7 @@ void Mapping::pairFluids(vector<int>& paired,int depth,const Partition& choice){
                         int id=src.devices[start+j];
                         if(item)solid-=graph.rate(p,id,item->key);
                         if(cross)liquid-=graph.fluidRate(p,id,*cross);
-                        if(j&&((item&&solid>p.hw.capacity(item->key,p.maxTier,true)+eps)||liquid>fluidPortRate+eps||
+                        if(j&&((item&&solid>p.hw.capacity(item->key,p.maxTier,true)+eps)||liquid>p.hw.boundaryRate()+eps||
                                choice.cuts.contains(id)||choice.cuts.contains(dst.devices[(start+j)*stages])))n=j;
                     }
                     SupplySpacing spaces(p.hw,pitch,n,choice.powerPrototype);

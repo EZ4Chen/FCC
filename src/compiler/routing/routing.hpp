@@ -1,23 +1,16 @@
 #pragma once
 #include <span>
 #include "placement/place.hpp"
+#include "routing/flow.hpp"
+#include "routing/conflicts.hpp"
 #include "routing/fluids.hpp"
 #include "cuda/guide.hpp"
 #include <queue>
 namespace physical {
 // A tank is a metering tap on a complete pipe network. It may attach to
 // several pipes of its own fluid, but never substitutes for a pipe segment.
-template<class F>
-void tankPorts(const Hardware::Tank& t,Point origin,int turn,F visit){
-    Point center=origin+Point{t.size/2,t.size/2};
-    for(auto [x,y,d]:t.ports){
-        int face=(d/4+turn)%4;
-        visit(center+rotateBy({x,y},turn)+delta[face],face);
-    }
-}
-
 template<class Put>
-vector<int> placeTanks(const Problem& p,FactoryState& s,Board& b,const vector<int>& fluid,Put put){
+inline vector<int> placeTanks(const Problem& p,FactoryState& s,Board& b,const vector<int>& fluid,Put put){
     if(p.reserves.empty())return {};
     auto& tank=p.hw.tank;
     vector<int> mouths(b.n,-1);
@@ -53,7 +46,7 @@ vector<int> placeTanks(const Problem& p,FactoryState& s,Board& b,const vector<in
                 auto center=s.machines[id].origin*2+m.extent(s.machines[id].turn);
                 auto z=cornerPos*2+Point{w,w}-center;
                 double length=.5*hypot(double(z.x),double(z.y));
-                double reach=min(tank.wire,p.hw.circuitReach.at(m.name));
+                double reach=min(tank.wire,m.wire);
                 signalCost+=length*.2+max(0.,length-reach)*3;
             }
             if(signalCost>=cost)continue;
@@ -135,7 +128,7 @@ struct PipePassages {
         }
     }
 };
-void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
+inline void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
     if(none_of(s.circuits.begin(),s.circuits.end(),[](auto& c){return c.fluid;}))return;
     const int step[]={-b.w,1,b.w,-1};
     vector<int> fluid(b.n,-1);
@@ -359,15 +352,37 @@ void pipes(const Problem& p,FactoryState& s,Board& b,PipePassages* passages){
 struct RouteFeedback {
     ExitConflicts exits;
     Congestion failure;
+    bool disconnected=false,learned=false,reused=false;
     vector<pair<int,int>> links;
     vector<Point> hot;
+    void describe(J& event)const{
+        if(exits.reassigned)event["relocated_outlets"]=exits.reassigned;
+        if(learned)event["learned_conflict"]=true;
+        if(reused)event["reused_conflict"]=true;
+        if(!failure.witness.empty())event["mandatory_jobs"]=failure.witness;
+        if(failure.rounds)event["routing_rounds"]=failure.rounds;
+        if(failure.extended)event["routing_extended"]=true;
+        if(failure.stalled)event["routing_stalled"]=true;
+        if(failure.workLimited)event["routing_work_limited"]=true;
+        if(failure.roundLimited)event["routing_round_limited"]=true;
+        if(failure.forcedResource>=0){
+            event["routing_fixed_conflict"]=true;
+            event["mandatory_resource"]=failure.forcedResource;
+        }
+        if(disconnected)event["unreachable_job"]=failure.job;
+    }
+    // This certificate belongs to the installed requests and obstacle map.
+    // Replacing any of their endpoints, spans or locks reopens the decision.
+    bool fixedConflict()const{
+        return disconnected||failure.forcedResource>=0;
+    }
 };
 // Counters belong to one island. Even blocked attempts contribute to work
 // time. Wall times are measured separately across all workers. Neither set
 // participates in the search or in a replay proof.
 using Clock=chrono::steady_clock;
 using Duration=Clock::duration;
-long long micros(Duration d){return chrono::duration_cast<chrono::microseconds>(d).count();}
+inline long long micros(Duration d){return chrono::duration_cast<chrono::microseconds>(d).count();}
 struct Timer {
     Duration* bucket;
     Clock::time_point start;
@@ -375,13 +390,48 @@ struct Timer {
     void stop(){if(bucket){*bucket+=Clock::now()-start;bucket=nullptr;}}
     ~Timer(){stop();}
 };
+// One completed maze per workspace. The equipment catalog (including
+// channel rules) and guidance mode are immutable in this workspace. Store
+// geometry, not installed entities, power, branch choices or price quotes.
+struct SolvedChannels {
+    int width=0,rounds=0,effort=0;
+    vector<unsigned char> wall;
+    vector<Request> jobs;
+    vector<int> locks,ends;
+    vector<Crossing> initial,solved;
+    vector<Step> steps;
+    array<int,4> stats{};
+    Congestion history;
+    bool matches(const Board& b,int limit,int depth,const vector<Request>& requests,
+                 const vector<int>& fixed,const vector<Crossing>& gaps)const{
+        return b.w==width&&limit==rounds&&depth==effort&&jobs==requests&&locks==fixed&&
+               initial==gaps&&wall==b.wall;
+    }
+};
 struct SearchWork {
     ChannelMemo channels;
+    RouteConflicts conflicts;
+    SolvedChannels solved;
+    long long solvedHits=0;
 #ifdef FCC_CUDA
     guide::CudaWorkspace* cuda=nullptr;
 #endif
     long long guideJobs=0,guidePrunes=0;
     Duration worker{},placement{},pipe{},guide{},detail{},equipment{},power{},review{};
+    void accumulateInto(J& total)const{
+        auto add=[&](const char* key,long long n){total[key]=total.value(key,0LL)+n;};
+        add("routes",channels.work.searches);add("route_expansions",channels.work.expanded);
+        add("route_splits",channels.work.splits);
+        add("route_cut_checks",channels.work.cutChecks);
+        add("route_cut_expansions",channels.work.cutExpansions);
+        add("route_lookups",channels.lookups);add("route_hits",channels.reused);
+        add("solved_channel_hits",solvedHits);
+        add("guide_jobs",guideJobs);add("guide_prunes",guidePrunes);
+        add("worker_us",micros(worker));add("placement_us",micros(placement));
+        add("pipes_us",micros(pipe));add("guide_us",micros(guide));add("detail_us",micros(detail));
+        add("equipment_us",micros(equipment));add("power_us",micros(power));add("review_us",micros(review));
+        add("epochs",channels.epochs);add("polished",channels.polished);add("bounded",channels.skipped);
+    }
 };
 struct ForkSite {
     int track;
@@ -397,6 +447,7 @@ struct ForkSite {
     Point takeoff()const{return leaf()+delta[dir];}
     auto operator<=>(const ForkSite&)const=default;
 };
+using SupplyBranches=map<int,ForkSite>;
 struct Routing {
     struct Leg {int src,dst,begin,end;};
     vector<Leg> legs;
@@ -414,9 +465,9 @@ struct Routing {
 // and to publish the final maze solution. No sizing or pole state leaks
 // between proposals.
 template<class Steps>
-void installPaths(const Problem& p,FactoryState& s,const Board& b,
+inline void installPaths(const Problem& p,FactoryState& s,const Board& b,
                   const vector<Crossing>& gaps,Steps steps,int count,
-                  const RouteFeedback& feedback,Routing& report,const ForkSite* fork,const PipePassages& passages){
+                  const RouteFeedback& feedback,Routing& report,const SupplyBranches& forks,const PipePassages& passages){
     passages.install(p,s,b,steps,count);
     map<int,Crossing> openings;
     for(auto& gap:gaps)if(gap.level)openings.emplace(gap.first,gap);
@@ -443,9 +494,12 @@ void installPaths(const Problem& p,FactoryState& s,const Board& b,
         };
         auto append=[&](int group){
             int begin=int(s.assets.size());
-            for(const auto& step:steps(job))put(b.point(step.cell),step.dir,step.kind,step.level);
+            const auto& leg=steps(job);
+            for(const auto& step:leg)put(b.point(step.cell),step.dir,step.kind,step.level);
             int length=int(s.assets.size())-begin;
             auto [src,dst]=feedback.links.at(job);
+            if(length&&src>=0&&s.tracks[src].leaveOnTap)s.tracks[src].taps.back().routedTier=leg.front().level;
+            if(length&&dst>=0&&s.tracks[dst].enterOnTap)s.tracks[dst].taps.front().routedTier=leg.back().level;
             if(src>=0&&length>0&&s.tracks[src].leaveOnTap&&s.tracks[src].taps.size()==1&&
                s.assets[begin].dir==(s.tracks[src].dir+2)%4)s.tracks[src].dir=s.assets[begin].dir;
             report.legs.push_back({src,dst,begin,int(s.assets.size())});
@@ -460,7 +514,8 @@ void installPaths(const Problem& p,FactoryState& s,const Board& b,
         for(int id:c.tracks){
             auto& t=s.tracks[id];
             if(upstream)append(t.group);
-            if(fork&&fork->track==id){
+            if(auto pos=forks.find(id);pos!=forks.end()){
+                const auto* fork=&pos->second;
                 int splitter=s.add(fork->trunk,p.hw.belts.at(c.tier).splitter,fork->dir,0,c.key);
                 s.assets.at(splitter).branchSide=fork->side;
                 c.path.push_back(splitter);
@@ -497,8 +552,8 @@ void installPaths(const Problem& p,FactoryState& s,const Board& b,
     require(job==count,"incomplete routing materialization");
 }
 using PriceInstallation=function<ChannelQuote(FactoryState&&,Routing&&,int)>;
-Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedback& feedback,int rounds=52,
-              int effort=0,SearchWork* work=nullptr,const PriceInstallation& price={},const ForkSite* fork=nullptr){
+inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& feedback,int rounds=52,
+              int effort=5,SearchWork* work=nullptr,const PriceInstallation& price={},const SupplyBranches& forks={}){
     Timer pipeTime(work?&work->pipe:nullptr);
     PipePassages passages;
     pipes(p,s,b,price?&passages:nullptr);
@@ -515,24 +570,61 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
         Point last=c.inlet();int prev=c.inward;
         int prior=-1;
         bool connected=c.input>0;
+        // Quote each link at its own cut, before comparing surface paths
+        // with the allowed underground spans. Keep constrained trunks intact.
+        BeltCut cut{c.input,c.output};
+        bool variable=!c.through&&!c.expedited&&!c.laneSupply&&!c.opposedOutput;
+        bool both=c.input>0;
         for(int id:c.tracks){
             auto& t=s.tracks[id];
-            if(fork&&fork->track==id){
+            if(t.ordered||t.mate>=0)variable=false;
+            for(auto& u:t.taps){
+                if(u.relay>=0||u.buffer>=0)variable=false;
+                if(u.amount>0)both=false;
+                else cut.demand+=peakRate(p,s,u);
+            }
+        }
+        int exitGrade=1;
+        for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            int grade=c.tier,branchGrade=c.tier,nextGrade=1;
+            if(variable){
+                double consumed=0;
+                for(auto& u:t.taps){
+                    if(u.amount>0)cut.supply+=peakRate(p,s,u);
+                    else consumed+=peakRate(p,s,u);
+                }
+                // A routed endpoint can own the first or last tap. Budget
+                // the whole row there, including hand advance on bulk arms.
+                auto endpoint=[&](const Tap& u){
+                    if(u.arm<0)return 1;
+                    return s.assets.at(u.arm).requiredGrade(p.hw,c.key,peakRate(p,s,u),both&&u.amount<0,c.tier);
+                };
+                int row=cut.grade(p,c,both);
+                int first=t.enterOnTap?endpoint(t.taps.front()):1;
+                grade=max({exitGrade,row,first});
+                branchGrade=max(first,BeltCut{consumed,consumed}.grade(p,c,both));
+                if(t.leaveOnTap)nextGrade=max(row,endpoint(t.taps.back()));
+                cut.demand-=consumed;
+            }
+            if(auto pos=forks.find(id);pos!=forks.end()){
+                const auto* fork=&pos->second;
+                require(connected,"missing trunk supply");
                 // The two outputs have distinct starting cells. The main
                 // line continues to the next stop without visiting the leaf.
-                jobs.push_back({b.index(last),prev,b.index(fork->input()),fork->dir,c.tier,p.hw.count(),-1,0,0});
-                jobs.push_back({b.index(fork->takeoff()),fork->dir,b.index(t.start()),t.heading(),c.tier,p.hw.count(),-1,0,0});
+                jobs.push_back({b.index(last),prev,b.index(fork->input()),fork->dir,grade,p.hw.count(),-1,0,0});
+                jobs.push_back({b.index(fork->takeoff()),fork->dir,b.index(t.start()),t.heading(),branchGrade,p.hw.count(),-1,0,0});
                 feedback.links.emplace_back(prior,id);
                 feedback.links.emplace_back(-1,id);
-                last=fork->onward();prev=fork->dir;prior=id;
+                last=fork->onward();prev=fork->dir;prior=id;exitGrade=1;
                 continue;
             }
             if(connected){
-                jobs.push_back({b.index(last),prev,b.index(t.start()),t.heading(),c.tier,p.hw.count(),-1,0,0});
+                jobs.push_back({b.index(last),prev,b.index(t.start()),t.heading(),grade,p.hw.count(),-1,0,0});
                 feedback.links.emplace_back(prior,id);
             }
             last=t.end();prev=t.dir;connected=true;
-            prior=id;
+            prior=id;exitGrade=nextGrade;
         }
         if(c.output||c.through){
             jobs.push_back({b.index(last),prev,b.index(s.outlet(c)-delta[c.inward]),c.inward,c.tier,p.hw.count(),-1,0,0});
@@ -582,10 +674,27 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
             for(int k=1;k<len;++k)b.wall[b.index(a+delta[t.dir]*k)]=0;
         }
     }
-    vector<Step> steps(4*b.n);
+    vector<Step> steps;
     vector<int> ends(jobs.size());
-    int stats[4]={};
-    if(!jobs.empty()||!gaps.empty()){
+    array<int,4> stats{};
+    // The joint exchange calls the live installation evaluator. Even an
+    // identical maze can have a different quote with another power grid.
+    auto* saved=work&&!jobs.empty()&&!(price&&p.hw.channels.quoted)?&work->solved:nullptr;
+    if(saved&&saved->matches(b,rounds,effort,jobs,locks,gaps)){
+        steps=saved->steps;ends=saved->ends;gaps=saved->solved;
+        stats=saved->stats;feedback.failure=saved->history;
+        ++work->solvedHits;
+        work->channels.lookups+=jobs.size();
+        work->channels.reused+=jobs.size();
+    }else if(!jobs.empty()||!gaps.empty()){
+        RouteFacts facts{b.w,b.wall,jobs,locks,gaps};
+        if(work&&work->conflicts.rejects(p.hw.channels,facts,feedback.failure)){
+            feedback.reused=true;
+            auto& proof=feedback.failure;
+            feedback.disconnected=proof.job>=0;
+            feedback.hot.push_back(b.point(feedback.disconnected?jobs[proof.job].a:proof.forcedResource));
+            throw Blocked(feedback.disconnected?"routing access":"routing congestion");
+        }
         vector<int> guides;
         if(!jobs.empty()&&p.guidance!=Guidance::Off){
             Timer labelTime(work?&work->guide:nullptr);
@@ -611,25 +720,31 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
             if(work)work->guideJobs+=count;
             for(int j=0;j<count;++j)if(guides[dim*j+4*jobs[j].a+jobs[j].h]==guide::unreachable){
                 if(work)++work->guidePrunes;
+                feedback.disconnected=true;
                 feedback.failure.job=j;feedback.hot.push_back(b.point(jobs[j].a));
+                if(work)feedback.learned=work->conflicts.remember(p.hw.channels,facts,feedback.failure,true);
                 throw Blocked("routing access");
             }
         }
         Timer routingTime(work?&work->detail:nullptr);
+        steps.resize(4*b.n);
+        auto initial=saved?gaps:vector<Crossing>{};
         QuoteRoutes assess=[&](const vector<ChannelPath>& paths,const vector<Crossing>& open,int leg){
             Routing trial;
             FactoryState next=s;
             auto tiles=[&](int j)->const vector<Step>&{return paths.at(j).tiles;};
-            installPaths(p,next,b,open,tiles,int(paths.size()),feedback,trial,fork,passages);
+            installPaths(p,next,b,open,tiles,int(paths.size()),feedback,trial,forks,passages);
             return price(move(next),move(trial),leg);
         };
         int res=routeChannels(b.w,b.n,b.wall.data(),locks.data(),int(locks.size()),jobs.data(),int(jobs.size()),rounds,
-                      5+8*(effort?effort:((variant%2!=0)?5:2)),steps.data(),int(steps.size()),ends.data(),stats,
+                      5+8*effort,steps.data(),int(steps.size()),ends.data(),stats.data(),
                       &feedback.failure,&gaps,work?&work->channels:nullptr,guides.empty()?nullptr:guides.data(),
                       p.hw.channels,price&&!jobs.empty()?&report.exchange:nullptr,assess,&passages.access);
         routingTime.stop();
         require(res!=-3,"channel solver resource error");
         if(res<0){
+            if(work&&feedback.fixedConflict())
+                feedback.learned=work->conflicts.remember(p.hw.channels,facts,feedback.failure,false);
             // Decode padded layer resources here. A raw routing index
             // has no geometric meaning after the next resize.
             if(res==-1)feedback.hot.push_back(b.point(stats[3]));
@@ -638,10 +753,18 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
             for(auto& t:s.tracks)for(auto& tap:t.taps)if(distance(q,tap.p)<closest){
                 closest=distance(q,tap.p);g=t.group;net=t.key;
             }
+            if(feedback.failure.workLimited)throw Blocked("routing work limit",g,net);
             throw Blocked(res==-1?"routing access":"routing congestion",g,net);
         }
+        if(saved){
+            saved->width=b.w;saved->rounds=rounds;saved->effort=effort;
+            saved->wall=b.wall;saved->jobs=jobs;saved->locks=move(locks);
+            saved->initial=move(initial);saved->solved=gaps;
+            saved->steps.assign(steps.begin(),steps.begin()+res);saved->ends=ends;
+            saved->stats=stats;saved->history=feedback.failure;
+        }
     }
-    report.record(stats,feedback.failure);
+    report.record(stats.data(),feedback.failure);
     if(!feedback.failure.contention.empty()){
         // A path hit belongs to one job, even when both endpoints
         // are physical production stops.
@@ -655,7 +778,7 @@ Routing route(const Problem& p,FactoryState& s,Board& b,int variant,RouteFeedbac
         int begin=job?ends.at(job-1):0;
         return span<const Step>(steps.data()+begin,ends.at(job)-begin);
     };
-    installPaths(p,s,b,gaps,tiles,int(jobs.size()),feedback,report,fork,passages);
+    installPaths(p,s,b,gaps,tiles,int(jobs.size()),feedback,report,forks,passages);
     return report;
 }
 }

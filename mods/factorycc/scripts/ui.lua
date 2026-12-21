@@ -401,34 +401,34 @@ return Locale.view(function(tr,lang)
   end
 
   function U.close(player)
-    Client.cancel_delivery(player.index)
-    Client.links[player.index]=nil
     local frame=player.gui.screen.fcc_main
     if frame then frame.destroy() end
   end
   local Diagnostics=require("scripts.diagnostics")
   local function connection(index)
     if game.is_multiplayer() then return tr("多人只读","Read-only"),DIM,tr("多人游戏可查看产线，不连接本机编译器。","Multiplayer supports the production graph only. The local compiler stays disconnected.") end
-    local link=Client.links[index] or {}
-    local c=Client.players[index]
-    local hint="Mod  "..Build.build..tr("\n后端  ","\nBackend  ")..(link.build or tr("未连接","Disconnected"))..tr("\n点击重新检测本机后端。只看产线和导出快照无需连接。","\nClick to check the backend again. Graphs and snapshot exports work offline.")
-    if link.status=="mismatch" then
+    local c=Client.players[index] or {}
+    local hint="Mod  "..Build.build..tr("\n后端  ","\nBackend  ")..(c.backend or tr("未连接","Disconnected"))
+    if c.platform and c.architecture then
+      hint=hint.."\n"..c.platform.." · "..c.architecture
+    end
+    if c.status=="mismatch" then
       return tr("后端构建不匹配","Build mismatch"),GOLD,tr("请关闭旧后端，使用与 Mod 同一套构建的程序。\n","Close the old backend and start the one packaged with this mod.\n")..hint
     end
-    if link.status=="unsupported" then return tr("后端协议不匹配","Protocol mismatch"),GOLD,hint end
+    if c.status=="unsupported" then return tr("后端协议不匹配","Protocol mismatch"),GOLD,hint end
     if c and (c.pending or c.poll_at) then
       if c.stage then return tr("后端计算中","Compiling"),BLUE,c.stage end
       if c.pending and c.pending.operation=="hello" then return tr("后端连接中","Connecting"),BLUE,hint end
       return tr("后端通信中","Transferring"),BLUE,hint
     end
-    if link.status=="offline" then
-      return tr("后端未响应","No response"),{1,0.55,0.45},tr("请检查本机程序和 Steam 启动选项，手动启动游戏需启用 --enable-lua-udp。\n","Check the backend and Steam launch options. Manual launches require --enable-lua-udp.\n")..hint
+    if c.status=="offline" then
+      return tr("后端未响应","No response"),{1,0.55,0.45},tr("请启动本机 FactoryCC 后端，确认游戏启动选项包含 --enable-lua-udp 18434。\n","Start the local FactoryCC backend and check that the game launch options include --enable-lua-udp 18434.\n")..hint
     end
-    if link.status=="online" or link.status=="busy" then
-      local suffix=link.cuda and tr("CUDA 可用","CUDA available") or "CPU"
-      return (link.status=="busy" and tr("后端忙碌  ","Busy  ") or tr("后端在线  ","Online  "))..suffix,link.status=="busy" and GOLD or GREEN,hint
+    if c.status=="online" or c.status=="busy" then
+      local suffix=c.cuda and tr("CUDA 可用","CUDA available") or "CPU"
+      return (c.status=="busy" and tr("后端忙碌  ","Busy  ") or tr("已连接  ","Connected  "))..suffix,c.status=="busy" and GOLD or GREEN,hint
     end
-    return game.tick_paused and tr("暂停中 · 点击检测后端","Paused · Check backend") or tr("后端检测中","Checking"),GOLD,hint
+    return tr("离线","Offline"),DIM,hint..tr("\n浏览产线图无需连接。","\nThe production graph works offline.")
   end
   function U.status(player)
     local frame=player.gui.screen.fcc_main
@@ -440,6 +440,15 @@ return Locale.view(function(tr,lang)
       l.style.font_color=color
     end
     if l.tooltip~=tip then l.tooltip=tip end
+    local c=Client.players[player.index]
+    local action=frame.header.session
+    local attached=c and (c.session or c.pending)
+    local s=storage.views and storage.views[player.index]
+    action.visible=not game.is_multiplayer() and s~=nil and s.packed~=nil and (s.tab~=4 or attached~=nil)
+    action.caption=attached and tr("断开","Disconnect") or tr("连接后端","Connect")
+    action.tags={fcc=attached and "cc_disconnect" or "cc_connect"}
+    action.tooltip=attached and tr("停止本次任务并释放编译缓存，保留导入的 FP 规划和偏好。","Stop this task and release the compilation cache. The imported FP plan and preferences are kept.") or
+      tr("先启动本机 FactoryCC 后端。连接成功后采集并提交已导入的规划。","Start the local FactoryCC backend first. A successful connection measures and sends your imported plan.")
     local r=Diagnostics.last[player.index]
     local export=frame.header.diagnostic
     if export.visible~=(r~=nil) then export.visible=r~=nil end
@@ -470,7 +479,8 @@ return Locale.view(function(tr,lang)
       d.style.height=24
       d.drag_target=frame
       head.add{type="button",name="diagnostic",caption={"fcc.diagnostic"},tags={fcc="diagnostic"}}
-      head.add{type="label",name="backend",tags={fcc="health"}}
+      head.add{type="label",name="backend"}
+      head.add{type="button",name="session"}
       head.add{type="sprite-button",sprite="utility/close",style="frame_action_button",tooltip={"fcc.close"},tags={fcc="close"}}
       frame.add{type="flow",direction="vertical",name="body"}
     end

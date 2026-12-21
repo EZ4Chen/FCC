@@ -1,5 +1,5 @@
 # Run with no switches to inspect a local distribution, without credentials or network access.
-param([ValidateSet('win-x64','cpu-dev')][string]$Preset = 'win-x64', [switch]$Publish)
+param([ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')][string]$Preset = 'win-x64', [switch]$Publish)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.IO.Compression
@@ -17,12 +17,14 @@ function Get-FccDistribution([string]$BuildDir) {
     if ($source.name -cne 'factorycc' -or $id.release -cne $source.version -or
         $id.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+[-a-z0-9]*$') { throw 'Rebuild the current release first.' }
     $folder = "$BuildDir/dist/Release/FactoryCC-$($id.version)"
-    foreach ($name in 'FactoryCC.exe','factorycc.dll') {
-        $bin = Get-Item -LiteralPath "$folder/$name"
-        if ($bin.VersionInfo.ProductVersion -cne $id.build -or $bin.VersionInfo.Comments -cne $id.commit -or
-            (Get-FileHash -LiteralPath $bin.FullName).Hash -cne (Get-FileHash -LiteralPath "$BuildDir/bin/Release/$name").Hash) {
-            throw "Mismatched backend file: $name"
-        }
+    $manifest = Get-Content -LiteralPath "$folder/manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($id.version -cne $manifest.version -or $id.build -cne $manifest.build -or $id.commit -cne $manifest.commit) {
+        throw 'Backend manifest and build identity differ.'
+    }
+    $name = $manifest.backend.name
+    if (-not $name -or $name -cnotmatch '^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$' -or
+        (Get-FileHash -LiteralPath "$folder/$name").Hash -ine $manifest.backend.sha256) {
+        throw 'Backend does not match the distribution manifest.'
     }
     $root = "factorycc_$($id.release)"
     $path = (Get-Item -LiteralPath "$folder/$root.zip").FullName
@@ -39,12 +41,13 @@ function Get-FccDistribution([string]$BuildDir) {
     } finally { $zip.Dispose() }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
+    if ($manifest.mod.name -cne "$root.zip" -or $hash -ine $manifest.mod.sha256) { throw 'Mod does not match the distribution manifest.' }
     if ($hash -cne (Get-FileHash -LiteralPath "$BuildDir/mod/$root.zip").Hash) { throw 'Distribution differs from the built Mod.' }
     [pscustomobject]@{ Identity=$id; Path=$path; Bytes=$bytes; Hash=$hash }
 }
 
-function Test-FccRelease($Identity, [string]$BuildPreset) {
-    if ($BuildPreset -cne 'win-x64' -or $Identity.version -cne $Identity.release) { return $false }
+function Test-FccRelease($Identity) {
+    if ($Identity.version -cne $Identity.release -or -not $Identity.commit) { return $false }
     $commit = git rev-parse HEAD
     if ($LASTEXITCODE -or $commit -cne $Identity.commit) { return $false }
     $short = git rev-parse --short=7 HEAD
@@ -92,20 +95,23 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
     $dir = "build/$Preset"
+    $cache = Get-Content -LiteralPath "$dir/CMakeCache.txt"
+    $cmake = ($cache -match '^CMAKE_COMMAND:INTERNAL=' -replace '^.*?=', '')[0]
+    $ctest = ($cache -match '^CMAKE_CTEST_COMMAND:INTERNAL=' -replace '^.*?=', '')[0]
+    & $cmake "-DROOT=$($PWD.Path)" "-DVERIFY=$dir/generated/build.json" -P cmake/BuildIdentity.cmake
+    if ($LASTEXITCODE) { throw 'Rebuild the current working tree before publishing.' }
+    & $ctest --test-dir $dir -C Release --no-tests=error -R '^(app\.identity|mod\.package)$'
+    if ($LASTEXITCODE) { throw 'Release artifact checks failed.' }
     $pair = Get-FccDistribution $dir
-    $ready = Test-FccRelease $pair.Identity $Preset
+    $ready = Test-FccRelease $pair.Identity
     Write-Output "FactoryCC $($pair.Identity.build) | $($pair.Path) | SHA256 $($pair.Hash)"
     if (-not $Publish) { Write-Output "Preview only. Tagged release: $ready"; return }
-    if (-not $ready) { throw 'Publishing requires a clean win-x64 release built from the matching vX.Y.Z tag.' }
+    if (-not $ready) { throw 'Publishing requires a clean release built from the matching vX.Y.Z tag.' }
 
-    # Validate the actual binaries and every file inside the zip against
-    # the source tree. No credentials are available to build or test tools.
-    $cache = Get-Content -LiteralPath "$dir/CMakeCache.txt"
-    $ctest = ($cache -match '^CMAKE_CTEST_COMMAND:INTERNAL=' -replace '^.*?=', '')[0]
-    if (-not ($cache -contains 'FCC_CUDA:BOOL=ON')) { throw 'Expected the Windows CUDA distribution.' }
-    & $ctest --test-dir $dir -C Release --no-tests=error -R '^(app.version|mod.package)$'
-    if ($LASTEXITCODE -or -not (Test-FccRelease $pair.Identity $Preset) -or
-        (Get-FccDistribution $dir).Hash -cne $pair.Hash) { throw 'Release verification failed.' }
+    # Verify both the tag and the exact artifact again before accessing credentials.
+    if (-not (Test-FccRelease $pair.Identity) -or (Get-FccDistribution $dir).Hash -cne $pair.Hash) {
+        throw 'Release verification failed.'
+    }
 
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $false

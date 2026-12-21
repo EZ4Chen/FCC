@@ -1,0 +1,105 @@
+name: Build and verify FactoryCC
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  mod:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: Build one shared Mod
+        id: package
+        run: |
+          cmake -P cmake/BuildMod.cmake
+          echo "id=$(jq -r .build build/mod/generated/build.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mod
+          path: build/mod/${{ steps.package.outputs.id }}/
+          if-no-files-found: error
+
+  backend:
+    needs: mod
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, preset: win-x64 }
+          - { runner: ubuntu-22.04, preset: linux-x64 }
+          - { runner: macos-26, preset: macos-universal }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with: { name: mod, path: build/artifacts/mod }
+      - name: Install the Windows CUDA compiler and static runtime
+        if: runner.os == 'Windows'
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '12.6.3'
+          method: network
+          sub-packages: '["nvcc", "cuobjdump", "cudart"]'
+          use-github-cache: 'false'
+      - name: Use GCC 14 on the oldest supported glibc
+        if: runner.os == 'Linux'
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get install -y gcc-14 g++-14 ninja-build lua5.2
+          echo 'CC=gcc-14' >> "$GITHUB_ENV"
+          echo 'CXX=g++-14' >> "$GITHUB_ENV"
+      - run: cmake --preset ${{ matrix.preset }} "-DFCC_MOD_BUNDLE:PATH=${{ github.workspace }}/build/artifacts/mod"
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }} --no-tests=error
+      - run: cpack --config build/${{ matrix.preset }}/CPackConfig.cmake -C Release -B build/artifacts/${{ matrix.preset }}
+      - run: python -B tests/packages.py --stage ${{ matrix.preset }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.preset }}
+          path: |
+            build/artifacts/${{ matrix.preset }}/*.json
+            build/artifacts/${{ matrix.preset }}/*.zip
+            build/artifacts/${{ matrix.preset }}/*.tar.gz
+            build/artifacts/${{ matrix.preset }}/*.sha256
+          if-no-files-found: error
+
+  replay:
+    needs: backend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, preset: win-x64 }
+          - { runner: ubuntu-22.04, preset: linux-x64 }
+          - { runner: macos-26, preset: macos-universal }
+          - { runner: macos-26-intel, preset: macos-universal }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with: { path: build/artifacts }
+      - name: Test extracted native binary and replay the three sets of designs
+        run: python -B tests/packages.py --test ${{ matrix.preset }} --replay win-x64 linux-x64 macos-universal
+
+  assemble:
+    needs: replay
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with: { path: build/artifacts }
+      - run: python -B tests/packages.py --collect build/verified
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FactoryCC-verified
+          path: build/verified/
+          if-no-files-found: error

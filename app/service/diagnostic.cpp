@@ -1,6 +1,5 @@
 #include <fcc/language.hpp>
 #include "service.hpp"
-#include <windows.h>
 #include <format>
 #include <mutex>
 
@@ -19,13 +18,15 @@ J diagnostic(const string& peer,const string& operation,const string& stage,bool
         text.resize(end);
     }
     string code=problem?problem->code:syntax?"INVALID_JSON":operation+".failed";
-    SYSTEMTIME now{};
-    GetSystemTime(&now);
-    string day=format("{:04}-{:02}-{:02}",now.wYear,now.wMonth,now.wDay);
+    const auto now=chrono::floor<chrono::seconds>(chrono::system_clock::now());
+    const auto midnight=chrono::floor<chrono::days>(now);
+    const chrono::year_month_day date{midnight};
+    const chrono::hh_mm_ss time{now-midnight};
+    string day=format("{:04}-{:02}-{:02}",int(date.year()),unsigned(date.month()),unsigned(date.day()));
     J data={{"id","FCC-"+id().substr(0,12)},{"code",code},{"operation",operation},{"stage",stage},
             {"error",text},{"source",peer=="web"?"web":"mod"},{"backend",FCC_VERSION},
-            {"compiler",buildInfo()},{"cuda_available",cuda},{"elapsed_ms",ms},
-            {"utc",format("{}T{:02}:{:02}:{:02}Z",day,now.wHour,now.wMinute,now.wSecond)}};
+            {"compiler",backendInfo()},{"cuda_available",cuda},{"elapsed_ms",ms},
+            {"utc",format("{}T{:02}:{:02}:{:02}Z",day,time.hours().count(),time.minutes().count(),time.seconds().count())}};
     auto outcome=problem?problem->outcome:Outcome::Failed;
     switch(outcome){
         case Outcome::Infeasible:

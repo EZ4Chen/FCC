@@ -29,6 +29,12 @@ return Locale.view(function(tr,lang)
     local cost,b,p=m.construction,m.selection,m.rated_power
     local modes={none=tr("无信号","None"),minimal=tr("最少信号","Minimal"),auto=tr("自动","Auto"),strong=tr("强控制","Strict")}
     label(parent,tr("信号网络    ","Circuits    ")..modes[m.signals.mode]..tr("    红绿线 ","    Red/green wires ")..m.signals.links..tr(" 条",""),BLUE,w)
+    local f=m.signals.feedback
+    if f and f.components and f.components>0 then
+      label(parent,(tr("局部反馈检查    %d 组回路 · 最长 %d tick · 响应符合预期 %d · 未判定 %d · 异常 %d",
+        "Local feedback    %d loops · up to %d ticks · expected responses %d · inconclusive %d · unexpected %d")):format(
+        f.components,f.max_ticks,f.observed,f.inconclusive,f.violations),f.violations>0 and RED or (f.inconclusive>0 and GOLD or BLUE),w)
+    end
     label(parent,tr("布局用料 ","Layout materials ")..labor(cost,true)..tr("    全厂已估 ","    Factory estimate ")..labor(cost),BLUE,w)
     if b and b.cost_loss then
       label(parent,tr("与本次可行方案的单项最低值相比，面积多 ","Compared to the best individual values, area is up ")..number(b.area_loss*100)..tr("%，布局用料工时多 ","% and material time is up ")..number(b.cost_loss*100)..tr("%。","%."),DIM,w)
@@ -52,6 +58,23 @@ return Locale.view(function(tr,lang)
       end
     end
   end
+  local function inlet_plans(parent,plans,w)
+    if not plans or #plans==0 then return end
+    label(parent,tr("集中进料试排 · 入口数 × 每口流量（最低带速）","Grouped inlet trials · Count × rate per inlet (minimum belt speed)"),GOLD,w)
+    for i,plan in ipairs(plans) do
+      local reasons={}
+      for name,n in pairs(plan.failures) do reasons[#reasons+1]=name.." × "..n end
+      table.sort(reasons)
+      local text=tr("方案 %d · 静态通过 / 试排 %d / %d","Plan %d · Static passes / trials %d / %d"):format(i,plan.passed,plan.attempts)
+      label(parent,text..(#reasons>0 and " · "..table.concat(reasons," · ") or ""),DIM,w)
+      local line={""}
+      for _,v in ipairs(plan.inputs) do
+        line[#line+1]={"",title("item",v.material)," ",v.count," × ",number(v.per_port),"/s (",title("entity",v.minimum_belt),")    "}
+        if #line==5 then label(parent,line,BLUE,w) line={""} end
+      end
+      if #line>1 then label(parent,line,BLUE,w) end
+    end
+  end
   local function report(parent,c,w)
     local r=c.result
     local m,a=r.summary,r.assessment
@@ -66,8 +89,16 @@ return Locale.view(function(tr,lang)
     label(parent,full_size(m)..tr("    机器 ","    Machines ")..m.machines..tr("    实体 ","    Entities ")..m.entities,DIM,w)
     label(parent,tr("主体排除物品入口专用的两个地下带端点和常量运算器，保留电杆等设施。拼接按完整布局计算。","The main area excludes two underground belt ends and one constant combinator per item inlet. Poles count. Tiling uses full dimensions."),DIM,w)
     quote(parent,m,w)
+    if m.topology then
+      local r=m.topology
+      label(parent,tr("物料带路径 %d 格 · 转弯 %d 处 · 地下带 %d 对","Belt travel %d tiles · %d turns · %d underground pairs"):format(r.steps,r.turns,r.underground_pairs),BLUE,w)
+      label(parent,tr("厂内独立带路 %d 条 · 分支主干 %d 条 · 取料口 %d 处","Internal belt circuits %d · Trunks %d · Takeoffs %d"):format(r.internal_belts,r.trunks,r.takeoffs),DIM,w)
+    end
     if m.beacons then
       local b=m.beacons
+      if m.topology then
+        label(parent,tr("仅覆盖一台机器的插件塔 %d 座","Beacons serving one machine %d"):format(m.topology.single_beacons),DIM,w)
+      end
       label(parent,tr("插件塔 ","Beacons ")..b.count..tr(" 座    塔内插件 ","     Beacon modules ")..b.modules..tr(" 个    占地 ","     Area ")..b.tiles..tr(" 格    耗电 "," tiles    Power ")..number(b.watts/1000000).." MW",BLUE,w)
       label(parent,tr("已核对 ","Verified ")..b.machines..tr(" 台受影响机器，共 "," affected machines and ")..b.connections..tr(" 次覆盖。每座平均服务 "," beacon effects. Machines per beacon: mean ")..number(b.average)..tr(" 台，最多 ",", max ")..b.maximum..tr(" 台。","."),DIM,w)
       for _,line in ipairs(b.lines) do
@@ -94,11 +125,36 @@ return Locale.view(function(tr,lang)
     end
     if m.profile then
       local p=m.profile
+      if p.diagnostics then
+        local d=p.diagnostics
+        local hit=p.route_lookups>0 and (number(100*p.route_hits/p.route_lookups).."%") or "—"
+        label(parent,tr("各线程累计用时    排布 %s ms    寻路 %s ms    复核 %s ms","Combined worker time    Placement %s ms    Routing %s ms    Review %s ms"):format(number(p.placement_us/1000),number(p.detail_us/1000),number(p.review_us/1000)),DIM,w)
+        label(parent,tr("管道 %s ms    寻路引导 %s ms    设备选型 %s ms    供电 %s ms","Pipes %s ms    Guidance %s ms    Equipment %s ms    Power %s ms"):format(number(p.pipes_us/1000),number(p.guide_us/1000),number(p.equipment_us/1000),number(p.power_us/1000)),DIM,w)
+        label(parent,tr("寻路 %s 次 · 展开状态 %s 个 · 首轮路径缓存命中率 %s (%s/%s)","Searches %s · States expanded %s · Initial route cache hit rate %s (%s/%s)"):format(number(p.routes),number(p.route_expansions),hit,number(p.route_hits),number(p.route_lookups)),DIM,w)
+        label(parent,tr("延长布线 %d 次 · 观察到停滞 %d 次 · 跳过等价箱型 %d 种","Extended routing %d · Stalls observed %d · Equivalent chest choices skipped %d"):format(d.extended,d.stalled,p.equivalent_buffers_skipped),DIM,w)
+        if d.routing_fixed_conflicts>0 or d.routing_round_limited>0 then
+          label(parent,tr("固定位置冲突 %d 次 · 布线轮数用完 %d 次","Fixed resource conflicts %d · Routing round limit reached %d"):format(d.routing_fixed_conflicts,d.routing_round_limited),DIM,w)
+        end
+        if d.routing_work_limited and d.routing_work_limited>0 then
+          label(parent,tr("达到单次寻路工作量上限的试排 %d 次","Trials that reached the routing work limit %d"):format(d.routing_work_limited),DIM,w)
+        end
+        if d.bus_attempts>0 then
+          label(parent,tr("多处分流试排 %d 次，其中因拥堵退出 %d 次","Multi-takeoff trials %d · Blocked by congestion %d"):format(d.bus_attempts,d.bus_congested),DIM,w)
+        end
+        local reasons={}
+        for _,v in ipairs(d.rejections) do reasons[#reasons+1]=v.reason.." × "..v.count end
+        if #reasons>0 then label(parent,tr("各阶段淘汰原因 · ","Eliminations by stage · ")..table.concat(reasons," · "),DIM,w) end
+        inlet_plans(parent,d.inlet_plans,w)
+      end
       label(parent,tr("联合优化    ","Joint optimization    ")..W.count(p.partitions," 种分组","grouping").."    "..W.count(p.structures," 种结构","structure").."    "..W.count(p.valid," 个可行方案","feasible layout").."    "..number(p.total_ms).." ms",DIM,w)
       if p.allocation then
         label(parent,(tr("预算 %d 次 · %d 线程 · 每组上限 %d 台 · 种子 %d","Budget %d · Threads %d · Group limit %d · Seed %d")):format(p.allocation.budget,p.config.workers,p.limit,p.config.seed),DIM,w)
         for _,row in ipairs(p.allocation.rounds or {}) do
-          label(parent,(tr("第 %d 轮  %s  试排 %d 次，通过 %d 次  %s ms","Round %d  %s  %d tried, %d passed  %s ms")):format(row.round,table.concat(row.limits," / "),row.attempts,row.verified,number(row.elapsed_ms)),DIM,w)
+          local names={manual=tr("手动","Manual"),start=tr("起步","Start"),resume=tr("补样本","Resume"),repair=tr("修复","Repair"),
+            refine=tr("细化","Refine"),explore=tr("探索","Explore"),balance=tr("均衡","Balance")}
+          local active={}
+          for i,amount in ipairs(row.limits) do active[i]=names[row.modes[i]].." "..number(amount) end
+          label(parent,(tr("第 %d 轮  %s  试排 %d 次，通过 %d 次，新增 %d 个布局  %s ms","Round %d  %s  %d tried, %d passed, %d new layouts  %s ms")):format(row.round,table.concat(active," / "),row.attempts,row.verified,row.new_layouts,number(row.elapsed_ms)),DIM,w)
           label(parent,row.reason..(row.stop and tr("。",". ")..row.stop or ""),DIM,w)
         end
       end
@@ -425,6 +481,22 @@ return Locale.view(function(tr,lang)
           tr("    继续供给 ","    Onward "),number(v.onward)},BLUE,w)
       end
     end
+    if m.sizing and m.sizing.changes and #m.sizing.changes>0 then
+      label(parent,tr("同一布局的设备调整    定级前 → 实际安装（实体数）","Equipment changes on this layout    Before sizing → Installed (entities)"),GOLD,w)
+      local function part(v)
+        if v.quality=="normal" then return title("entity",v.name) end
+        return {"",title("entity",v.name)," · ",title("quality",v.quality)}
+      end
+      for _,v in ipairs(m.sizing.changes) do
+        label(parent,{"",part(v.from),"  →  ",part(v.to)," × ",v.count},BLUE,w)
+      end
+      local us=m.construction.sizing_saved_us
+      if type(us)=="number" then
+        label(parent,(us<0 and tr("增加采集工时 ","Added gathering time ") or tr("节省采集工时 ","Gathering time saved "))..number(math.abs(us)/1000000)..tr(" 秒"," s"),DIM,w)
+      else
+        label(parent,tr("调整前后的未估价项目不同或缺少建造数据，仅列数量。","Only quantities are shown because prices are missing or unpriced items differ."),DIM,w)
+      end
+    end
     if next(m.construction.raw) then
       label(parent,tr("全厂基础资源    ","Factory raw resources    ")..m.construction.planet,GOLD,w)
       for k,v in pairs(m.construction.raw) do
@@ -489,11 +561,15 @@ return Locale.view(function(tr,lang)
     else
       label(host,tr("本机编译","Compile"),GOLD).style.font="heading-1"
       label(host,tr("编译使用已导入的规划和当前游戏的机器、插件与物流设备。修改 Planner 后请先点击「同步 FP 规划」。","Compilation uses the imported plan and current machines, modules and transport equipment. Click Sync FP plan after changes in Planner."),DIM,w-24)
-      label(host,tr("从已配置的 Steam 启动单人游戏时，FactoryCC 会自动连接本机后端。读取产线图无需连接。","In single-player, the configured Steam launch connects automatically. The production graph works offline."),BLUE,w-24)
+      if not c or c.error then
+        label(host,tr("需要编译时，启动本机 FactoryCC 后端，再点击「连接后端」。连接成功后才采集并提交规划。","To compile, start the local FactoryCC backend and click Connect. FCC measures and sends the plan after a successful connection."),BLUE,w-24)
+        label(host,tr("首次使用请将 --enable-lua-udp 18434 加入游戏启动选项并重启游戏。平时可以不开后端。","Add --enable-lua-udp 18434 to the game launch options once and restart Factorio. You can leave the backend closed between uses."),DIM,w-24)
+      end
     end
     local footer=row(body)
     footer.style.horizontally_stretchable=true
     if c and c.error then
+      inlet_plans(host,c.inlet_plans,w-20)
       local l=label(footer,c.error,c.notice and GOLD or RED,w-(c.retry and 200 or 145))
       l.style.maximal_height=60
       l.tooltip=c.error
@@ -508,7 +584,7 @@ return Locale.view(function(tr,lang)
       W.fill(footer)
       button(footer,tr("刷新进度","Refresh"),"cc_refresh",nil,tr("收取本机后端的应答，继续当前任务。游戏保持原来的暂停状态。","Receive replies and continue the current job without changing the game's pause state."))
     elseif not c or not c.form then
-      button(footer,tr("连接本机后端","Connect to backend"),"cc_connect",nil,nil,"fcc_import")
+      button(footer,tr("连接后端","Connect"),"cc_connect",nil,nil,"fcc_import")
     else
       F.accept(footer,c)
       W.fill(footer)
@@ -528,9 +604,9 @@ return Locale.view(function(tr,lang)
 
   function B.act(player,s,action,id)
     local c=C.players[player.index]
-    if action=="cc_connect" or (action=="cc_open" and not c) then
-      C.connect(player,s)
-    elseif not c or action=="cc_open" then return
+    if action=="cc_connect" then C.connect(player,s)
+    elseif action=="cc_disconnect" then C.drop(player.index)
+    elseif not c then return
     elseif action=="cc_resume" then C.resume(player,s,c)
     elseif action=="cc_refresh" then C.advance(player,s,c)
     elseif C.busy(c) then return

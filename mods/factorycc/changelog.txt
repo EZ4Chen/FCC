@@ -1,7 +1,14 @@
 ---------------------------------------------------------------------------------------------------
 Version: 0.2.8
-Date: 2026-12-19
+Date: 2026-12-21
+  Info:
+    - 请同时更新 Mod 和后端。Windows 与 Linux x64 共用一份 Mod。macOS 暂仅提供源码。
+    - Update the mod and backend together. Windows and Linux x64 use the same mod. macOS is available from source only.
   Changes:
+    - 连接时核对完整构建号，并按本机 UDP 路径调整传输页长。
+    - FCC matches the full build ID and negotiates the page size for local UDP transfers.
+    - 默认离线。需要编译时启动本机 FactoryCC 后端，再点击「连接后端」。断开后保留 FP 规划。Steam 启动选项可将旧的 FCC 启动命令改为 --enable-lua-udp 18434。
+    - FCC stays offline until you click Connect. Start the local FactoryCC backend when you need to compile. Disconnect keeps your FP plan. Replace the old FCC Steam launch command with --enable-lua-udp 18434.
     - 设备页将同一型号的可用品质排成一行。点击品质图标选择，悬停查看该档参数。
     - The equipment tab groups qualities in one row per model. Click a quality to select it or hover to see its stats.
     - 固定机器和插件时，布线受阻可重新分组、换用独立带、改变取放面或重新匹配流体口。厂内供应和外部补料按实际需求共同分配。
@@ -12,6 +19,11 @@ Date: 2026-12-19
     - Reconsider deposit directions when belt lanes overload. Check inserter reach, stack size and filters during placement.
     - Reconsider beacon sites after routing conflicts and place controllers together with power poles when coverage is insufficient.
     - Try faster or shorter routes for perishables. Simulated shortages, blockages and spoilage can trigger another layout within the same search budget.
+    - 厂内供需平衡时可拆成多条独立线路。成品同时供给下游和外送时，不再仅因两种用途就增加回流保护箱。
+    - Balanced groups of producers and consumers can use separate belts. Supplying another recipe and exporting the same item no longer triggers a return buffer on its own.
+  Bugfixes:
+    - 修复部分 Mod 配方设置了新鲜度标记后，不会腐烂的产物也被要求提供保质期的问题。
+    - Fixed a false requirement for spoil times on nonperishable products when a mod sets recipe freshness flags.
 ---------------------------------------------------------------------------------------------------
 Version: 0.2.7
 Date: 2026-12-18

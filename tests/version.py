@@ -1,0 +1,86 @@
+"""Client identity, locale and search outcome contract on the packaged server."""
+import json
+from pathlib import Path
+import sys
+
+from backend import backend, check
+
+
+def exercise(server, info):
+    build = info['build']
+    check(server.build == build and server.version['FactoryCC'] == info['version'], 'Wrong binary')
+    check(f"build:'{build}'".encode() in server.fetch('/app.js'), 'Stale web client')
+    check(b'navigator.language' in server.fetch('/locale.js'), 'Missing browser locale')
+
+    for language in ('en-US', 'zh-CN', 'en-GB', 'zh-TW', 'en', 'zh'):
+        reply = server.call('hello', language, web_version='0.0.0')
+        english = language.startswith('en')
+        check(not reply['ok'] and reply['kind'] == 'build' and
+              reply['error'].startswith('Build mismatch') == english and
+              (reply['diagnostic']['stage'] == 'Connecting to the compiler') == english,
+              f'Incorrect build diagnostic for {language}')
+    for wrong in ({}, dict(web_version=info['release']), dict(web_version=info['release'] + '-1-g0000000'),
+                  dict(mod_version=build)):
+        refused = server.call('hello', **wrong)
+        check(not refused['ok'] and not refused.get('session') and refused['diagnostic']['compiler']['build'] == build,
+              'A missing, stale or wrong-transport client was admitted or misdiagnosed')
+
+    hello = server.connect()
+    health = server.call('health')
+    check(health['build'] == build and health['commit'] == info['commit'], 'Service identity mismatch')
+    example = server.fetch('/example.json').decode()
+    unsupported = server.call('prepare', document=json.dumps(dict(json.loads(example), logistics='fixed')))
+    check(unsupported['kind'] == 'rejected' and unsupported['outcome'] == 'unsupported' and
+          unsupported['diagnostic']['title'] == 'Not yet supported', 'Unsupported plan reported as a failure')
+    bad = server.call('prepare', document='{')
+    check(bad['outcome'] == 'failed' and bad['diagnostic']['code'] == 'INVALID_JSON', 'Malformed plan accepted')
+    plan = server.call('prepare', document=example)
+    check(plan.get('snapshot_id'), plan.get('error'))
+    settings = plan['settings']
+    settings['fixed_machines'] = True
+    search = settings['optimization'] = dict(mode='manual', islands=1, workers=1, rounds=0,
+                                             passes=32, samples=2, seed=1, max_area=1)
+
+    def expect(state, outcome):
+        job = server.job('compile', snapshot_id=plan['snapshot_id'], settings=settings)
+        check(job['state'] == state and job['outcome'] == outcome and
+              (state == 'done') == bool(job.get('result_id')) and
+              (state == 'done' or (job['diagnostic']['outcome'] == outcome and job['diagnostic']['title'])),
+              f'Expected {state} / {outcome}, got {job["state"]} / {job["outcome"]} {job.get("error")}')
+        return job
+
+    limit = expect('rejected', 'infeasible')['diagnostic']
+    check(limit['code'] == 'AREA_LIMIT' and limit['context']['attempts'] == 0, 'Site limit did not stop search')
+    del search['max_area']
+    search['passes'] = 1
+    expect('exhausted', 'search_exhausted')
+    search['passes'] = 32
+    expect('done', 'success')
+
+    # Both example lines use machines supplied before their crafting tech.
+    supplied = json.loads(example)
+    machine = 'assembling-machine-2'
+    supplied['hardware']['locked'][machine] = True
+    del supplied['construction']['processes']['craft/' + machine]
+    plan = server.call('prepare', document=json.dumps(supplied))
+    check(plan.get('snapshot_id'), plan.get('error'))
+    job = expect('done', 'success')
+    items = job['summary']['construction']['items']
+    check(any(i['name'] == machine and i['count'] == 10 for i in items), 'Planned machines changed')
+    code = server.call('blueprint', result_id=job['result_id'])['code']
+    replay = server.job('verify', result_id=job['result_id'])
+    check(code and replay['state'] == 'done' and
+          server.call('blueprint', result_id=replay['result_id'])['code'] == code, 'Blueprint replay changed')
+
+    supplied['recipes']['iron-gear-wheel']['enabled'] = False
+    locked = server.call('prepare', document=json.dumps(supplied))
+    check(locked.get('diagnostic', {}).get('code') == 'RECIPE_LOCKED', 'Locked production recipe accepted')
+    check(server.call('disconnect')['ok'], 'Could not disconnect')
+    expired = server.call('prepare', document=example)
+    check(not expired['ok'] and expired['kind'] == 'session', 'Expired session still usable')
+    check(server.connect()['session'] != hello['session'], 'Session reused')
+
+
+if __name__ == '__main__':
+    with backend(sys.argv[1]) as client:
+        exercise(client, json.loads(Path(sys.argv[2]).read_bytes()))

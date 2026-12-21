@@ -1,4 +1,6 @@
 #include "routing/channel.hpp"
+#include <fcc/cancellation.hpp>
+#include "routing/conflicts.hpp"
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -6,6 +8,24 @@
 namespace {
 using namespace std;
 constexpr int width=40,n=width*width,a=width*18+18,b=a+1;
+void cancelledRouting(){
+    array<unsigned char,n> wall{};
+    Request job{a,1,b,1,1,1,-1,0,0};
+    array<Step,8> steps{};
+    int end=0,stats[4]{};
+    stop_source source;
+    ChannelMemo memo;
+    memo.work.stop=source.get_token();
+    source.request_stop();
+    Congestion feedback;
+    try{
+        routeChannels(width,n,wall.data(),nullptr,0,&job,1,1,1,steps.data(),int(steps.size()),
+                      &end,stats,&feedback,nullptr,&memo);
+    }catch(const fcc::Cancelled&){
+        if(!memo.work.expanded&&feedback.forcedResource<0)return;
+    }
+    throw runtime_error("cancelled work became a routing result");
+}
 void check(vector<int> cells,int excess,int resources,int peak,int hits,vector<Crossing> crossings={},vector<int> locks={}){
     vector<Request> jobs;
     for(int cell:cells)jobs.push_back({cell,1,cell,1,1,1,-1,0,0});
@@ -16,10 +36,316 @@ void check(vector<int> cells,int excess,int resources,int peak,int hits,vector<C
     Congestion feedback;
     int rc=routeChannels(width,n,wall.data(),locks.data(),int(locks.size()),jobs.data(),int(jobs.size()),1,1,steps.data(),int(steps.size()),
                          ends.data(),stats,&feedback,&crossings);
-    if(rc!=(excess?-2:int(jobs.size()))||stats[2]!=excess||feedback.excess!=excess||
+    if(rc!=(excess?-2:int(jobs.size()))||stats[2]!=excess||feedback.excess!=excess||feedback.initialExcess!=excess||
        int(feedback.resources.size())!=resources||feedback.peak!=peak||feedback.hits!=hits||
        feedback.overloaded!=resources||feedback.worst!=peak)
         throw runtime_error("resource excess and path incidence disagree");
+}
+void routingDepth(int count,int rounds,int expected,bool extended,bool stalled=false){
+    // A blocked corridor with distinct endpoints exercises the negotiated
+    // round limit without triggering the mandatory-endpoint proof.
+    array<unsigned char,n> wall;
+    wall.fill(1);
+    vector<Request> jobs{{a-1,1,a+count-1,1,1,1,-1,0,0}};
+    for(int i=0;i<count-1;++i)jobs.push_back({a+i,1,a+i,1,1,1,-1,0,0});
+    for(int i=a-1;i<=a+count-1;++i)wall[i]=0;
+    vector<int> ends(count);
+    vector<Step> steps(count);
+    int stats[4]{};
+    Congestion feedback;
+    int rc=routeChannels(width,n,wall.data(),nullptr,0,jobs.data(),count,rounds,45,
+                         steps.data(),count,ends.data(),stats,&feedback,nullptr,nullptr,nullptr,ChannelRules(1));
+    if(rc!=-2||stats[0]!=expected||feedback.rounds!=expected||feedback.extended!=extended||
+       feedback.stalled!=stalled||feedback.jobs.size()!=jobs.size()||int(feedback.resources.size())!=count-1||
+       !feedback.roundLimited||feedback.workLimited||feedback.forcedResource!=-1)
+        throw runtime_error("routing extension ignored residual congestion");
+}
+void prefixResources(){
+    // Both prefixes arrive at M facing east. S-Q-X-W-M consumes the only
+    // possible tunnel entrance Q. Opening X must not lose the longer prefix.
+    // ##T##  #####  #XQS.  .WM#.  .###.  .....
+    constexpr int m=a,q=m-width,s=q+1,x=q-1,t=m-3*width;
+    for(int depth:{5,45})for(int grades:{1,3})for(bool open:{false,true}){
+        array<unsigned char,n> wall;wall.fill(1);
+        for(int k:{t,q,s,m-1,m,m-2,s+1,m+2,m+2+width,m-2+width})wall[k]=0;
+        for(int dx=-2;dx<=2;++dx)wall[m+2*width+dx]=0;
+        if(open)wall[x]=0;
+        Request job{s,2,t,0,1,grades,-1,0,0};
+        int stats[4]{},end=0;
+        array<Step,32> steps;
+        ChannelMemo memo;
+        for(int repeat=0;repeat<2;++repeat){
+            int rc=routeChannels(width,n,wall.data(),nullptr,0,&job,1,52,depth,steps.data(),
+                                 int(steps.size()),&end,stats,nullptr,nullptr,&memo);
+            if(rc!=15||end!=rc||steps[1].cell!=s+1||steps[13].cell!=q||steps[13].kind!=1||
+               steps[14].cell!=t||steps[14].kind!=2||memo.reused!=repeat)
+                throw runtime_error("lost the unoccupied continuation at a merged heading");
+            // The first route is cached. Each polish is a separate query
+            // with hard reservations, independent of the number of grades.
+            if(memo.work.splits!=(open?1+memo.polished:0))
+                throw runtime_error("duplicate splits on the same surface resource");
+        }
+    }
+}
+void mandatoryEndpoints(){
+    array<unsigned char,n> wall{};
+    Request jobs[]={{a,1,b,1,1,1,-1,0,0},{b,1,b,1,1,1,-1,0,0}};
+    int stats[4]{};
+    Congestion feedback;
+    int rc=routeChannels(width,n,wall.data(),nullptr,0,jobs,2,52,45,nullptr,0,nullptr,stats,&feedback);
+    if(rc!=-2||feedback.forcedResource!=b||feedback.roundLimited||feedback.workLimited||
+       feedback.rounds!=1||feedback.jobs.size()!=2||feedback.excess!=1||
+       feedback.claims!=vector<vector<int>>{{0,1}})
+        throw runtime_error("missing fixed-endpoint conflict proof");
+    Request pairs[]={{a,1,a,1,1,1,-1,0,0},{b,1,b,1,1,1,-1,0,0},
+                     {a,1,a,1,1,1,-1,0,0},{b,1,b,1,1,1,-1,0,0}};
+    rc=routeChannels(width,n,wall.data(),nullptr,0,pairs,4,52,45,nullptr,0,nullptr,stats,&feedback);
+    if(rc!=-2||feedback.resources!=vector<int>{a,b}||feedback.claims!=vector<vector<int>>{{0,2},{1,3}})
+        throw runtime_error("independent conflicts lost their participants");
+}
+void mandatoryInterior(){
+    // Two straight aisles with distinct endpoints. Their sole shared
+    // surface tile is internal to both routes. Removing the other belt
+    // entirely still cannot give either request a way around it.
+    constexpr int w=7,cells=w*w,center=3*w+3;
+    array<unsigned char,cells> wall;
+    wall.fill(1);
+    for(int i=-2;i<=2;++i)wall[center+i]=wall[center+i*w]=0;
+    Request jobs[]={{center-2,1,center+2,1,1,1,-1,0,0},{center-2*w,2,center+2*w,2,1,1,-1,0,0}};
+    int stats[4]{};
+    ChannelMemo memo;
+    physical::RouteConflicts learned;
+    ChannelRules surface(1);
+    int rounds=0;
+    for(int repeat=0;repeat<2;++repeat){
+        Congestion feedback;
+        int rc=routeChannels(w,cells,wall.data(),nullptr,0,jobs,2,52,45,nullptr,0,nullptr,stats,
+                             &feedback,nullptr,&memo,nullptr,ChannelRules(1));
+        if(!repeat)rounds=feedback.rounds;
+        if(rc!=-2||feedback.forcedResource!=center||feedback.workLimited||feedback.roundLimited||
+           feedback.resources!=vector<int>{center}||feedback.claims.size()!=1||feedback.claims[0].size()!=2||
+           feedback.rounds!=rounds||rounds>=104||memo.reused!=repeat*2||
+           memo.work.cutChecks!=2*(repeat+1)||!memo.work.cutExpansions||memo.work.cutExpansions>=memo.work.expanded)
+            throw runtime_error("missing mandatory interior cut or cache changed its proof");
+        if(!repeat&&!learned.remember(surface,{w,wall,jobs,{},{}},feedback,false))
+            throw runtime_error("fixed cut lost its two witnesses");
+    }
+    // The same two requests can be numbered differently and include an
+    // unrelated third connection. Neither a removed premise nor mere
+    // congestion permits rejection.
+    Congestion rejected;
+    Request more[]={jobs[1],{center-1,0,center-1,0,1,1,-1,0,0},jobs[0]};
+    if(!learned.rejects(surface,{w,wall,more,{},{}},rejected)||rejected.forcedResource!=center||
+       rejected.witness.size()!=2||rejected.witness[0]+rejected.witness[1]!=2)
+        throw runtime_error("reordered jobs lost the conditional cut or blamed another request");
+    wall[center-w-1]=0;
+    if(learned.rejects(surface,{w,wall,jobs,{},{}},rejected))throw runtime_error("cut survived a removed blocker");
+    wall[center-w-1]=1;
+    if(learned.rejects(ChannelRules(),{w,wall,jobs,{},{}},rejected))
+        throw runtime_error("changed reach reused an incompatible proof");
+    jobs[0].a++;
+    if(learned.rejects(surface,{w,wall,jobs,{},{}},rejected))throw runtime_error("changed endpoint reused cut");
+    jobs[0].a--;
+    for(int reason:{0,1,2}){
+        Congestion stalled;
+        stalled.stalled=true;
+        stalled.jobs={0,1};stalled.resources={center};stalled.claims={{0,1}};
+        stalled.workLimited=reason==1;stalled.roundLimited=reason==2;
+        if(learned.remember(surface,{w,wall,jobs,{},{}},stalled,false))
+            throw runtime_error("a negotiating epoch became an exclusion");
+    }
+}
+void disconnectedProof(){
+    constexpr int w=7,cells=w*w,mid=3*w+3;
+    array<unsigned char,cells> wall;
+    wall.fill(1);
+    for(int i=-2;i<=2;++i)wall[mid+i]=i==0;
+    Request job{mid-2,1,mid+2,1,1,1,-1,0,0};
+    ChannelRules surface(1);
+    physical::RouteConflicts learned;
+    physical::RouteFacts facts{w,wall,{&job,1},{},{}};
+    Congestion failure;
+    failure.job=0;
+    if(!learned.remember(surface,facts,failure,true)||!learned.rejects(surface,facts,failure))
+        throw runtime_error("missing unreachable request");
+    wall[mid]=0;
+    if(learned.rejects(surface,facts,failure))throw runtime_error("new corridor still blocked by stale proof");
+    Step steps[cells];int ends[1]{},stats[4]{};
+    if(routeChannels(w,cells,wall.data(),nullptr,0,&job,1,52,45,steps,cells,ends,stats,
+            &failure,nullptr,nullptr,nullptr,surface)!=5)throw runtime_error("restored corridor cannot route");
+}
+void lateDetour(){
+    // Only two corridors. The direct route keeps crossing a stationary
+    // handoff until the evolving congestion price pays for a 90-tile detour.
+    constexpr int w=13,h=49,cells=w*h,top=w+1,bottom=top+45*w,right=top+w-3;
+    array<unsigned char,cells> wall;
+    wall.fill(1);
+    for(int i=top;i<=right;++i)wall[i]=wall[i+bottom-top]=0;
+    for(int i=top;i<=bottom;i+=w)wall[i]=wall[i+right-top]=0;
+    Request jobs[]={{top+5,1,top+5,1,1,1,-1,0,0},{top,1,right,1,1,1,-1,0,0}};
+    Step steps[cells];
+    int ends[2]{},stats[4]{};
+    Congestion feedback;
+    ChannelRules surface(1);
+    int rc=routeChannels(w,cells,wall.data(),nullptr,0,jobs,2,52,45,steps,cells,
+                         ends,stats,&feedback,nullptr,nullptr,nullptr,surface);
+    if(rc!=right-top+92||feedback.rounds<=25||feedback.rounds>52||feedback.excess!=0||
+       feedback.forcedResource!=-1||feedback.roundLimited||feedback.workLimited)
+        throw runtime_error("repeated conflict hid a reachable detour");
+}
+void countRoutingWork(){
+    array<unsigned char,n> wall{};
+    Request job{a,1,b,1,1,1,-1,0,0};
+    ChannelMemo memo;
+    auto run=[&](){
+        int end=0,stats[4]{};
+        array<Step,8> steps;
+        int rc=routeChannels(width,n,wall.data(),nullptr,0,&job,1,4,1,steps.data(),int(steps.size()),
+                             &end,stats,nullptr,nullptr,&memo);
+        if(rc!=2)throw runtime_error("short test connection failed");
+    };
+    run();
+    auto first=memo.work.expanded;
+    run();
+    if(!first||memo.work.expanded!=first||memo.work.searches!=1||memo.lookups!=2||memo.reused!=1)
+        throw runtime_error("cached connection was charged as a graph search");
+}
+void channelContext(){
+    array<unsigned char,n> wall;
+    wall.fill(1);wall[a]=wall[a+4]=0;
+    Request job{a,1,a+4,1,1,1,-1,0,0};
+    ChannelRules rules;
+    ChannelMemo memo;
+    auto run=[&](int mode){
+        int end=0,stats[4]{};
+        Step steps[4];
+        return routeChannels(width,n,wall.data(),nullptr,0,&job,1,4,mode,steps,4,&end,stats,
+                             nullptr,nullptr,&memo,nullptr,rules);
+    };
+    if(run(5)!=2||run(1)!=-1)throw runtime_error("stale tunnel after changing endpoint policy");
+    if(run(5)!=2)throw runtime_error("valid tunnel lost");
+    rules.span[1]=3;
+    if(run(5)!=-1)throw runtime_error("stale tunnel after changing underground reach");
+}
+void localLockChange(){
+    array<unsigned char,n> wall{};
+    constexpr int offset=3*width+3;
+    array<Request,2> jobs{{{a,1,b,1,1,1,-1,0,0},{a+offset,1,b+offset,1,1,1,-1,0,0}}};
+    array<int,2> locks{{n+a,n+a+offset}};
+    ChannelMemo memo;
+    auto run=[&](){
+        int ends[2]{},stats[4]{};
+        array<Step,8> steps;
+        int rc=routeChannels(width,n,wall.data(),locks.data(),2,jobs.data(),2,4,1,steps.data(),
+                             int(steps.size()),ends,stats,nullptr,nullptr,&memo);
+        if(rc!=4||ends[0]!=2||ends[1]!=4||steps[3].dir!=jobs[1].end)
+            throw runtime_error("stale channel after a local edit");
+    };
+    run();
+    // Only the second connection can inspect the changed tunnel.
+    ++locks[1];run();
+    if(memo.reused!=1||memo.work.searches!=3)throw runtime_error("unaffected tunnel lost its route");
+    jobs[1].end=2;run();
+    if(memo.reused!=2||memo.work.searches!=4)throw runtime_error("terminal direction not in route key");
+}
+void limitUnresolvedWork(){
+    // Distinct endpoints, overlapping routes. Every first-sweep search
+    // crosses its interval, so the sum exceeds four headings per cell
+    // times the number of rounds without any duplicate endpoint.
+    constexpr int w=160,cells=w*3,rounds=2,count=70;
+    array<unsigned char,cells> wall;
+    wall.fill(1);
+    for(int i=w+1;i<2*w-1;++i)wall[i]=0;
+    vector<Request> jobs;
+    for(int i=0;i<count;++i)jobs.push_back({w+1+i,1,2*w-2-i,1,1,1,-1,0,0});
+    ChannelMemo memo;
+    Congestion feedback;
+    int stats[4]{};
+    int rc=routeChannels(w,cells,wall.data(),nullptr,0,jobs.data(),count,rounds,5+8*5,
+                         nullptr,0,nullptr,stats,&feedback,nullptr,&memo,nullptr,ChannelRules(1));
+    if(rc!=-2||!feedback.workLimited||feedback.roundLimited||feedback.forcedResource!=-1||
+       feedback.rounds!=1||feedback.excess!=(count-1)*(w-2-count)||memo.work.expanded<4*cells*rounds||
+       feedback.jobs.size()!=count||feedback.job!=-1)throw runtime_error("lost costly routing conflict");
+}
+void equalCostTurns(){
+    // Start with a valid staircase. With the congestion guide removed,
+    // the same nine installed tiles can make the trip in a single bend.
+    array<unsigned char,n> wall;
+    wall.fill(1);
+    array<int,4*n> guide;
+    guide.fill(10000);
+    for(int i=0;i<=4;++i)for(int j=0;j<=4;++j){
+        int at=a+i+j*width;
+        wall[at]=0;
+        if(i==j||i==j+1)for(int h=0;h<4;++h)guide[at*4+h]=0;
+    }
+    Request job{a,1,a+4+4*width,2,1,1,-1,0,0};
+    ChannelRules rules;
+    rules.quoted=true;rules.reach=1;rules.layers=1;
+    rules.belt[1]=rules.bound[1]=100;
+    int stats[4]{},end=0;
+    array<Step,32> steps;
+    int size=routeChannels(width,n,wall.data(),nullptr,0,&job,1,4,57,steps.data(),int(steps.size()),
+        &end,stats,nullptr,nullptr,nullptr,guide.data(),rules);
+    int turns=0;
+    for(int i=1;i<size;++i)turns+=steps[i-1].dir!=steps[i].dir;
+    if(size!=9||turns!=1)throw runtime_error("equal-price path kept unnecessary turns");
+}
+void provenMinimum(){
+    ChannelRules rules(1);
+    rules.quoted=true;rules.span[1]=rules.reach=5;rules.padding=8;
+    rules.belt[1]=10;rules.mouth[1]=21;rules.bound[1]=7;
+    for(int length:{1,5}){
+        array<unsigned char,n> wall;
+        wall.fill(1);wall[a]=wall[a+length]=0;
+        Request job{a,1,a+length,1,1,1,-1,0,0};
+        ChannelMemo memo;
+        int stats[4]{},end=0;
+        array<Step,16> steps;
+        int size=routeChannels(width,n,wall.data(),nullptr,0,&job,1,4,45,steps.data(),int(steps.size()),
+            &end,stats,nullptr,nullptr,&memo,nullptr,rules);
+        // Two adjacent belts cost 20. Two portals cost 42 for six cells.
+        // Both require a real initial search but no second pass.
+        if(size!=2||bool(steps[0].kind)!=(length==5)||memo.work.searches!=1||memo.skipped!=1||memo.polished)
+            throw runtime_error("minimum-cost path was discarded or needlessly searched twice");
+    }
+}
+void pricedSpans(){
+    array<unsigned char,n> wall;
+    wall.fill(1);
+    for(int i=0;i<=9;++i)wall[a+i]=0;
+    ChannelRules rules;
+    rules.quoted=true;rules.layers=3;rules.reach=9;
+    for(int i=1;i<=3;++i){
+        rules.belt[i]=100;
+        rules.mouth[i]=i==1?120:800;
+        rules.bound[i]=i==1?40:100;
+    }
+    for(int grade:{1,2}){
+        Request job{a,1,a+9,1,grade,3,-1,0,0};
+        int stats[4]{},end=0;
+        array<Step,20> steps;
+        int size=routeChannels(width,n,wall.data(),nullptr,0,&job,1,4,45,steps.data(),int(steps.size()),
+            &end,stats,nullptr,nullptr,nullptr,nullptr,rules);
+        if(size!=(grade==1?4:10))throw runtime_error("incorrect span/price tradeoff");
+        for(int i=0;i<size;++i)
+            if(steps[i].level!=grade||bool(steps[i].kind)!=(grade==1))
+                throw runtime_error("priced path violated the cut throughput");
+    }
+}
+void manyGrades(){
+    array<unsigned char,n> wall;
+    wall.fill(1);
+    wall[a]=wall[a+5]=0;
+    ChannelRules rules(33);
+    rules.span.back()=rules.reach=5;
+    Request job{a,1,a+5,1,1,rules.layers,-1,0,0};
+    int stats[4]{},end=0;
+    array<Step,8> steps;
+    int size=routeChannels(width,n,wall.data(),nullptr,0,&job,1,4,45,steps.data(),int(steps.size()),
+        &end,stats,nullptr,nullptr,nullptr,nullptr,rules);
+    if(size!=2||steps[0].level!=rules.layers||steps[1].level!=rules.layers)
+        throw runtime_error("did not route through the last available underground layer");
 }
 void jointPassage(bool allow){
     // A single producer faces away from the sink. A straight pipe cuts
@@ -52,7 +378,25 @@ void jointPassage(bool allow){
 }
 int main(){
     try{
+        cancelledRouting();
+        channelContext();
+        prefixResources();
         check({a,b},0,0,0,0);
+        mandatoryEndpoints();
+        mandatoryInterior();
+        disconnectedProof();
+        lateDetour();
+        countRoutingWork();
+        localLockChange();
+        limitUnresolvedWork();
+        equalCostTurns();
+        provenMinimum();
+        pricedSpans();
+        manyGrades();
+        routingDepth(2,4,8,true);
+        routingDepth(4,4,4,false);
+        routingDepth(4,52,52,false,true);
+        routingDepth(2,52,104,true,true);
         jointPassage(true);jointPassage(false);
         check({a,a},1,1,1,2);
         check({a,a,a,a},3,1,3,4);

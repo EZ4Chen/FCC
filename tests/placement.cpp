@@ -2,23 +2,139 @@
 #include <fcc/language.hpp>
 #include <fcc/model/freshness.hpp>
 #include <fcc/model/probability.hpp>
+#include "physical_fixture.hpp"
+#include "search/schedule.hpp"
 #include <iostream>
 
 namespace {
 using fcc::J;
 void check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
+// Exercise both dispatch decisions above the capacity DP. Vary the actual
+// allowed belt list, without changing the four physical stations.
+void stationDomain(const J& example){
+    test::Physical model(example);
+    std::set<std::vector<int>> previous;
+    for(int grades:{1,2}){
+        auto data=model.hardware;
+        auto& belts=data.at("belts");
+        while(int(belts.size())>grades)belts.erase(belts.size()-1);
+        physical::Hardware hw(data,model.ir);
+        physical::Problem p(model.ir,hw);
+        p.boundary["probe"]=0.;
+        std::vector<double> rates{6,4,-3,-7};
+        std::vector<int> path{0,1,2,3};
+        std::set<std::vector<int>> expected;
+        do{
+            double q=0;
+            bool ok=true;
+            for(int i:path){q+=rates[i];ok&=q>=0&&q<=hw.lane("probe");}
+            if(ok)expected.insert(path);
+        }while(std::next_permutation(path.begin(),path.end()));
+        check(expected.size()==(grades==1?2:6),"unexpected lane capacities in fixture");
+        for(int variant:{0,1}){
+            physical::FactoryState state;
+            state.width=32;state.height=16;
+            for(int i:path)state.tracks.push_back({"probe",i,1,0,{{-1,{2+i*5,5},rates[i],-1}}});
+            physical::SupplyChoices choices{384};
+            physical::allocate(p,state,variant,{},{},&choices);
+            std::mt19937 rng(0);
+            physical::schedule(p,state,rng,0,&choices);
+            check(state.circuits.size()==1,"split an unbalanced subset");
+            std::set<std::vector<int>> found{state.circuits.front().tracks};
+            for(auto& order:choices.orders)found.insert(order.tracks);
+            check(std::ranges::includes(found,previous),"a faster belt removed a feasible station order");
+            check(found==expected,"generated orders disagree with physical prefix bounds");
+            previous=std::move(found);
+            if(grades==1&&!variant){
+                physical::CapacitySearch proofs;
+                physical::SupplyChoices probe{1};
+                probe.capacity=&proofs;
+                auto tryLevel=[&](double cap){
+                    using Orders=physical::Blocked::Orders;
+                    try{
+                        auto v=physical::interleave(p,state,"probe",{0,1},{2,3},cap,0,&probe,{});
+                        check(v.size()==4,"incomplete supply witness");
+                        return Orders::Unspecified;
+                    }catch(const physical::Blocked& failure){return failure.orders;}
+                };
+                using Orders=physical::Blocked::Orders;
+                check(tryLevel(6.5)==Orders::FixedStations&&tryLevel(6)==Orders::KnownConflict&&
+                      tryLevel(7.5)==Orders::Unspecified,"capacity proof escaped its premises");
+            }
+        }
+    }
+}
 J item(double input=0.,double output=0.){
     return {{"kind","item"},{"supply",input},{"demand",output},{"stack_size",100}};
 }
 J op(const char* id,int count,double crafts,double cycle,J pins){
     return {{"id",id},{"recipe",id},{"machine","assembling-machine-2"},{"count",count},{"crafts",crafts},
-            {"speed",1.},{"cycle",cycle},{"watts",150000},{"electric",true},{"size",{3,3}},{"bonus",0},
+            {"speed",1.},{"cycle",cycle},{"watts",150000},{"electric",true},{"recipe_finished",true},{"size",{3,3}},{"bonus",0},
             {"upgrades",J::array()},{"inventory",4},{"fluid_ports",J::array()},{"ports",std::move(pins)}};
 }
 J pin(const char* key,double q,double probability=1.){
     J v={{"net",key},{"side",q<0?"in":"out"},{"amount",std::abs(q)}};
     if(probability<1)v["probability"]=probability;
     return v;
+}
+void productFreshness(J snapshot){
+    fcc::Compiler compiler({});
+    const auto baseline=compiler.prepare(snapshot).source;
+    const J rule={{"reset_freshness_on_craft",false},{"always_fresh",false},{"percent_spoiled",.5}};
+    snapshot["recipes"]["transport-belt"]["products"][0].update(rule);
+    snapshot["recipes"]["iron-gear-wheel"]["products"][0]["reset_freshness_on_craft"]=true;
+    check(compiler.prepare(snapshot).source==baseline,"recipe flags made a stable product perishable");
+
+    auto& row=snapshot.at("evaluated").at("floor/0");
+    row["perishable"]["transport-belt"]={{"ticks",3600},{"trigger",false}};
+    auto ir=compiler.prepare(snapshot).source;
+    int rules=0;
+    for(auto& step:ir.at("modules"))for(auto& p:step.at("ports"))if(p.contains("freshness")){
+        check(p.at("side")=="out"&&p.at("net")=="transport-belt"&&p.at("freshness")==rule,
+              "freshness rule changed or attached to the wrong product");
+        ++rules;
+    }
+    check(rules==1&&ir.at("nets").at("transport-belt").at("spoil").at("ticks")==3600,
+          "lost the measured shelf life or its product rule");
+    auto rejected=[&]{
+        try{compiler.prepare(snapshot);}catch(const std::invalid_argument&){return true;}
+        return false;
+    };
+    row["perishable"]["transport-belt"]["ticks"]=0;
+    check(rejected(),"zero shelf life accepted");
+    row.erase("perishable");
+    check(rejected(),"missing shelf-life capture treated as an empty capture");
+}
+void burntResult(J snapshot){
+    fcc::Compiler compiler({});
+    auto& factory=snapshot["planner"];
+    auto& floor=factory["top_floor"];
+    auto& row=floor["lines"][0];
+    auto& measured=snapshot["evaluated"]["floor/0"];
+    measured["prototype"]["electric"]=false;
+    measured["prototype"]["idle_power_watts"]=0;
+    measured["fuel"]={{"name","fuel"},{"per_second",.15},{"burnt_result","residue"}};
+    measured["productivity_bonus"]=.2;
+    // Five machines, 1.5 crafts/s each. Only the recipe yield gets +20%.
+    factory["products"][0]["amount"]=row["products"][0]["amount"]=18.;
+    auto supply=[](const char* name){return J{{"proto",{{"name",name},{"category","item"}}},{"amount",.75}};};
+    floor["ingredients"].push_back(supply("fuel"));
+    row["machine"]["fuel"]=supply("fuel");
+    floor["byproducts"]=row["byproducts"]=J::array({supply("residue")});
+    snapshot["item_stack_sizes"].update(J{{"fuel",50},{"residue",200}});
+    auto ir=compiler.prepare(snapshot).source;
+    const auto& net=ir.at("nets").at("residue");
+    check(net.at("demand")==.75&&net.at("surplus")==.75&&net.at("stack_size")==200,"FP residue ledger");
+    int mouths=0;
+    for(auto& m:ir.at("modules"))for(auto& p:m.at("ports"))if(p.at("net")=="residue"){
+        ++mouths;
+        check(p.at("side")=="out"&&p.at("exempt")==p.at("amount")&&
+              p.at("amount")==m.at("fuel").at("amount"),"residue should follow fuel, not productivity");
+    }
+    check(mouths==1,"duplicated fuel byproduct");
+    row["byproducts"][0]["amount"]=1.5;
+    try{compiler.prepare(snapshot);}catch(const std::invalid_argument&){return;}
+    check(false,"inconsistent FP residue accepted");
 }
 void localization(const J& example){
     fcc::Compiler compiler({});
@@ -57,6 +173,15 @@ void exercise(const J& hw){
         check(result.summary.at("sig")==replay.summary.at("sig")&&result.layout==replay.layout,"replay changed a physical commitment");
         check(result.summary.value("simulation",J{})==replay.summary.value("simulation",J{}),
               "event evaluation changed on independent replay");
+        auto& signals=result.summary.at("signals");
+        check(signals==replay.summary.at("signals"),"control assessment changed on replay");
+        if(signals.at("links")==0)check(!signals.contains("feedback"),"simulated a passive installation");
+        else{
+            auto& feedback=signals.at("feedback");
+            check(feedback.at("violations")==0&&feedback.at("max_ticks")<=240&&
+                  feedback.at("actuators").get<int>()+feedback.at("static_only").get<int>()==
+                  signals.at("audit").at("actuators").get<int>(),"unaccounted or unexpected control response");
+        }
         return result;
     };
     J ir={{"schema","factorycc.production.v1"},{"hardware",hw},{"mods",hw.at("mods")},{"name","test"},{"planet","nauvis"},
@@ -375,8 +500,27 @@ void exercise(const J& hw){
         auto boiler=op("boil",6,100./3,1.,{pin("water",-1),pin("steam",10)});
         auto generator=op("power",12,1000./3,1.,J::array({pin("steam",-1)}));
         auto pipe=[](int index,double x,double y,const char* name,const char* role){
-            return J{{"index",index},{"direction",0},{"filter",name},{"role",role},{"x",x},{"y",y},{"categories",{"default"}}};
+            return J{{"index",index},{"direction",0},{"filter",name},{"role",role},{"flow_direction",role},{"x",x},{"y",y},{"categories",{"default"}}};
         };
+        {
+            auto wide=ir;
+            auto unit=op("mixed-flows",1,1.,1.,{pin("a",-1),pin("b",-1),pin("c",1),
+                pin("feed",-1),pin("rinse",-1),pin("oil",1),pin("vapor",1)});
+            unit["size"]={13,13};
+            unit["fluid_ports"]={pipe(1,6.5,-.5,"feed","input"),pipe(2,6.5,13.5,"rinse","input"),
+                                 pipe(3,-.5,6.5,"oil","output"),pipe(4,13.5,6.5,"vapor","output")};
+            wide["modules"]=J::array({unit});
+            wide["nets"]={{"a",item(1.)},{"b",item(1.)},{"c",item(0,1.)},
+                          {"feed",water},{"rinse",water},{"oil",steam},{"vapor",steam}};
+            for(auto k:{"feed","rinse"})wide["nets"][k]["supply"]=1.;
+            for(auto k:{"oil","vapor"})wide["nets"][k]["demand"]=1.;
+            check(run(wide).layout.at("ports").size()==7,"a fluid socket must not reserve a whole machine face");
+            for(auto k:{"d","e","f","g","h","i"}){
+                wide["modules"][0]["ports"].push_back(pin(k,-1));
+                wide["nets"][k]=item(1.);
+            }
+            check(run(wide).layout.at("ports").size()==13,"adjacent single stops blocked one another");
+        }
         {
             auto fast=ir;
             auto process=op("expand",1,1.,1.,{pin("liquid",-2000),pin("vapor",4000)});
@@ -437,6 +581,24 @@ void exercise(const J& hw){
             {"electric",false},{"fuel",{{"net","coal"},{"amount",.075}}},
             {"fluid_ports",{pipe(1,-.5,1.5,"water","input"),pipe(1,3.5,1.5,"water","input"),pipe(2,1.5,-.5,"steam","output")}}});
         {
+            auto burning=ir,unit=boiler;
+            unit["count"]=1;
+            unit["crafts"]=6.;
+            unit["fuel"]["burnt_result"]="residue";
+            auto ash=pin("residue",.075);
+            ash["exempt"]=.075;
+            unit["ports"].push_back(ash);
+            burning["modules"]=J::array({unit});
+            burning["nets"]={{"water",water},{"steam",steam},{"coal",item(.45)},{"residue",item(0,.45)}};
+            burning["nets"]["water"]["supply"]=6.;
+            burning["nets"]["steam"]["demand"]=60.;
+            auto layout=run(burning).layout;
+            check(std::ranges::any_of(layout.at("entities"),[](const J& e){
+                return e.value("use_filters",false)&&e.at("filters").at(0).at("name")=="residue"&&
+                       e.value("filter_mode","whitelist")=="whitelist";
+            }),"the residue arm could steal unburnt fuel");
+        }
+        {
             auto hot=ir;
             auto unit=boiler;
             unit.erase("fuel");
@@ -457,6 +619,7 @@ void exercise(const J& hw){
             try{compiler.prepare(hot);}catch(const std::exception&){invalid=true;}
             check(invalid,"insufficient heat for planned boiler rate");
             hot["planet"]="aquilo";
+            hot["hardware"]["worlds"]["aquilo"]["heating"]=true;
             hot["heat"]={{"process",0},{"heating",1.e5}};
             hot["nets"]={{"feed",item(1.)},{"part",item(0,1.)}};
             hot["modules"]=J::array({op("gear",1,1.,1.,{pin("feed",-1),pin("part",1)})});
@@ -504,8 +667,13 @@ void exercise(const J& hw){
                   "rectangular machine search changed the fleet or exceeded its trial budget");
         }
         auto connected=electric;
-        for(auto& m:connected["modules"])for(auto& f:m["fluid_ports"])
+        for(auto& m:connected["modules"])for(auto& f:m["fluid_ports"]){
             f["flow_direction"]=f.at("role")=="output"?"output":"input-output";
+            if(f.at("flow_direction")=="input-output"){
+                double x=m.at("size")[0].get<double>()/2,y=m.at("size")[1].get<double>()/2;
+                f["pipeline"]={{"limit",100},{"bounds",{-x,-y,x,y}}};
+            }
+        }
         auto compact=run(connected);
         int steamNets=0,waterNets=0;
         for(auto& n:compact.summary.at("fluid_networks")){
@@ -735,6 +903,84 @@ void exercise(const J& hw){
         check(arms>=8&&bulk.layout.at("machines").size()==1&&bulk.summary.at("inputs").at("plates")==31.25,
               "independent high-flow inlets changed the supply or machine count");
     }
+    // A change of prototype identifiers must not change the capabilities
+    // used for transport, control, placement or independent replay.
+    {
+        auto kit=ir;
+        kit["nets"]={{"plates",item(1)},{"building",item(0,.5)}};
+        kit["nets"]["plates"]["stack_size"]=2000;
+        auto line=op("build",1,.5,1.,{pin("plates",-2),pin("building",1)});
+        line.update(J{{"machine","kit-assembler"},{"machine_type","assembling-machine"}});
+        kit["modules"]=J::array({line});
+        kit["regulation"]="quota";
+        auto& data=kit["hardware"];
+        auto& items=data["items"];
+        J renamed=J::object();
+        for(auto& [id,d]:items.items()){
+            if(d.at("kind")=="loader")continue;
+            if(d.contains("tunnel"))d["tunnel"]="kit-"+d.at("tunnel").get<std::string>();
+            renamed["kit-"+id]=d;
+        }
+        items=std::move(renamed);
+        data["circuit_reach"]={{"kit-assembler",9}};
+        auto controlled=run(kit);
+        check(!controlled.layout.at("quota_wires").empty(),"missing measured clock");
+        for(auto& entity:controlled.layout.at("entities"))
+            check(entity.at("name").get<std::string>().starts_with("kit-"),"fabricated an unavailable device");
+        for(bool finished:{false,true}){
+            auto invalid=kit;
+            invalid["fixed_machines"]=true;
+            if(finished)invalid["hardware"]["circuit_reach"]["kit-assembler"]=1;
+            else invalid["modules"][0].erase("recipe_finished");
+            bool proved=false;
+            try{run(invalid);}catch(const fcc::Issue& e){
+                proved=e.code=="QUOTA_CONTROL"&&e.details.at("attempts")==0&&e.details.at("completion")==finished;
+            }
+            check(proved,"tried layouts without the required signal or reach");
+        }
+        kit.erase("regulation");
+        kit["modules"][0]["size"]={2,4};
+        kit["allowed_devices"]={{"belts",{"kit-transport-belt"}},{"arms",{"kit-fast-inserter"}}};
+        kit["input_speed"]=26.25;
+        auto& arm=items.at("kit-fast-inserter");
+        arm.update(J{{"pickup",{0,-4}},{"drop",{0,4.2}}});
+        arm["vectors"]={{"rings",J::array()},
+                        {"diagonal",false},{"free",false},{"offset",false}};
+        auto measured=[&]()->J{
+            auto form=compiler.prepare(kit).form;
+            for(auto& option:form.at("options").at("arms"))
+                if(option.at("name")=="kit-fast-inserter")return option;
+            throw std::runtime_error("lost the fixed arm");
+        };
+        check(!measured().contains("adjustment"),"empty research produced adjustable positions");
+        arm["vectors"]["rings"]={5,1,3,3};
+        check(measured().at("vectors").at("rings")==J{1,3,5},"lost a measured ring or invented an intermediate one");
+        arm.erase("vectors");
+        auto fixedArm=measured();
+        check(fixedArm.at("reach")==4&&!fixedArm.contains("adjustment")&&!fixedArm.contains("vectors"),
+              "a fixed prototype without research gained adjustable positions");
+        auto& belt=items.at("kit-transport-belt");
+        belt.erase("tunnel");
+        belt["speed"]=26.25;
+        auto surface=run(kit);
+        check(surface.layout.at("machines").size()==1,"split the rectangular machine");
+        for(auto& v:surface.layout.at("ports"))if(v.at("role")=="input")
+            check(v.at("surface_inlet")==true&&!v.contains("loader"),"invented an inlet tunnel or loader");
+        // Add enough slower prototypes to put the original kit outside a
+        // fixed 32-grade table. Keep the inlet speed, recipe and arm intact.
+        for(int i=1;i<=32;++i){
+            auto id="slow-kit-"+std::to_string(i);
+            items[id]=belt;
+            items[id]["speed"]=i*.01;
+            kit["allowed_devices"]["belts"].push_back(id);
+        }
+        auto wide=run(kit);
+        check(wide.code==surface.code,"irrelevant slow kits changed the installed equipment");
+        kit.erase("hardware");
+        bool rejected=false;
+        try{compiler.prepare(kit);}catch(const std::invalid_argument&){rejected=true;}
+        check(rejected,"substituted a reference catalog for missing measurements");
+    }
     // Two returned streams above 15/s, plus a fractional fresh source.
     // A red belt can carry these only with deposits on both sides.
     auto dense=ir;
@@ -819,13 +1065,14 @@ void exercise(const J& hw){
     ir["modules"]={op("react",1,.2,5.,{pin("feed",-1),pin("carrier",-10),pin("carrier",12)}),
                    op("separate",1,.2,5.,{pin("carrier",-2),pin("product",1)})};
     auto socket=[](int index,double y,const char* role){
-        return J{{"direction",0},{"index",index},{"x",1.5},{"y",y},{"role",role},
+        return J{{"direction",0},{"index",index},{"x",1.5},{"y",y},{"role",role},{"flow_direction",role},
                  {"filter","carrier"},{"categories",{"default"}}};
     };
     ir["modules"][0]["fluid_ports"]={socket(1,-.5,"input"),socket(2,3.5,"output")};
     ir["modules"][1]["fluid_ports"]=J::array({socket(1,-.5,"input")});
     auto fluid=run(ir);
     auto& lock=fluid.summary.at("reserves").at(0);
+    check(fluid.summary.at("signals").at("feedback").at("observed")>=2,"missed priming or reserve feedback");
     check(lock.at("minimum")==22&&lock.at("consumers")==J::array({2})&&
           fluid.summary.at("startup").at(0).at("threshold")<=lock.at("minimum"),"premature liquid discharge");
     // An unrelated line with a deliberately non-linear speed curve.
@@ -931,7 +1178,7 @@ void exercise(const J& hw){
           "a buried pickup span must make the four-machine tower site available");
 
     auto sharing=science;
-    sharing["construction"]=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON")).at("construction");
+    sharing["construction"]=J::parse(fcc::resource("FCC_EXAMPLE_JSON")).at("construction");
     auto pipe=op("pipe",2,3.,.5,{pin("iron-plate",-1),pin("pipe",1)});
     auto green=op("electronic-circuit",2,3.,.5,{pin("iron-plate",-1),pin("copper-cable",-3),pin("electronic-circuit",1)});
     for(auto* r:{&pipe,&green})r->update(J{{"beacon",effect},{"speed",1.386375},{"watts",473195}});
@@ -940,6 +1187,22 @@ void exercise(const J& hw){
     auto cross=run(sharing);
     check(cross.summary.at("beacons").at("count")==1&&cross.summary.at("beacons").at("maximum")==4,
           "the shared strip must use the actual peak of both recipes");
+    {
+        auto search=test::Physical(sharing).search();
+        const J* origin=nullptr;
+        bool compared=false;
+        for(auto& e:search.at("trace")){
+            check(e.at("phase")!="bounded","area alone eliminated a priced alternative");
+            if(e.value("request","")=="measure closed parent")origin=&e;
+            if(!origin||!e.contains("trim_parent")||e.contains("trim_start")||
+               e.at("island")!=origin->at("island")||e.at("branch")!=origin->at("branch")||
+               e.at("generation")!=origin->at("generation")||e.at("version")!=origin->at("version").get<int>()+1||
+               e.at("body_area")!=origin->at("body_area")||e.at("variable_us")<=origin->at("variable_us"))continue;
+            check(e.at("trim_parent")==origin->at("origin"),"an equally large, costlier trim displaced its parent");
+            compared=true;
+        }
+        check(compared,"missing equal-area cost comparison");
+    }
     pipe.update(J{{"count",1},{"crafts",1.5}});
     green.update(J{{"count",1},{"crafts",1.5},{"speed",.75},{"watts",155000}});
     green.erase("beacon");
@@ -952,6 +1215,16 @@ void exercise(const J& hw){
     green["exposure"]=J::array({{{"sources",{{"pipe",1}}},{"speed",1.2},{"watts",380000}}});
     sharing["modules"]={pipe,green};
     auto incident=run(sharing);
+    if(incident.summary.at("beacons").at("connections")==1){
+        // A single receiver can win on construction cost. Replay a shared
+        // candidate from the same search to verify the passive effect too.
+        check(incident.summary.at("rated_power").at("machines")==535000,"phantom passive receiver");
+        test::Physical fieldTest(sharing);
+        auto search=fieldTest.search();
+        for(auto& point:search.at("archive"))if(point.at("topology").at("single_beacons")==0){
+            incident=fieldTest.replay(point.at("placement"));break;
+        }
+    }
     check(incident.summary.at("beacons").at("connections")==2&&
           incident.summary.at("rated_power").at("machines")==760000,"passive receiver power missing");
     check(fcc::measurementLayout(incident).at("ir").at("modules")[1].at("speed")==1.2,
@@ -988,7 +1261,7 @@ void exercise(const J& hw){
     auto& furnace=steel["modules"][0];
     double rate=8.18*6.5958/16.;
     steel["limit"]=12;
-    steel["construction"]=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON")).at("construction");
+    steel["construction"]=J::parse(fcc::resource("FCC_EXAMPLE_JSON")).at("construction");
     steel["nets"]={{"iron-plate",item(5*rate)},{"steel-plate",item(0,1.2*rate)}};
     furnace.update(J{{"machine","electric-furnace"},{"machine_type","furnace"},{"recipe","steel-plate"},
                     {"cycle",16.},{"crafts",rate},{"speed",6.5958},{"watts",1128660},{"bonus",.2},{"module_slots",2},
@@ -1018,9 +1291,34 @@ void exercise(const J& hw){
           "a measured field must not unnecessarily expand the furnace footprint");
     auto partial=tight;
     partial["optimization"]["seed"]=3;
+    // The original 64-trial run now closes multiple distinct layouts with
+    // the same field and area ceiling. Keep that exact case as a success.
+    auto viable=run(partial);
+    check(viable.summary.at("body_area")<=304&&viable.profile.at("unique_layouts")>=2&&
+          viable.profile.at("valid")>=2&&viable.profile.at("attempts")<=64,
+          "lost the newly viable furnace layouts");
+    // Reassigning the obstructed outlet now admits a second distinct
+    // sample in this window. Verify both actual installations on replay.
+    partial["optimization"]["passes"]=14;
+    auto shortRun=run(partial);
+    check(shortRun.profile.at("attempts")<=28&&shortRun.profile.at("valid")>=2&&
+          shortRun.summary.at("body_area")<=286,"outlet repair lost the short furnace window");
+    test::Physical shortCase(partial);
+    auto shortSearch=shortCase.search();
+    std::set<std::string> codes;
+    for(auto& entry:shortSearch.at("archive"))if(!entry.contains("local_variant")){
+        auto replay=shortCase.replay(entry.at("placement"));
+        check(replay.summary.at("body_area")<=304,"replayed furnace violates the cap");
+        codes.insert(replay.code);
+    }
+    check(codes.size()>=2,"one physical installation counted twice");
+    // One less pass leaves a single sample per branch. Distinct samples
+    // from two different mappings must not close either mapping.
+    partial["optimization"]["passes"]=13;
     bool incomplete=false;
     try{run(partial);}catch(const fcc::Issue& e){
-        incomplete=e.code=="INSUFFICIENT_SAMPLES"&&e.details.at("closest_branch").at("feasible_seen")==1;
+        incomplete=e.code=="INSUFFICIENT_SAMPLES"&&e.details.at("closest_branch").at("feasible_seen")==1&&
+                   e.details.at("closest_branch").at("unique_layouts")==1;
     }
     check(incomplete,"one legal furnace layout cannot be delivered as two samples");
     tight["optimization"]["rounds"]=1;
@@ -1050,7 +1348,10 @@ void exercise(const J& hw){
 }
 int main(){
     try{
-        auto example=J::parse(fcc::resource(L"FCC_EXAMPLE_JSON"));
+        auto example=J::parse(fcc::resource("FCC_EXAMPLE_JSON"));
+        stationDomain(example);
+        productFreshness(example);
+        burntResult(example);
         localization(example);
         exercise(example.at("hardware"));
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

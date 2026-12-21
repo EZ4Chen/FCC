@@ -1,12 +1,15 @@
 #pragma once
 #include "routing/channel.hpp"
 #include <fcc/economy.hpp>
+#include <fcc/model/geometry.hpp>
+#include <fcc/model/pipeline.hpp>
 #include <fcc/model/retention.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,35 +20,73 @@ using namespace std;
 using J=nlohmann::json;
 // The text identifies a diagnostic. Search decisions depend on the physical
 // constraint and on stable device ids, even before a bank has been built.
-enum class Conflict { Other, Capacity, Interface, FluidContact, Beacon, Controls, Freshness };
-string_view constraintName(Conflict c){
+enum class Conflict { Other, Capacity, Interface, FluidContact, Pipeline, Beacon, Controls, Freshness };
+inline string_view constraintName(Conflict c){
     switch(c){
     case Conflict::Capacity:return "capacity";
     case Conflict::Interface:return "interface";
     case Conflict::FluidContact:return "fluid_contact";
+    case Conflict::Pipeline:return "pipeline_extent";
     case Conflict::Beacon:return "beacon";
     case Conflict::Controls:return "controls";
     case Conflict::Freshness:return "freshness";
     default:return "other";
     }
 }
+// The key is the first receiver. Keep the supplier with the displacement
+// so a regrouped row cannot inherit an unrelated contact.
+using DirectOffset=array<int,3>; // supplier, dx, dy in the unrotated bank
+using SiteKey=tuple<string,int,int>;
+using SiteChoices=map<SiteKey,int>;
+// Names and device IDs survive regrouping. Record only non-default ranks
+// actually installed, and retain the local upper bounds even on failure.
+struct SiteDomain {
+    SiteChoices requested,used,last;
+    int choose(SiteKey key,int count){
+        if(count<=1){last.erase(key);used.erase(key);return 0;}
+        last[key]=count-1;
+        auto it=requested.find(key);
+        if(it==requested.end()||it->second<=0||it->second>=count){used.erase(key);return 0;}
+        return used[key]=it->second;
+    }
+    // Factor a permutation into a sequence of selections without replacement.
+    // Every ordering has a representation. No factorial table is constructed.
+    template<class T>
+    bool order(const string& kind,int machine,vector<T>& items){
+        bool changed=false;
+        for(int i=0;i+1<int(items.size());++i){
+            int offset=choose({kind,machine,i},int(items.size())-i);
+            if(offset){swap(items[i],items[i+offset]);changed=true;}
+        }
+        return changed;
+    }
+};
 struct Alternative {
     int first;
     string mode;
-    enum Kind { Transfer, Faces, Sockets } kind=Transfer;
+    enum Kind { Transfer, Faces, Sockets, Inlets, Offset } kind=Transfer;
     vector<int> slots;
+    map<string,int> inlets;
+    optional<DirectOffset> contact;
 };
 struct Blocked : runtime_error {
     int group; string net;
     Conflict conflict=Conflict::Other;
+    enum class Orders { Unspecified, FixedStations, KnownConflict, Limited } orders=Orders::Unspecified;
+    vector<int> stations;
     int first=-1, count=0;
     int release=-1; // consumer module whose direct partition cannot be built
     vector<Alternative> alternatives;
+    vector<int> boundaries;
+    SiteChoices sites;
     double requiredRate=0,availableRate=0;
+    vector<pair<int,int>> controlSites;
     Blocked(string reason,int g=-1,string k=""):runtime_error(reason),group(g),net(k){}
     Blocked(Conflict type,string reason,int g=-1,string k=""):Blocked(move(reason),g,move(k)){conflict=type;}
 };
-void require(bool ok,string_view msg){if(!ok)throw runtime_error(string(msg));}
+inline void require(bool ok,string_view msg){if(!ok)throw runtime_error(string(msg));}
+
+using fcc::PipelineBox;
 
 struct Hardware {
     struct Belt {
@@ -59,18 +100,19 @@ struct Hardware {
     struct Arm {
         string name;
         int reach,weight,filters;
-        double rate,watts,swings;
+        double watts,swings;
         int hand;
-        bool bulk;
         double rotation,extension;
         bool full=false,diagonal=false,free=false,offset=false;
-        int spans=0;
+        vector<int> rings;
         double wire=0;
         int beltStack=1;
+        int qualityLevel=0;
+        auto cost()const{return tuple{qualityLevel,weight,watts};}
         bool accepts(int x,int y)const{
             x=abs(x);y=abs(y);
             int r=max(x,y);
-            return r>=1&&r<=3&&(spans&(1<<r))&&(min(x,y)==0||(x==y?diagonal:free));
+            return ranges::binary_search(rings,r)&&(min(x,y)==0||(x==y?diagonal:free));
         }
         bool covers(int distance)const{return distance==reach||accepts(distance,0);}
     };
@@ -79,10 +121,8 @@ struct Hardware {
         int distance;
         double rate;
         int stack=0;
-        // Prefer spare pickup capacity, up to the available bases. Callers
-        // still have to check the actual rate or fit an angled stroke.
-        int taps(double demand,int slots)const{
-            return min(slots,int(ceil(abs(demand)/min(4.8,rate)-1e-9)));
+        int taps(double demand)const{
+            return max(1,int(ceil((abs(demand)-1.e-6)/rate)));
         }
     };
     struct Pole {
@@ -92,11 +132,20 @@ struct Hardware {
     };
     vector<Belt> belts{Belt{}};
     vector<Arm> arms;
+    set<int> reaches;
+    int inputGrade=0;
     struct Chest {string name; int slots=0; double wire=0;};
     vector<Chest> buffers;
     // Use catalogue keys inside the search. Only actual prototypes and
     // their installed quality belong in the blueprint and purchase list.
     map<string,pair<string,string>> variants;
+    map<string,int> qualityLevels{{"normal",0}};
+    int level(const string& key)const{
+        auto it=variants.find(key);
+        if(it==variants.end())return 0;
+        auto rank=qualityLevels.find(it->second.second);
+        return rank==qualityLevels.end()?INT_MAX:rank->second;
+    }
     const string& prototype(const string& key)const{
         auto it=variants.find(key);
         return it==variants.end()?key:it->second.first;
@@ -119,42 +168,55 @@ struct Hardware {
         return it==stackCaps.end()?INT_MAX:it->second;
     }
     int hand(const Arm& a,const string& key)const{return min(a.hand,stackCap(key));}
-    double beltRate(const Arm& a,const string& key)const{return min(a.rate,hand(a,key)*a.swings);}
+    // Without a belt assignment only the mechanical cycle bounds the hand.
+    // Never use the price or the prototype name to infer a transfer rate.
+    double beltRate(const Arm& a,const string& key)const{return hand(a,key)*a.swings;}
     bool stacks(const Arm& a,const string& key)const{
         int height=layers(key);
         return a.full&&a.beltStack>=height&&hand(a,key)>=height;
     }
+    bool usable(const Arm& a,const string& key,int reach,bool filtered,int height)const{
+        return a.covers(reach)&&(!filtered||a.filters)&&(height>1?stacks(a,key):!a.full);
+    }
     double stackLimit(const string& key,int reach,bool filtered)const{
         double speed=0;
         for(auto& a:arms)if(stacks(a,key)&&a.covers(reach)&&(!filtered||a.filters))
-            speed=max(speed,min(a.rate,layers(key)*a.swings));
+            speed=max(speed,layers(key)*a.swings);
         return speed;
     }
-    // A bulk inserter can gather from both lanes of a full intake. An
-    // unloading arm deposits onto one lane. Two items fit in the drop
-    // window during the swing. The remaining items need belt advance.
-    double movingRate(const Arm& a,const string& key,int grade,bool intake,int stack=0,double upstream=0)const{
+    // Cycles are measured in ticks. The belt must advance between stacks.
+    // A full inlet is replenished by both lanes. A single lane has one
+    // ready stack at the tap. Inventory transfers do not pay this wait.
+    double movingRate(const Arm& a,const string& key,int grade,bool both,int stack=0,double upstream=0,
+                      double swings=0.)const{
         int n=min(stack?stack:a.hand,stackCap(key));
-        if(!a.bulk||a.full||a.reach!=1||n<4)return min(a.rate,n*a.swings);
-        double stream=capacity(key,grade,intake)-upstream;
+        double stream=capacity(key,grade,both)-upstream;
         if(stream<=0)return 0;
-        double ticks=2*ceil(.5/a.rotation-1.e-9)+ceil(60.*(intake?n:n-2)/stream-1.e-9);
-        return min(n*a.swings,60.*n/ticks);
+        double wait=n<=layers(key)?0.:ceil(60.*(both?n:n-layers(key))/stream-1.e-9);
+        return min(stream,60.*n/(60./(swings>0?swings:a.swings)+wait));
     }
     bool adjustable=false;
     vector<Pole> poles;
     map<string,int> splitters;
-    map<string,int> grades,prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0},{"heat-pipe",1}};
+    map<string,int> grades,prices;
+    string marker,arithmetic,decider,pump,heatPipe,attractor,provider,requester,hub,robot;
+    double lightningRange=0,arithmeticWire=0,markerWire=0;
+    map<string,double> controlWatts;
     string pipe,buried,chest;
     int chestSide=1,chestSlots=0;
     bool fullHands=false;
     int requesterSlots=0;
     int hubSize=0,providerSlots=0;
     double hubRadius=0,hubWatts=0;
+    // An external connection is rated against the selected supply pump.
+    // Internal pipes and direct contacts are independent of this contract.
+    double boundaryRate()const{
+        return pumpPerTick>0?60*pumpPerTick:numeric_limits<double>::infinity();
+    }
     double pumpWatts=0,pumpPerTick=0,controlWire=0,pumpWire=0,boxWire=0;
     map<string,double> circuitReach;
     bool twoTiles(const string& name)const{
-        return name=="arithmetic-combinator"||name=="decider-combinator"||name=="pump";
+        return !name.empty()&&(name==arithmetic||name==decider||name==pump);
     }
     struct Tank {
         string name;
@@ -170,15 +232,16 @@ struct Hardware {
     map<string,int> beaconSides;
     int side(const string& name)const{
         if(auto it=beaconSides.find(name);it!=beaconSides.end())return it->second;
-        if(name=="roboport")return hubSize;
+        if(name==hub)return hubSize;
         if(name==chest)return chestSide;
         if(auto post=pole(name))return post->size;
         return name==tank.name?tank.size:1;
     }
     bool poweredPort(const string& name)const{
-        return arm(name)!=nullptr||beaconSides.contains(name)||name=="pump"||name=="decider-combinator"||name=="roboport";
+        return arm(name)!=nullptr||beaconSides.contains(name)||name==pump||name==decider||name==hub;
     }
     int pipeReach=0;
+    optional<PipelineBox> pipeBox,buriedBox,tankBox;
     vector<string> pipeCategories;
     bool acceptsPipe(const J& port)const{
         auto matches=[&](const string& category){
@@ -189,12 +252,13 @@ struct Hardware {
         return false;
     }
     ChannelRules channels;
+    int inletMarker=0;
     fcc::economy::Book construction;
     // Unit quotes guide individual A* steps. Only a whole installed bill
     // can price shared ingredients and coproducts for actual selection.
     void quoteChannels(){
         using fcc::economy::Micros;
-        array<Micros,33> belt{},mouth{};
+        vector<Micros> belt(belts.size()),mouth(belts.size());
         auto price=[&](const string& name)->Micros{
             auto q=construction.evaluate({{{name,"normal",true},1}});
             return q.unknown.empty()?q.us:0;
@@ -202,12 +266,13 @@ struct Hardware {
         Micros peak=0;
         for(int i=1;i<=channels.layers;++i){
             belt[i]=price(belts[i].name);
-            mouth[i]=price(belts[i].tunnel);
+            if(belts[i].span)mouth[i]=price(belts[i].tunnel);
             peak=max({peak,belt[i],mouth[i]});
         }
         if(!peak)return;
         channels.quoted=true;
-        auto scale=[&](Micros v){return v?max(1,int(llround(4096.*v/peak))):0;};
+        auto scale=[&](Micros v){return v?max(1,int(llround(min(double(INT_MAX),4096.*v/peak)))):0;};
+        if(!marker.empty())inletMarker=scale(price(marker));
         for(int i=channels.layers;i>0;--i){
             channels.belt[i]=scale(belt[i]);
             channels.mouth[i]=scale(mouth[i]);
@@ -217,28 +282,37 @@ struct Hardware {
             channels.bound[i]=bound;
         }
     }
-    Hardware(const J& data,const J& production):construction(production){
+    Hardware(const J& data,const J& production):channels(int(data.at("belts").size())),construction(production){
         auto& nets=production.at("nets");
+        // Grade order is a property of the game, independent of prototype
+        // names and speed bonuses. Item and hardware measurements share it.
+        for(auto& n:nets)if(n.contains("quality_options"))
+            for(auto& [quality,profile]:n.at("quality_options").items())
+                if(profile.contains("level"))qualityLevels.emplace(quality,profile.at("level").get<int>());
         if(production.contains("belt_stacks"))beltStacks=production.at("belt_stacks");
         auto unit=[&](const J& v){
-            string name=v.at("kind")=="startup-pump"?"pump":v.at("name").get<string>();
-            if(v.contains("quality"))variants[name]={v.at("prototype"),v.at("quality")};
+            string name=v.at("name");
+            if(v.contains("quality")){
+                variants[name]={v.at("prototype"),v.at("quality")};
+                if(v.contains("quality_level"))qualityLevels.emplace(v.at("quality").get<string>(),v.at("quality_level").get<int>());
+            }
             int weight=v.at("weight");
-            require(weight>0&&weight<1000&&prices.emplace(name,weight).second,"invalid/duplicate device "+name);
+            require(weight>0&&prices.emplace(name,weight).second,"invalid/duplicate device "+name);
             return name;
         };
-        channels.reach=0;
-        channels.layers=int(data.at("belts").size());
-        require(channels.layers>0&&channels.layers<=32,"invalid belt layer count");
+        require(channels.layers>0,"missing belt layer");
         if(data.contains("circuit_reach"))circuitReach=data.at("circuit_reach");
         for(auto& v:data.at("belts")){
-            Belt a{unit(v),v.at("tunnel"),v.at("loader"),v.at("speed"),v.at("loader_speed"),v.at("span"),
+            Belt a{unit(v),v.value("tunnel",""),v.value("loader",""),v.at("speed"),v.value("loader_speed",0.),v.at("span"),
                    v.value("splitter",string{}),v.value("open_inlet",false)};
             int i=int(belts.size());
-            require(a.speed>0&&a.speed>=belts.back().speed&&a.loaderSpeed+1e-6>=a.speed&&
+            require(a.speed>0&&a.speed>=belts.back().speed&&(a.loader.empty()||a.loaderSpeed+1e-6>=a.speed)&&
                     (a.span>=2||(a.span==0&&a.open))&&a.span<=255,"invalid belt or tunnel "+a.name);
-            require(prices.emplace(a.tunnel,5*prices.at(a.name)).second,"duplicate tunnel "+a.tunnel);
-            grades[a.name]=grades[a.tunnel]=i;
+            grades[a.name]=i;
+            if(a.span){
+                require(!a.tunnel.empty()&&prices.emplace(a.tunnel,5*prices.at(a.name)).second,"invalid tunnel "+a.tunnel);
+                grades[a.tunnel]=i;
+            }
             if(v.contains("wire"))circuitReach[a.name]=v.at("wire");
             if(!a.splitter.empty()){
                 auto [it,fresh]=splitters.emplace(a.splitter,i);
@@ -251,27 +325,29 @@ struct Hardware {
             channels.reach=max(channels.reach,a.span);
             belts.push_back(move(a));
         }
-        quoteChannels();
+        inputGrade=count();
+        const double input=production.value("input_speed",0.);
+        if(input)while(inputGrade&&belts.at(inputGrade).speed>input+1.e-6)--inputGrade;
+        require(inputGrade>0,"input rate incompatible with allowed belt kits");
         for(auto& v:data.at("arms")){
             double spin=v.at("rotation"),extend=v.at("extension");
-            Arm a{unit(v),v.at("reach"),v.at("weight"),v.at("filters"),0,v.at("watts"),
-                  60*spin,v.at("hand"),v.at("bulk"),spin,extend,v.at("full")};
+            double travel=abs(v.at("drop").at(1).get<double>()+v.at("pickup").at(1).get<double>());
+            double ticks=ceil(max(.5/spin,travel/extend)-1.e-9);
+            Arm a{unit(v),v.at("reach"),v.at("weight"),v.at("filters"),v.at("watts"),
+                  30./max(1.,ticks),v.at("hand"),spin,extend,v.at("full")};
             a.beltStack=v.value("belt_stack",1);
+            a.qualityLevel=level(a.name);
             a.wire=v.value("wire",0.);
             if(v.contains("vectors")){
                 auto& vec=v.at("vectors");
-                a.spans=(vec.at("short")==true?2:0)|(vec.at("long")==true?4:0)|(vec.at("extended")==true?8:0);
-                require(a.spans&(1<<a.reach),"invalid custom inserter reach");
+                a.rings=vec.at("rings").get<vector<int>>();
+                reaches.insert(a.rings.begin(),a.rings.end());
                 a.diagonal=vec.at("diagonal");a.free=vec.at("free");a.offset=vec.at("offset");
                 adjustable=true;
             }
-            // At most one full round trip per revolution. Belt tracking,
-            // extension and partial pickup reduce the engineering allowance.
-            // Only a game measurement certifies the actual rate.
-            double factor=a.bulk?8.:a.reach==2?5.:a.weight==1?(.8/.35):4.;
-            a.rate=min(a.swings*a.hand,factor*min(spin/.04,extend/.1));
             fullHands|=a.full;
-            require(a.rate>0&&(a.reach==1||a.reach==2),"invalid inserter "+a.name);
+            reaches.insert(a.reach);
+            require(a.swings>0&&a.hand>0&&a.reach>0,"invalid inserter "+a.name);
             arms.push_back(move(a));
         }
         int largest=0;
@@ -284,13 +360,15 @@ struct Hardware {
         }
         for(auto& v:data.at("poles")){
             Pole a{unit(v),v.at("size").at(0),v.at("connections"),v.at("weight"),v.at("radius"),v.at("wire")};
-            require(a.size>=1&&a.size<=2&&a.radius>0&&a.wire>0&&a.connections>0,"invalid power pole "+a.name);
+            require(fcc::geometry::fits(a.size,a.size)&&a.radius>0&&a.wire>0&&a.connections>0,"invalid power pole "+a.name);
             poles.push_back(move(a));
         }
-        require(!poles.empty()&&limit(1)>0,"missing power pole or short inserter");
+        require(!poles.empty()&&!arms.empty(),"missing power pole or inserter");
         if(!data.at("pipes").empty()){
             pipe=unit(data.at("pipes").at(0));
             buried=unit(data.at("buried_pipes").at(0));
+            pipeBox=PipelineBox::read(data.at("pipes").at(0),pipe);
+            buriedBox=PipelineBox::read(data.at("buried_pipes").at(0),buried);
             pipeCategories=data.at("pipes").at(0).value("categories",vector<string>{"default"});
             require(acceptsPipe(data.at("buried_pipes").at(0)),"pipe connection categories do not match");
             pipeReach=data.at("buried_pipes").at(0).at("span");
@@ -298,9 +376,10 @@ struct Hardware {
         }
         if(data.contains("tanks")&&!data.at("tanks").empty()){
             auto& t=data.at("tanks").at(0);
+            tankBox=PipelineBox::read(t,t.at("name"));
             require(acceptsPipe(t),"tank connection category does not match pipe");
             tank={unit(t),t.at("size").at(0),t.at("volume"),t.at("wire"),t.at("ports")};
-            require(tank.size>=1&&tank.size<=15&&tank.size%2==1&&tank.size==t.at("size").at(1)&&
+            require(fcc::geometry::fits(tank.size,tank.size)&&tank.size%2==1&&tank.size==t.at("size").at(1)&&
                     tank.volume>0&&tank.wire>0&&!tank.ports.empty(),"invalid signal tank");
             for(auto [x,y,d]:tank.ports){
                 int r=tank.size/2;
@@ -313,8 +392,9 @@ struct Hardware {
             require(v.at("size")==J{1,1}&&v.at("slots")>0,"invalid transfer chest");
             buffers.push_back({name,v.at("slots"),v.value("wire",0.)});
         }
+        ranges::stable_sort(buffers,{},[&](const Chest& a){return level(a.name);});
         for(auto& v:data.at("pumps")){
-            unit(v);
+            pump=unit(v);
             pumpWatts=v.at("watts");pumpWire=v.at("wire");pumpPerTick=v.at("per_tick");
             auto accepts=[&](const J& links){
                 return ranges::any_of(links,[&](const J& link){return ranges::find(pipeCategories,link.get<string>())!=pipeCategories.end();});
@@ -323,30 +403,41 @@ struct Hardware {
         }
         if(data.contains("startup"))for(auto& v:data.at("startup")){
             auto name=unit(v);
-            if(v.at("kind")=="startup-box"){
-                require(v.at("slots")>0,"empty priming box");
-                require(name=="requester-chest","expected requester chest");
+            string kind=v.at("kind");
+            if(kind=="requester"){
+                requester=name;
                 requesterSlots=v.at("slots");boxWire=v.value("wire",0.);
-            }else if(name=="roboport"){
+                require(requesterSlots>0,"empty priming box");
+            }else if(kind=="roboport"){
+                hub=name;robot=v.at("robot");
                 hubSize=v.at("size").at(0);hubRadius=v.at("radius");hubWatts=v.at("watts");
-                require(hubSize>0&&hubSize<=15&&v.at("size")==J{hubSize,hubSize}&&hubRadius>0&&
+                require(hubSize>0&&v.at("size")==J{hubSize,hubSize}&&hubRadius>0&&
                         hubWatts>0&&v.at("robots")>0,"invalid roboport");
                 continue;
-            }else if(name=="passive-provider-chest"){
-                providerSlots=v.at("slots");
+            }else if(kind=="chest"){
+                provider=name;providerSlots=v.at("slots");
                 require(providerSlots>0,"empty provider chest");
-            }else{
-                require(name=="decider-combinator","invalid priming device");
-                controlWire=v.at("wire");
+            }else if(kind=="lightning-attractor"){
+                attractor=name;lightningRange=v.at("radius");
+            }else if(kind=="heat-pipe")heatPipe=name;
+            else{
+                auto wire=v.value("wire",0.);
+                if(kind=="constant-combinator"){marker=name;markerWire=wire;}
+                else if(kind=="arithmetic-combinator"){arithmetic=name;arithmeticWire=wire;}
+                else if(kind=="decider-combinator"){decider=name;controlWire=wire;}
+                else throw runtime_error("unknown control device "+name);
+                circuitReach[name]=wire;
+                controlWatts[name]=v.value("watts",0.);
             }
-            require(v.at("size")==J{1,twoTiles(name)?2:1},"invalid priming footprint");
+            require(v.at("size")==J{1,twoTiles(name)?2:1},"invalid auxiliary footprint");
         }
+        quoteChannels();
         if(!data.at("chests").empty()){
             auto& v=data.at("chests").at(0);
-            chest=providerSlots&&v.at("name")=="passive-provider-chest"?"passive-provider-chest":unit(v);
+            chest=providerSlots&&v.at("name")==provider?provider:unit(v);
             chestSide=v.at("size").at(0);
             chestSlots=v.at("slots");
-            require(chestSide>=1&&chestSide<=15&&v.at("size").at(1)==chestSide,"invalid provider size");
+            require(fcc::geometry::fits(chestSide,chestSide)&&v.at("size").at(1)==chestSide,"invalid provider size");
         }
         channels.padding=max({14,channels.reach+2,pipeReach+4});
     }
@@ -379,14 +470,9 @@ struct Hardware {
     }
     vector<string> powerOptions()const{
         vector<string> options;
-        if(poles.size()>1)for(auto& v:poles){
-            // The hardware catalog is ordered by price, then name.
-            if(ranges::any_of(options,[&](auto& name){
-                auto& w=*pole(name);
-                return w.radius==v.radius&&w.size==v.size&&w.wire==v.wire&&w.connections==v.connections;
-            }))continue;
-            options.push_back(v.name);
-        }
+        // The catalog has already removed duplicate selections. Equal
+        // copper geometry says nothing about signal reach or installed cost.
+        if(poles.size()>1)for(auto& v:poles)options.push_back(v.name);
         return options;
     }
     const Arm& at(const string& name)const{
@@ -399,38 +485,39 @@ struct Hardware {
         for(auto& a:arms)if(!a.full&&a.covers(reach))rate=max(rate,beltRate(a,key));
         return rate;
     }
-    Pick pick(const string& key,double rate,int reach=1,bool economy=false,bool filtered=false)const{
-        rate=abs(rate);
-        auto rank=[&](const Arm& a){
-            // Prefer high pickup headroom for busy single-lane transfers.
-            bool regular=reach==1&&!economy;
-            double capacity=beltRate(a,key);
-            bool undersized=capacity+1e-6<rate;
-            return tuple{undersized,undersized?-capacity:0.,regular&&rate>1.7&&!a.bulk,
-                         regular&&a.weight==1,a.weight,-capacity,a.reach!=reach,a.name};
-        };
-        const Arm* best=nullptr;
-        for(auto& a:arms)if(!a.full&&a.covers(reach)&&(!filtered||a.filters>0)&&(!best||rank(a)<rank(*best)))best=&a;
-        if(!best&&filtered)throw Blocked(Conflict::Interface,"no filtered inserter",-1,key);
-        if(!best)throw Blocked(Conflict::Interface,"no allowed inserter with reach "+to_string(reach),-1,key);
-        return {best,reach,beltRate(*best,key)};
-    }
-    // Signed flow is positive only for a real deposit on the belt.
-    // Pickups from a stacked belt need not wait for a full hand.
-    Pick beltPick(const string& key,double flow,int reach,bool filtered)const{
-        int height=layers(key);
-        if(flow<=0||height==1)return pick(key,flow,reach,false,filtered);
+    // A constrained face needs the fewest physical bases that can carry
+    // the cut. Compare equipment at that count, including parallel hands.
+    Pick selectArm(const string& key,double flow,int reach,bool filtered,int height,
+                   int grade,bool both,int slots,bool single=false)const{
         Pick best{};
         auto rank=[&](const Pick& v){
-            bool small=v.rate+1.e-6<flow;
-            return tuple{small,small?-v.rate:0.,v.arm->weight,-v.rate,v.arm->name};
+            int n=v.taps(flow);
+            int tier=1;
+            while(tier<grade&&movingRate(*v.arm,key,tier,both,v.stack)*n+1.e-6<abs(flow))++tier;
+            return tuple{n,n>slots?-v.rate:0.,v.arm->qualityLevel,tier,v.arm->cost(),v.arm->reach!=reach,v.arm->name};
         };
-        for(auto& a:arms)if(stacks(a,key)&&a.covers(reach)&&(!filtered||a.filters)){
-            Pick candidate{&a,reach,min(a.rate,height*a.swings),height};
+        for(auto& a:arms){
+            if(!usable(a,key,reach,filtered,height))continue;
+            Pick candidate{&a,reach,height>1?height*a.swings:beltRate(a,key),height>1?height:0};
+            if(single)candidate.rate=a.swings;
+            if(grade)candidate.rate=movingRate(a,key,grade,both,candidate.stack);
             if(!best.arm||rank(candidate)<rank(best))best=candidate;
         }
-        if(!best.arm)throw Blocked(Conflict::Interface,"stack inserter reach",-1,key);
+        if(!best.arm&&height>1)throw Blocked(Conflict::Interface,"stack inserter reach",-1,key);
+        if(!best.arm&&filtered)throw Blocked(Conflict::Interface,"no filtered inserter",-1,key);
+        if(!best.arm)throw Blocked(Conflict::Interface,"no allowed inserter with reach "+to_string(reach),-1,key);
         return best;
+    }
+    Pick pick(const string& key,double rate,int reach=1,bool filtered=false)const{
+        return selectArm(key,rate,reach,filtered,1,0,false,1);
+    }
+    Pick mixedPick(double rate,bool filtered)const{
+        // A mixed output cannot bank on two items of the same type.
+        return selectArm({},rate,1,filtered,1,0,false,1,true);
+    }
+    // Only deposits have to wait for a complete belt stack.
+    Pick beltPick(const string& key,double flow,int reach,bool filtered,int grade=0,bool both=false,int slots=1)const{
+        return selectArm(key,flow,reach,filtered,flow>0?layers(key):1,grade?grade:count(),both,slots);
     }
 };
 }

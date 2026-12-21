@@ -5,12 +5,13 @@ local Plan=require("scripts.plan")
 local T=require("scripts.transport")
 local D=require("scripts.diagnostics")
 local Build=require("scripts.build")
-local C={players={},links={}}
-local snapshots={}
+local Catalog=require("scripts.catalog")
+local C={players={}}
 
 local function request(c,body)
   c.error=nil
-  c.pending=T.begin(c.session,T.stage(c.index,body))
+  c.inlet_plans=nil
+  c.pending=T.begin(c.session,T.stage(c.index,body,c.page_size))
 end
 local function fail(c,message,response,op)
   op=op or c.capturing and "capture" or c.pending and c.pending.operation or c.poll_at and "status" or "form"
@@ -19,7 +20,9 @@ local function fail(c,message,response,op)
     request={settings=c.last_compile and c.last_compile.settings,accept=request.accept}
   end
   local detail=response and response.diagnostic
-  D.record(c.index,op,message,detail,snapshots[c.index] or c.capture_input,request)
+  local info=detail and detail.context and detail.context.details
+  c.inlet_plans=info and info.diagnostics and info.diagnostics.inlet_plans
+  D.record(c.index,op,message,detail,c.snapshot or c.capture_input,request)
   c.capture_input=nil
   c.notice=detail and detail.title
   c.error=c.notice and c.notice.." · "..message or message
@@ -38,23 +41,36 @@ local function require_plan(player,s)
   end
 end
 
--- One capture per imported factory. Export and UDP use the same table,
--- including its measured device catalogue and prototype signature.
-local function snapshot(player,s)
-  require_plan(player,s)
-  if not snapshots[player.index] then snapshots[player.index]=Plan.capture(player,s) end
-  return snapshots[player.index]
+-- The full prototype catalogue is only needed while measuring a plan.
+-- A connected client owns its snapshot. An offline export owns no session.
+local function capture(player,s)
+  local ok,data=pcall(Plan.capture,player,s)
+  Catalog.clear()
+  if not ok then error(data,0) end
+  return data
 end
 function C.export(player,s)
   local tr=Locale.text(player)
   if game.is_multiplayer() then error(tr("导出编译快照仅支持单人游戏。","Compilation snapshots can only be exported in single-player."),0) end
-  local data=snapshot(player,s)
+  require_plan(player,s)
+  local c=C.players[player.index]
+  local data=c and c.snapshot or capture(player,s)
   local path="factorycc/planner-"..data.token.."-"..Build.build..".json"
   helpers.write_file(path,helpers.table_to_json(data),false,player.index)
   return tr("已导出到 script-output/","Exported to script-output/")..path
 end
+function C.drop(index)
+  local c=C.players[index]
+  C.players[index]=nil
+  D.last[index]=nil
+  -- Dropping local state must also work when the backend has already exited.
+  if c and c.session then
+    pcall(request,c,{op="disconnect"})
+  end
+end
 function C.connect(player,s)
   local tr=Locale.text(player)
+  C.drop(player.index)
   local c={index=player.index}
   C.players[player.index]=c
   if game.is_multiplayer() then
@@ -62,72 +78,7 @@ function C.connect(player,s)
     return
   end
   require_plan(player,s)
-  C.links[player.index]={}
   request(c,{op="hello",mod_version=Build.build,game_version=script.active_mods.base})
-  -- Capture and encode while hello is in flight. This also gives a paused
-  -- game a chance to receive the very first reply on the opening click.
-  c.capturing=true
-  c.capture_input={planner=s.packed,mods=script.active_mods}
-  c.prepared=T.stage(c.index,{op="prepare",snapshot=snapshot(player,s)})
-  c.capturing,c.capture_input=nil,nil
-end
-function C.drop(index)
-  D.last[index]=nil
-  snapshots[index]=nil
-  C.players[index]=nil
-end
--- A probe is independent of the compiler's session and transfer. It cannot
--- upload a plan, consume a task slot, or replace a pending compile request.
-local function probe(index)
-  local c=C.players[index]
-  local l=C.links[index] or {build=c and c.backend,cuda=c and c.cuda}
-  C.links[index]=l
-  if c and (c.pending or c.poll_at) then T.pump(c) return end
-  local session=c and c.session or ""
-  if l.pending and l.pending.session==session then
-    -- A click can be the only input frame after an offline backend starts
-    -- while paused. Re-send without losing a reply already in the socket.
-    T.resume(l.pending)
-  else
-    l.pending=T.begin(session,T.stage(index,{op="health"}))
-  end
-  T.pump(l)
-end
-local function heartbeat(index,event)
-  local l=C.links[index]
-  if not l or not l.pending then return end
-  local r=l.pending
-  local reply
-  if event then reply=T.receive(r,event) else reply=T.poll(r) end
-  if not reply then
-    if not event then T.pump(l) end
-    return
-  end
-  l.pending=nil
-  local c=C.players[index]
-  if c and (c.pending or c.poll_at or (c.session or "")~=r.session) then return end
-  if not reply.ok then
-    l.status=reply.kind=="timeout" and "offline" or "unsupported"
-    l.build=nil
-  elseif type(reply.build or reply.version)~="string" or type(reply.busy)~="boolean" or
-      type(reply.cuda)~="boolean" or type(reply.attached)~="boolean" then
-    l.status,l.build="unsupported",nil
-  else
-    l.build,l.cuda=reply.build or reply.version,reply.cuda
-    l.status=reply.build~=Build.build and "mismatch" or reply.busy and "busy" or "online"
-    if c and c.session and (not reply.attached or l.status=="mismatch") then
-      C.players[index]=nil
-      return "expired"
-    end
-  end
-  return true
-end
-function C.monitor(index,event,start)
-  if game.is_multiplayer() then return end
-  local ok,result=pcall(start and probe or heartbeat,index,event)
-  if ok then return result end
-  C.links[index]={status="offline"}
-  return true
 end
 function C.cancel_delivery(index)
   local c=C.players[index]
@@ -229,7 +180,7 @@ local function status(c,p)
     c.last_compile=c.submitting
   end
   if not assessment.passed then
-    D.record(c.index,c.submitting.op,tr("验收未通过","Acceptance failed"),p.diagnostic,snapshots[c.index],
+    D.record(c.index,c.submitting.op,tr("验收未通过","Acceptance failed"),p.diagnostic,c.snapshot,
       {settings=c.last_compile and c.last_compile.settings,accept=c.submitting.accept},assessment)
   else D.last[c.index]=nil end
   c.result=p
@@ -243,49 +194,50 @@ local function finish(player,s,c,p)
   local pending=c.pending
   local op=pending.operation
   c.pending=nil
-  local link=C.links[player.index]
-  if link then
-    if p.kind=="timeout" then link.status="offline"
-    elseif p.kind=="protocol" then link.status="unsupported"
-    elseif p.kind=="busy" then link.status="busy"
-    else link.status="online" end
-  end
+  c.status=p.kind=="timeout" and "offline" or p.kind=="protocol" and "unsupported" or
+    p.kind=="busy" and "busy" or "online"
   if op=="hello" and p.kind~="timeout" then
     local backend=p.build or p.version or p.diagnostic and p.diagnostic.backend
     if type(backend)~="string" then backend=nil end
-    if link then link.build=backend end
+    c.backend=backend
     if p.build~=Build.build and (p.ok or backend or p.kind=="build") then
-      if link then link.status="mismatch" end
+      c.status="mismatch"
       fail(c,tr("构建不匹配。后端 ","Build mismatch. Backend ")..tostring(backend or tr("未知","unknown"))..tr("，Mod ",", mod ")..Build.build..
         tr("。请关闭旧后端，使用与 Mod 同一套构建的程序。",". Close the old backend and start the one packaged with this mod."),p,op)
       return true
     end
   end
   if not p.ok then
-    if p.kind=="timeout" then c.retry=pending end
+    if p.kind=="timeout" and op~="hello" then c.retry=pending end
     if p.kind=="session" then
-      c.form=nil
-      c.result=nil
+      c.form,c.result,c.session,c.snapshot,c.status=nil,nil,nil,nil,"offline"
     end
     fail(c,p.error or tr("本机编译服务拒绝了请求。","The local compiler rejected the request."),p,op)
     return true
   end
   if op=="hello" then
-    if p.page_size~=T.page_size or not p.accepts or not p.guides then
-      if link then link.status="unsupported" end
+    if not T.valid_page_size(p.page_size) or p.page_size~=pending.page_size or not p.accepts or not p.guides then
+      c.status="unsupported"
       error(tr("后端 ","Backend ")..tostring(p.build)..tr(" 与 Mod "," and mod ")..Build.build..tr(" 的协议不匹配。"," use different protocols."),0)
     end
     c.cuda=false
     for _,guide in ipairs(p.guides) do if guide=="cuda" then c.cuda=true end end
-    if link then link.cuda=c.cuda end
+    c.page_size=p.page_size
     T.bind(c,p.game_port,pending.id)
     c.session=check_id(tr,p.session)
     c.backend=p.build
+    c.platform=p.platform
+    c.architecture=p.architecture
     c.accepts=p.accepts
     c.guides=p.guides
+    -- Do not touch prototypes or serialize the factory until the local
+    -- compiler has confirmed the build, protocol and session.
     require_plan(player,s)
-    c.pending=T.begin(c.session,c.prepared)
-    c.prepared=nil
+    c.capturing=true
+    c.capture_input={planner=s.packed,mods=script.active_mods}
+    c.snapshot=capture(player,s)
+    c.capturing,c.capture_input=nil,nil
+    request(c,{op="prepare",snapshot=c.snapshot})
   elseif op=="prepare" then
     check_id(tr,p.snapshot_id)
     if not (p.options and p.settings and p.supplies and p.defaults and p.graph) then

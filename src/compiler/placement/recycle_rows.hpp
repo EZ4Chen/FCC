@@ -4,7 +4,7 @@ namespace physical {
 // A buffered conversion needs two physical taps per recycled material,
 // even for a zero net port. Share those directed belts along the whole
 // row, keeping the same distinct stock readers and metering arms.
-optional<Bank> Mapping::recycleRow(const Row& row,int first,int n,bool narrow)const{
+inline optional<Bank> Mapping::recycleRow(const Row& row,int first,int n,bool narrow)const{
     const auto& m=p.module(row.devices[first]);
     const int z=m.size;
     if(n<2||z<3||m.draw.empty()||!row.via.empty()||!row.suppliers.empty())return {};
@@ -48,7 +48,7 @@ optional<Bank> Mapping::recycleRow(const Row& row,int first,int n,bool narrow)co
         if(!ranges::any_of(p.hw.arms,[&](auto& a){
             return !a.full&&a.covers(reach)&&(!filter||a.filters>0)&&p.hw.beltRate(a,key)+eps>=abs(lot)*m.cap;
         }))return {};
-        auto pick=p.hw.pick(key,lot*m.cap,reach,false,filter);
+        auto pick=p.hw.pick(key,lot*m.cap,reach,filter);
         auto& t=b.tracks.emplace_back(Track{key,-1,2,0,{}});
         t.underArms=bridge&&k==0;
         int x=inner?left+z:left-1-int(outermost);

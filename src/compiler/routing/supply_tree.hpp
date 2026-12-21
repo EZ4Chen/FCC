@@ -1,7 +1,230 @@
 #pragma once
 #include "routing/branch.hpp"
+#include "search/domain.hpp"
 
 namespace physical {
+
+// Choose an aisle from the measured endpoints, not a prescribed number
+// of belts or a machine pitch. Project consumers onto each feasible axis.
+// Between two junctions the router still owns bends, tunnels and grades.
+struct Aisle {
+    int saving=0;
+    vector<ForkSite> sites;
+    int circuit=-1,first=-1;
+    SupplyBranches install(vector<vector<int>>& chains)const{
+        SupplyBranches branches;
+        for(auto& v:sites)branches.emplace(v.track,v);
+        if(sites.size()>1){
+            auto& chain=chains.at(circuit);
+            auto cursor=ranges::find(chain,first);
+            for(auto& v:sites){
+                require(cursor!=chain.end()&&branches.contains(*cursor),"non-contiguous supply bus");
+                *cursor++=v.track;
+            }
+        }
+        return branches;
+    }
+};
+inline void planAisles(const Problem& p,const FactoryState& s,const Board& board,
+                const vector<SupplyCut>& cuts,size_t begin,size_t end,vector<Aisle>& choices){
+    auto a=cuts[begin].a,b=cuts[end-1].b;
+    int serial=0;
+    for(size_t j=begin;j<end;++j){
+        auto& t=s.tracks[cuts[j].track];
+        serial+=distance(cuts[j].a,t.start());
+    }
+    serial+=distance(s.tracks[cuts[end-1].track].end(),b);
+    auto& c=s.circuits[cuts[begin].circuit];
+    auto project=[](Point v,Point axis){return v.x*axis.x+v.y*axis.y;};
+    for(int d=0;d<4;++d){
+        auto along=delta[d],across=delta[(d+1)%4];
+        int span=project(b-a,along);
+        // Input, splitter and onward belt each need their own tile.
+        if(span<3*int(end-begin)-1)continue;
+        // Project only the consecutive withdrawals of this proposed trunk.
+        // Compare to the unmodified serial traversal, and never reorder
+        // across a deposit, a controlled stop or the final downstream leg.
+        vector<size_t> order(end-begin);
+        iota(order.begin(),order.end(),begin);
+        if(c.through||!p.feeds.contains(c.key))
+            ranges::stable_sort(order,{},[&](size_t j){return project(s.tracks[cuts[j].track].start(),along);});
+        int edge=project(Point{s.width-1,s.height-1},across);
+        int lo=min(0,edge)-project(a,across),hi=max(0,edge)-project(a,across);
+        for(int offset=lo;offset<=hi;++offset){
+            Point origin=a+across*offset;
+            int cost=span+abs(offset)+abs(project(b-origin,across));
+            // Neither the Manhattan estimate nor a cheaper fitting strip
+            // proves that a trunk can connect to all of its endpoints.
+            vector<ForkSite> sites;
+            int next=1;
+            for(size_t j=begin;j<end;++j){
+                auto cut=cuts[order[j-begin]];
+                cut.a=a;cut.b=b;
+                auto& t=s.tracks[cut.track];
+                Point head=t.start();
+                ForkGeometry geometry{p,s,board,cut,head,t.heading()};
+                int high=span-1-3*int(end-1-j);
+                if(next>high)break;
+                int at=clamp(project(head-origin,along)-1,next,high);
+                int side=project(head-origin,across)<0?-1:1;
+                bool placed=false;
+                for(int r=0;!placed&&(at-r>=next||at+r<=high);++r){
+                    for(int x:{at-r,at+r}){
+                        if(x<next||x>high)continue;
+                        ForkSite v{cut.track,origin+along*x,d,side,false};
+                        if(!geometry.fits(v))continue;
+                        cost+=distance(v.takeoff(),head);
+                        sites.push_back(v);next=x+3;placed=true;
+                        break;
+                    }
+                }
+                if(!placed)break;
+            }
+            if(sites.size()!=end-begin)continue;
+            // A blocked strip is possible by tunnel, at the cost of
+            // crossing the occupied tiles rather than sharing that aisle.
+            for(int x=1;x<span;++x)cost+=board.wall[board.index(origin+along*x)]!=0;
+            choices.push_back({serial-cost,move(sites),cuts[begin].circuit,cuts[begin].track});
+        }
+    }
+}
+
+// The estimated aisles are priorities, not the domain. A leaf can also use
+// either side of any oriented splitter on the board. Represent these sites
+// by integer coordinates, and charge the same routing trial for a joint
+// installation as for a single installation. Individual routes need not win.
+struct BranchDomain {
+    struct Leaf {
+        int track;
+        vector<ForkSite> preferred;
+    };
+    int width=0,height=0;
+    vector<Leaf> leaves;
+    vector<Aisle> ranked;
+    vector<Aisle> joint;
+    bool leadJoint=false;
+    DecisionProduct product;
+    bool alternate=false,lastDraw=false;
+    bool empty()const{return joint.empty()&&ranked.empty()&&product.done();}
+    // For each direction the trunk needs a cell before and after it.
+    // Its second lane occupies one more row or column. Rank exactly the
+    // in-bounds footprints without building a table per withdrawal.
+    size_t sites(int direction)const{
+        int along=direction%2?width:height,across=width+height-along;
+        return size_t(max(0,along-2))*max(0,across-1)*2;
+    }
+    ForkSite site(int track,size_t k)const{
+        int dir=0;
+        while(dir<4&&k>=sites(dir)){k-=sites(dir);++dir;}
+        require(dir<4,"invalid junction rank");
+        int side=k%2?1:-1;
+        auto other=delta[(dir+side+4)%4];
+        auto cols=width-abs(other.x)-2*abs(delta[dir].x);
+        auto x=int((k/2)%cols)+abs(delta[dir].x)+max(0,-other.x);
+        auto y=int((k/2)/cols)+abs(delta[dir].y)+max(0,-other.y);
+        return {track,{x,y},dir,side,false};
+    }
+    void prepare(const FactoryState& s,const vector<SupplyCut>& cuts){
+        width=s.width;height=s.height;
+        map<int,size_t> axis;
+        for(auto& cut:cuts){
+            axis.emplace(cut.track,leaves.size());
+            leaves.push_back({cut.track});
+        }
+        set<int> covered;
+        for(size_t i=ranked.size();i-->0;){
+            auto& aisle=ranked[i];
+            if(covered.insert(aisle.circuit).second)joint.push_back(aisle);
+            for(auto& site:aisle.sites)leaves.at(axis.at(site.track)).preferred.push_back(site);
+        }
+        if(joint.size()<2)joint.clear();
+        // Continuing trunks have two fixed ends. Elsewhere the first
+        // single proposal is cheaper to probe unless every aisle saves
+        // a detour. Neither ranking removes the other alternative.
+        leadJoint=ranges::all_of(joint,[&](const Aisle& a){
+            return a.saving>0||s.circuits[a.circuit].through;
+        });
+        for(auto& leaf:leaves)product.axis(leaf.preferred.size()+2*(sites(0)+sites(1)));
+    }
+    SupplyBranches at(const vector<size_t>& values)const{
+        SupplyBranches result;
+        for(size_t i=0;i<leaves.size();++i)if(values[i]){
+            auto& leaf=leaves[i];
+            size_t k=values[i]-1;
+            if(k<leaf.preferred.size())result.emplace(leaf.track,leaf.preferred[k]);
+            else result.emplace(leaf.track,site(leaf.track,k-leaf.preferred.size()));
+        }
+        return result;
+    }
+    SupplyBranches take(vector<vector<int>>& chains,mt19937& rng){
+        if(!joint.empty()&&(leadJoint||alternate)){
+            SupplyBranches result;
+            for(auto& aisle:joint)result.merge(aisle.install(chains));
+            joint.clear();
+            return result;
+        }
+        if(!ranked.empty()&&(!alternate||product.done())){
+            auto first=move(ranked.back());
+            ranked.pop_back();alternate=true;
+            return first.install(chains);
+        }
+        alternate=false;
+        lastDraw=!lastDraw&&rng()%2;
+        if(lastDraw)return at(product.draw(rng));
+        if(!product.next())return {};
+        return at(product.value);
+    }
+};
+
+inline BranchDomain proposeBranches(const Problem& p,const FactoryState& prepared,int offset,bool exploreBus){
+    FactoryState s=prepared;
+    auto cuts=supplyCuts(p,s);
+    if(cuts.empty())return {};
+    set<int> leaves;
+    for(auto& cut:cuts){
+        leaves.insert(cut.track);
+        s.tracks[cut.track].leaveOnTap=false;
+    }
+    Board board(p,s);
+    ExitConflicts exits;
+    board.reserve(p,s,&exits,leaves);
+    cuts=supplyCuts(p,s);
+    if(cuts.empty())return {};
+    BranchDomain domain;
+    auto& choices=domain.ranked;
+    for(size_t i=0;i<cuts.size();){
+        size_t end=i+1;
+        while(end<cuts.size()&&cuts[end-1].next==cuts[end].track)++end;
+        auto first=choices.size();
+        planAisles(p,s,board,cuts,i,end,choices);
+        // Equal estimates retain the original axis order when popped.
+        reverse(choices.begin()+first,choices.end());
+        i=end;
+    }
+    // Pop the best proposal first. A longer bus may still be the only
+    // routable one, so keep it behind obstacle-aware single junctions.
+    ranges::stable_sort(choices,{},[&](const Aisle& a){
+        return tuple{a.saving>0,exploreBus&&a.sites.size()>1,a.saving};
+    });
+    if(choices.empty()||choices.back().saving<=0){
+        ranges::stable_sort(cuts,greater<>(),&SupplyCut::potential);
+        auto first=choices.size();
+        set<int> proposed;
+        for(size_t i=0;i<cuts.size();++i){
+            auto& cut=cuts.at((offset+i)%cuts.size());
+            if(proposed.contains(cut.circuit))continue;
+            auto& t=s.tracks[cut.track];
+            auto sites=ForkGeometry{p,s,board,cut,t.start(),t.heading()}.proposals();
+            if(sites.empty())continue;
+            proposed.insert(cut.circuit);
+            for(auto& [_,site]:sites)choices.push_back({0,{site},cut.circuit,cut.track});
+            if(!exploreBus)break;
+        }
+        reverse(choices.begin()+first,choices.end());
+    }
+    domain.prepare(s,cuts);
+    return domain;
+}
 
 // Two rows can form a return loop. Removing either alone pins the other
 // connection to the far side. Cut the entire run between fixed trunk
@@ -10,7 +233,7 @@ struct SupplyRun {
     SupplyCut cut;
     vector<int> tracks;
 };
-vector<SupplyRun> throughRuns(const Problem& p,const FactoryState& s){
+inline vector<SupplyRun> throughRuns(const Problem& p,const FactoryState& s){
     auto cuts=supplyCuts(p,s);
     ranges::sort(cuts,{},[](auto& v){return pair{v.circuit,v.begin};});
     vector<SupplyRun> runs;
@@ -93,7 +316,7 @@ struct TrunkWindow:FrozenWindow {
         return partial;
     }
 
-    void apply(span<const ForkSite> sites,FactoryState& next,Routing& routing)const{
+    void apply(span<const ForkSite> sites,FactoryState& next,Routing& routing,ChannelWork* work)const{
         if(sites.size()!=rows.size())throw Blocked("incomplete trunk decision");
         auto wall=fixed.wall;
         vector<Request> jobs;
@@ -128,7 +351,7 @@ struct TrunkWindow:FrozenWindow {
         Congestion feedback;
         int ok=routeChannels(fixed.w,fixed.n,wall.data(),locks.data(),int(locks.size()),
                  jobs.data(),int(jobs.size()),12,5+8*7,steps.data(),int(steps.size()),ends.data(),stats,
-                 &feedback,nullptr,nullptr,nullptr,p.hw.channels);
+                 &feedback,nullptr,nullptr,nullptr,p.hw.channels,nullptr,{},nullptr,work);
         require(ok!=-3,"trunk route resource error");
         if(ok<0)throw Blocked("trunk routes compete");
         strip(next,routing);
@@ -174,7 +397,7 @@ struct TrunkWindow:FrozenWindow {
 
 // Remove a now empty turn column, retaining the final output belt at
 // the real edge. A crossing, inlet, machine or other fixed entity vetoes it.
-bool closeTurnColumn(const Problem& p,FactoryState& s,Routing& routing){
+inline bool closeTurnColumn(const Problem& p,FactoryState& s,Routing& routing){
     int edge=s.width-1;
     vector<bool> removed(s.assets.size());
     bool any=false;

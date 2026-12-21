@@ -3,8 +3,8 @@
 #include "routing/inventory.hpp"
 namespace physical {
 
-// Green measures stored quantities, red also counts the dedicated return
-// belt. Pole relays can carry multiple materials on each network.
+// Stock normally uses green. Red can also carry return counts or a
+// separate tank reading. Relays share wires only for distinct signals.
 struct ReservePin {
     Point center2;
     double reach;
@@ -14,14 +14,25 @@ struct ReservePin {
     }
 };
 
-map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const map<string,Inventory>& stores){
+// A single threshold goes straight to the machine. Combined predicates
+// consume the same readings at the decider's input, never at its output.
+inline int reserveTarget(const FactoryState& s,int id){
+    int gate=s.controls.at(id).gate;
+    return gate<0?id+1:int(s.machines.size())+1+gate;
+}
+
+inline map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const map<string,Inventory>& stores){
     map<int,ReservePin> pins;
     auto& t=p.hw.tank;
     for(auto& r:p.reserves)for(int id:r.consumers){
         auto& v=p.module(id);
-        pins[id+1]={s.machines[id].origin*2+Point{v.size,v.size},p.hw.circuitReach.at(v.name)};
+        pins[id+1]={s.machines[id].origin*2+v.extent(s.machines[id].turn),v.wire};
     }
     int first=int(s.machines.size())+1;
+    for(auto& [_,control]:s.controls)if(control.gate>=0){
+        auto& a=s.assets.at(control.gate);
+        pins[first+control.gate]={a.p+secondCell(a.p,a.dir)+Point{1,1},p.hw.controlWire};
+    }
     for(auto& [_,v]:stores)for(int id:v.readersAndControls()){
         auto& a=s.assets.at(id-first);
         pins[id]={a.p*2+Point{1,1},v.boxes.contains(id)?p.buffer.wire:p.hw.at(a.name).wire};
@@ -29,7 +40,7 @@ map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const map
     for(auto& [_,v]:stores)for(int id:v.loopPins())if(!v.boxes.contains(id)){
         if(id<first){
             auto& m=p.module(id-1);
-            pins[id]={s.machines[id-1].origin*2+m.extent(s.machines[id-1].turn),p.hw.circuitReach.at(m.name)};
+            pins[id]={s.machines[id-1].origin*2+m.extent(s.machines[id-1].turn),m.wire};
             continue;
         }
         auto& a=s.assets.at(id-first);
@@ -49,7 +60,7 @@ map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const map
 }
 
 using SignalGraph=map<int,set<int>>;
-set<int> connectedPins(const SignalGraph& graph,int start){
+inline set<int> connectedPins(const SignalGraph& graph,int start){
     set<int> result{start};
     vector<int> stack{start};
     while(!stack.empty()){
@@ -60,11 +71,62 @@ set<int> connectedPins(const SignalGraph& graph,int start){
     return result;
 }
 
-void connectReserves(const Problem& p,FactoryState& s){
+// Each connected component can carry one independent value of a given
+// signal. Use the same physical equivalence classes for allocation and
+// verification, including indirect links through relays.
+struct SignalComponents {
+    using Channel=pair<int,int>;
+    map<Channel,int> roots;
+    explicit SignalComponents(const array<SignalGraph,2>& networks){
+        for(int color:{1,2})for(auto& [id,_]:networks[color-1])if(!roots.contains({color,id}))
+            for(int pin:connectedPins(networks[color-1],id))roots[{color,pin}]=id;
+    }
+    Channel channel(int id,int color)const{
+        auto it=roots.find({color,id});
+        return {color,it==roots.end()?id:it->second};
+    }
+    void checkReaders(const Problem& p,const FactoryState& s)const{
+        set<pair<Channel,string>> seen;
+        int first=int(s.machines.size())+1;
+        for(int tank:s.tanks)for(int color:{1,2}){
+            auto& key=s.assets.at(tank).net;
+            if(!seen.emplace(channel(first+tank,color),p.prototype(key)).second)
+                throw Blocked(Conflict::Controls,"ambiguous reserve signal",-1,key);
+        }
+    }
+};
+
+// A gated clock may broadcast T on either input color. Match clocks to
+// components by augmenting paths so an early choice cannot block a later one.
+inline void assignCredits(FactoryState& s,const SignalComponents& bus){
+    map<SignalComponents::Channel,int> owner;
+    auto match=[&](auto&& self,int id,set<int>& visited)->bool{
+        if(!visited.insert(id).second)return false;
+        auto& control=s.controls.at(id);
+        for(int color:{1,2}){
+            auto wire=bus.channel(reserveTarget(s,id),color);
+            auto [it,available]=owner.try_emplace(wire,id);
+            if(available||self(self,it->second,visited)){
+                it->second=id;
+                control.creditWire=color;
+                return true;
+            }
+        }
+        return false;
+    };
+    for(auto& [id,control]:s.controls)if(control.clock&&control.gate>=0){
+        set<int> visited;
+        if(!match(match,id,visited))throw Blocked(Conflict::Controls,"shared clock credit");
+    }
+}
+
+inline void connectReserves(const Problem& p,FactoryState& s){
     if(p.reserves.empty()&&p.retention.empty())return;
     auto stores=inventories(p,s);
     auto pins=reservePins(p,s,stores);
     int first=int(s.machines.size())+1;
+    set<int> privateGreen;
+    for(auto& [_,v]:stores)privateGreen.insert(v.finish.begin(),v.finish.end());
     array<SignalGraph,2> networks;
     auto connect=[&](int start,set<int> pending,const string& key,int color=2){
         auto& graph=networks.at(color-1);
@@ -90,12 +152,19 @@ void connectReserves(const Problem& p,FactoryState& s){
                 for(auto& [b,pin]:pins){
                     if(parent.contains(b)||!pins.at(a).reaches(pin))continue;
                     if(pending.contains(b)){parent[b]={a,b};target=b;break;}
-                    if(b>=first&&p.hw.pole(s.assets[b-first].name)){
+                    // A consumer can still bridge a distant green tank to
+                    // its own gate if green isn't its private pulse line.
+                    bool bridge=color==2&&b<first&&!privateGreen.contains(b)&&
+                        s.controls.contains(b-1)&&pending.contains(reserveTarget(s,b-1));
+                    if(bridge||(b>=first&&p.hw.pole(s.assets[b-first].name))){
                         visit(a,b);
                     }
                 }
             }
-            if(!target)throw Blocked(Conflict::Controls,"reserve signal reach",-1,key);
+            if(!target){
+                auto tile=[&](int id){auto q=pins.at(id).center2;return Point{q.x/2,q.y/2};};
+                throw controlObstruction("reserve signal reach",key,{tile(start),tile(*pending.begin())});
+            }
             for(int node=target;parent.at(node)[0];){
                 auto [a,b]=parent.at(node);
                 node=a;
@@ -107,18 +176,24 @@ void connectReserves(const Problem& p,FactoryState& s){
     };
     for(size_t i=0;i<p.reserves.size();++i){
         auto& r=p.reserves[i];
-        set<int> pending;
-        for(int id:r.consumers)pending.insert(id+1);
-        if(r.release)pending.insert(first+ranges::find(s.circuits,r.fluid,&Circuit::key)->outletPump);
-        connect(first+s.tanks.at(i),move(pending),r.fluid);
+        array<set<int>,2> pending;
+        for(int id:r.consumers)
+            pending[s.controls.at(id).reserves.at(int(i))-1].insert(reserveTarget(s,id));
+        if(r.release)pending[1].insert(first+ranges::find(s.circuits,r.fluid,&Circuit::key)->outletPump);
+        for(int color:{2,1})connect(first+s.tanks.at(i),move(pending[color-1]),r.fluid,color);
     }
     for(auto& [key,v]:stores){
         connect(*v.boxes.begin(),v.readersAndControls(),key);
         if(v.belt||v.pilot)connect(*v.boxes.begin(),v.loopPins(),key,1);
     }
+    if(!s.tanks.empty()){
+        SignalComponents bus(networks);
+        bus.checkReaders(p,s);
+        assignCredits(s,bus);
+    }
 }
 
-void reviewReserves(const Problem& p,const FactoryState& s,const Board& b,set<int>& used){
+inline void reviewReserves(const Problem& p,const FactoryState& s,const Board& b,set<int>& used){
     require(s.tanks.size()==p.reserves.size(),"wrong reserve reader count");
     if(p.reserves.empty()&&p.retention.empty()){require(s.signals.empty(),"unexpected reserve signal");return;}
     auto stores=inventories(p,s);
@@ -130,6 +205,12 @@ void reviewReserves(const Problem& p,const FactoryState& s,const Board& b,set<in
                 graph[z].insert(a).second,
                 "invalid signal wire");
     }
+    SignalComponents bus(networks);
+    bus.checkReaders(p,s);
+    set<SignalComponents::Channel> credits;
+    for(auto& [id,v]:s.controls)if(v.clock&&v.gate>=0)
+        require((v.creditWire==1||v.creditWire==2)&&credits.insert(bus.channel(reserveTarget(s,id),v.creditWire)).second,
+                "overlapping completion credits");
     const auto& graph=networks[1];
     for(auto& [key,v]:stores){
         auto joined=connectedPins(graph,*v.boxes.begin());
@@ -157,11 +238,14 @@ void reviewReserves(const Problem& p,const FactoryState& s,const Board& b,set<in
             require(pipe.name!=p.hw.tank.name,"unverified tank contact");
         });
         require(linked,"disconnected reserve tank");
-        auto joined=connectedPins(graph,id+first);
-        for(int k:r.consumers)require(joined.contains(k+1),"disconnected reserve consumer");
+        for(int k:r.consumers){
+            int color=s.controls.at(k).reserves.at(int(i));
+            require(bus.channel(id+first,color)==bus.channel(reserveTarget(s,k),color),"disconnected reserve consumer");
+        }
         if(r.release){
             auto it=ranges::find(s.circuits,r.fluid,&Circuit::key);
-            require(it!=s.circuits.end()&&it->outletPump>=0&&joined.contains(first+it->outletPump),
+            require(it!=s.circuits.end()&&it->outletPump>=0&&
+                    bus.channel(id+first,2)==bus.channel(first+it->outletPump,2),
                     "disconnected outlet pump");
             tankPorts(p.hw.tank,a.p,a.dir,[&](Point q,int){
                 if(q==it->boundary)throw Blocked("outlet bypass",-1,r.fluid);
@@ -174,7 +258,7 @@ struct FuelGate {
     int reader=-1,refill=-1,machine=-1,burner=-1;
     set<int> outlets;
 };
-map<string,FuelGate> fuelGates(const Problem& p,const FactoryState& s){
+inline map<string,FuelGate> fuelGates(const Problem& p,const FactoryState& s){
     map<string,FuelGate> gates;
     for(auto& [key,rule]:p.localFuel){
         auto& gate=gates[key];
@@ -187,12 +271,12 @@ map<string,FuelGate> fuelGates(const Problem& p,const FactoryState& s){
                 gate.refill=t.taps.front().arm;
                 auto& tap=t.taps.back();
                 auto& m=p.module(tap.machine);
-                if(p.hw.circuitReach.contains(m.name)){
+                if(m.wire>0){
                     auto& at=s.machines[tap.machine];
                     auto reachable=[&](int id){
                         auto& arm=s.assets.at(id);
                         auto d=at.origin*2+m.extent(at.turn)-arm.p*2-Point{1,1};
-                        return .5*hypot(double(d.x),double(d.y))<=min(p.hw.circuitReach.at(m.name),p.hw.at(arm.name).wire)+eps;
+                        return .5*hypot(double(d.x),double(d.y))<=min(m.wire,p.hw.at(arm.name).wire)+eps;
                     };
                     if(reachable(tap.arm)){
                         if(!reachable(gate.refill))throw Blocked("reserve signal reach",-1,key);
@@ -218,7 +302,7 @@ map<string,FuelGate> fuelGates(const Problem& p,const FactoryState& s){
     return gates;
 }
 
-J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& controls){
+inline J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& controls){
     for(auto [a,b,color]:s.signals)wires.push_back({a,color,b,color});
     J rules=J::array();
     for(size_t i=0;i<p.reserves.size();++i){
@@ -227,18 +311,10 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
         int first=int(s.machines.size())+1;
         for(int id:r.consumers){
             ids.push_back(id+1);
-            auto meter=ranges::find(s.quotas,id,&Quota::id);
-            if(meter!=s.quotas.end()){
-                require(meter->reserve==int(i)&&meter->gate>=0,"competing machine controls");
-                meters.push_back({{"machine",id+1},{"gate",first+meter->gate},{"clock",first+meter->credit},
+            auto& control=s.controls.at(id);
+            if(auto& meter=control.clock)
+                meters.push_back({{"machine",id+1},{"gate",first+control.gate},{"clock",first+meter->credit},
                                   {"debit",first+meter->debit},{"supply",first+meter->constant}});
-                continue;
-            }
-            require(!entities.at(id).contains("control_behavior"),"competing machine controls");
-            entities.at(id)["control_behavior"]={
-                {"circuit_enabled",true},
-                {"circuit_condition",{{"first_signal",{{"type","fluid"},{"name",p.prototype(r.fluid)}}},
-                                      {"constant",r.minimum},{"comparator",">"}}}};
         }
         if(!ids.empty())rules.push_back({{"fluid",r.fluid},{"minimum",r.minimum},
                                          {"reader",first+s.tanks[i]},{"consumers",move(ids)}});
@@ -246,7 +322,7 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
         if(r.release){
             auto& c=*ranges::find(s.circuits,r.fluid,&Circuit::key);
             auto& pump=entities.at(first+c.outletPump-1);
-            pump["filter"]=r.fluid;
+            pump["filter"]=p.prototype(r.fluid);
             pump["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
                 {"first_signal",{{"type","fluid"},{"name",p.prototype(r.fluid)}}},{"constant",r.release},{"comparator",">"}}}};
             auto& rule=p.retention.at(r.fluid);
@@ -301,6 +377,11 @@ J emitReserves(const Problem& p,const FactoryState& s,J& entities,J& wires,J& co
         controls.push_back({{"material",key},{"kind","item"},{"minimum",rule.minimum},{"first",rule.first},
                             {"reader",first+gate.reader},{"open_above",rule.minimum},{"outlets",move(outlets)},
                             {"cycle",rule.cycle},{"working",rule.working},{"margin",rule.margin}});
+        controls.back()["refill"]=first+gate.refill;
+        if(gate.burner>=0){
+            controls.back()["burner"]=first+gate.burner;
+            controls.back()["machine"]=gate.machine+1;
+        }
     }
     return rules;
 }

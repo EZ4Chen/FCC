@@ -6,6 +6,10 @@ local MAX_BYTES=16*1024*1024
 local RETRY_TICKS=20
 local ATTEMPTS=6  -- Initial send plus five retries
 
+function T.valid_page_size(value)
+  return type(value)=="number" and value%1==0 and value>0 and value<=T.page_size
+end
+
 local function checksum(data)
   local a,b=1,0
   for i=1,#data do
@@ -30,35 +34,29 @@ local function send(r)
   if r.download then
     wire.pull=r.download.next
   else
-    local first=(r.page-1)*T.page_size+1
+    local first=(r.page-1)*r.page_size+1
     wire.page=r.page
     wire.pages=r.pages
     wire.size=#r.payload
     wire.checksum=r.checksum
-    wire.data=r.payload:sub(first,first+T.page_size-1)
+    wire.data=r.payload:sub(first,first+r.page_size-1)
   end
   r.wire=helpers.table_to_json(wire)
   assert(#r.wire<=4096,tr("本机通信页过长","Local communication page is too large"))
   r.attempts=0
   transmit(r)
 end
-local probe_id=0
-function T.stage(index,body)
+function T.stage(index,body,page_size)
+  page_size=page_size or T.page_size
   local tr=Locale.text(index)
-  local id
-  if body.op=="health" then
-    probe_id=probe_id+1
-    id="h-"..game.ticks_played.."-"..index.."-"..probe_id
-  else
-    storage.cc_request=(storage.cc_request or 0)+1
-    id=game.tick.."-"..index.."-"..storage.cc_request
-  end
+  storage.cc_request=(storage.cc_request or 0)+1
+  local id=game.tick.."-"..index.."-"..storage.cc_request
   local raw=helpers.table_to_json(body)
   if #raw>64*1024*1024 then error(tr("请求超出本机编译服务的传输上限。","Request exceeds the local compiler's transfer limit."),0) end
   local payload=helpers.encode_string(raw)
   if not payload or #payload>MAX_BYTES then error(tr("请求超出本机编译服务的传输上限。","Request exceeds the local compiler's transfer limit."),0) end
   return {id=id,player=index,locale=Locale.code(index),
-    operation=body.op,payload=payload,checksum=checksum(payload),page=1,pages=math.ceil(#payload/T.page_size)}
+    operation=body.op,payload=payload,checksum=checksum(payload),page=1,page_size=page_size,pages=math.ceil(#payload/page_size)}
 end
 function T.begin(session,r)
   r.session=session or ""
@@ -93,7 +91,7 @@ function T.poll(r)
   local tr=Locale.text(r.player)
   if game.ticks_played>=r.deadline then
     if r.attempts>=ATTEMPTS then
-      return {ok=false,kind="timeout",error=tr("未连接本机编译服务。请检查 Steam 启动选项并重启游戏，或检查手动启动的后端和 Lua UDP。","Local compiler not connected. Check Steam launch options and restart the game, or check the manually started backend and Lua UDP.")}
+      return {ok=false,kind="timeout",error=tr("后端未响应。请启动本机 FactoryCC 后端，再重试连接。游戏启动选项需包含 --enable-lua-udp 18434。","No response. Start the local FactoryCC backend and retry. Include --enable-lua-udp 18434 in the game launch options.")}
     end
     transmit(r)
   end
@@ -109,6 +107,13 @@ function T.receive(r,event)
   if type(p)~="table" or p.request~=r.id or p.player~=r.player or p.session~=r.session then return end
   if p.error then return {ok=false,kind=p.kind,error=p.error} end
   if p.v~=T.version then return invalid(r) end
+  -- Retransmitting the final page can meet the original operation in flight.
+  -- Count only unanswered retries. This acknowledgement never commits a result.
+  if p.pending==true and not r.download and r.page==r.pages then
+    r.attempts=1
+    r.deadline=game.ticks_played+RETRY_TICKS
+    return
+  end
   if p.ack then
     if not r.download and r.page<r.pages and p.ack==r.page then
       r.page=r.page+1
@@ -117,9 +122,13 @@ function T.receive(r,event)
     return
   end
   if r.page~=r.pages or p.page~=(r.download and r.download.next or 1) then return end
+  if r.operation=="hello" and not r.download and p.page_size~=nil then
+    if not T.valid_page_size(p.page_size) then return invalid(r) end
+    r.page_size=p.page_size
+  end
   if type(p.size)~="number" or p.size<=0 or p.size>MAX_BYTES
-    or p.pages~=math.ceil(p.size/T.page_size) or type(p.data)~="string"
-    or #p.data~=math.min(T.page_size,p.size-(p.page-1)*T.page_size)
+    or p.pages~=math.ceil(p.size/r.page_size) or type(p.data)~="string"
+    or #p.data~=math.min(r.page_size,p.size-(p.page-1)*r.page_size)
     or type(p.checksum)~="number" then return invalid(r) end
   local d=r.download
   if not d then

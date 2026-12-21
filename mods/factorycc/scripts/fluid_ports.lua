@@ -1,3 +1,4 @@
+local pipeline=require("scripts.pipeline")
 local edges={{0,-1},{1,0},{0,1},{-1,0}}
 local function socket(entity,box,port,tr)
   local turn=entity.direction/4
@@ -10,7 +11,7 @@ local function socket(entity,box,port,tr)
       if v.connection_type==port.connection_type and p and step and p.x==x and p.y==y
          and port.target_position.x==port.position.x+step[1]
          and port.target_position.y==port.position.y+step[2] then
-        return v.connection_category,source.production_type
+        return v.connection_category,source.production_type,source.index
       end
     end
   end
@@ -26,7 +27,7 @@ return function(entity,ports,recipe,tr)
     local filter=entity.get_fluid_filter(i)
     for _,port in ipairs(entity.get_fluid_box_pipe_connections(i)) do
       if port.connection_type=='normal' then
-        local groups,role=socket(entity,box,port,tr)
+        local groups,role,index=socket(entity,box,port,tr)
         local target=port.target_position
         local lo,hi
         if role~='output' then
@@ -41,6 +42,7 @@ return function(entity,ports,recipe,tr)
           end
         end
         ports[#ports+1]={role=role,flow_direction=port.flow_direction,connection_type=port.connection_type,
+          pipeline=port.flow_direction=="input-output" and pipeline(entity.prototype,index) or nil,
           minimum_temperature=lo,maximum_temperature=hi,
           filter=filter and filter.name,index=i,direction=direction,categories=groups,
           x=target.x-entity.position.x+w/2,y=target.y-entity.position.y+h/2}

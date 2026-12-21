@@ -5,6 +5,27 @@ namespace {
 using namespace fcc;
 using namespace fcc::assessment;
 void check(bool ok,const char* message){if(!ok)throw runtime_error(message);}
+void compareRisks(){
+    J a={{"seed",1},{"seconds",60},{"trials",3},{"steady",2},{"truncated",false},{"blocked",0},
+         {"shortage",1},{"spoiled",0},{"pending",0},{"restart",{{"truncated",false},{"restarted",false}}}};
+    auto b=a;
+    b["steady"]=3;
+    check(safer(b,a)&&!safer(a,b)&&!safer(a,a),"lost a strict improvement or broke an economic tie");
+    b["blocked"]=1;
+    check(!safer(b,a)&&!safer(a,b),"extra starts masked blockage");
+    b["steady"]=2;b["restart"]["restarted"]=true;
+    check(!safer(b,a),"restart masked blockage");
+    b["blocked"]=0;
+    check(safer(b,a),"ignored an unambiguous recovery");
+    b["restart"]["truncated"]=true;
+    check(!safer(b,a),"compared partial recovery observations");
+    b.erase("restart");
+    b["shortage"]=0;
+    check(!safer(b,a),"compared missing restart evidence");
+    a.erase("restart");
+    b["seconds"]=30;
+    check(!safer(b,a),"a shorter run hid a shortage");
+}
 void exercise(){
     auto item=[](double in,double out)->J{return {{"kind","item"},{"supply",in},{"demand",out}};};
     J ir={{"optimization",{{"seed",17},{"intensity","quick"}}},{"risk_horizon",200},
@@ -88,6 +109,6 @@ void unloadDuringIdle(){
 }
 }
 int main(){
-    try{exercise();protectedSeed();unloadDuringIdle();return 0;}
+    try{compareRisks();exercise();protectedSeed();unloadDuringIdle();return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

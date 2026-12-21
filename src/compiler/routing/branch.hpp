@@ -4,14 +4,14 @@
 
 namespace physical {
 
-void to_json(J& j,const ForkSite& v){
+inline void to_json(J& j,const ForkSite& v){
     j={{"track",v.track},{"x",v.trunk.x},{"y",v.trunk.y},
        {"dir",v.dir},{"side",v.side},{"reverse",v.reverse}};
     if(v.release>=0)j["release"]=v.release;
     if(v.together>1)j["together"]=v.together;
     if(v.closeEdge)j["close_edge"]=true;
 }
-void from_json(const J& j,ForkSite& v){
+inline void from_json(const J& j,ForkSite& v){
     v={j.at("track"),{j.at("x"),j.at("y")},j.at("dir"),j.at("side"),j.at("reverse"),j.value("release",-1),
        j.value("together",1),j.value("close_edge",false)};
     require(j==J(v)&&v.together>=1&&(!v.closeEdge||v.together>1)&&v.dir>=0&&v.dir<4&&(v.side==-1||v.side==1),"invalid splitter site");
@@ -28,20 +28,23 @@ struct ForkReport {
     int probes=0,legal=0,serial=0,retained=0;
 };
 
-// Build cuts on dedicated external supply trunks only. A grouped input
-// that has several belts still owns a separate tree on each belt. Never
-// duplicate material or redirect a priority outlet to another consumer.
-vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
+// An inlet and a local deposit can both feed a trunk. Only real consumer
+// stations can become leaves. Preserve the order of all injections, the
+// next live connection and the contract of each independent belt.
+inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
     vector<SupplyCut> cuts;
     for(int ci=0;ci<int(s.circuits.size());++ci){
         auto& c=s.circuits[ci];
-        if(c.fluid||c.input<=0||c.output||c.tracks.size()+int(c.through)<2||
+        if(c.fluid||c.output||c.laneSupply||p.retention.contains(c.key)||c.tracks.size()+int(c.through)<2||
            p.hw.belts.at(c.tier).splitter.empty())continue;
-        if(!ranges::all_of(c.tracks,[&](int id){
+        if(ranges::any_of(c.tracks,[&](int id){
             auto& t=s.tracks[id];
-            return t.mate<0&&!t.ordered&&!t.intakeOrder&&t.enterOnTap&&
-                   ranges::all_of(t.taps,[](auto& u){return u.machine>=0&&u.amount<0;});
+            return t.mate>=0||t.ordered||t.sortedStart()||t.intakeOrder||
+                   ranges::any_of(t.taps,[](auto& u){return u.machine<0;});
         }))continue;
+        // A frozen window reprices the withdrawal side only. Internal
+        // injections and their arm loads are negotiated before routing.
+        if(!c.path.empty()&&(!c.input||ranges::any_of(c.tracks,[&](int id){return s.tracks[id].rate()>0;})))continue;
         map<Point,int> index;
         vector<int> cost{0};
         for(int k:c.path){
@@ -54,6 +57,7 @@ vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
             int id=c.tracks[j];
             if(takeoffs.contains(id))continue;
             auto& t=s.tracks[id];
+            if((!c.input&&!j)||!t.enterOnTap||!ranges::all_of(t.taps,[](auto& u){return u.amount<0;}))continue;
             SupplyCut v{ci,id};
             v.a=c.inlet();v.heading=c.inward;
             if(j){
@@ -90,7 +94,10 @@ vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
             cuts.push_back(v);
         }
     }
-    ranges::stable_sort(cuts,greater<>(),&SupplyCut::potential);
+    // Before routing keep the material order, including adjacent withdrawals.
+    // A frozen window instead ranks replacements by the cost of the old path.
+    if(!cuts.empty()&&!s.circuits[cuts.front().circuit].path.empty())
+        ranges::stable_sort(cuts,greater<>(),&SupplyCut::potential);
     return cuts;
 }
 
@@ -100,7 +107,7 @@ struct MovableLeg {
     int job=-1,circuit=-1,begin=0,end=0,src=-1,dst=-1;
     int pressure=0;
 };
-vector<MovableLeg> obstructing(const FactoryState& s,const Routing& routing,const SupplyCut& v){
+inline vector<MovableLeg> obstructing(const FactoryState& s,const Routing& routing,const SupplyCut& v){
     vector<MovableLeg> options(1); // Always try the unchanged surroundings first.
     for(int j=0;j<int(routing.legs.size());++j){
         auto& r=routing.legs[j];
@@ -128,7 +135,7 @@ vector<MovableLeg> obstructing(const FactoryState& s,const Routing& routing,cons
     return options;
 }
 
-void removeBeltAssets(FactoryState& next,Routing& routing,const vector<bool>& removed){
+inline void removeBeltAssets(FactoryState& next,Routing& routing,const vector<bool>& removed){
     // Only belt assets were replaced. All pre-route identifiers
     // (inserters, pipes, reserve grid) precede the first live belt.
     vector<int> remap(next.assets.size()+1);
@@ -285,34 +292,22 @@ struct ForkGeometry {
     }
 };
 
-// Plan from the assigned terminals, before any serial connection, equipment
-// sizing or power cover. Reserving an inlet can move either end of the cut.
-SupplyCut reserveLeaf(const Problem& p,FactoryState& s,Board& board,int id,ExitConflicts& conflicts){
-    auto options=supplyCuts(p,s);
-    auto it=ranges::find(options,id,&SupplyCut::track);
-    if(it==options.end())throw Blocked("invalid supply leaf");
-    auto& t=s.tracks.at(id);
-    t.leaveOnTap=false;
-    board.reserve(p,s,&conflicts,id);
-    auto& c=s.circuits.at(it->circuit);
-    if(it->previous<0)it->a=c.inlet();
-    if(it->next<0)it->b=s.outlet(c)-delta[c.inward];
-    return *it;
-}
-optional<ForkSite> proposeFork(const Problem& p,const FactoryState& prepared,int offset){
-    auto options=supplyCuts(p,prepared);
-    if(options.empty())return {};
-    auto& chosen=options[offset%options.size()];
-    auto s=prepared;
-    Board board(p,s);
-    ExitConflicts conflicts;
-    try{
-        auto cut=reserveLeaf(p,s,board,chosen.track,conflicts);
+inline void reserveBranches(const Problem& p,FactoryState& s,Board& b,const SupplyBranches& sites,ExitConflicts& conflicts){
+    set<int> leaves;
+    auto cuts=supplyCuts(p,s);
+    for(auto& [id,site]:sites){
+        if(id!=site.track||ranges::find(cuts,id,&SupplyCut::track)==cuts.end())throw Blocked("invalid supply leaf");
+        leaves.insert(id);
+        s.tracks.at(id).leaveOnTap=false;
+    }
+    b.reserve(p,s,&conflicts,leaves);
+    if(conflicts.pendingOutlets())return;
+    for(auto& cut:supplyCuts(p,s))if(auto it=sites.find(cut.track);it!=sites.end()){
+        auto& v=it->second;
         auto& t=s.tracks[cut.track];
-        auto sites=ForkGeometry{p,s,board,cut,t.start(),t.heading()}.proposals();
-        if(!sites.empty())return sites.front().second;
-    }catch(const Blocked&){}
-    return {};
+        if(!ForkGeometry{p,s,b,cut,t.start(),t.heading()}.fits(v))throw Blocked("splitter footprint",t.group,t.key);
+        for(auto q:{v.trunk,v.leaf(),v.input(),v.onward(),v.takeoff()})b.wall[b.index(q)]=1;
+    }
 }
 
 struct BranchWindow:FrozenWindow {
@@ -332,7 +327,7 @@ struct BranchWindow:FrozenWindow {
     vector<pair<int,ForkSite>> proposals()const{return geometry().proposals();}
     // Negotiate three new connections and at most one displaced leg.
     // Unchanged belts, pipes, labels and underground resources stay locked.
-    void apply(const ForkSite& v,FactoryState& next,Routing& routing)const{
+    void apply(const ForkSite& v,FactoryState& next,Routing& routing,ChannelWork* work)const{
         if(!geometry().fits(v))throw Blocked("splitter footprint");
         auto wall=fixed.wall;
         for(auto q:{v.trunk,v.leaf(),v.input(),v.onward(),v.takeoff()})wall[fixed.index(q)]=1;
@@ -355,7 +350,7 @@ struct BranchWindow:FrozenWindow {
         vector<Step> steps(4*fixed.n);
         int ok=routeChannels(fixed.w,fixed.n,wall.data(),locks.data(),int(locks.size()),
                  jobs.data(),int(jobs.size()),8,5+8*7,steps.data(),int(steps.size()),ends,stats,
-                 &feedback,nullptr,nullptr,nullptr,p.hw.channels);
+                 &feedback,nullptr,nullptr,nullptr,p.hw.channels,nullptr,{},nullptr,work);
         require(ok!=-3,"branch channel solver resource error");
         if(ok<0)throw Blocked("priority outlet is inaccessible");
         strip(next,routing);

@@ -16,11 +16,13 @@
     "medium-electric-pole": 9,
     "oil-refinery": 9,
     "recycler": 9,
+    "rocket-silo": 9,
     "small-electric-pole": 7.5,
     "steel-furnace": 9,
     "stone-furnace": 9,
     "substation": 18
   },
+  "home": "nauvis",
   "item_stack_sizes": {
     "accumulator": 50,
     "active-provider-chest": 50,
@@ -366,6 +368,15 @@
     "yumako-seed": 10
   },
   "items": {
+    "arithmetic-combinator": {
+      "kind": "arithmetic-combinator",
+      "size": [
+        1,
+        2
+      ],
+      "watts": 1000.0000000000001,
+      "wire": 9
+    },
     "big-electric-pole": {
       "circuit": 32,
       "connections": 5,
@@ -373,21 +384,25 @@
       "qualities": {
         "epic": {
           "circuit": 38,
+          "quality_level": 3,
           "radius": 5,
           "wire": 38
         },
         "legendary": {
           "circuit": 42,
+          "quality_level": 5,
           "radius": 7,
           "wire": 42
         },
         "rare": {
           "circuit": 36,
+          "quality_level": 2,
           "radius": 4,
           "wire": 36
         },
         "uncommon": {
           "circuit": 34,
+          "quality_level": 1,
           "radius": 3,
           "wire": 34
         }
@@ -420,24 +435,28 @@
       "qualities": {
         "epic": {
           "extension": 0.19,
+          "quality_level": 3,
           "rotation": 0.076,
           "watts": 320200,
           "wire": 9
         },
         "legendary": {
           "extension": 0.25,
+          "quality_level": 5,
           "rotation": 0.1,
           "watts": 421000,
           "wire": 9
         },
         "rare": {
           "extension": 0.16000000000000003,
+          "quality_level": 2,
           "rotation": 0.064,
           "watts": 269800,
           "wire": 9
         },
         "uncommon": {
           "extension": 0.13,
+          "quality_level": 1,
           "rotation": 0.052000000000000005,
           "watts": 219400,
           "wire": 9
@@ -451,12 +470,22 @@
       "watts": 169000,
       "wire": 9
     },
+    "constant-combinator": {
+      "kind": "constant-combinator",
+      "size": [
+        1,
+        1
+      ],
+      "watts": 0,
+      "wire": 9
+    },
     "decider-combinator": {
-      "kind": "startup-control",
+      "kind": "decider-combinator",
       "size": [
         1,
         2
       ],
+      "watts": 1000.0000000000001,
       "wire": 9
     },
     "express-loader": {
@@ -515,24 +544,28 @@
       "qualities": {
         "epic": {
           "extension": 0.19,
+          "quality_level": 3,
           "rotation": 0.076,
           "watts": 112220,
           "wire": 9
         },
         "legendary": {
           "extension": 0.25,
+          "quality_level": 5,
           "rotation": 0.1,
           "watts": 147500,
           "wire": 9
         },
         "rare": {
           "extension": 0.16000000000000003,
+          "quality_level": 2,
           "rotation": 0.064,
           "watts": 94580.00000000001,
           "wire": 9
         },
         "uncommon": {
           "extension": 0.13,
+          "quality_level": 1,
           "rotation": 0.052000000000000005,
           "watts": 76940,
           "wire": 9
@@ -581,6 +614,17 @@
       "span": 7,
       "speed": 30
     },
+    "heat-pipe": {
+      "capacity": 1000000000,
+      "gradient": 1,
+      "kind": "heat-pipe",
+      "maximum": 1000,
+      "radius": 1,
+      "size": [
+        1,
+        1
+      ]
+    },
     "inserter": {
       "belt_stack": 1,
       "bulk": false,
@@ -602,24 +646,28 @@
       "qualities": {
         "epic": {
           "extension": 0.0665,
+          "quality_level": 3,
           "rotation": 0.026600000000000002,
           "watts": 28330,
           "wire": 9
         },
         "legendary": {
           "extension": 0.08750000000000002,
+          "quality_level": 5,
           "rotation": 0.035,
           "watts": 37150.00000000001,
           "wire": 9
         },
         "rare": {
           "extension": 0.05600000000000001,
+          "quality_level": 2,
           "rotation": 0.022400000000000003,
           "watts": 23920.000000000004,
           "wire": 9
         },
         "uncommon": {
           "extension": 0.045500000000000006,
+          "quality_level": 1,
           "rotation": 0.0182,
           "watts": 19510,
           "wire": 9
@@ -637,18 +685,22 @@
       "kind": "startup-box",
       "qualities": {
         "epic": {
+          "quality_level": 3,
           "slots": 60,
           "wire": 9
         },
         "legendary": {
+          "quality_level": 5,
           "slots": 80,
           "wire": 9
         },
         "rare": {
+          "quality_level": 2,
           "slots": 51,
           "wire": 9
         },
         "uncommon": {
+          "quality_level": 1,
           "slots": 41,
           "wire": 9
         }
@@ -660,6 +712,58 @@
       "slots": 32,
       "wire": 9
     },
+    "lightning-collector": {
+      "kind": "lightning-attractor",
+      "qualities": {
+        "epic": {
+          "quality_level": 3,
+          "radius": 47.49999940395355
+        },
+        "legendary": {
+          "quality_level": 5,
+          "radius": 62.5
+        },
+        "rare": {
+          "quality_level": 2,
+          "radius": 40.00000059604645
+        },
+        "uncommon": {
+          "quality_level": 1,
+          "radius": 32.499998807907104
+        }
+      },
+      "radius": 25,
+      "size": [
+        2,
+        2
+      ]
+    },
+    "lightning-rod": {
+      "kind": "lightning-attractor",
+      "qualities": {
+        "epic": {
+          "quality_level": 3,
+          "radius": 28.49999964237213
+        },
+        "legendary": {
+          "quality_level": 5,
+          "radius": 37.5
+        },
+        "rare": {
+          "quality_level": 2,
+          "radius": 24.00000035762787
+        },
+        "uncommon": {
+          "quality_level": 1,
+          "radius": 19.499999284744263
+        }
+      },
+      "radius": 15,
+      "size": [
+        1,
+        1
+      ]
+    },
     "loader": {
       "kind": "loader",
       "size": [
@@ -667,6 +771,13 @@
         2
       ],
       "speed": 15
+    },
+    "logistic-robot": {
+      "kind": "logistic-robot",
+      "size": [
+        0,
+        0
+      ]
     },
     "long-handed-inserter": {
       "belt_stack": 1,
@@ -689,24 +800,28 @@
       "qualities": {
         "epic": {
           "extension": 0.095,
+          "quality_level": 3,
           "rotation": 0.038,
           "watts": 40300,
           "wire": 9
         },
         "legendary": {
           "extension": 0.125,
+          "quality_level": 5,
           "rotation": 0.05,
           "watts": 52900,
           "wire": 9
         },
         "rare": {
           "extension": 0.08000000000000002,
+          "quality_level": 2,
           "rotation": 0.032,
           "watts": 34000,
           "wire": 9
         },
         "uncommon": {
           "extension": 0.065,
+          "quality_level": 1,
           "rotation": 0.026000000000000002,
           "watts": 27700,
           "wire": 9
@@ -727,21 +842,25 @@
       "qualities": {
         "epic": {
           "circuit": 15,
+          "quality_level": 3,
           "radius": 6.5,
           "wire": 15
         },
         "legendary": {
           "circuit": 19,
+          "quality_level": 5,
           "radius": 8.5,
           "wire": 19
         },
         "rare": {
           "circuit": 13,
+          "quality_level": 2,
           "radius": 5.5,
           "wire": 13
         },
         "uncommon": {
           "circuit": 11,
+          "quality_level": 1,
           "radius": 4.5,
           "wire": 11
         }
@@ -757,18 +876,22 @@
       "kind": "chest",
       "qualities": {
         "epic": {
+          "quality_level": 3,
           "slots": 91,
           "wire": 9
         },
         "legendary": {
+          "quality_level": 5,
           "slots": 120,
           "wire": 9
         },
         "rare": {
+          "quality_level": 2,
           "slots": 76,
           "wire": 9
         },
         "uncommon": {
+          "quality_level": 1,
           "slots": 62,
           "wire": 9
         }
@@ -791,6 +914,15 @@
         "4": "normal",
         "8": "normal"
       },
+      "pipeline": {
+        "bounds": [
+          -0.2890625,
+          -0.2890625,
+          0.2890625,
+          0.2890625
+        ],
+        "limit": 320
+      },
       "size": [
         1,
         1
@@ -804,6 +936,15 @@
       "links": {
         "0": "normal",
         "8": "underground"
+      },
+      "pipeline": {
+        "bounds": [
+          -0.2890625,
+          -0.2890625,
+          0.2890625,
+          0.19921875
+        ],
+        "limit": 320
       },
       "size": [
         1,
@@ -823,21 +964,25 @@
       "qualities": {
         "epic": {
           "per_tick": 37.99999952316284,
+          "quality_level": 3,
           "watts": 30000,
           "wire": 9
         },
         "legendary": {
           "per_tick": 50,
+          "quality_level": 5,
           "watts": 30000,
           "wire": 9
         },
         "rare": {
           "per_tick": 32.00000047683716,
+          "quality_level": 2,
           "watts": 30000,
           "wire": 9
         },
         "uncommon": {
           "per_tick": 25.999999046325684,
+          "quality_level": 1,
           "watts": 30000,
           "wire": 9
         }
@@ -850,21 +995,25 @@
       "wire": 9
     },
     "requester-chest": {
-      "kind": "startup-box",
+      "kind": "requester",
       "qualities": {
         "epic": {
+          "quality_level": 3,
           "slots": 91,
           "wire": 9
         },
         "legendary": {
+          "quality_level": 5,
           "slots": 120,
           "wire": 9
         },
         "rare": {
+          "quality_level": 2,
           "slots": 76,
           "wire": 9
         },
         "uncommon": {
+          "quality_level": 1,
           "slots": 62,
           "wire": 9
         }
@@ -893,21 +1042,25 @@
       "qualities": {
         "epic": {
           "circuit": 13.5,
+          "quality_level": 3,
           "radius": 5.5,
           "wire": 13.5
         },
         "legendary": {
           "circuit": 17.5,
+          "quality_level": 5,
           "radius": 7.5,
           "wire": 17.5
         },
         "rare": {
           "circuit": 11.5,
+          "quality_level": 2,
           "radius": 4.5,
           "wire": 11.5
         },
         "uncommon": {
           "circuit": 9.5,
+          "quality_level": 1,
           "radius": 3.5,
           "wire": 9.5
         }
@@ -948,24 +1101,28 @@
       "qualities": {
         "epic": {
           "extension": 0.19,
+          "quality_level": 3,
           "rotation": 0.076,
           "watts": 639400,
           "wire": 9
         },
         "legendary": {
           "extension": 0.25,
+          "quality_level": 5,
           "rotation": 0.1,
           "watts": 841000,
           "wire": 9
         },
         "rare": {
           "extension": 0.16000000000000003,
+          "quality_level": 2,
           "rotation": 0.064,
           "watts": 538600,
           "wire": 9
         },
         "uncommon": {
           "extension": 0.13,
+          "quality_level": 1,
           "rotation": 0.052000000000000005,
           "watts": 437800,
           "wire": 9
@@ -983,18 +1140,22 @@
       "kind": "startup-box",
       "qualities": {
         "epic": {
+          "quality_level": 3,
           "slots": 91,
           "wire": 9
         },
         "legendary": {
+          "quality_level": 5,
           "slots": 120,
           "wire": 9
         },
         "rare": {
+          "quality_level": 2,
           "slots": 76,
           "wire": 9
         },
         "uncommon": {
+          "quality_level": 1,
           "slots": 62,
           "wire": 9
         }
@@ -1011,6 +1172,15 @@
         "default"
       ],
       "kind": "tank",
+      "pipeline": {
+        "bounds": [
+          -1.296875,
+          -1.296875,
+          1.296875,
+          1.296875
+        ],
+        "limit": 320
+      },
       "ports": [
         [
           -1,
@@ -1035,18 +1205,22 @@
       ],
       "qualities": {
         "epic": {
+          "quality_level": 3,
           "volume": 47499.99940395355,
           "wire": 9
         },
         "legendary": {
+          "quality_level": 5,
           "volume": 62500,
           "wire": 9
         },
         "rare": {
+          "quality_level": 2,
           "volume": 40000.00059604645,
           "wire": 9
         },
         "uncommon": {
+          "quality_level": 1,
           "volume": 32499.998807907104,
           "wire": 9
         }
@@ -1065,21 +1239,25 @@
       "qualities": {
         "epic": {
           "circuit": 24,
+          "quality_level": 3,
           "radius": 12,
           "wire": 24
         },
         "legendary": {
           "circuit": 28,
+          "quality_level": 5,
           "radius": 14,
           "wire": 28
         },
         "rare": {
           "circuit": 22,
+          "quality_level": 2,
           "radius": 11,
           "wire": 22
         },
         "uncommon": {
           "circuit": 20,
+          "quality_level": 1,
           "radius": 10,
           "wire": 20
         }
@@ -1149,18 +1327,22 @@
       "kind": "startup-box",
       "qualities": {
         "epic": {
+          "quality_level": 3,
           "slots": 30,
           "wire": 9
         },
         "legendary": {
+          "quality_level": 5,
           "slots": 40,
           "wire": 9
         },
         "rare": {
+          "quality_level": 2,
           "slots": 25,
           "wire": 9
         },
         "uncommon": {
+          "quality_level": 1,
           "slots": 20,
           "wire": 9
         }
@@ -1180,5 +1362,23 @@
     "recycler": "2.1.25",
     "space-age": "2.1.25"
   },
-  "schema": "factorycc.hardware.v1"
+  "schema": "factorycc.hardware.v1",
+  "worlds": {
+    "aquilo": {
+      "heating": true
+    },
+    "fulgora": {
+      "heating": false,
+      "lightning": true
+    },
+    "gleba": {
+      "heating": false
+    },
+    "nauvis": {
+      "heating": false
+    },
+    "vulcanus": {
+      "heating": false
+    }
+  }
 }

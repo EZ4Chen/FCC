@@ -6,7 +6,7 @@ namespace physical {
 // spans. Use the same measured distances for the inventory event model.
 struct MixedHop {int id,tiles;Point face;};
 template<class At>
-MixedHop followMixed(const Problem& p,const FactoryState& s,At& at,int id,bool branch){
+inline MixedHop followMixed(const Problem& p,const FactoryState& s,At& at,int id,bool branch){
     auto& a=s.assets.at(id);
     Point exit=branch?a.other():a.p;
     auto dir=delta[a.dir];
@@ -88,7 +88,7 @@ inline J describeCollection(const Problem& p,const FactoryState& s,int first){
 // Neither the proposed order of filters nor the placement grid is evidence
 // that a product can actually reach its declared handoff.
 template<class At,class Supply,class Inside>
-void reviewCollection(const Problem& p,const FactoryState& s,set<int>& used,map<int,Point>& discharge,
+inline void reviewCollection(const Problem& p,const FactoryState& s,set<int>& used,map<int,Point>& discharge,
                       At at,Supply supply,Inside inside){
     auto& grid=s.collection;
     if(grid.sources.empty())return;

@@ -1,0 +1,169 @@
+{
+    "build":  "0.2.7-0-gbb0eb15",
+    "commit":  "bb0eb15f25ff1a6e68ad425801652e1f31892821",
+    "fixture":  "8ED916D6EEC5FDA0293E6FF5CA3146BAAF595CD6BE1C7FAF1678D736E0F8960D",
+    "cases":  {
+                  "fast-input":  {
+                                     "stage":  "verify",
+                                     "outcome":  "success",
+                                     "verified":  true,
+                                     "area":  70,
+                                     "span":  [
+                                                  10,
+                                                  7
+                                              ],
+                                     "entities":  58,
+                                     "bill":  {
+                                                  "assembling-machine-2@normal":  1,
+                                                  "bulk-inserter@normal":  11,
+                                                  "constant-combinator@normal":  5,
+                                                  "express-transport-belt@normal":  22,
+                                                  "express-underground-belt@normal":  12,
+                                                  "fast-underground-belt@normal":  2,
+                                                  "inserter@normal":  1,
+                                                  "medium-electric-pole@normal":  3,
+                                                  "transport-belt@normal":  1
+                                              },
+                                     "variable_us":  null,
+                                     "attempts":  96,
+                                     "valid":  31,
+                                     "unique":  22,
+                                     "routes":  588,
+                                     "expansions":  null,
+                                     "total_ms":  26.804,
+                                     "bounded_routes":  194,
+                                     "bounded_layouts":  null,
+                                     "direct":  0,
+                                     "shared":  0
+                                 },
+                  "transfer-limit":  {
+                                         "stage":  "compile",
+                                         "outcome":  "infeasible",
+                                         "code":  "TRANSFER_CAPACITY",
+                                         "error":  "build across 1 × assembling-machine-2 needs 312.5/s in and 0.0625/s out. The selected inserters require at least 13 perimeter positions, but only 12 are available."
+                                     },
+                  "independent":  {
+                                      "stage":  "verify",
+                                      "outcome":  "success",
+                                      "verified":  true,
+                                      "area":  260,
+                                      "span":  [
+                                                   26,
+                                                   10
+                                               ],
+                                      "entities":  118,
+                                      "bill":  {
+                                                   "assembling-machine-2@normal":  9,
+                                                   "bulk-inserter@normal":  2,
+                                                   "constant-combinator@normal":  2,
+                                                   "fast-inserter@normal":  13,
+                                                   "inserter@normal":  2,
+                                                   "long-handed-inserter@normal":  6,
+                                                   "medium-electric-pole@normal":  6,
+                                                   "transport-belt@normal":  72,
+                                                   "underground-belt@normal":  6
+                                               },
+                                      "variable_us":  1312147863,
+                                      "attempts":  121,
+                                      "valid":  81,
+                                      "unique":  80,
+                                      "routes":  859,
+                                      "expansions":  null,
+                                      "total_ms":  101.793,
+                                      "bounded_routes":  721,
+                                      "bounded_layouts":  null,
+                                      "direct":  4,
+                                      "shared":  0
+                                  },
+                  "shared":  {
+                                 "stage":  "compile",
+                                 "outcome":  "failed",
+                                 "code":  "compile.failed",
+                                 "error":  "Charge equipment does not match the measured port: decider-combinator"
+                             },
+                  "direct":  {
+                                 "stage":  "compile",
+                                 "outcome":  "failed",
+                                 "code":  "compile.failed",
+                                 "error":  "Charge equipment does not match the measured port: decider-combinator"
+                             },
+                  "steam":  {
+                                "stage":  "verify",
+                                "outcome":  "success",
+                                "verified":  true,
+                                "area":  294,
+                                "span":  [
+                                             21,
+                                             14
+                                         ],
+                                "entities":  60,
+                                "bill":  {
+                                             "boiler@normal":  6,
+                                             "constant-combinator@normal":  2,
+                                             "inserter@normal":  6,
+                                             "medium-electric-pole@normal":  6,
+                                             "pipe@normal":  3,
+                                             "pipe-to-ground@normal":  2,
+                                             "steam-engine@normal":  12,
+                                             "transport-belt@normal":  21,
+                                             "underground-belt@normal":  2
+                                         },
+                                "variable_us":  null,
+                                "attempts":  112,
+                                "valid":  54,
+                                "unique":  47,
+                                "routes":  89,
+                                "expansions":  null,
+                                "total_ms":  24.817,
+                                "bounded_routes":  57,
+                                "bounded_layouts":  null,
+                                "direct":  0,
+                                "shared":  0
+                            },
+                  "beacons":  {
+                                  "stage":  "compile",
+                                  "outcome":  "failed",
+                                  "code":  "compile.failed",
+                                  "error":  "Charge equipment does not match the measured port: decider-combinator"
+                              },
+                  "sorting":  {
+                                  "stage":  "verify",
+                                  "outcome":  "success",
+                                  "verified":  true,
+                                  "area":  255,
+                                  "span":  [
+                                               15,
+                                               17
+                                           ],
+                                  "entities":  152,
+                                  "bill":  {
+                                               "bulk-inserter@normal":  22,
+                                               "constant-combinator@normal":  1,
+                                               "express-transport-belt@normal":  94,
+                                               "express-underground-belt@normal":  16,
+                                               "medium-electric-pole@normal":  5,
+                                               "recycler@normal":  1,
+                                               "transport-belt@normal":  4,
+                                               "underground-belt@normal":  2,
+                                               "wooden-chest@normal":  7
+                                           },
+                                  "variable_us":  null,
+                                  "attempts":  114,
+                                  "valid":  59,
+                                  "unique":  49,
+                                  "routes":  3748,
+                                  "expansions":  null,
+                                  "total_ms":  180.04,
+                                  "bounded_routes":  148,
+                                  "bounded_layouts":  null,
+                                  "direct":  0,
+                                  "shared":  0
+                              },
+                  "stable-flags":  {
+                                       "stage":  "prepare",
+                                       "outcome":  "failed",
+                                       "code":  "prepare.failed",
+                                       "error":  "Missing shelf life. Capture a new snapshot for transport-belt"
+                                   }
+              }
+}

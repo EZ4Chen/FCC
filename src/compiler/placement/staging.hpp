@@ -8,44 +8,46 @@ inline optional<Bank> Mapping::stageTransfers(int id,const vector<string>& keys)
     auto& m=p.module(id);
     auto [w,h]=m.dimensions;
     bool radial=m.ejection||m.maturation;
-    if((!radial&&m.size<3)||!p.buffer.slots||p.centralized||p.inventory||feeds.split(id)||
-       !m.draw.empty()||!m.charge.empty()||m.pins.size()!=keys.size())return {};
+    if(!p.canStage(m)||!p.buffer.slots||feeds.split(id)||m.pins.size()!=keys.size())return {};
     struct Lane {string key;double q;Hardware::Pick pick;};
     vector<Lane> boxes,plain;
+    // Each pair needs two lateral approaches on the same face.
+    const array<int,4> length{w,h,w,h};
+    int available=2*(min(w,2)+min(h,2));
     int hands=0;
     for(auto& k:keys){
         double capacity=p.hw.capacity(k,p.maxTier,true);
         double q=graph.rate(p,id,k);
-        if(!q||(p.perish.contains(k)&&!m.maturation)||p.retention.contains(k)||p.entry(k).through||
+        if(!q||(p.perish.contains(k)&&!m.maturation)||
            abs(q+p.boundary.at(k))>eps)return {};
-        auto arm=p.hw.pick(k,q,1,false,m.filtered.contains(k));
+        auto arm=p.hw.pick(k,q,1,m.filtered.contains(k));
         double belt=p.hw.movingRate(*arm.arm,k,q<0?p.maxTier:p.hw.count(),q<0);
         double lane=q<0?capacity:p.hw.lane(k);
         int runs=max(1,int(ceil(abs(q)/min(2*belt,lane)-eps)));
         hands+=runs*int(ceil(abs(q)/(runs*belt)-eps));
-        if(radial?abs(q)<=arm.rate+eps:q>=-capacity-eps){
+        if(radial?abs(q)<=belt+eps:q>=-capacity-eps){
             if(abs(q)>belt+eps)return {};
             plain.push_back({k,q,arm});
             continue;
         }
         int grab=p.hw.hand(*arm.arm,k);
         // Reserve an interaction tick at each end of the half turns.
-        double swing=2*ceil(.5/arm.arm->rotation-eps);
+        double swing=60./arm.arm->swings;
         double transfer=60.*grab/(swing+2);
-        // A chest can always offer a full batch. Size both unloading
-        // arms for the belt advancing between the first and last drop.
-        if(q>0&&arm.arm->bulk)belt=min(belt,60.*grab/(swing+ceil(60.*(grab-1)/lane-eps)));
         int n=int(ceil(abs(q)/min({transfer,2*belt,2*lane})-eps));
-        if(n>8)return {};
+        if(n>available-int(boxes.size()))return {};
         for(int i=0;i<n;++i)boxes.push_back({k,q/n,arm});
     }
-    int perSide=min({w,h,2});
-    if(boxes.empty()||hands<2*(w+h)+int(bool(m.ejection))||int(boxes.size())>4*perSide)return {};
+    if(boxes.empty()||hands<2*(w+h)+int(bool(m.ejection)))return {};
     // Keep the outer positions available for small outputs. Give the
     // busiest remaining belt a second pickup on the free short face.
-    int sides=(int(boxes.size())+perSide-1)/perSide;
+    int sides=0,remaining=int(boxes.size()),free=2*(w+h);
+    while(remaining>0){
+        remaining-=min(2,length[sides]);
+        free-=length[sides++];
+    }
     ranges::stable_sort(plain,{},&Lane::q);
-    if(!radial&&!plain.empty()&&int(plain.size())<=(4-sides)*w&&-plain.front().q>plain.front().pick.rate+eps&&
+    if(!radial&&!plain.empty()&&int(plain.size())<=free&&-plain.front().q>plain.front().pick.rate+eps&&
        abs(plain.back().q)<=p.hw.limit(2,plain.back().key)+eps){
         plain.front().q/=2;
         plain.insert(plain.begin(),plain.front());
@@ -70,15 +72,15 @@ inline optional<Bank> Mapping::stageTransfers(int id,const vector<string>& keys)
     };
     // Pair adjacent chests. Each has an outside and a lateral face. On
     // a single-tile container use one clockwise side tap at each corner.
-    array<int,4> length{w,h,w,h};
     array<Point,4> start{{{0,-1},{w,0},{w-1,h},{-1,h-1}}};
     auto atFace=[&](int f,int x){return Point{pad,pad}+start[f]+delta[(f+1)%4]*x;};
     array<int,4> occupied{};
     auto begin=[&](int f){return (length[f]-1)/2;};
-    for(int j=0;j<int(boxes.size());++j){
+    for(int j=0,f=0;j<int(boxes.size());++j){
         auto& r=boxes[j];
-        int f=j/perSide,offset=begin(f)+occupied[f]++;
-        bool right=perSide==1||j%2;
+        if(occupied[f]==min(2,length[f]))++f;
+        int offset=begin(f)+occupied[f]++;
+        bool right=length[f]==1||occupied[f]==2;
         int side=(f+(right?1:3))%4,reverse=r.q>0?2:0;
         Point hand=atFace(f,offset),box=hand+delta[f];
         int relay=int(b.assets.size());
@@ -107,7 +109,7 @@ inline optional<Bank> Mapping::stageTransfers(int id,const vector<string>& keys)
             if(!limit||abs(r.q)>(farSlots.size()-far)*limit+eps)return {};
             count=max(1,int(ceil(abs(r.q)/limit-eps)));
             r.q/=count;
-            r.pick=p.hw.pick(r.key,r.q,2,false,m.filtered.contains(r.key));
+            r.pick=p.hw.pick(r.key,r.q,2,m.filtered.contains(r.key));
         }
         for(int j=0;j<count;++j){
             auto [f,x]=i<nearSlots.size()?nearSlots[i]:farSlots[far++];

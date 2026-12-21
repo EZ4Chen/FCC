@@ -1,7 +1,13 @@
 #pragma once
+#include "search/permutation.hpp"
 #include "search/arrangement.hpp"
+#include "search/regions.hpp"
+#include "search/partition_domain.hpp"
+#include "search/packing.hpp"
 #include "routing/pressure.hpp"
 #include <functional>
+#include <fcc/model.hpp>
+#include <fcc/cancellation.hpp>
 
 namespace physical {
 
@@ -15,7 +21,7 @@ vector<int> affected(const RouteFeedback& fb){
         if(dst>=0)tracks.push_back(dst);
     };
     if(fb.failure.job>=0)add(fb.failure.job);
-    for(int j:fb.failure.jobs)add(j);
+    for(int j:fb.failure.witness.size()==2?fb.failure.witness:fb.failure.jobs)add(j);
     sort(tracks.begin(),tracks.end());
     tracks.erase(unique(tracks.begin(),tracks.end()),tracks.end());
     return tracks;
@@ -42,18 +48,38 @@ bool flip(Arrangement& plan,const Mapping& m,int id){
 struct RoutePressure {
     struct Stop {int track,group,cost;};
     vector<Stop> stops;
+    set<string> blockedNets;
     vector<pair<int,string>> transfers;
-    struct Leg {Point here,there;int other;};
+    struct Leg {Point here,there;int other;double flow;};
     vector<vector<Leg>> spans;
     vector<Point> ports;
+    struct Post {Point pos;int kind;bool leaf;};
+    vector<Post> posts;
     TransportDemand demand;
-    bool controls=false;
+    bool controls=false,hasBeltRoutes=false;
     int generation=0,version=0;
-    void measure(const Problem& p,const Trial& trial,int round){
+    void measure(const Problem& p,const Trial& trial,int round,const vector<double>& traffic){
         generation=round;version=trial.s.version;
         stops.clear();
         const auto& s=trial.s;
-        controls=!s.meters.empty()||!s.quotas.empty();
+        controls=!s.meters.empty()||!s.controls.empty();
+        posts.clear();
+        if(!trial.wires.empty()){
+            vector<bool> pinned(s.assets.size());
+            for(auto [a,b]:trial.wires)pinned[a]=true;
+            for(auto [a,b,color]:s.signals)for(int id:{a,b})
+                if(id>int(s.machines.size()))pinned.at(id-s.machines.size()-1)=true;
+            for(auto [a,i,b,j]:s.meterWires)pinned.at(a)=pinned.at(b)=true;
+            auto remember=[&](int id){
+                auto& v=s.assets[id];
+                auto* pole=p.hw.pole(v.name);
+                require(pole!=nullptr,"unknown installed pole");
+                posts.push_back({v.p,int(pole-p.hw.poles.data()),!pinned.at(id)});
+            };
+            remember(trial.wires.front()[0]);
+            for(auto edge:trial.wires)remember(edge[1]);
+        }
+        hasBeltRoutes=!trial.routed.legs.empty();
         int total=0;
         for(auto& [key,hits]:trial.routed.contention){
             demand.at(key).conflicts=hits;
@@ -65,12 +91,12 @@ struct RoutePressure {
         // tree has no directed legs and remains a single routing group.
         vector<int> incident(s.tracks.size());
         spans.clear();
-        auto link=[&](int id,int far,Point here,Point there){
+        auto link=[&](int id,int far,Point here,Point there,double flow){
             if(id<0)return;
             int bank=s.tracks.at(id).group;
             if(bank<0||(far>=0&&bank==s.tracks.at(far).group))return;
             if(bank>=int(spans.size()))spans.resize(bank+1);
-            spans[bank].push_back({here,there,far<0?-1:s.tracks.at(far).group});
+            spans[bank].push_back({here,there,far<0?-1:s.tracks.at(far).group,flow});
         };
         for(auto& leg:trial.routed.legs){
             int bill=0;
@@ -79,38 +105,30 @@ struct RoutePressure {
             if(leg.dst>=0)incident[leg.dst]+=bill;
             if(leg.begin<leg.end){
                 auto a=s.assets.at(leg.begin).p,z=s.assets.at(leg.end-1).p;
-                link(leg.src,leg.dst,a,z);link(leg.dst,leg.src,z,a);
+                // The first routed tile may itself be the depositing tap.
+                // Its outgoing flow belongs to this link in both directions
+                // of the geometric estimate, not to the whole material net.
+                double rate=traffic.at(leg.begin);
+                link(leg.src,leg.dst,a,z,rate);link(leg.dst,leg.src,z,a,rate);
             }
         }
-        ports.clear();
+        ports=installedPorts(s);
         for(auto& c:s.circuits){
-            if(c.input){
-                ports.insert(ports.end(),{c.boundary,c.boundary+delta[c.inward],c.inlet()-delta[c.inward],c.inlet()});
-                if(c.through)ports.insert(ports.end(),{s.outlet(c),s.outlet(c)-delta[c.inward]});
-            }
-            if(c.output)ports.insert(ports.end(),{c.boundary,c.boundary-delta[c.inward]});
             int tree=0;
             if(c.fluid)for(int i:c.path)tree+=p.hw.prices.at(s.assets.at(i).name);
             for(int id:c.tracks)stops.push_back({id,s.tracks[id].group,tree+incident[id]});
         }
         ranges::stable_sort(stops,greater<>(),&Stop::cost);
         transfers.clear();
-        if(!s.direct.empty()){
-            set<int> bound;
-            for(auto& arm:s.direct){
-                bound.insert(p.module(arm.flow.from).first);
-                bound.insert(p.module(arm.flow.to).first);
-            }
-            set<string> sources;
-            for(int id:bound)for(auto& pin:p.module(id).pins)if(pin.amount>0)sources.insert(pin.key);
+        {
             set<pair<int,string>> tried;
             for(auto& stop:stops){
                 auto& t=s.tracks[stop.track];
-                if(!stop.cost||t.dir<0||p.boundary.at(t.key)!=0||t.taps.empty())continue;
+                if(!stop.cost||t.dir<0||!p.directMaterial(t.key)||t.taps.empty())continue;
                 auto& u=t.taps.front();
                 if(u.machine<0||u.amount>=0)continue;
                 auto& sink=p.module(u.machine);
-                if(sink.single||sink.pins.size()>3||(!bound.contains(sink.first)&&!sources.contains(t.key)))continue;
+                if(!Netlist::transferable(p,sink))continue;
                 if(tried.emplace(sink.first,t.key).second)transfers.emplace_back(sink.first,t.key);
             }
         }
@@ -154,14 +172,7 @@ struct RoutePressure {
         for(int j=0;j<int(f.poses.size());j++){
             auto base=f.poses[j];
             Point box=m.banks[j].box(base.turn);
-            auto penalty=[&](Point pos){
-                int sum=0;
-                for(auto q:hot){
-                    Point near{clamp(q.x,pos.x,pos.x+box.x-1),clamp(q.y,pos.y,pos.y+box.y-1)};
-                    sum+=max(0,3-distance(near,q));
-                }
-                return sum;
-            };
+            auto penalty=[&](Point pos){return channelPressure(pos,box,hot);};
             int before=penalty(base.pos);
             if(before<=best)continue;
             for(auto step:delta){
@@ -309,7 +320,12 @@ string grouping(const Mapping& m,const BeaconExclusions& avoid){
     ostringstream all;
     all<<key<<hexfloat;
     for(auto& [id,mode]:m.transfers)all<<'!'<<id<<'/'<<mode;
+    for(auto& [id,v]:m.offsets)all<<'+'<<id<<'/'<<v[0]<<'/'<<v[1]<<'/'<<v[2];
     for(auto& [id,mode]:m.faces)all<<'%'<<id<<'/'<<mode;
+    for(auto& [site,rank]:m.siteDomain.used){
+        auto& [kind,id,index]=site;
+        all<<'?'<<kind.size()<<':'<<kind<<'/'<<id<<'/'<<index<<'/'<<rank;
+    }
     for(auto& [id,sites]:avoid)for(auto [x,y]:sites)all<<'^'<<id<<'/'<<x<<'/'<<y;
     for(auto& mod:m.p.modules)for(auto& pin:mod.pins)if(pin.fluid)all<<'~'<<mod.first<<'/'<<pin.slot;
     for(int id=0;id<int(m.feeds.shares.size());++id)
@@ -332,33 +348,26 @@ struct FitResult {
 };
 // Rank a closed batch with the same area, cost and shape comparison used for delivery.
 const FitResult& recommend(const vector<FitResult>& points,const Settings& cfg,const FitResult* anchor=nullptr){
-    auto preference=[&](auto& v){return cfg.preference(v.metrics);};
-    auto best=preference(*ranges::min_element(points,{},preference));
-    if(anchor)best=min(best,preference(*anchor));
-    vector<const FitResult*> pool;
-    vector<fcc::economy::Candidate> options;
-    auto add=[&](const FitResult& v){
-        if(preference(v)!=best)return;
-        pool.push_back(&v);
-        auto& s=v.score;
-        options.push_back({s.bodyArea,s.effort,s.area,s.beacons,v.metrics.value("machine_count",0),cfg.shapeLoss(v.metrics)});
-    };
-    if(anchor)add(*anchor);
-    for(auto& v:points)add(v);
-    return *pool[fcc::economy::select(options).winner];
+    Finalists choices;
+    if(anchor)choices.start(cfg,anchor->score,anchor->metrics);
+    for(size_t i=0;i<points.size();++i)choices.add(cfg,points[i].score,points[i].metrics,i);
+    auto id=choices.winner();
+    return id==Finalists::anchor?*anchor:points.at(id);
 }
-// The observer is borrowed for one synchronous DLL call. Multiple islands
-// may notify concurrently. A stopped host cancels all islands at a trial boundary.
+// The observer is borrowed for one synchronous search. Multiple islands
+// may notify concurrently. No stop request is derived from layout quality.
 struct SearchObserver {
-    int (*notify)(const void*,int,int) noexcept=nullptr;
-    const void* context=nullptr;
+    const fcc::Progress* progress=nullptr;
     int batches=0;
     void update(bool finishedBatch)const{
-        if(notify&&!notify(context,finishedBatch,batches))throw runtime_error("search cancelled");
+        if(!progress)return;
+        fcc::checkStop(progress->stop);
+        if(progress->search)progress->search(finishedBatch,batches);
     }
 };
 // Per-island state stays inside one job. No previous blueprint is consulted.
 // Bank geometry and demand are immutable for the lifetime of Problem.
+struct RemapQueue;
 struct FitWorkspace : SearchWork {
     SearchObserver observer;
     function<J(const J&)> simulate;
@@ -366,14 +375,41 @@ struct FitWorkspace : SearchWork {
     DirectSites::Cache sites;
     using RowKey=tuple<int,bool,int,Partition>;
     map<RowKey,Mapping> banks;
-    struct Rejection {int release;vector<Alternative> moves;};
+    struct Rejection {Blocked cause;bool pending;};
     map<RowKey,Rejection> rejected;
-    int skipped=0;
+    shared_ptr<RemapQueue> remaps;
+    map<string,BoundaryQueue> boundaries;
+    CapacitySearch capacities;
+    int skipped=0,skippedChoices=0,provenSkips=0;
+    int plant=0,start=0;
     int mappings=0,preparations=0,parents=0;
-    bool restart=false;
-    // A checked point from an unfinished branch may seed exploration.
-    // Only closed branches enter the frontier or the delivery archive.
-    optional<FitResult> unfinished;
+    bool restart=false,deepen=false;
+    // A parent retains its generation and version when carried over. Avoid
+    // retesting the same rigid movement after a partial local scan.
+    // Generation/version identify the immutable center in this island.
+    // Include the whole set of target poses, even across a contact chain.
+    using Motion=tuple<int,int,vector<array<int,4>>>;
+    set<Motion> motions;
+    int reusedMoves=0,tileSkips=0;
+    size_t displacementWork=0;
+    // Keep separate continuations for different partial installations.
+    // Progress orders the queue, it never counts as an independent trial
+    // for a different branch or generation.
+    struct Opening {
+        FitResult seed;
+        int missing;
+        BoundaryQueue remaining;
+    };
+    deque<Opening> unfinished;
+    Opening resumeOpening(){
+        auto next=ranges::min_element(unfinished,{},&Opening::missing);
+        auto parent=move(*next);
+        unfinished.erase(next);
+        return parent;
+    }
+    // A fully installed, over-area point is useful for moving the boundary.
+    // It must not compete for the quota of partially sampled legal parents.
+    deque<FitResult> areaRepairs;
     vector<FitResult> front,explorers;
     void offer(const Settings& cfg,const FitResult& r){
         // Keep the preceding generation's starts separate from delivery
@@ -382,11 +418,13 @@ struct FitWorkspace : SearchWork {
         auto dominates=[&](const FitResult& a,const FitResult& b){
             auto x=cfg.preference(a.metrics),y=cfg.preference(b.metrics);
             if(x!=y)return x<y;
-            if(cfg.shapeLoss(a.metrics)>cfg.shapeLoss(b.metrics))return false;
+            auto sa=cfg.shapeLoss(a.metrics),sb=cfg.shapeLoss(b.metrics);
+            if(sa>sb)return false;
             // An extra tower may buy a smaller or less expensive installation.
             if(a.metrics.contains("machine_count")&&a.score.beacons>b.score.beacons)return false;
-            return a.score.effort.comparable(b.score.effort)&&a.score.bodyArea<=b.score.bodyArea&&
-                   a.score.effort.us<=b.score.effort.us&&a.score<=b.score;
+            if(a.score.bodyArea==b.score.bodyArea&&a.score.effort==b.score.effort)
+                return sa<sb||cfg.candidate(a.score,a.metrics).tieBreak()<=cfg.candidate(b.score,b.metrics).tieBreak();
+            return fcc::economy::dominates(a.score.bodyArea,a.score.effort,b.score.bodyArea,b.score.effort);
         };
         for(auto& v:front)if(dominates(v,r))return;
         erase_if(front,[&](auto& v){return dominates(r,v);});
@@ -405,11 +443,24 @@ struct FitWorkspace : SearchWork {
             return ranges::any_of(front,[&](const FitResult& f){
                 auto& a=v.plan;auto& b=f.plan;
                 return v.metrics.at("grouping")==f.metrics.at("grouping")&&a.chains==b.chains&&
-                       a.floor.width==b.floor.width&&a.floor.height==b.floor.height&&a.floor.poses==b.floor.poses;
+                       a.floor.width==b.floor.width&&a.floor.height==b.floor.height&&a.floor.poses==b.floor.poses&&
+                       v.powerEntry==f.powerEntry&&a.decisions(v.forks)==b.decisions(f.forks);
             });
         });
         if(explorers.empty())return {};
-        return recommend(explorers,cfg);
+        const auto& best=recommend(explorers,cfg);
+        if(endpoint)return best;
+        // Delivery already has the shortest installed route. For the second
+        // start, an equally priced body on a tighter routing grid exposes
+        // different edge moves. Keep the economic and shape tradeoffs intact.
+        auto compact=[](const FitResult& v){
+            return pair{v.score.area,v.metrics.at("topology").at("infrastructure").get<int>()};
+        };
+        const FitResult* seed=&best;
+        for(auto& v:explorers)if(v.score.bodyArea==best.score.bodyArea&&v.score.effort==best.score.effort&&
+           cfg.preference(v.metrics)==cfg.preference(best.metrics)&&cfg.shapeLoss(v.metrics)==cfg.shapeLoss(best.metrics)&&
+           compact(v)<compact(*seed))seed=&v;
+        return *seed;
     }
     const Mapping* lastMap=nullptr;
     Arrangement previous;
@@ -419,10 +470,10 @@ struct FitWorkspace : SearchWork {
         auto key=choice;
         // Reserving a different pole does not change the row geometry
         // until a row acquires service strips for that pole's reach.
-        if(key.spaced.empty()&&!key.fluidRows)key.powerPrototype.clear();
+        if(!key.poleGeometry())key.powerPrototype.clear();
         return {depth,opposed,gap,move(key)};
     }
-    const Mapping& rows(const Problem& p,int depth,bool opposed,int gap=2,const Partition& choice={}){
+    const Mapping& rows(const Problem& p,int depth,bool opposed,int gap=2,const Partition& choice={},bool preview=false){
         ++mappings;
         auto key=rowKey(depth,opposed,gap,choice);
         try{
@@ -430,14 +481,15 @@ struct FitWorkspace : SearchWork {
         }catch(const Blocked& e){
             // Only mapping is deterministic before a pose exists. A failed
             // placement, schedule or route must not eliminate this partition.
-            rejected.try_emplace(move(key),e.release,e.alternatives);
+            rejected.try_emplace(move(key),e,preview);
             throw;
         }
     }
     void prepare(const Arrangement& d,const Mapping& m,Trial& trial,int version){
         // Effort changes the router only. Any geometry, assignment or port
         // change invalidates the pre-route resource and shipment accounting.
-        if(lastMap==&m&&previous.variant==d.variant&&previous.expedited==d.expedited&&previous.floor.width==d.floor.width&&
+        if(lastMap==&m&&previous.variant==d.variant&&previous.external==d.external&&previous.internal==d.internal&&
+           previous.expedited==d.expedited&&previous.floor.width==d.floor.width&&
            previous.floor.height==d.floor.height&&previous.floor.poses==d.floor.poses&&previous.chains==d.chains){
             trial.s=prepared;
             trial.s.powerPrototype=d.partition.powerPrototype;
@@ -450,18 +502,75 @@ struct FitWorkspace : SearchWork {
             prepared=trial.s;
         }
     }
-    J statistics()const{
-        return {{"bank_lookups",mappings},{"bank_builds",banks.size()},
-                {"rejected_mappings",rejected.size()},{"skipped_mappings",skipped},
-                {"prepared_hits",preparations},{"parent_hits",parents},
-                {"routes",channels.routed},{"route_hits",channels.reused},
-                {"guide_jobs",guideJobs},{"guide_prunes",guidePrunes},
-                {"worker_us",micros(worker)},{"placement_us",micros(placement)},{"pipes_us",micros(pipe)},
-                {"guide_us",micros(guide)},{"detail_us",micros(detail)},{"equipment_us",micros(equipment)},
-                {"power_us",micros(power)},{"review_us",micros(review)},
-                {"epochs",channels.epochs},{"polished",channels.polished},{"bounded",channels.skipped}};
+    void accumulateInto(J& total)const{
+        SearchWork::accumulateInto(total);
+        J mapping={{"bank_lookups",mappings},{"bank_builds",banks.size()},
+                {"rejected_mappings",rejected.size()},{"skipped_mappings",skipped},{"skipped_choices",skippedChoices},
+                {"prepared_hits",preparations},{"parent_hits",parents},{"proven_skips",provenSkips},
+                {"reused_moves",reusedMoves},{"tile_conflict_skips",tileSkips},{"pose_checks",displacementWork}};
+        for(auto& [k,n]:mapping.items())total[k]=total.value(k,0LL)+n.get<long long>();
     }
 };
+
+Bounds rigidBounds(const Arrangement& d,const Mapping& m,const FactoryState& s){
+    auto fixed=machineBounds(m.p,s);
+    // Cover may slide an arm to open a power site.
+    if(d.grid!=GridPolicy::Cover)
+        for(size_t i=0;i<m.banks.size();++i)for(auto& a:m.banks[i].assets)
+            if(m.p.hw.arm(a.name))fixed.include(m.banks[i].position(d.floor.poses[i],a.p),1);
+    return fixed;
+}
+
+// A side trim translates all banks by the same vector. Internal belt
+// taps stay in the body, whereas the external inlet strip can move.
+// This bound says nothing about a different pose, cover or grouping.
+int trimLowerBound(Bounds fixed,const Arrangement& d,const FactoryState& s){
+    if(d.grid!=GridPolicy::Cover)for(auto& c:s.circuits)if(!c.fluid&&!c.input)
+        for(int id:c.tracks)for(auto& tap:s.tracks.at(id).taps)fixed.include(tap.p,1);
+    return fixed.area();
+}
+
+// Only a proven lower bound on a *finished* body may preempt routing.
+// Review requires each stationary tap and solid outlet on its path. An
+// inlet can move, an opposed outlet can retract, and Cover can slide taps.
+bool boundedLeaf(const Settings& cfg,int limit,const Arrangement& d,const Mapping& m,
+                 const FactoryState& s,const vector<FitResult>& feasible,J& event){
+    auto& p=m.p;
+    // A larger layout can still win a simulation or pass external acceptance
+    // when the smaller one fails. Only the hard area limit survives then.
+    bool areaOnly=cfg.staticRanking&&p.perish.empty()&&!p.stochastic&&!p.sortQualities&&
+                  !p.hw.construction.captured()&&p.hw.variants.empty()&&!p.optimizeBeacons;
+    if(!areaOnly&&s.width*s.height<=limit)return false;
+    auto fixed=rigidBounds(d,m,s);
+    for(auto& c:s.circuits)if(!c.fluid){
+        if(c.output&&!c.input&&!c.through&&!c.opposedOutput){
+            // The tangential lane may move during reservation. The rectangle
+            // between a rigid machine and ANY admissible outlet contains
+            // the projection of that machine onto the admissible interval.
+            auto q=c.boundary;
+            if(c.range.pitch){
+                int lane=laneAt(s.machines.front().origin,c.inward);
+                q=s.edge((c.inward+2)%4,clamp(lane,c.range.lo,c.range.hi));
+            }
+            fixed.include(q,1);
+        }
+        if(d.grid!=GridPolicy::Cover)for(int id:c.tracks)
+            for(auto& tap:s.tracks.at(id).taps)fixed.include(tap.p,1);
+    }
+    int lower=fixed.area();
+    event["area_lower_bound"]=lower;
+    if(lower>limit){event["limit"]=limit;return true;}
+    // Without a price catalog, premium choices or machine filtering,
+    // the rank of a zero-shape witness strictly improves with smaller
+    // area for ANY shared area ideal. A partial bill cannot prove this.
+    if(areaOnly)for(auto& r:feasible)
+        if(r.score.bodyArea<lower&&cfg.preference(r.metrics)==Settings::Rank{0,0}&&cfg.shapeLoss(r.metrics)==0){
+            event["witness"]={r.metrics.at("generation"),r.metrics.at("version")};
+            event["witness_area"]=r.score.bodyArea;
+            return true;
+        }
+    return false;
+}
 
 bool trim(Arrangement& d,const Mapping& m,int edge){
     auto& f=d.floor;
@@ -474,6 +583,7 @@ bool trim(Arrangement& d,const Mapping& m,int edge){
         // actual inlets, outlets and power anchor on the shrunken site.
         if(pose.pos.x<0||pose.pos.y<0||pose.pos.x+b.x>w||pose.pos.y+b.y>h)return false;
     }
+    for(auto& [_,v]:d.supplyForks)v.trunk=v.trunk-Point{edge==3,edge==0};
     f.width=w;f.height=h;
     return true;
 }
@@ -484,37 +594,24 @@ bool trim(Arrangement& d,const Mapping& m,int edge){
 bool packEdge(Arrangement& d,const Mapping& m,int edge,int reserve){
     auto& f=d.floor;
     int n=int(m.banks.size());
-    vector<Point> ext(n);
-    vector<int> wave;
-    vector<bool> pushed(n);
+    set<int> wave;
     Point inward=delta[(edge+2)%4];
-    auto advance=[&](int i){
-        pushed[i]=true;
-        wave.push_back(i);
-        f.poses[i].pos=f.poses[i].pos+inward;
-    };
     for(int i=0;i<n;++i){
         auto& r=f.poses[i];
-        ext[i]=m.banks[i].box(r.turn);
-        Point lo=r.pos,hi=lo+ext[i];
+        Point lo=r.pos,hi=lo+m.banks[i].box(r.turn);
         int gap=array{lo.y,f.width-hi.x,f.height-hi.y,lo.x}[edge];
-        if(gap<=reserve)advance(i);
+        if(gap<=reserve)wave.insert(i);
     }
-    for(size_t k=0;k<wave.size();++k){
-        int i=wave[k];
-        Point a=f.poses[i].pos,b=a+ext[i];
-        for(int j=0;j<n;++j)if(!pushed[j]){
-            Point u=f.poses[j].pos,v=u+ext[j];
-            if(a.x<v.x&&a.y<v.y&&b.x>u.x&&b.y>u.y)advance(j);
-        }
-    }
-    return !wave.empty()&&int(wave.size())<n&&trim(d,m,edge);
+    if(wave.empty()||int(wave.size())==n)return false;
+    BankCells fixed(m,f);
+    if(!fixed.expand(m,f,wave,inward))return false;
+    for(int i:wave)f.poses[i].pos=f.poses[i].pos+inward;
+    return int(wave.size())<n&&trim(d,m,edge);
 }
 
 // This window includes the I/O strips and routing whitespace. The user's
 // area bound applies to the installed body, after routing and power.
-constexpr int gridLimit=300000;
-int siteBudget(const Mapping& m,int cells,int starts,double ratio){
+Point siteEnvelope(const Mapping& m,int cells,int starts,double ratio){
     int rows=0,outputs=0;
     for(auto& [key,q]:m.p.boundary){
         rows+=q>eps;
@@ -531,12 +628,16 @@ int siteBudget(const Mapping& m,int cells,int starts,double ratio){
     double body=cells+max(cells*slack,aisle)+m.p.reserves.size()*tankPitch*tankPitch;
     int width=int(ceil(sqrt(body*ratio)))+(m.p.inventory?4:6);
     int height=max(int(ceil(sqrt(body/ratio))),max(rows,outputs))+2;
-    return min(gridLimit,width*height);
+    return {width,height};
+}
+int siteBudget(const Mapping& m,int cells,int starts,double ratio){
+    auto size=siteEnvelope(m,cells,starts,ratio);
+    return int(min<int64_t>(gridLimit,int64_t(size.x)*size.y));
 }
 
 // Price the spread of withdrawals on the last closed placement. The same
 // splitter computes the new shares, so neither port counts nor rates change.
-bool regroupFeeds(Arrangement& d,const Mapping& m){
+bool regroupFeeds(Arrangement& d,const Mapping& m,const set<string>& focus){
     if(!m.p.centralized||m.feeds.counts.empty()||m.banks.size()!=d.floor.poses.size())return false;
     vector<Point> centers(m.p.owner.size());
     for(int i=0;i<int(m.banks.size());++i){
@@ -549,13 +650,14 @@ bool regroupFeeds(Arrangement& d,const Mapping& m){
     auto order=m.graph.stationOrder();
     int best=0;
     for(auto& [key,count]:m.feeds.counts){
+        if(!focus.empty()&&!focus.contains(key))continue;
         int dir=m.p.entry(key).dir;
         vector<int> ids;
         for(int id:order)if(!m.feeds.get(id,key).empty())ids.push_back(id);
         auto lane=[&](int id){return laneAt(centers[id],dir);};
         if(ranges::is_sorted(ids,{},lane))continue;
         ranges::stable_sort(ids,{},lane);
-        InletPlan next(m.p,m.graph.load,order,key,ids);
+        InletPlan next(m.p,m.graph.load,order,d.partition.inlets,key,ids);
         auto extent=[&](const InletPlan& plan){
             vector<int> lo(count,INT_MAX),hi(count,INT_MIN);
             int divided=0,span=0;
@@ -585,6 +687,9 @@ bool exchangeDirect(Arrangement& d,const Mapping& m,const RoutePressure& pressur
     for(auto& [id,key]:pressure.transfers){
         if(d.partition.directSink==id&&d.partition.directKey==key)continue;
         auto edit=d.partition;
+        edit.handoffs.reset();
+        edit.directOrder.clear();
+        edit.partial=true;
         edit.directSink=id;edit.directKey=key;edit.released.erase(id);
         try{
             Netlist next(m.p,edit);
@@ -594,13 +699,37 @@ bool exchangeDirect(Arrangement& d,const Mapping& m,const RoutePressure& pressur
     }
     return false;
 }
+// A direct hand may force otherwise identical stations into several
+// isolated banks. Compare an unbound row before trimming empty margins.
+int splitReceiver(const Mapping& m){
+    map<int,pair<int,int>> costs;
+    for(auto& b:m.banks)if(!b.direct.empty()){
+        int id=m.p.module(b.direct.front().flow.to).first;
+        auto& [count,waste]=costs[id];
+        ++count;
+        waste+=b.size.x*b.size.y;
+        for(auto& [device,_]:b.devices){
+            auto [w,h]=m.p.module(device).dimensions;
+            waste-=w*h;
+        }
+    }
+    int best=-1,area=0;
+    for(auto& [id,v]:costs)if(v.first>1&&v.second>area){best=id;area=v.second;}
+    return best;
+}
+bool releaseRow(Arrangement& d,int id){
+    if(d.partition.handoffs)return erase_if(*d.partition.handoffs,[&](auto& edge){return get<2>(edge)==id;})>0;
+    if(id<0||!d.partition.released.insert(id).second)return false;
+    if(id==d.partition.directSink){d.partition.directSink=-1;d.partition.directKey.clear();}
+    return true;
+}
 // Rebuild from stable machine identities, including direct-arm loads,
 // shared tracks and flow cuts incident to a changed group.
 string changeGrouping(Arrangement& d,const Mapping& m,const RoutePressure& pressure,int phase){
     if(pressure.version>0){
-        if(phase%2==0&&regroupFeeds(d,m))return "regroup inlets";
+        if(phase%2==0&&regroupFeeds(d,m,pressure.blockedNets))return "regroup inlets";
         if(exchangeDirect(d,m,pressure))return "exchange direct";
-        if(phase%2&&regroupFeeds(d,m))return "regroup inlets";
+        if(phase%2&&regroupFeeds(d,m,pressure.blockedNets))return "regroup inlets";
     }
     vector<int> order;
     vector<bool> seen(m.banks.size());
@@ -642,11 +771,7 @@ string changeGrouping(Arrangement& d,const Mapping& m,const RoutePressure& press
             for(int id:order)if(!m.banks[id].direct.empty()){
                 int consumer=m.banks[id].direct.front().flow.to;
                 int sink=m.p.module(consumer).first;
-                if(sink==d.partition.directSink){
-                    d.partition.directSink=-1;d.partition.directKey.clear();
-                }
-                d.partition.released.insert(sink);
-                return "release direct";
+                if(releaseRow(d,sink))return "release direct";
             }
             break;
         case 3:
@@ -709,7 +834,7 @@ bool spreadRows(Arrangement& next,const vector<FitResult>& feasible,FitWorkspace
     return true;
 }
 
-struct Remap {Arrangement plan;string action;const Mapping* base;};
+struct Remap {Arrangement plan;string action;const Mapping* base;bool transfer=false,repeat=false;};
 
 // Project a changed partition onto the closed factory it came from.
 // Match stable machines, never row numbers. An unchanged row keeps its
@@ -783,9 +908,9 @@ int regroupLocal(Floorplan& floor,const Mapping& before,const Mapping& after){
 struct Neighborhood {
     struct Move {
         int bank;Pose pose;bool displaces;int distanceChange;
-        int neighbor=-1;
-        Pose adjacent{};
-        bool swapSlots=false;
+        vector<pair<int,Pose>> others;
+        bool swapSlots=false,sharePower=false;
+        double workChange=0;
     };
     optional<FitResult> center;
     vector<Move> moves;
@@ -795,37 +920,85 @@ struct Neighborhood {
     void reset(const FitResult& origin){
         center=origin;next=0;complete=false;moves.clear();
     }
+    // Count only leaf poles whose last dependent machine or arm can move
+    // into other installed supply squares. This orders proposals, it never
+    // deletes a pole or rejects a pose. The new grid and wires are solved
+    // and priced again after actual routing.
+    void rankSupply(const Mapping& m,const vector<vector<Point>>& cells){
+        auto& posts=center->pressure.posts;
+        if(posts.size()<2||moves.empty())return;
+        auto& f=center->plan.floor;
+        auto& hw=m.p.hw;
+        auto pole=[&](int i)->const Hardware::Pole&{return hw.poles.at(posts[i].kind);};
+        vector<int> at(f.area(),-1);
+        for(int i=0;i<int(posts.size());++i){
+            auto pos=posts[i].pos;
+            for(int y=0;y<pole(i).size;++y)for(int x=0;x<pole(i).size;++x)
+                at.at((pos.y+y)*f.width+pos.x+x)=i;
+        }
+        // A single consumer served by two poles does not pin either one.
+        auto exclusive=[&](int id,const Pose& pose,auto visit){
+            auto& b=m.banks[id];
+            auto load=[&](Point q,Point size){
+                int only=-1;
+                for(int i=0;i<int(posts.size());++i)if(covers(q,posts[i].pos,pole(i),size)){
+                    if(only>=0)return;
+                    only=i;
+                }
+                visit(only);
+            };
+            for(auto& [device,ref]:b.devices)if(m.p.module(device).electric){
+                auto machine=b.placed(m.p,device,ref,pose);
+                load(machine.origin,m.p.module(device).extent(machine.turn));
+            }
+            for(auto& ref:b.assets)if(hw.poweredPort(ref.name)){
+                auto v=b.placed(m.p,ref,pose);
+                Point extent=Point{1,1}*hw.side(v.name);
+                if(hw.twoTiles(v.name))extent=extent+secondCell(v.p,v.dir)-v.p;
+                load(v.p,extent);
+            }
+        };
+        vector<vector<int>> own(m.banks.size());
+        vector<int> count(posts.size());
+        for(int i=0;i<int(m.banks.size());++i)exclusive(i,f.poses[i],[&](int j){
+            if(j>=0&&posts[j].leaf){own[i].push_back(j);++count[j];}
+        });
+        vector<int> change(posts.size());
+        for(auto& v:moves){
+            if(own[v.bank].empty()&&ranges::none_of(v.others,[&](auto& o){return !own[o.first].empty();}))continue;
+            bool clear=true;
+            vector<int> touched;
+            auto shift=[&](int i,const Pose& pose){
+                for(auto local:cells[i]){
+                    auto q=m.banks[i].position(pose,local);
+                    if(at.at(q.y*f.width+q.x)>=0){clear=false;return;}
+                }
+                for(int j:own[i]){--change[j];touched.push_back(j);}
+                exclusive(i,pose,[&](int j){
+                    if(j<0)clear=false;
+                    else {++change[j];touched.push_back(j);}
+                });
+            };
+            shift(v.bank,v.pose);
+            for(auto& [other,pose]:v.others)if(clear)shift(other,pose);
+            for(int j:touched){
+                if(clear&&count[j]&&count[j]+change[j]==0)v.sharePower=true;
+                change[j]=0;
+            }
+        }
+    }
     void rank(const Mapping& m){
         auto& f=center->plan.floor;
         auto& legs=center->pressure.spans;
-        // Only cells that move rigidly with the bank can rule out a pose.
-        // Terminal clearances, power and paths are rebuilt after the move.
-        vector<vector<Point>> cells(m.banks.size());
-        vector<int> owners(f.area(),-1);
-        for(int i=0;i<int(m.banks.size());++i){
-            auto& b=m.banks[i];
-            auto add=[&](Point q,Point extent){
-                for(int y=0;y<extent.y;++y)for(int x=0;x<extent.x;++x)
-                    cells[i].push_back(q+Point{x,y});
-            };
-            for(auto& [id,v]:b.devices)add(v.origin,m.p.module(id).extent(v.turn));
-            for(auto& v:b.assets){
-                add(v.p,Point{1,1}*m.p.hw.side(v.name));
-                if(m.p.hw.twoTiles(v.name))cells[i].push_back(secondCell(v.p,v.dir));
-            }
-            for(auto& t:b.tracks)for(auto& v:t.taps)add(v.p,{1,1});
-            for(auto local:cells[i]){
-                auto q=b.position(f.poses[i],local);
-                owners.at(q.y*f.width+q.x)=i;
-            }
-        }
+        BankCells fixed(m,f);
+        auto& [cells,owners]=fixed;
         // The two cells of a recorded splitter stay fixed. Ports can
         // move, so use their current positions only to order proposals.
         auto reserve=[&](const ForkSite& site){
             for(auto q:{site.trunk,site.leaf()})owners.at(q.y*f.width+q.x)=int(m.banks.size());
         };
         for(auto& site:center->forks)reserve(site);
-        if(center->plan.supplyFork)reserve(*center->plan.supplyFork);
+        for(auto& [_,site]:center->plan.supplyForks)reserve(site);
         vector<bool> port(f.area());
         for(auto q:center->pressure.ports)port.at(q.y*f.width+q.x)=true;
         for(int step:{1,2,3,0,5,4,6})for(int i=0;i<int(m.banks.size());++i){
@@ -836,45 +1009,30 @@ struct Neighborhood {
             auto hi=v.pos+b.box(v.turn);
             if(v.pos.x<0||v.pos.y<0||hi.x>f.width||hi.y>f.height)continue;
             bool displaces=false;
-            // Moving two touching groups together can free a channel that
-            // neither group can reach alone. Only rigid cells travel. Check
-            // both footprints against the unchanged neighborhood, then let
-            // the normal planner reassign ports, paths, power and controls.
-            int neighbor=-1;
-            Pose adjacent{};
-            auto blocked=[&](int id,Pose pose,bool push){
-                return ranges::any_of(cells[id],[&](Point local){
-                    auto q=m.banks[id].position(pose,local);
-                    if(q.x<0||q.y<0||q.x>=f.width||q.y>=f.height)return true;
-                    int index=q.y*f.width+q.x,owner=owners.at(index);
-                    if(owner!=id&&port.at(index))displaces=true;
-                    if(owner<0||owner==i||owner==neighbor)return false;
-                    if(!push||neighbor>=0||owner>=int(m.banks.size()))return true;
-                    neighbor=owner;
-                    return false;
-                });
-            };
-            if(blocked(i,v,step<4)){++collisions;continue;}
-            if(neighbor>=0){
-                adjacent=f.poses[neighbor];
-                adjacent.pos=adjacent.pos+delta[step];
-                auto edge=adjacent.pos+m.banks[neighbor].box(adjacent.turn);
-                if(adjacent.pos.x<0||adjacent.pos.y<0||edge.x>f.width||edge.y>f.height||
-                   blocked(neighbor,adjacent,false)){++collisions;continue;}
+            set<int> region{i};
+            auto shift=v.pos-old.pos;
+            if(!fixed.expand(m,f,region,shift,step<4?-1:v.turn,&displaces,port)){++collisions;continue;}
+            // Only legs crossing the moving boundary change their length.
+            // The actual circuits, power and routing are rebuilt for the move.
+            Move proposal{i,v,displaces,0};
+            for(int id:region){
+                auto origin=f.poses[id],placed=origin;
+                if(id==i)placed=v;
+                else{
+                    placed.pos=placed.pos+shift;
+                    proposal.others.emplace_back(id,placed);
+                }
+                if(id>=int(legs.size()))continue;
+                int turn=abs(placed.turn-origin.turn);
+                auto& group=m.banks[id];
+                for(auto [here,there,other,flow]:legs[id])if(!region.contains(other)){
+                    auto local=rotateBy(here-origin.pos+corner(group.size,origin.turn),4-origin.turn);
+                    int change=distance(group.position(placed,local),there)-distance(here,there);
+                    proposal.distanceChange+=change+min(turn,4-turn);
+                    proposal.workChange+=change*flow;
+                }
             }
-            // Rotating the terminal changes both its position and the
-            // required belt heading at the end of each incident leg.
-            int turn=abs(v.turn-old.turn);
-            int change=0;
-            if(i<int(legs.size()))for(auto [here,there,other]:legs[i]){
-                if(neighbor>=0&&other==neighbor)continue;
-                auto local=rotateBy(here-old.pos+corner(b.size,old.turn),4-old.turn);
-                change+=distance(b.position(v,local),there)-distance(here,there)+min(turn,4-turn);
-            }
-            if(neighbor>=0&&neighbor<int(legs.size()))
-                for(auto [here,there,other]:legs[neighbor])if(other!=i)
-                    change+=distance(here+delta[step],there)-distance(here,there);
-            moves.push_back({i,v,displaces,change,neighbor,adjacent});
+            moves.push_back(move(proposal));
         }
         // Swap consecutive groups along their common axis. Use their
         // outside edges, so different widths preserve the aisle between
@@ -895,16 +1053,19 @@ struct Neighborhood {
             auto b=f.poses[j];
             Point step=axis?Point{0,1}:Point{1,0};
             Point forward=step*(at(last(j))-at(end)),back=step*(at(a.pos)-at(b.pos));
+            double workChange=0;
             auto savings=[&](int id,Point shift,int mate,Point otherShift){
                 int value=0;
-                if(id<int(legs.size()))for(auto [here,there,other]:legs[id]){
+                if(id<int(legs.size()))for(auto [here,there,other,flow]:legs[id]){
                     if(other==mate&&id==j)continue;
-                    value+=distance(here,there)-distance(here+shift,other==mate?there+otherShift:there);
+                    int saved=distance(here,there)-distance(here+shift,other==mate?there+otherShift:there);
+                    value+=saved;
+                    workChange-=flow*saved;
                 }
                 return value;
             };
-            int benefit=savings(i,forward,j,back)+savings(j,back,i,forward);
-            if(benefit<=0)continue;
+            int benefit=savings(i,forward,j,back);
+            benefit+=savings(j,back,i,forward);
             a.pos=a.pos+forward;b.pos=b.pos+back;
             bool displaces=false;
             auto clear=[&](int id,Pose pose){
@@ -916,17 +1077,20 @@ struct Neighborhood {
                 }
                 return true;
             };
-            if(clear(i,a)&&clear(j,b))moves.push_back({i,a,displaces,-benefit,j,b,true});
+            if(clear(i,a)&&clear(j,b))moves.push_back({i,a,displaces,-benefit,{{j,b}},true,false,workChange});
         }
+        rankSupply(m,cells);
         ranges::stable_sort(moves,{},[](const Move& v){
-            return tuple{v.displaces,v.distanceChange,v.neighbor>=0};
+            return tuple{v.swapSlots&&v.distanceChange>=0&&!v.sharePower,
+                         v.displaces,!v.sharePower,v.distanceChange,v.workChange,v.others.size()};
         });
     }
-    bool propose(const Mapping& m,Arrangement& d,const set<string>& seen,int& bank,string& action,bool& rebuild){
+    bool propose(const Mapping& m,Arrangement& d,const set<string>& seen,int& bank,string& action,bool& rebuild,
+                 FitWorkspace& cache){
         if(moves.empty())rank(m);
         // Sample the best one-group move at each new center before
         // committing to a change of both scheduling and geometry.
-        if(!next)for(size_t j=0;j<moves.size();++j)if(moves[j].neighbor<0){
+        if(!next)for(size_t j=0;j<moves.size();++j)if(moves[j].others.empty()){
             auto& v=moves[j];
             auto plan=center->plan;
             plan.floor.poses[v.bank]=v.pose;
@@ -936,15 +1100,27 @@ struct Neighborhood {
         }
         while(next<moves.size()){
             auto& v=moves[next++];
-            bank=v.bank;d=center->plan;
-            auto& pose=d.floor.poses[bank];
-            action=pose.turn==v.pose.turn?"shift bank":"rotate bank";
+            auto plan=center->plan;
+            auto& pose=plan.floor.poses[v.bank];
+            bool rotateBank=pose.turn!=v.pose.turn;
             pose=v.pose;
-            rebuild=v.neighbor>=0;
-            if(rebuild){
-                d.floor.poses[v.neighbor]=v.adjacent;
-                action=v.swapSlots?"swap adjacent banks":"shift adjacent banks";
-            }else if(seen.contains(d.decisions(center->forks).dump()))continue;
+            vector<array<int,4>> poses{{v.bank,pose.pos.x,pose.pos.y,pose.turn}};
+            if(!v.others.empty()){
+                for(auto& [id,target]:v.others){
+                    plan.floor.poses[id]=target;
+                    poses.push_back({id,target.pos.x,target.pos.y,target.turn});
+                }
+                ranges::sort(poses);
+            }else if(seen.contains(plan.decisions(center->forks).dump()))continue;
+            FitWorkspace::Motion motion{center->metrics.at("generation"),center->metrics.at("version"),move(poses)};
+            if(!cache.motions.insert(motion).second){++cache.reusedMoves;continue;}
+            // A duplicate must not leave the next boundary visit with
+            // a stale bank or a request to rebuild the station order.
+            d=move(plan);
+            bank=v.bank;
+            rebuild=!v.others.empty();
+            action=rebuild?(v.swapSlots?"swap adjacent banks":"shift adjacent banks"):
+                           (rotateBank?"rotate bank":"shift bank");
             ++tested;
             complete=next==moves.size();
             return true;
@@ -986,7 +1162,7 @@ optional<Remap> changeCover(const Arrangement& d,const Mapping& m,const Trial& t
             }
             for(auto& [id,machine]:b.devices){
                 auto& mod=m.p.module(id);
-                if(mod.beacon!=a.beacon||!illuminates(a.p,tower,machine.origin,mod.size))continue;
+                if(mod.beacon!=a.beacon||!illuminates(a.p,tower,machine.origin,mod.extent(machine.turn)))continue;
                 auto offset=a.p-machine.origin;
                 auto candidate=tuple{!groups.empty()&&!groups.contains(i),cost,id,offset.x,offset.y};
                 if(!site||candidate<*site)site=candidate;
@@ -1006,31 +1182,156 @@ optional<Remap> changeCover(const Arrangement& d,const Mapping& m,const Trial& t
 // its parent's other choices, so two independent changes can coexist.
 struct RemapQueue {
     deque<Remap> pending;
-    // One ticket per combination. Repacking with another aisle width
-    // must not consume the tickets for the next independent decision.
-    set<Topology> queued;
-    int limit,offset;
+    optional<Remap> packing;
+    // A packing proposal does not advance the exhaustive partition cursor.
+    // Remapping discards the pose but keeps every decision copied below.
+    // Topology is only a scheduling preference. Equal families can have
+    // different successors, even when the installed hands are identical.
+    using Key=tuple<int,bool,int,Partition,bool,set<string>>;
+    static Key key(const Arrangement& d){
+        return {d.depth,d.opposed,d.gap,d.partition,d.batchInputs,d.expedited};
+    }
+    set<Key> queued;
+    set<pair<Key,GridPolicy>> packed;
+    optional<Remap> footprint(const Mapping& m,const Arrangement& base,double aspect,int openingSpan=0){
+        auto next=splitLongBanks(m,base,aspect,openingSpan);
+        if(!next||!packed.emplace(key(*next),next->grid).second)return {};
+        return Remap{move(*next),"split by footprint",nullptr};
+    }
+    int offset=0;
+    set<Key> expanded;
+    set<tuple<Key,vector<int>,SiteChoices,vector<Mapping::CoverSite>>> opened;
+    optional<vector<Handoff>> handoffs;
+    bool parallelHandoff=false;
+    deque<PartitionDomain> domains;
+    size_t proposed=0,taken=0;
+    bool lastDraw=false;
+    mt19937 rng;
+    void open(const Problem& p,const Arrangement& d,const InletPlan::Ranges& ranges,
+              const vector<int>& boundaries,const SiteChoices& sites,const vector<Mapping::CoverSite>& towers={}){
+        if(!handoffs){
+            handoffs.emplace();
+            SiteDomain order;
+            if(p.limit>1)for(auto& [edge,q]:handoffFlows(p,Netlist::transferable,order)){
+                handoffs->push_back(edge);
+                auto& [key,id,_]=edge;
+                parallelHandoff|=q>p.moves.peak(p.hw.stackCap(key),p.module(id).filtered.contains(key))+eps;
+            }
+            if(!order.last.empty())domains.push_back(PartitionDomain::permutations(p,d,order.last));
+        }
+        auto add=[&](const SiteChoices& local,const vector<Mapping::CoverSite>& covers){
+            PartitionDomain domain(p,d,ranges,boundaries,local,*handoffs,covers);
+            if(domain.done()||!opened.emplace(key(domain.root),domain.gaps,local,covers).second)return;
+            if(domain.preferGraph||(!domain.edges.empty()&&(parallelHandoff||p.hw.limit(1)<=0))){
+                auto graph=domain.root;
+                PartitionDomain::bind(graph,set<Handoff>(domain.edges.begin(),domain.edges.end()));
+                if(queued.insert(key(graph)).second)pending.push_front({move(graph),"join direct graph",nullptr});
+            }
+            // A belt-only graph has its own set of row boundaries. Open it
+            // once instead of doubling every nonempty edge assignment.
+            if(!domain.edges.empty()){
+                auto belts=domain.root;
+                PartitionDomain::bind(belts,{});
+                if(queued.insert(key(belts)).second)pending.push_back({move(belts),"independent belts",nullptr,false,true});
+            }
+            domains.push_back(move(domain));
+        };
+        if(d.partition.feedOrder.empty()&&d.partition.sites.empty())add({},{});
+        if(!sites.empty()||!towers.empty())add(sites,towers);
+    }
+    // Rotate complete domains, keeping continuation separate from greedy
+    // proposals. Even a blocked root and an already tried first edit leave
+    // all joint assignments reachable. Draws do not consume ordered values.
+    void advance(const Problem& p){
+        while(!domains.empty()){
+            auto domain=move(domains.front());domains.pop_front();
+            auto& cursor=domain.product;
+            bool random=!lastDraw&&rng()%2;
+            lastDraw=random;
+            Arrangement next;
+            bool fresh=false;
+            do{
+                if(random)next=domain.at(cursor.draw(rng));
+                else if(!domain.next(next))break;
+                random=false;
+                if(domain.reorder){
+                    auto subsets=PartitionDomain::reorderEdges(p,next);
+                    fresh=queued.insert(key(next)).second;
+                    if(fresh&&!subsets.done())domains.push_back(move(subsets));
+                }else fresh=queued.insert(key(next)).second;
+            }while(!fresh);
+            if(!domain.done())domains.push_back(move(domain));
+            if(!fresh)continue;
+            ++proposed;
+            auto action=!next.partition.avoid.empty()?"change beacon sites":
+                        !next.partition.sites.empty()?"change local site":
+                        next.partition.handoffs?"enumerate direct graph":next.partition.cuts.empty()?"enumerate inlets":
+                        next.partition.inlets.empty()?"enumerate row cuts":"joint row cuts and inlets";
+            pending.push_front({move(next),action,nullptr});
+            return;
+        }
+    }
+    set<Topology> families;
     // A beacon conflict refines the existing cover branch. It must
     // never evict an untried face, transfer or socket decision.
     optional<Remap> cover;
-    bool empty()const{return pending.empty();}
-    Remap take(){
+    // Use actual failed endpoints. Promote the smallest change to the
+    // failing material while retaining the direct connections of this plan.
+    void focus(const Partition& from,const set<string>& nets){
+        if(nets.empty())return;
+        auto rank=[&](const Remap& option){
+            auto& next=option.plan.partition;
+            if(next.partial!=from.partial||next.released!=from.released||
+               next.directSink!=from.directSink||next.directKey!=from.directKey)return INT_MAX;
+            int changes=0,hits=0;
+            for(auto& [key,n]:next.inlets){
+                auto old=from.inlets.find(key);
+                if(old!=from.inlets.end()&&old->second==n)continue;
+                ++changes;
+                hits+=nets.contains(key);
+            }
+            return hits?changes-hits:INT_MAX;
+        };
+        auto best=ranges::min_element(pending,{},rank);
+        if(best!=pending.end()&&rank(*best)<INT_MAX)rotate(pending.begin(),best,best+1);
+    }
+    bool empty(const Problem& p){
+        if(pending.empty())advance(p);
+        return pending.empty();
+    }
+    map<int,string> initialTransfers;
+    map<int,set<string>> visitedTransfers;
+    bool changed(const pair<const int,string>& item)const{
+        auto it=initialTransfers.find(item.first);
+        return it==initialTransfers.end()||it->second!=item.second;
+    }
+    Remap take(const Problem& p){
+        // Complete the first visit of each queued interface family before
+        // alternating repeated contexts with the implicit domain.
+        if(pending.front().repeat&&taken++%2&&!domains.empty())advance(p);
         auto request=move(pending.front());
+        for(auto& item:request.plan.partition.transfers)if(changed(item))visitedTransfers[item.first].insert(item.second);
         pending.pop_front();
         return request;
     }
     void expand(const Arrangement& d,const vector<Alternative>& moves,bool blocked){
-        if(moves.empty())return;
-        queued.insert(d.partition);
+        if(moves.empty()||!expanded.insert(key(d)).second)return;
+        if(queued.empty())initialTransfers=d.partition.transfers;
+        queued.insert(key(d));
+        families.insert(d.partition);
         size_t inserted=0;
-        for(size_t i=0;i<moves.size()&&inserted<size_t(limit);++i){
-            if(!blocked&&pending.size()>=size_t(limit))break;
-            auto& [id,mode,kind,slots]=moves[(i+(blocked?0:offset))%moves.size()];
+        for(size_t i=0;i<moves.size();++i){
+            auto& [id,mode,kind,slots,inlets,contact]=moves[(i+(blocked?0:offset))%moves.size()];
             Arrangement next;
             next.depth=d.depth;next.opposed=d.opposed;next.gap=d.gap;next.batchInputs=d.batchInputs;
             next.expedited=d.expedited;
             next.partition=d.partition;
-            if(kind==Alternative::Sockets){
+            if(kind==Alternative::Offset){
+                if(contact)next.partition.offsets[id]=*contact;
+                else next.partition.offsets.erase(id);
+            }else if(kind==Alternative::Inlets){
+                next.partition.inlets=inlets;
+            }else if(kind==Alternative::Sockets){
                 if(slots.empty())next.partition.sockets.erase(id);
                 else next.partition.sockets[id]=slots;
             }else{
@@ -1038,63 +1339,174 @@ struct RemapQueue {
                 if(mode.empty())field.erase(id);
                 else field[id]=mode;
             }
-            if(!queued.insert(next.partition).second)continue;
-            if(pending.size()>=size_t(limit)){
-                queued.erase(pending.back().plan.partition);
-                pending.pop_back();
-            }
-            auto action=kind==Alternative::Sockets?"change fluid sockets":kind==Alternative::Faces?"change machine faces":"change transfer";
-            pending.insert(blocked?pending.begin()+inserted:pending.end(),Remap{move(next),action,nullptr});
+            auto context=key(next);
+            if(queued.contains(context))continue;
+            bool novel=!families.contains(next.partition);
+            queued.insert(move(context));
+            families.insert(next.partition);
+            auto action=kind==Alternative::Offset?"change direct contact":kind==Alternative::Inlets?"regroup inlets":
+                kind==Alternative::Sockets?"change fluid sockets":kind==Alternative::Faces?"change machine faces":"change transfer";
+            auto at=blocked?pending.begin()+inserted:novel?
+                ranges::find_if(pending,[](auto& r){return r.repeat;}):pending.end();
+            pending.insert(at,Remap{move(next),action,nullptr,kind==Alternative::Transfer,!blocked&&!novel});
             ++inserted;
         }
+        if(blocked||pending.empty()||visitedTransfers.empty())return;
+        // Keep failure-directed edits first. Within a run of discretionary
+        // transfers, visit independent devices before more modes on one device.
+        // Combine their observed alternatives while there is still a sample.
+        auto end=ranges::find_if(pending,[](const Remap& r){return !r.transfer;});
+        auto rank=[&](const Remap& request){
+            int known=0;
+            for(auto& item:request.plan.partition.transfers)if(changed(item)){
+                auto it=visitedTransfers.find(item.first);
+                if(it==visitedTransfers.end())return 1;
+                if(!it->second.contains(item.second))return 2;
+                ++known;
+            }
+            return known>1?0:2;
+        };
+        auto next=ranges::min_element(pending.begin(),end,{},rank);
+        if(next!=end)rotate(pending.begin(),next,next+1);
     }
 };
+
+constexpr unsigned startStride=0x9e3779b9u;
+unsigned startSeed(const Settings& cfg,int island,int generation){
+    return unsigned(cfg.seed)+startStride*unsigned(island+64*generation);
+}
+
+// Derive row decisions independently of floor placement. Looking at the
+// first set of envelopes must not advance the original random stream.
+void seedRows(Arrangement& d,const Problem& p,const Settings& cfg,int island,mt19937& rng,
+              int starts=1,bool dense=false,bool varyCover=false,bool hasLeader=false){
+    d.batchInputs=!p.limitedInputs.empty();
+    unsigned draw=rng();
+    int span=p.limit/4+1;
+    d.depth=p.centralized&&starts==1?p.limit:p.limit-int(draw%span);
+    if(cfg.aspect||(!hasLeader&&starts>cfg.samples)){
+        // The selected limit is inclusive at BOTH ends. After
+        // repeated misses also explore the whole interval on
+        // unshaped sites, instead of only the longest quarter.
+        int cut=(island+starts-1)%4;
+        d.depth=1+((p.limit-1)*(3-cut)+1)/3;
+    }
+    d.opposed=starts%4!=0;
+    d.partition.partial=p.modules.size()>1&&(island+starts)%2==1&&
+        ranges::any_of(p.modules,[&](auto& receiver){
+            return Netlist::transferable(p,receiver)&&ranges::any_of(receiver.pins,[&](auto& pin){
+                return pin.amount<0&&!pin.fluid&&p.directMaterial(pin.key);
+            });
+        });
+    d.partition.beaconRows=!p.beacons.empty()&&d.opposed&&(cfg.shareBeacons!=varyCover);
+    d.partition.fluidRows=(island+starts)%2==1&&ranges::any_of(p.modules,[&](auto& m){
+        return Mapping::fluidReceiver(p,m);
+    });
+    if(d.partition.fluidRows&&starts==1)d.depth=p.limit;
+    d.partition.headerInlet=d.partition.fluidRows&&(island+starts)%4==1;
+    d.partition.balanced=p.hw.adjustable?(dense||island%2==1||starts>1):(dense&&island%2==1);
+    if(p.hw.adjustable&&(dense||island%2==1||starts%3==2)){
+        for(auto& row:p.modules)if(row.pins.size()>=2&&row.pins.size()<=min(size_t(3),size_t(row.size))&&
+            row.draw.empty()&&ranges::none_of(row.pins,[](auto& pin){return pin.fluid;}))
+            d.partition.gathered.insert(row.first);
+    }
+    d.partition.tailQuota=p.quota&&starts%2==1;
+    d.gap=p.inventory&&starts%2==1?1:2;
+    if(p.inventory&&starts%3==1)d.gap=0;
+    if(dense)d.gap=p.inventory?0:1;
+}
 
 // A remap and each parent start their own refinement. Visits share one
 // per-generation trial counter and decision set, never another row's samples.
 void refine(const Problem& p,const Settings& cfg,int limit,int island,int generation,FitWorkspace& cache,
             const FitResult* parent,int& version,set<string>& seen,Batch& result,int waiting,
-            const Remap* request=nullptr,bool explore=false,bool varyCover=false,RemapQueue* choices=nullptr){
+            const Remap* request=nullptr,bool explore=false,bool varyCover=false,RemapQueue* choices=nullptr,
+            bool anotherAreaParent=false,const string& resume={},FitWorkspace::Opening* continuation=nullptr){
     const int first=version;
     int startVersion=first,branch=result.branches++;
     bool repriced=false,repacked=request!=nullptr;
-    string structure;
+    string structure=resume;
     Neighborhood neighborhood;
     bool scanning=false;
     int stop=cfg.passes;
+    int scanLimit=cfg.passes;
+    int trimStop=cfg.passes;
+    bool fixedExcess=false;
     // A different transfer topology needs its own sample set. Reserve a
     // share of this batch even if the original mapping never routes.
     bool reserved=false;
     auto reserveChoices=[&]{
-        if(reserved||request||!choices||choices->empty()||cfg.passes<2*cfg.samples||version+cfg.samples>stop)return;
+        int available=cfg.passes-first;
+        if(reserved||request||!choices||available<2*cfg.samples||version+cfg.samples>stop||
+           (!choices->packing&&choices->empty(p)))return;
         reserved=true;
         ++waiting;
-        stop=min(stop,cfg.passes-max(cfg.samples,cfg.passes/(waiting+2)));
+        stop=min(stop,cfg.passes-max(cfg.samples,available/(waiting+2)));
+        if(choices->packing)scanLimit=min(scanLimit,stop);
+    };
+    auto proposeSplit=[&](const Mapping& m,const Arrangement& plan){
+        if(!choices||!cfg.feedback||request||choices->packing)return;
+        choices->packing=choices->footprint(m,plan,cfg.aspect);
+        if(choices->packing)reserveChoices();
     };
     auto branchTransfer=[&](const Arrangement& current,const vector<Alternative>& moves,bool blocked){
         if(!choices||moves.empty())return;
         choices->expand(current,moves,blocked);
         // Give a working interface its usual repairs before reserving
         // separate samples for the optional face and socket permutations.
-        if(blocked||ranges::any_of(moves,[](auto& v){return v.kind==Alternative::Transfer;}))reserveChoices();
+        if(blocked||ranges::any_of(moves,[](auto& v){
+            return v.kind==Alternative::Transfer||v.kind==Alternative::Inlets||v.kind==Alternative::Offset;
+        }))reserveChoices();
     };
     int clearance=0;
     vector<FitResult> feasible;
     vector<Solution> variants;
     set<size_t> layouts;
     enum class Reason { Congestion, Power, Controls, Freshness, Runtime, Fluid, Exit, Footprint };
-    struct Repair {Arrangement plan;int moved=-1;Reason reason=Reason::Congestion;int origin=-1;};
+    struct Repair {
+        Arrangement plan;
+        int moved=-1;
+        Reason reason=Reason::Congestion;
+        int origin=-1;
+        optional<RegionMove> region;
+    };
     vector<Repair> repairs;
+    BoundaryQueue localQueue;
+    auto* queue=structure.empty()?&localQueue:&cache.boundaries.at(structure);
+    set<pair<string,bool>> exploredSchedules;
+    bool triedBoundary=false,jointOrder=false;
+    int boundaryVisits=0;
+    size_t orderWork=1u<<exactStops;
+    auto moveFrom=[&](MotionDomain& domain,const Mapping& m){
+        size_t before=orderWork;
+        auto next=domain.take(m,orderWork);
+        cache.displacementWork+=before-orderWork;
+        return next;
+    };
+    auto pendingBoundaries=[&]{return !queue->empty();};
+    auto retireRepairs=[&]{
+        // Another improvement changes the active walk, not the validity of
+        // a joint displacement attached to an earlier frozen installation.
+        for(auto& r:repairs)if(r.region)queue->regions.push_back(move(*r.region));
+        repairs.clear();
+    };
     optional<Repair> powerRepair;
     optional<Arrangement> regroup,mappingSeed;
-    optional<Arrangement> supply;
+    optional<Arrangement> shared;
+    // Area orders proposals, it cannot prove that a different set of
+    // endpoints can route. Each pending cut owns its original geometry.
+    auto cuts=move(queue->cuts);
+    bool poleTried=false,lastTree=false,gapTried=false;
+    bool junctionTried=false,sharedTried=false,alternateMove=false;
     int supplyOrigin=0;
     optional<Arrangement> leader;
+    vector<ForkSite> leaderForks;
     int starts=0,nextEdge=0,extra=0,compression=0,skipped=0;
     // The base seed is also the first layout. Separate subsequent streams:
     // offsetting the base by one must not repeat the previous run's other starts.
-    constexpr unsigned stride=0x9e3779b9u;
-    unsigned seed=unsigned(cfg.seed)+stride*unsigned(island+64*generation);
+    constexpr unsigned stride=startStride;
+    unsigned seed=startSeed(cfg,island,generation);
+    mt19937 proposals(seed);
     auto& edits=cache.edits;
     edits.seed(seed+7117u);
     string pending;
@@ -1113,9 +1525,16 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     int originBill=0;
     bool pruned=false;
     int bestConflict=INT_MAX;
+    const auto inletOptions=InletPlan::candidates(p);
     int leaderArea=INT_MAX;
+    bool shiftedOutlets=false;
     fcc::economy::Effort leaderCost;
     RoutePressure pressure;
+    // Reprice the whole trim sequence together. A new minimum can move
+    // the compromise back to an earlier point. All reviewed samples remain
+    // available for closing the branch and for other starts.
+    Finalists trims;
+    size_t focusId=Finalists::anchor;
     // Local repairs cannot change which machines share a row. Once those
     // moves run out, let a blocked mapping spend its own remaining trials
     // on a structural change, even if it never produced a legal parent.
@@ -1123,8 +1542,10 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     auto reopen=[&](const Arrangement& from,const Mapping& m,const RoutePressure& conflict){
         if(reopened||!cfg.feedback||version+cfg.samples>stop)return false;
         auto next=from;
-        auto action=changeGrouping(next,m,conflict,generation+island);
+        auto action=leaderArea!=INT_MAX&&leaderArea>limit&&releaseRow(next,splitReceiver(m))?string("release direct"):
+                    changeGrouping(next,m,conflict,generation+island);
         if(action.empty())return false;
+        if(leaderArea>limit&&leaderArea!=INT_MAX)next.gap=p.inventory?0:1;
         next.pruneGrid=false;
         regroup=move(next);
         pending=move(action);
@@ -1132,12 +1553,19 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         return true;
     };
     auto close=[&](int end,string reason){
-        bool ready=feasible.size()>=size_t(cfg.samples);
-        auto summary=log(ready?"closed":"incomplete");
-        summary.update(J{{"version",end},{"attempts",end-startVersion},{"required",cfg.samples},
-                          {"samples_met",ready},{"feasible_seen",feasible.size()},{"unique_layouts",layouts.size()},
-                          {"neighborhood_complete",neighborhood.complete},{"neighbors_tested",neighborhood.tested},
-                          {"budget_exhausted",end>=cfg.passes},{"reason",reason}});
+        retireRepairs();
+        auto summary=log("sampling");
+        bool ready=Batch::sampleStatus(summary,cfg,end,end-startVersion,feasible.size(),layouts.size(),
+                                       neighborhood.complete&&cuts.empty()&&!pendingBoundaries());
+        if(!queue->regions.empty())summary["pending_boundary_repairs"]=queue->regions.size();
+        if(!queue->outlets.empty())summary["pending_outlets"]=queue->outlets.size();
+        if(!queue->motions.empty())summary["pending_motion_domains"]=queue->motions.size();
+        if(!queue->orders.empty())summary["pending_schedules"]=queue->orders.size();
+        if(!orderWork&&!queue->orders.empty())summary["order_page_limited"]=true;
+        if(!cuts.empty())summary["pending_supply_plans"]=cuts.size();
+        if(!queue->grids.empty())summary["pending_power_plans"]=queue->grids.size();
+        summary["neighbors_tested"]=neighborhood.tested;
+        summary["reason"]=move(reason);
         if(neighborhood.center){
             // The last trial can itself change the recommendation. Count
             // geometric moves at that new center without routing any of them.
@@ -1150,16 +1578,38 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             summary["neighbor_collisions"]=neighborhood.collisions;
             summary["moves_remaining"]=neighborhood.moves.size()-neighborhood.next;
         }
+        // A cut through a successful shrink or an unfinished neighborhood
+        // is not a local optimum. The next batch can resume the installed
+        // parent, but a restart would discard this direction entirely.
+        if(ready&&cfg.feedback&&end>=stop&&(!neighborhood.complete||!cuts.empty()||pendingBoundaries())){
+            bool advancing=pressure.generation==generation&&pressure.version==end;
+            bool pendingMove=neighborhood.next<neighborhood.moves.size()||!cuts.empty()||pendingBoundaries();
+            result.refining|=advancing||pendingMove;
+        }
         if(!ready)summary["pending"]=pending;
         result.events.push_back(move(summary));
-        if(!ready){
-            if(cfg.feedback&&!feasible.empty()){
-                auto* prior=cache.unfinished?&*cache.unfinished:nullptr;
-                auto& seedPoint=recommend(feasible,cfg,prior);
-                if(&seedPoint!=prior)cache.unfinished=seedPoint;
-            }
-            return;
+        // A fresh parent must not spend its first sampling trials on an
+        // older installation. Suspend that walk and resume it under its own
+        // window. Equal groupings alone do not identify equal exteriors.
+        queue->cuts=move(cuts);
+        if(!ready&&cfg.feedback&&!feasible.empty()){
+            // The continuation owns the cursors of this sampling window.
+            // Do not place them in the general queue of equal groupings.
+            cache.unfinished.push_back({recommend(feasible,cfg),cfg.samples-int(feasible.size()),
+                                        exchange(*queue,{})});
         }
+        if(!structure.empty()&&queue==&localQueue&&!queue->empty()){
+            auto& prior=cache.boundaries[structure];
+            for(auto& v:queue->orders)prior.orders.push_back(move(v));
+            for(auto& v:queue->regions)prior.regions.push_back(move(v));
+            for(auto& v:queue->outlets)prior.outlets.push_back(move(v));
+            for(auto& v:queue->motions)prior.motions.push_back(move(v));
+            for(auto& v:queue->cuts)prior.cuts.push_back(move(v));
+            for(auto& v:queue->grids)prior.grids.push_back(move(v));
+            localQueue={};
+        }
+        queue=&localQueue;
+        if(!ready)return;
         for(auto& v:variants){
             v.metrics["grouping"]=structure;
             result.closed.push_back(move(v));
@@ -1180,37 +1630,201 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     };
     auto beginScan=[&](){
         scanning=true;
+        // An earlier topology trial already had its turn. Start with a
+        // geometry move in that case, then interleave the two queues.
+        alternateMove=junctionTried;
         if(cfg.feedback){
-            neighborhood.reset(recommend(feasible,cfg,parent));
-            // Give the recommendation twice the share of an auxiliary
-            // start only if independent sample requests still fit.
+            auto& focus=recommend(feasible,cfg,parent&&parent->score.bodyArea<=limit?parent:nullptr);
+            neighborhood.reset(focus);
+            // Keep complete sample windows for the other branches. Use the
+            // remaining depth for a proven improvement or pending moves.
+            bool advancing=parent&&(&focus!=parent||cache.deepen);
             int left=cfg.passes-version;
             int share=left/(waiting+1);
             int reserve=waiting*(cfg.samples+1);
-            stop=version+max(share,min(2*left/(waiting+2),left-reserve));
+            int depth=advancing?left:2*left/(waiting+2);
+            stop=min(scanLimit,version+max(share,min(depth,left-reserve)));
         }else stop=version;
     };
     enum class Start { None, Fresh, Remap, Dense };
     while(version<stop){
         Timer placing(&cache.placement);
         int repairOrigin=-1;
+        optional<RegionMove> region;
+        optional<StationMove> station;
+        optional<OutletProbe> outlet;
+        StationSearch* walkOrigin=nullptr;
         Arrangement d;
         Start start=Start::None;
         bool shrinking=false,anchor=false,local=false,relocate=false,packed=false,price=false;
         bool probing=false,fromPressure=false,rebuild=false,controlProbe=false;
         int previousBill=0,goal=0;
-        int reorder=0,opened=-1;
+        int reorder=0,opened=-1,trimEdge=-1;
         unsigned source=seed;
         int moved=-1;
-        bool tree=supply&&(scanning||(!leader&&!regroup&&repairs.empty()));
-        if(tree){
-            d=move(*supply);supply.reset();
+        bool poleMove=false;
+        vector<ForkSite> poleForks;
+        auto takePole=[&]{
+            auto domain=move(queue->grids.front());queue->grids.pop_front();
+            d=domain.next(&proposals);
+            poleForks=domain.forks;
+            repairOrigin=domain.origin;
+            if(!domain.product.done())queue->grids.push_back(move(domain));
+            poleMove=poleTried=true;
+            probing=leader.has_value();
+            previousBill=0;
+            pending="reassign pole sites";
+        };
+        auto& schedules=queue->orders;
+        auto& externalRepairs=queue->regions;
+        size_t pick=SIZE_MAX;
+        // A sample belongs to one mapping. When it already has a legal
+        // footprint, try the orders of that exact footprint before spending
+        // its remaining window on a different placement. Reversing a track
+        // does not move the bank. The other parent cursors stay queued.
+        bool filling=leader&&leaderArea<=limit&&feasible.size()<size_t(cfg.samples);
+        auto sameSite=[&](const StationSearch& walk){
+            auto& f=walk.base->parent.floor;
+            return filling&&f.width==leader->floor.width&&f.height==leader->floor.height&&
+                   ranges::equal(f.poses,leader->floor.poses,[](auto& a,auto& b){
+                       return a.pos==b.pos&&a.turn==b.turn;
+                   });
+        };
+        bool novel=false,atSite=false;
+        for(size_t i=0;i<schedules.size();){
+            auto& walk=schedules[i];
+            if(!walk.advance(orderWork)){
+                if(!walk.search.pending.empty()){++i;continue;}
+                schedules.erase(schedules.begin()+i);
+                continue;
+            }
+            auto& candidate=*walk.ready;
+            bool fresh=walk.directed||(candidate.edits.size()>1?!jointOrder:
+                       !exploredSchedules.contains({candidate.edits.front().key,candidate.reallocates()}));
+            bool here=sameSite(walk);
+            if(pick==SIZE_MAX||pair{here,fresh}>pair{atSite,novel}){
+                pick=i;novel=fresh;atSite=here;
+            }
+            if(atSite||(novel&&!filling))break;
+            ++i;
+        }
+        // Share the same finite prefix budget as station orders. Keep one
+        // ready move at a time, rotating even the unsuccessful parents.
+        bool moving=!externalRepairs.empty()&&!externalRepairs.back().targets.empty();
+        if(!moving&&!novel&&!atSite&&orderWork&&!queue->motions.empty()&&
+           ((pick>=schedules.size()&&externalRepairs.empty())||boundaryVisits%2)){
+            size_t available=queue->motions.size();
+            while(available--&&orderWork){
+                auto domain=move(queue->motions.front());queue->motions.pop_front();
+                auto& from=domain.base->parent;
+                auto& m=cache.rows(p,from.depth,from.opposed,from.gap,from.partition);
+                auto next=moveFrom(domain,m);
+                if(!domain.done())queue->motions.push_back(move(domain));
+                if(!next)continue;
+                externalRepairs.push_back(move(*next));
+                moving=true;
+                break;
+            }
+        }
+        bool queued=pick<schedules.size()||!externalRepairs.empty()||!queue->outlets.empty();
+        // A mere port reversal does not open another connection topology.
+        // Keep it accessible, but give outstanding branch layouts first use
+        // of the topology slot while the geometry scan is still active.
+        bool exploreOrder=novel&&(cuts.empty()||schedules[pick].ready->changesConnection())&&
+            (scanning?!alternateMove:!regroup&&repairs.empty()&&
+                ((schedules[pick].directed&&!triedBoundary)||
+                 (leader&&leaderArea<=limit&&schedules[pick].ready->reallocates())));
+        auto takeBoundary=[&]{
+            ++boundaryVisits;
+            // Do not spend the first visit of a distinct cut or station
+            // order on a motion inherited from a different installation.
+            if(!queue->outlets.empty()&&!atSite&&!novel&&
+               ((pick==SIZE_MAX&&externalRepairs.empty())||(!filling&&!moving&&boundaryVisits%2==0))){
+                auto next=ranges::min_element(queue->outlets,{},[](auto& x){return x.plan.floor.area();});
+                outlet.emplace(move(*next));
+                queue->outlets.erase(next);
+                d=move(outlet->plan);
+                repairOrigin=outlet->origin;
+                pending="reassign blocked outlets";
+                probing=leader.has_value();
+            }else if(pick<schedules.size()&&(atSite||novel||!moving)){
+                auto& walk=schedules[pick];
+                walkOrigin=&walk;
+                station.emplace(move(*walk.ready));walk.ready.reset();
+                auto& context=*station->state.context;
+                auto& from=context.parent;
+                auto& rows=cache.rows(p,from.depth,from.opposed,from.gap,from.partition);
+                d=station->apply(rows);
+                repairOrigin=context.origin;
+                rebuild=station->reallocates();
+                pending=rebuild?(station->edits.front().order.groups.empty()?
+                        "reassign external stations":"reassign internal stations"):station->edits.size()>1?
+                        "joint station orders":"reorder stations";
+            }else{
+                region.emplace(move(externalRepairs.back()));externalRepairs.pop_back();
+                d=region->apply();
+                repairOrigin=region->state.context->origin;
+                pending=region->targets.empty()?"reopen coupled banks":"relative bank moves";
+                rebuild=true;
+            }
+            triedBoundary=true;
+        };
+        BranchDomain junctions;
+        size_t visits=0;
+        auto nextCut=cuts.end();
+        // A failed parent can have a large implicit splitter domain. Resume
+        // frozen station choices first, then alternate topology with other
+        // proposals. A longer domain must not starve an independent repair.
+        bool resumed=!resume.empty()&&!leader;
+        bool yieldTree=!leader&&((resumed&&queued&&!triedBoundary)||
+            (lastTree&&(!resumed||queued||!queue->grids.empty())));
+        if(scanning&&neighborhood.complete&&lastTree&&(queued||(!poleTried&&!queue->grids.empty())))
+            yieldTree=true;
+        if(!yieldTree&&!cuts.empty()&&!(exploreOrder&&junctionTried)&&
+           (scanning?(!alternateMove||neighborhood.complete):!regroup&&repairs.empty())){
+            nextCut=ranges::min_element(cuts,{},[&](const SupplyDomain& c){
+                return tuple{c.visits,!junctionTried&&!c.bus,c.plan.floor.area(),-c.origin};
+            });
+            if(!scanning&&leader&&(junctionTried||!nextCut->bus||feasible.size()<size_t(cfg.samples)))nextCut=cuts.end();
+        }
+        bool tree=nextCut!=cuts.end();
+        bool exploreBus=tree&&!junctionTried&&nextCut->bus;
+        bool resuming=resumed&&!regroup&&!tree&&repairs.empty();
+        if(resuming&&!queued&&queue->grids.empty())break;
+        if(!tree&&!regroup&&!queue->grids.empty()&&((resuming&&!queued)||
+           (!resumed&&!leader&&!poleTried&&powerRepair&&repairs.empty()))){
+            takePole();
+            starts=max(starts,cfg.samples);
+        }else if(resuming){
+            takeBoundary();
+            starts=cfg.samples;
+        }else if(tree){
+            d=move(nextCut->plan);
+            supplyOrigin=nextCut->origin;
+            rebuild=nextCut->aisle;
+            junctions=move(nextCut->choices);
+            visits=nextCut->visits;
+            cuts.erase(nextCut);
             pending="route supply tree";
             probing=scanning;
+        }else if(exploreOrder){
+            // Give a new supply decision a turn during a long geometric
+            // scan. Further witnesses remain available after that scan.
+            takeBoundary();
+            alternateMove=probing=scanning;
         }else if(scanning){
+            alternateMove=false;
             auto& origin=neighborhood.center->plan;
             auto& m=cache.rows(p,origin.depth,origin.opposed,origin.gap,origin.partition);
-            if(!neighborhood.propose(m,d,seen,moved,pending,rebuild))break;
+            if(!neighborhood.propose(m,d,seen,moved,pending,rebuild,cache)){
+                if(!cuts.empty()&&!yieldTree)continue;
+                if(queued)takeBoundary();
+                // Once the walk is complete, return its remaining work to
+                // peer groupings. A chain of valid pole substitutions must
+                // not monopolize all leftover trials on the same geometry.
+                else if(!poleTried&&!queue->grids.empty())takePole();
+                else break;
+            }
             probing=true;
         }else if(regroup){
             d=move(*regroup);regroup.reset();
@@ -1228,7 +1842,11 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             opened=repair.moved;
             d=move(repair.plan);
             repairOrigin=repair.origin;
-            if(repair.reason==Reason::Exit)pending="reverse blocked exits";
+            if(repair.region){
+                region=move(repair.region);
+                pending=region->targets.empty()?"reopen coupled banks":"relative bank moves";
+                rebuild=true;
+            }else if(repair.reason==Reason::Exit)pending="reverse blocked exits";
             else if(repair.reason==Reason::Runtime)pending="reroute from simulation";
             else if(repair.reason==Reason::Footprint)pending="schedule without jitter";
             else if(repair.reason==Reason::Fluid)pending="rotate fluid row";
@@ -1243,6 +1861,14 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             else if(repair.reason==Reason::Power)pending=opened>=0?"relieve power gap":
                 d.grid==GridPolicy::Cover?"cover loads":"reserve grid";
             else pending=opened<0?"reverse congested port":"open channel";
+        }else if(!leader&&starts>=cfg.samples&&!triedBoundary&&queued){
+            // Alternate unresolved local choices with independent placements.
+            // Exhaustion is a search limit, never a proof about this mapping.
+            takeBoundary();
+        }else if(shared&&feasible.size()>=size_t(cfg.samples)){
+            sharedTried=true;
+            d=move(*shared);shared.reset();
+            pending="share beacon sites";
         }else if(leader){
             // Close a finite neighborhood: shrink each of the four sides until
             // no single edge can move in. Every accepted shrink restarts it.
@@ -1255,13 +1881,27 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     int edge=(generation+i)%4;
                     d=*leader;
                     if(packEdge(d,m,edge,i/4)&&!seen.contains(d.decisions().dump())){
-                        packed=shrinking=true;
+                        packed=shrinking=true;trimEdge=edge;
                         pending="push edge "+to_string(edge);
                         break;
                     }
                 }
             };
-            while(nextEdge<4){
+            if(cfg.feedback&&!gapTried&&!leader->sharedTower&&feasible.size()>=size_t(cfg.samples)){
+                gapTried=true;
+                d=*leader;
+                if(closeInteriorGap(d.floor,m)){
+                    d.avoidPoles.clear();
+                    // Moving whole banks does not change the flow cut or
+                    // station order. Rebind checks membership below. A bus
+                    // with absolute splitter sites needs a fresh placement.
+                    packed=shrinking=true;
+                    rebuild=!d.supplyForks.empty();
+                    if(rebuild){d.external.clear();d.internal.clear();}
+                    pending="close interior gap";
+                }
+            }
+            while(!shrinking&&nextEdge<4){
                 d=*leader;
                 int edge=nextEdge++;
                 if(cfg.aspect){
@@ -1269,9 +1909,30 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     edge=(wide?array{1,3,0,2}:array{0,2,1,3})[edge];
                 }
                 pending="trim "+to_string(edge);
-                if(trim(d,m,edge)){shrinking=true;break;}
+                if(trim(d,m,edge)){shrinking=true;trimEdge=edge;break;}
             }
-            if(!shrinking&&feasible.size()>=size_t(cfg.samples)){
+            // The area proof belongs to this translation sequence only.
+            // A displacement or a new mapping has its own bounds and can
+            // continue to use the whole remaining window.
+            if(shrinking&&version>=trimStop&&version+cfg.samples<=stop&&choices&&!choices->empty(p)){
+                stop=version;
+                break;
+            }
+            if(!shrinking&&cfg.feedback&&leaderArea>limit&&(parent||reopened))pushEdge();
+            // A measured parent already has local port edits. While
+            // collecting samples, offer those before a different exterior.
+            bool localFirst=parent&&filling&&extra<cfg.samples&&pick==SIZE_MAX&&externalRepairs.empty();
+            if(!shrinking&&queued&&!triedBoundary&&!localFirst&&feasible.size()<size_t(cfg.samples)&&
+               (leaderArea<=limit||(!leader->gap&&repacked))){
+                // Prefer reducing the rigid footprint while over area.
+                // Reordering an older parent leaves those poses unchanged.
+                takeBoundary();
+            }else if(!shrinking&&anotherAreaParent&&feasible.empty()&&leaderArea>limit&&version+cfg.samples<stop){
+                // This parent's edge moves ran out. A different installed
+                // boundary can admit displacement even at a larger area.
+                close(version,"another area parent");
+                return;
+            }else if(!shrinking&&feasible.size()>=size_t(cfg.samples)){
                 bool missed=cfg.aspect&&ranges::none_of(feasible,[&](auto& v){return !cfg.band(v.metrics);});
                 // A suitable outline can be repacked even if the material
                 // network in it still needs to reach the requested span.
@@ -1281,7 +1942,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 auto& candidate=recommend(feasible,cfg);
                 const Arrangement* focus=&candidate.plan;
                 previousBill=candidate.score.bill;
-                if(cfg.feedback&&!repriced&&!focus->exchange){
+                if(cfg.feedback&&!repriced&&!focus->exchange&&candidate.pressure.hasBeltRoutes){
                     repriced=price=true;
                     d=*focus;d.exchange=true;
                     pending="joint reroute";
@@ -1305,6 +1966,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                         if(cfg.aspect)goal=focus->floor.area();
                         starts=1;
                         pending="dense packing";
+                        if(releaseRow(d,splitReceiver(m)))pending="release direct";
                     }
                 }else if(powerRepair){
                     // Coverage repairs get the first free trial after the
@@ -1315,11 +1977,12 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                         repairs.push_back(move(fix));
                     powerRepair.reset();
                     continue;
-                }else if(parent&&cfg.feedback&&
-                         leaderArea>=parent->score.bodyArea&&compression<12){
-                    // A different powered route changes which local move
-                    // succeeds. Do not abandon all remaining edge pushes
-                    // merely because two equal-area moves were feasible.
+                }else if(parent&&cfg.feedback&&compression<12&&
+                         (leaderArea>=parent->score.bodyArea||
+                          (leaderCost.cheaper(parent->score.effort)&&
+                           cfg.passes-version>waiting*(cfg.samples+1)+cfg.samples))){
+                    // A newly cheaper, tighter grid may still have a movable
+                    // edge. Preserve independent samples before revisiting it.
                     pushEdge();
                     if(!packed)continue;
                 }else if(cfg.feedback){
@@ -1366,7 +2029,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                         previousBill=originBill;
                         probing=true;
                         pending="reserve prototype";
-                        if(!d.partition.spaced.empty()){
+                        if(d.partition.poleGeometry()){
                             start=Start::Remap;
                             starts=max(1,starts);
                             pending="repack power strips";
@@ -1382,13 +2045,37 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 }else{
                     beginScan();continue;
                 }
+            }else if(!shrinking&&leaderArea>limit&&splitReceiver(m)>=0&&reopen(*leader,m,pressure)){
+                continue;
             }else if(!shrinking&&cfg.feedback&&!repacked&&leaderArea>limit){
                 // A first packing that cannot be trimmed any further can
                 // still change its row spacing before its first sample.
+                // When the rigid bound already excludes all translations,
+                // dense packing and changing topology are sibling branches.
+                // Reserve their shares here, after trying any direct release.
+                if(fixedExcess&&!reserved&&!request&&choices&&stop-version>=2*cfg.samples&&!choices->empty(p)){
+                    int left=stop-version;
+                    stop-=max(cfg.samples,(left+waiting+1)/(waiting+2));
+                    scanLimit=min(scanLimit,stop);
+                    reserved=true;
+                }
                 repacked=true;d=Arrangement{};starts=1;
                 start=Start::Dense;pending="dense packing";
             }else if(!shrinking&&leaderArea>limit&&reopen(*leader,m,pressure)){
                 continue;
+            }else if(!shrinking&&leaderArea>limit&&cfg.feedback&&feasible.empty()){
+                // An alternative belt order cannot shrink fixed bodies.
+                // Use the remaining trials for a different packing of the
+                // measured interfaces, keeping any release already made.
+                start=Start::Remap;
+                d=Arrangement{};
+                d.depth=leader->depth;d.opposed=leader->opposed;
+                d.partition=leader->partition;d.batchInputs=leader->batchInputs;
+                // A row end without a physical port may share its routing margin.
+                // Rebuild all tracks, power and controls before accepting it.
+                d.gap=0;
+                source+=stride*unsigned(++starts)*(64*33);
+                pending="repack footprint";
             }else if(!shrinking){
                 d=*leader;
                 if(parent&&cfg.feedback&&extra%3==0){
@@ -1399,8 +2086,14 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     local=true;relocate=extra%2==0;
                     pending=relocate?"relocate costly stop":"reverse costly port";
                 }else if(!packed){
+                    // The effort parameter changes only the belt maze. Without
+                    // a leg, the next distinct move is a scheduling change.
+                    if(cfg.feedback&&!pressure.hasBeltRoutes&&extra<8){
+                        ++extra;
+                        continue;
+                    }
                     pending="alternative routing";
-                    d.effort=5+extra%8;
+                    if(!cfg.feedback||pressure.hasBeltRoutes)d.effort=5+extra%8;
                     if(extra>=8){
                         d.variant=int(edits()%2);
                         reorder=2+int(edits()%17);
@@ -1427,75 +2120,225 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             source+=stride*unsigned(starts++)*(64*33);
         }
         bool init=start!=Start::None;
+        // With exactly as many trials as missing samples we cannot afford
+        // a failed installation. Prefer a measured exterior over a trim
+        // that would need a new port assignment. A changed assignment
+        // affects priority only; it is not an infeasibility proof.
+        const FitResult* sample=nullptr;
+        if(cfg.feedback&&shrinking&&!packed&&!d.sharedTower&&!feasible.empty()&&
+           stop-version==cfg.samples-int(feasible.size())){
+            auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+            ExitConflicts exits;
+            bool blocked=false;
+            try{
+                Trial preview;
+                cache.prepare(d,m,preview,version+1);
+                Board fixed(m.p,preview.s);
+                d.reserve(m.p,preview.s,fixed,exits);
+            }catch(const Blocked&){blocked=true;}
+            if(blocked||exits.reassigned){
+                auto& point=recommend(feasible,cfg);
+                auto v=point.plan;
+                auto& rows=cache.rows(p,v.depth,v.opposed,v.gap,v.partition);
+                v.routeLeg.reset();
+                int count=0;
+                for(auto& b:rows.banks)count+=int(b.tracks.size());
+                for(int id=0;id<count;++id)if(flip(v,rows,id)){
+                    if(!seen.contains(v.decisions(point.forks).dump())){
+                        d=move(v);sample=&point;
+                        probing=true;shrinking=false;trimEdge=-1;
+                        pending="reschedule measured ports";
+                        repairOrigin=point.metrics.at("version");
+                        if(blocked)++cache.provenSkips;
+                        break;
+                    }
+                    flip(v,rows,id);
+                }
+            }
+        }
+        // Absolute exclusions belong to one frozen placement only.
+        if(!anchor&&!poleMove&&!sample)d.avoidPoles.clear();
+        if(station&&!rebuild&&seen.contains(d.decisions().dump())){
+            ++cache.skippedChoices;
+            triedBoundary=false;
+            continue;
+        }
+        if(station&&!rebuild&&orderWork&&!walkOrigin->conflicts.empty()){
+            // A station edit can move even an unrelated outlet (ordered
+            // edge allocation). Re-evaluate the AND of the two claims on
+            // the new installation before excluding the edited leaf.
+            --orderWork;
+            auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+            Trial preview;
+            ExitConflicts exits;
+            try{
+                cache.prepare(d,m,preview,version+1);
+                Board board(m.p,preview.s);
+                d.reserve(m.p,preview.s,board,exits);
+            }catch(const Blocked&){
+                if(exits.tile&&walkOrigin->conflicts.contains(*exits.tile)){
+                    ++cache.provenSkips;++cache.tileSkips;
+                    triedBoundary=false;
+                    continue;
+                }
+            }
+        }
+        if(station){
+            if(station->edits.size()>1)jointOrder=true;
+            else exploredSchedules.emplace(station->edits.front().key,station->reallocates());
+        }
+        if(!station&&!region&&!outlet)triedBoundary=false;
+        Trial trial;
+        if(poleMove)trial.forks.sites=move(poleForks);
+        if(sample)trial.forks.sites=sample->forks;
+        if(outlet)trial.forks.sites=move(outlet->fixed);
+        // A cut is only an opportunity. Establish the actual junction on
+        // the current board before assigning it a trial and sample number.
+        // Opening an aisle changes the schedule, so test that geometry here.
+        if(tree){
+            auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+            try{
+                if(rebuild){
+                    mt19937 rng(source);
+                    d.plan(m,rng,0);
+                }
+                cache.prepare(d,m,trial,version+1);
+                if(junctions.empty())junctions=proposeBranches(m.p,trial.s,generation+island+starts,exploreBus);
+                if(!junctions.empty()){
+                    auto chains=d.chains;
+                    auto chosen=junctions.take(chains,proposals);
+                    if(!junctions.empty())cuts.push_back({d,supplyOrigin,false,false,move(junctions),visits+1});
+                    d.chains=move(chains);
+                    d.supplyForks=move(chosen);
+                }
+            }catch(const Blocked&){
+                ++cache.skippedChoices;
+                continue;
+            }
+            if(d.supplyForks.empty()||seen.contains(d.decisions().dump())){
+                ++cache.skippedChoices;
+                continue;
+            }
+            // One early probe; later proposals share the neighborhood
+            // with rigid moves. A trial is not an infeasibility proof.
+            junctionTried=true;
+            alternateMove=scanning;
+        }
+        lastTree=tree;
         ++version;
         cache.observer.update(false);
         J event=log("screened");
         event["request"]=pending;
         if(repairOrigin>=0)event["repair_of"]=repairOrigin;
+        if(station){
+            auto& choice=event["station_choice"];
+            auto edit=[](const StationEdit& e){
+                return J{{"key",e.key},{"circuit",e.circuit},{"tracks",e.order.tracks},{"reversed",e.order.reversed}};
+            };
+            choice=edit(station->edits.front());
+            if(!station->edits.front().order.groups.empty())choice["groups"]=station->edits.front().order.groups;
+            choice["banks"]=station->state.section.banks;
+            choice["factors"]=station->state.section.crossing;
+            if(station->edits.size()>1)for(auto& e:station->edits)choice["joint"].push_back(edit(e));
+            event["repair_generation"]=station->state.context->generation;
+        }
+        if(region){
+            event["repair_generation"]=region->state.context->generation;
+            auto& section=region->state.section;
+            if(region->targets.empty()){
+                event["region"]={{"banks",section.banks},{"shift",region->step},{"changes_ports",region->displaces},
+                                 {"boundary",section.crossing.size()},{"factors",section.crossing},{"relief",region->relief}};
+            }else{
+                auto& motion=event["relative_motion"];
+                motion={{"banks",section.banks},{"factors",section.crossing},{"relief",region->relief}};
+                for(auto& [id,v]:region->targets)motion["poses"].push_back({id,v.pos.x,v.pos.y,v.turn});
+            }
+        }
         if(tree){
             event["topology_of"]=supplyOrigin;
-        }else if(scanning||anchor){
+            event["takeoffs"]=d.supplyForks.size();
+            if(d.supplyForks.size()>1)for(auto& [_,site]:d.supplyForks)event["supply_bus"].push_back(site);
+        }else if(poleMove){
+            event["excluded_poles"]=d.avoidPoles;
+        }else if(outlet){
+            event["repair_generation"]=outlet->generation;
+        }else if((scanning&&!region&&!station)||anchor){
             const auto& from=(scanning?*neighborhood.center:*parent).metrics;
             event["origin"]={from.at("generation"),from.at("version")};
-            if(scanning)event["moved"]=moved;
+            if(scanning){
+                event["moved"]=moved;
+                for(auto& [id,_]:neighborhood.moves.at(neighborhood.next-1).others)event["moved_with"].push_back(id);
+                if(neighborhood.moves.at(neighborhood.next-1).sharePower)event["power_sharing_move"]=true;
+            }
         }
         if(!d.partition.powerPrototype.empty())event["power_prototype"]=d.partition.powerPrototype;
         if(fromPressure)event["placement_pressure"]=move(guided->evidence);
         RouteFeedback fb;
-        Trial trial;
         bool mapped=false;
+        SupplyChoices options{size_t(stop-version)};
+        auto capacityProofs=cache.capacities.learned;
+        options.capacity=&cache.capacities;
+        options.work=&orderWork;
+        shared_ptr<const BoundaryContext> frozen;
+        auto context=[&](const Mapping& m){
+            if(!frozen)frozen=make_shared<const BoundaryContext>(d,installedDependencies(m,trial.s,fb),version,generation);
+            return frozen;
+        };
+        auto keepOrders=[&](const string& failed,bool reviewed){
+            if(options.orders.empty()&&options.external.empty()&&options.internal.empty()&&options.cursors.empty())return;
+            auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+            auto ids=affected(fb);
+            if(fb.exits.tile){
+                TileScope impact(trial.s,*fb.exits.tile);
+                ids.insert(ids.end(),impact.tracks.begin(),impact.tracks.end());
+            }
+            auto collected=exchange(options,SupplyChoices{0});
+            StationSearch walk(m,context(m),move(collected),{ids.begin(),ids.end()},failed);
+            if(fb.exits.tile)walk.conflicts.insert(*fb.exits.tile);
+            event["station_proposals"]=walk.proposals;
+            if(!walk.axes.empty()){
+                // An installed parent has a measured exterior. Open it
+                // before older alternatives, without losing their cursors.
+                if(reviewed)queue->orders.push_front(move(walk));
+                else queue->orders.push_back(move(walk));
+            }
+        };
         try{
             mt19937 rng(source);
             if(init)event["seed"]=source;
             if(start==Start::Fresh||start==Start::Dense){
-                d.batchInputs=!p.limitedInputs.empty();
-                unsigned draw=rng();
-                int span=p.limit/4+1;
-                d.depth=p.centralized&&starts==1?p.limit:p.limit-int(draw%span);
-                if(cfg.aspect||(!leader&&starts>cfg.samples)){
-                    // The selected limit is inclusive at BOTH ends. After
-                    // repeated misses also explore the whole interval on
-                    // unshaped sites, instead of only the longest quarter.
-                    int cut=(island+starts-1)%4;
-                    d.depth=1+((p.limit-1)*(3-cut)+1)/3;
-                }
-                d.opposed=starts%4!=0;
-                d.partition.beaconRows=!p.beacons.empty()&&d.opposed&&(cfg.shareBeacons!=varyCover);
-                d.partition.fluidRows=(island+starts)%2==1&&ranges::any_of(p.modules,[](auto& m){
-                    return ranges::any_of(m.pins,[](auto& pin){return pin.fluid&&pin.amount>0;});
-                });
-                if(d.partition.fluidRows&&starts==1)d.depth=p.limit;
-                d.partition.headerInlet=d.partition.fluidRows&&(island+starts)%4==1;
-                d.partition.balanced=p.hw.adjustable?(start==Start::Dense||island%2==1||starts>1):(start==Start::Dense&&island%2==1);
-                if(p.hw.adjustable&&(start==Start::Dense||island%2==1||starts%3==2)){
-                    for(auto& row:p.modules)if(row.pins.size()>=2&&row.pins.size()<=min(size_t(3),size_t(row.size))&&
-                        row.draw.empty()&&ranges::none_of(row.pins,[](auto& pin){return pin.fluid;}))
-                        d.partition.gathered.insert(row.first);
-                }
-                d.partition.tailQuota=p.quota&&p.pace==1&&starts%2==1;
-                d.gap=p.inventory&&starts%2==1?1:2;
-                if(p.inventory&&starts%3==1)d.gap=0;
-                if(start==Start::Dense)d.gap=p.inventory?0:1;
+                seedRows(d,p,cfg,island,rng,starts,start==Start::Dense,varyCover,bool(leader));
+                if(start==Start::Dense&&!d.partition.released.empty())mappingSeed=d;
+            }
+            for(auto& [key,range]:inletOptions){
+                int n=InletPlan::count(p,key,d.partition.inlets);
+                double rate=p.boundary.at(key)/n;
+                int grade=min(p.maxTier,p.hw.tier(key,rate,true));
+                event["inlet_plan"].push_back({{"material",key},{"count",n},{"per_port",rate},
+                    {"minimum_belt",p.hw.belts.at(grade).name}});
             }
             if(init&&!cache.rejected.empty()){
                 auto prior=cache.rejected.find(FitWorkspace::rowKey(d.depth,d.opposed,d.gap,d.partition));
                 if(prior!=cache.rejected.end()){
+                    // A preview has no trial or diagnostic of its own. Report
+                    // its failure once through the normal mapping path.
+                    auto& failure=prior->second.cause;
+                    if(exchange(prior->second.pending,false))throw failure;
                     --version;
                     ++cache.skipped;
                     mappingSeed.reset();
-                    if(++skipped>=cfg.passes)break;
                     // A later generation can still have room for a child
-                    // that was not explored by the previous generation.
-                    auto& [release,moves]=prior->second;
-                    if(!leader&&release>=0&&d.partition.released.insert(release).second){
+                    // that was not explored by the previous generation. A
+                    // cached failure must expose the same edits as a fresh one.
+                    branchTransfer(d,failure.alternatives,true);
+                    if(choices&&cfg.feedback)choices->open(p,d,inletOptions,failure.boundaries,failure.sites);
+                    if(++skipped>=cfg.passes)break;
+                    if(!leader&&releaseRow(d,failure.release)){
                         pending="repartition direct component";
                         regroup=move(d);
-                    }else if(!leader&&choices&&version+cfg.samples<=stop){
-                        choices->expand(d,moves,true);
-                        if(!choices->empty()){
-                            auto next=choices->take();
-                            pending=move(next.action);regroup=move(next.plan);
-                        }
+                    }else if(!leader&&choices&&!choices->empty(p)&&version+cfg.samples<=stop){
+                        auto next=choices->take(p);
+                        pending=move(next.action);regroup=move(next.plan);
                     }
                     continue;
                 }
@@ -1503,8 +2346,13 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
             mapped=true;
             d.partition.transfers=m.transfers;
+            d.partition.offsets=m.offsets;
             d.partition.faces=m.faces;
+            d.partition.sites=m.siteDomain.used;
             branchTransfer(d,m.alternatives,false);
+            if(choices&&init&&cfg.feedback){
+                choices->open(p,d,inletOptions,m.graph.boundaries(),m.siteDomain.last,m.towerChoices());
+            }
             if(init||structure.empty()){
                 auto key=grouping(m,d.partition.avoid);
                 if(!structure.empty()&&structure!=key){
@@ -1515,7 +2363,11 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     branch=result.branches++;
                     feasible.clear();layouts.clear();variants.clear();
                     leader.reset();pressure={};leaderArea=bestConflict=INT_MAX;
-                    repairs.clear();powerRepair.reset();powerOrigin.reset();supply.reset();
+                    trimStop=cfg.passes;fixedExcess=false;
+                    trims={};focusId=Finalists::anchor;
+                    exploredSchedules.clear();jointOrder=false;
+                    powerRepair.reset();powerOrigin.reset();cuts.clear();shared.reset();
+                    junctionTried=sharedTried=alternateMove=poleTried=gapTried=false;
                     guided.reset();guidedTried=pruned=repriced=false;
                     gridProbes=nextEdge=extra=compression=clearance=0;
                     nextPrototype=0;prototypes=p.hw.powerOptions();
@@ -1525,22 +2377,39 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 structure=move(key);
             }
             event["groups"]=m.banks.size();
+            if(!d.partition.cuts.empty())event["row_cuts"]=d.partition.cuts;
+            if(d.partition.handoffs)event["direct_edges"]=*d.partition.handoffs;
+            if(!d.partition.directOrder.empty())event["direct_order"]=d.partition.directOrder;
+            if(!d.partition.sites.empty())event["local_sites"]=d.partition.sites;
             if(d.partition.beaconRows)event["beacon_rows"]=true;
             if(!d.partition.gathered.empty())event["gathered"]=d.partition.gathered.size();
             if(opened>=0)event["moved"]=opened;
             if(packed||opened>=0)RoutePressure::rebind(d,m,edits);
             if(local&&!pressure.edit(d,m,edits,relocate))throw Blocked("no local move");
             if(init){
-                Floorplanner place(m);
                 int cells=0;
                 for(auto& b:m.banks)cells+=b.size.x*b.size.y;
                 if(cells>gridLimit)throw Blocked("routing grid size");
                 double ratio=cfg.aspect?cfg.aspect:.7+(rng()%120)*.01;
                 int budget=siteBudget(m,cells,starts,ratio);
-                if(start==Start::Dense){
+                int gap=Floorplanner::routingGap(m);
+                bool compact=start==Start::Dense||(start==Start::Remap&&!cfg.aspect&&limit<gridLimit);
+                if(compact&&gap)--gap;
+                auto footprint=[&](int width){
+                    long long total=0;
+                    for(auto& b:m.banks)total+=1LL*(b.size.x+width)*(b.size.y+width);
+                    return total;
+                };
+                while(gap&&footprint(gap)>min(limit,gridLimit))--gap;
+                Floorplanner place(m,gap);
+                if(gap){
+                    budget=min(gridLimit,budget+int(footprint(gap))-cells);
+                    event["routing_gap"]=gap;
+                }
+                if(compact){
                     // Retain the best observed shaped outline as the target
                     // for the next packing. Free outlines need no extra slack.
-                    budget=max(cells,goal);
+                    budget=max(int(footprint(gap)),goal);
                 }else if(cfg.aspect){
                     // Small integral packings may need one extra bank row.
                     double across=sqrt(double(m.banks.size()));
@@ -1554,36 +2423,62 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 int held=request&&request->base&&start==Start::Remap&&version==first+1?
                     regroupLocal(d.floor,*request->base,m):0;
                 if(held)event["retained_groups"]=held;
-                else d.floor=place.generate(rng,budget,ratio,cfg.aspect>0,guide?&alternatives:nullptr,
-                                            start==Start::Dense||(!m.streams.empty()&&starts==1));
+                else{
+                    optional<Dependencies> dependencies;
+                    if(cfg.feedback&&starts>1&&!leader&&m.banks.size()>1){
+                        dependencies=m.dependencies();
+                        event["dependency_factors"]=dependencies->factors.size();
+                    }
+                    d.floor=place.generate(rng,budget,ratio,cfg.aspect>0,guide?&alternatives:nullptr,
+                                          compact||(!m.streams.empty()&&starts==1),
+                                          dependencies?&*dependencies:nullptr);
+                }
                 d.variant=int(rng()%2);
-                d.effort=d.variant?5:2;
+                // The traversal changes station order. The router earns an
+                // extension from the conflicts on that installed traversal.
+                d.effort=5;
                 if(guide&&d.floor.area()<=gridLimit)
                     guided=guidePlacement(d,m,pressure,alternatives,rng,version);
             }
             event["area"]=d.floor.area();
             if(d.floor.area()>gridLimit)throw Blocked("routing grid size");
-            if(rebuild)d.plan(m,rng,0);
-            else if(init)d.plan(m,rng,6);
-            if(fromPressure)d.plan(m,guided->schedule,6);
-            if(reorder)d.plan(m,edits,reorder);
+            if(init||reorder){d.external.clear();d.internal.clear();}
+            // Even at zero remaining trials the station cursor describes
+            // pending work. Extending the run must not change this prefix.
+            auto* collect=cfg.feedback?&options:nullptr;
+            if(rebuild&&!tree)d.plan(m,rng,0,collect,station&&!station->edits.front().order.groups.empty()?
+                                    &station->state.context->parent:nullptr);
+            else if(init)d.plan(m,rng,6,collect);
+            if(fromPressure)d.plan(m,guided->schedule,6,collect);
+            if(reorder)d.plan(m,edits,reorder,collect);
             // Moving a bank tests the original supply topology. A serial
             // layout at the same coordinates is a different decision.
-            if(!tree&&!rebuild&&(scanning||anchor||controlProbe))
+            if(!tree&&!rebuild&&!station&&!poleMove&&!outlet&&(scanning||anchor||controlProbe))
                 trial.forks.sites=(scanning?*neighborhood.center:*parent).forks;
-            if(!tree&&!seen.insert(d.decisions(trial.forks.sites).dump()).second)
-                throw Blocked("duplicate arrangement");
+            // The reservation registered this exact plan. Only its own
+            // continuation may reuse that entry in the same generation.
+            if(!seen.insert(d.decisions(trial.forks.sites).dump()).second&&
+               !(outlet&&outlet->generation==generation))throw Blocked("duplicate arrangement");
             if(anchor){
                 // A predecessor supplies a pose, never a new sample.
                 event.update(parent->metrics);
                 event.erase("grouping");event["branch"]=branch;
                 event["generation"]=generation;event["version"]=version;
+                if(continuation){
+                    event["previous_sample_shortfall"]=continuation->missing;
+                    localQueue=move(continuation->remaining);
+                    cuts=move(localQueue.cuts);
+                    continuation=nullptr;
+                }
                 // Compare changes to the same unpruned installation before
                 // independently simplifying the winner's new copper tree.
                 d.pruneGrid=false;
                 seen.insert(d.decisions(parent->forks).dump());
-                leader=d;
+                leader=d;leaderForks=parent->forks;
                 leaderCost=parent->score.effort;leaderArea=parent->score.bodyArea;
+                shiftedOutlets=parent->metrics.contains("relocated_outlets");
+                if(leaderArea<=limit)trims.start(cfg,parent->score,parent->metrics);
+                else event["repair_excess_area"]=leaderArea-limit;
                 if(cfg.feedback)pressure=parent->pressure;
                 if(explore){neighborhood.reset(*parent);scanning=true;}
                 else if(pressure.controls&&d.grid!=GridPolicy::Cover&&version+cfg.samples<stop){
@@ -1599,25 +2494,66 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 result.events.push_back(move(event));
                 continue;
             }
-            cache.prepare(d,m,trial,version);
+            // A multi-takeoff bus may have reordered its chain.
+            if(!tree||d.supplyForks.size()>1)cache.prepare(d,m,trial,version);
             // Choose the topology before the serial attempt. Even if that
             // attempt cannot route or power the site, the leaf has its own
             // trial under the same counter and the same occupancy audit.
-            if(tree){
-                d.supplyFork=proposeFork(m.p,trial.s,generation+island+starts);
-                if(!d.supplyFork)throw Blocked("no supply fork site");
-                event["supply_fork"]=*d.supplyFork;
-                if(!seen.insert(d.decisions().dump()).second)throw Blocked("duplicate arrangement");
-            }else if(cfg.feedback&&(init||shrinking)&&!d.supplyFork&&!m.p.hw.splitters.empty()&&version<stop&&
-                     (!supply||d.floor.area()<supply->floor.area())&&!supplyCuts(m.p,trial.s).empty()){
-                // Keep the tightest eligible site. Resolve the actual fork
-                // only when its own attempt is scheduled.
-                supply=d;supplyOrigin=version;
-                event["proposed_tree"]=true;
+            if(cfg.feedback&&(init||shrinking||(outlet&&outlet->trim))&&d.supplyForks.empty()&&!m.p.hw.splitters.empty()&&version<stop){
+                auto sites=supplyCuts(m.p,trial.s);
+                if(!sites.empty()){
+                    cuts.push_back({d,version,sites.size()>1});
+                    event["proposed_tree"]=true;
+                }
+            }
+            // A neighborhood leaf cannot seed a new walk unless it wins.
+            // Never prune a sample, a topology, a repair or a future start.
+            if(cfg.feedback&&scanning&&probing&&moved>=0&&generation==cfg.rounds&&
+               feasible.size()>=size_t(cfg.samples)&&boundedLeaf(cfg,limit,d,m,trial.s,feasible,event)){
+                event["phase"]="bounded";
+                event["proof_scope"]="leaf";
+                ++cache.provenSkips;
+                result.events.push_back(move(event));
+                continue;
             }
             placing.stop();
             LocalFrontier localChoices{cfg,limit};
-            d.realize(m.p,trial,fb,&cache,price,cfg.feedback?&localChoices:nullptr);
+            vector<ForkSite> translated;
+            if(cfg.feedback&&trimEdge>=0&&!leaderForks.empty()&&d.supplyForks.empty()&&
+               !d.routeLeg&&trial.forks.sites.empty()&&d.chains==leader->chains){
+                translated=leaderForks;
+                for(auto& site:translated)site.trunk=site.trunk-Point{trimEdge==3,trimEdge==0};
+                event["inherited_forks"]=translated.size();
+            }
+            // Moving an outlet opens a second interface. Keep the current
+            // trim first while its rigid lower bound still fits. If it
+            // cannot reach the cap or we need every remaining sample, try
+            // the changed interface immediately. Neither case prunes it.
+            if(outlet)translated=move(outlet->inherited);
+            // While over the cap allow one further trim plus the missing
+            // samples, within this branch's own window.
+            int remaining=min(stop,trimStop)-version;
+            int missing=max(0,cfg.samples-int(feasible.size()));
+            // When the complete remaining neighborhood fits, a second
+            // reservation visit would buy no opportunity for another move.
+            bool fits=moved>=0&&schedules.empty()&&externalRepairs.empty()&&queue->motions.empty()&&cuts.empty()&&
+                remaining>=int(neighborhood.moves.size()-neighborhood.next+queue->outlets.size());
+            bool edit=shrinking||moved>=0||station||fromPressure;
+            bool defer=cfg.feedback&&edit&&!fits&&leader&&!shiftedOutlets&&remaining>=missing&&
+                (leaderArea<=limit||(shrinking&&remaining>missing&&
+                 trimLowerBound(rigidBounds(d,m,trial.s),d,trial.s)<=limit));
+            if(!d.realize(m.p,trial,fb,&cache,price,cfg.feedback?&localChoices:nullptr,nullptr,
+                          translated.empty()?nullptr:&translated,defer)){
+                // A splitter layout also depends on the new assignment.
+                // Offer its cuts when the corresponding boundary is visited.
+                if(event.erase("proposed_tree"))cuts.pop_back();
+                event["phase"]="deferred";
+                event["relocated_outlets"]=fb.exits.reassigned;
+                keepOrders({},false);
+                queue->outlets.push_back({move(d),move(trial.forks.sites),move(translated),version,generation,shrinking});
+                result.events.push_back(move(event));
+                continue;
+            }
             if(!trial.forks.sites.empty())seen.insert(d.decisions(trial.forks.sites).dump());
             if(pending=="prune grid"&&!trial.grid.removed){
                 event["phase"]="unchanged";
@@ -1630,45 +2566,128 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 d.routeLeg=trial.routeLeg;
             }
             RoutePressure measured;
-            auto metrics=check(m.p,trial,&cache,cfg.feedback?&measured.demand:nullptr);
+            vector<double> traffic;
+            auto metrics=check(m.p,trial,&cache,cfg.feedback?&measured.demand:nullptr,cfg.feedback?&traffic:nullptr);
+            if(cfg.feedback&&!trial.grid.placed.empty()&&(init||poleMove||pending=="cover loads"))
+                queue->grids.emplace_back(d,trial,version);
             metrics["branch"]=branch;
             if(pending=="reroute from simulation")metrics["runtime_of"]=repairOrigin;
             metrics["island"]=island;metrics["generation"]=generation;metrics["version"]=version;
             metrics["direct"]=trial.s.direct.size();metrics["groups"]=m.banks.size();
-            if(d.supplyFork)metrics["supply_fork"]=*d.supplyFork;
+            if(!d.supplyForks.empty())metrics["takeoffs"]=d.supplyForks.size();
             if(d.grid!=GridPolicy::Local)
                 metrics["power"]["policy"]=d.grid==GridPolicy::Reserve?"reserve":"cover";
             if(previousBill&&(controlProbe||probing||pending=="cover loads"||pending=="reserve grid"||pending=="prune grid"))
                 metrics["power"]["total_saving"]=previousBill-trial.value.bill;
             if(d.exchange&&price)metrics["reroute_saving"]=previousBill-trial.value.bill;
-            auto& eq=trial.sizing;
-            metrics["sizing"]={{"belts",eq.belts},{"underground_pairs",eq.pairs},
-                               {"arms",eq.arms},{"stacks",eq.stacks},{"saving",eq.saving}};
             metrics["routing_rounds"]=trial.routed.rounds;
             metrics["conflicts"]=trial.routed.conflicts;
             metrics["congestion_history"]={{"path_hits",trial.routed.conflicts},{"excess",trial.routed.excess},
                 {"overloaded_resources",trial.routed.overloaded},{"peak_excess",trial.routed.peakExcess}};
             metrics["dual_stops"]=count_if(trial.s.tracks.begin(),trial.s.tracks.end(),
                 [](auto& t){return t.mate>=0;})/2;
+            if(fb.exits.reassigned)metrics["relocated_outlets"]=fb.exits.reassigned;
             event.update(metrics);
-            if(cfg.feedback)measured.measure(m.p,trial,generation);
+            fb.describe(event);
+            keepOrders({},true);
+            if(cfg.feedback)measured.measure(m.p,trial,generation,traffic);
             if(trial.value.bodyArea>limit){
                 event["phase"]="blocked";event["error"]="body area";event["limit"]=limit;
+                event["proof_scope"]="installation";
+                // Keep distinct installed contexts until their own visit.
+                // No over-limit point enters the sample or delivery archive.
+                if(cfg.feedback&&generation<cfg.rounds&&feasible.empty()){
+                    cache.areaRepairs.push_back({d,metrics,trial.value,measured,trial.forks.sites,trial.powerEntry});
+                    event["repair_excess_area"]=trial.value.bodyArea-limit;
+                }
             }
-            if(!probing&&!d.pruneGrid&&(!leader||(init&&repacked)||trial.value.bodyArea<leaderArea||
-               (trial.value.bodyArea==leaderArea&&(d.floor.area()<leader->floor.area()||
-                  (d.floor.area()==leader->floor.area()&&trial.value.effort.cheaper(leaderCost)))))){
-                if(!leader||(init&&repacked)||trial.value.bodyArea<leaderArea)compression=0;
+            bool advance=false;
+            if(!probing&&!d.pruneGrid){
+                // A new packing gets its own walk. Before any legal area
+                // exists, a tighter envelope is still useful for finding it.
+                // A new supply topology on a tighter board has its own
+                // edge moves. Walk it without displacing the other topology
+                // in feasible, which still drives all cross-topology choices.
+                bool newTopology=leader&&tree&&d.floor.area()<leader->floor.area()&&
+                                 trial.value.bodyArea<=leaderArea;
+                // With no parent and an incomplete opening sample, retain
+                // the new geometry for exploration. It still competes with
+                // every earlier sample when choosing a recommendation.
+                bool opening=!parent&&shrinking&&feasible.size()<size_t(cfg.samples)&&
+                             trial.value.bodyArea<=leaderArea;
+                bool fresh=!leader||(init&&repacked)||newTopology||opening;
+                if(newTopology)event["trim_start"]="topology";
+                if(fresh){trims={};focusId=Finalists::anchor;}
+                if(trial.value.bodyArea>limit){
+                    advance=fresh||trial.value.bodyArea<leaderArea||
+                            (trial.value.bodyArea==leaderArea&&(d.floor.area()<leader->floor.area()||
+                             (d.floor.area()==leader->floor.area()&&trial.value.effort.cheaper(leaderCost))));
+                }else{
+                    trims.add(cfg,trial.value,metrics,feasible.size());
+                    auto winner=trims.compact();
+                    advance=winner==feasible.size();
+                    if(!advance&&winner!=focusId){
+                        auto& prior=winner==Finalists::anchor?*parent:feasible.at(winner);
+                        leader=prior.plan;leader->pruneGrid=false;leaderForks=prior.forks;
+                        leaderArea=prior.score.bodyArea;leaderCost=prior.score.effort;
+                        shiftedOutlets=prior.metrics.contains("relocated_outlets");
+                        if(cfg.feedback)pressure=prior.pressure;
+                        nextEdge=compression=0;
+                    }
+                    focusId=winner;
+                    auto& origin=winner==Finalists::anchor?parent->metrics:advance?metrics:feasible.at(winner).metrics;
+                    event["trim_parent"]={origin.at("generation"),origin.at("version")};
+                }
+            }
+            if(advance){
+                if(!leader||trial.value.bodyArea<leaderArea)compression=0;
                 if(init&&repacked)repriced=false;
-                leader=d;
+                leader=d;leaderForks=trial.forks.sites;
                 leaderCost=trial.value.effort;leaderArea=trial.value.bodyArea;
+                shiftedOutlets=fb.exits.reassigned!=0;
                 if(cfg.feedback)pressure=measured;
+                if(cfg.feedback&&p.optimizeBeacons&&trial.value.beacons>1&&!sharedTried&&!d.sharedTower&&
+                   version<stop&&feasible.size()+1>=size_t(cfg.samples)&&trial.value.bodyArea<=limit){
+                    auto preview=cache.prepared;
+                    Board fixed(m.p,preview);
+                    ExitConflicts exits;
+                    d.reserve(m.p,preview,fixed,exits);
+                    if(auto site=proposeSharedTower(m.p,preview,fixed,trial.s,d.partition.avoid)){
+                        shared=d;
+                        shared->sharedTower=site;
+                        shared->routeLeg.reset();
+                    }
+                }
                 nextEdge=0;
-                repairs.clear();
+                retireRepairs();
+                // Trimming a board translates whole banks. It cannot
+                // narrow the rectangle enclosing fixed machines and hands.
+                if(!shrinking||packed||leaderArea<=limit)trimStop=cfg.passes;
+                fixedExcess=false;
+                if(leaderArea>limit){
+                    auto fixed=rigidBounds(d,m,trial.s);
+                    if(fixed.area()>limit){
+                        event["fixed_area"]=fixed.area();
+                        event["area_bound_scope"]="rigid translations";
+                        fixedExcess=true;
+                        nextEdge=4;
+                    }else if(cfg.feedback&&choices&&!request&&!reserved&&feasible.empty()&&
+                             trimStop==cfg.passes&&stop-version>=2*cfg.samples){
+                        int lower=trimLowerBound(fixed,d,trial.s);
+                        event["trim_lower_bound"]=lower;
+                        event["area_bound_scope"]="current trim sequence";
+                        if(lower>limit&&!choices->empty(p)){
+                            int left=stop-version;
+                            int share=max(cfg.samples,(left+waiting+1)/(waiting+2));
+                            trimStop=stop-share;
+                            event["remap_reserve"]=share;
+                        }
+                    }
+                }
                 // A randomized order can extend the body beyond its limit.
                 // Test the unperturbed order on this initial packing
                 // before a trim changes its exit clearances.
-                if(init&&cfg.feedback&&leaderArea>limit){
+                if(init&&cfg.feedback&&leaderArea>limit&&nextEdge<4){
                     auto v=d;
                     v.plan(m,rng,0);
                     if(!seen.contains(v.decisions().dump()))repairs.push_back({move(v),-1,Reason::Footprint});
@@ -1716,28 +2735,81 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     event["local_variants"]=localChoices.points.size();
                 }
                 auto key=layoutIdentity(m.p,trial);
+                event["reviewed"]=true;
                 result.reviewed.push_back(key);
                 layouts.insert(key);
                 feasible.push_back({move(d),move(metrics),trial.value,move(measured),move(trial.forks.sites),trial.powerEntry});
-                if(scanning)neighborhood.consider(recommend(feasible,cfg,parent));
+                // A routable layout can still be obstructed by long rigid
+                // rectangles. Keep its full sample set and give a distinct
+                // partition an independent window within the same budget.
+                if(feasible.size()==size_t(cfg.samples)&&choices&&cfg.feedback&&!request&&!choices->packing){
+                    auto& from=recommend(feasible,cfg);
+                    int cells=0;
+                    for(auto& b:m.banks)cells+=b.size.x*b.size.y;
+                    if(from.score.bodyArea>siteBudget(m,cells,1,cfg.aspect?cfg.aspect:1.))
+                        proposeSplit(m,from.plan);
+                }
+                // When trimming can still meet the bound, preserve its
+                // sample window before opening a discretionary remap.
+                if(feasible.size()==size_t(cfg.samples)&&choices&&cfg.feedback&&!request&&!reserved){
+                    // One remapping family competes with relative bank moves.
+                    // Rotate its opportunity across independent starts. Only
+                    // reserve a minimum sample window, not a fixed fraction
+                    // of every island's ongoing geometry improvement.
+                    size_t movable=max<size_t>(1,m.banks.size());
+                    size_t stream=unsigned(cfg.seed)+size_t(island)+size_t(generation)*cfg.islands;
+                    if(stream%movable==0&&version+cfg.samples<=stop&&!choices->empty(p)){
+                        reserved=true;
+                        scanLimit=cfg.passes-cfg.samples;
+                        stop=min(stop,scanLimit);
+                    }
+                }
+                if(scanning)neighborhood.consider(recommend(feasible,cfg,parent&&parent->score.bodyArea<=limit?parent:nullptr));
             }
         }catch(const Blocked& e){
+            // Excessive extent rules out this installed segment only. Offer
+            // shorter rows without imposing a width limit on the factory.
+            if(mapped&&e.conflict==Conflict::Pipeline)
+                proposeSplit(cache.rows(p,d.depth,d.opposed,d.gap,d.partition),d);
+            if(cfg.feedback&&mapped&&trial.grid.gap&&!trial.grid.placed.empty())
+                queue->grids.emplace_front(d,trial,version);
+            if(station&&!rebuild&&fb.fixedConflict()&&walkOrigin->redirect(affected(fb)))
+                event["conflict_backtrack"]=true;
+            if(mapped)keepOrders(e.net,false);
             if(init)branchTransfer(d,e.alternatives,true);
+            if(choices&&cfg.feedback&&init&&!mapped)choices->open(p,d,inletOptions,e.boundaries,e.sites);
+            if(choices&&cfg.feedback&&p.centralized&&init){
+                set<string> nets;
+                if(p.boundary.contains(e.net)&&p.boundary.at(e.net)>0)nets.insert(e.net);
+                if(!fb.links.empty())for(int id:affected(fb)){
+                    auto& t=trial.s.tracks.at(id);
+                    if(p.boundary.contains(t.key)&&p.boundary.at(t.key)>0)nets.insert(t.key);
+                }
+                choices->focus(d.partition,nets);
+            }
             if(cfg.feedback&&mapped&&choices&&!p.beacons.empty()&&(init||shrinking)&&
-               (e.conflict==Conflict::Beacon||!fb.exits.ids.empty()||fb.failure.job>=0||
+               (e.conflict==Conflict::Beacon||(e.conflict==Conflict::Capacity&&e.requiredRate>0&&e.group>=0)||
+                !fb.exits.ids.empty()||fb.failure.job>=0||
                 fb.failure.excess>0||trial.grid.gap)){
                 auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
                 if(!choices->cover||d.floor.area()<choices->cover->plan.floor.area()){
                     if(auto moveCover=changeCover(d,m,trial,fb,e.group)){
                         event["cover_change"]=moveCover->plan.partition.avoid;
                         choices->cover=move(moveCover);
-                        if(!request&&choices->empty()&&version+cfg.samples<=stop)
+                        if(!request&&choices->empty(p)&&version+cfg.samples<=stop)
                             stop=min(stop,cfg.passes-cfg.samples);
                     }
                 }
             }
             if(mapped&&init&&!leader&&version-startVersion>=cfg.samples)reserveChoices();
             event["phase"]="blocked";event["error"]=e.what();event["net"]=e.net;
+            event["proof_scope"]=fb.fixedConflict()?"fixed_requests":"none";
+            if(e.orders==Blocked::Orders::FixedStations||e.orders==Blocked::Orders::KnownConflict){
+                event["proof_scope"]="fixed_stations";
+                if(e.orders==Blocked::Orders::KnownConflict)event["reused_conflict"]=true;
+                else if(cache.capacities.learned>capacityProofs)event["learned_conflict"]=true;
+            }
+            if(e.orders==Blocked::Orders::Limited)event["order_search_limited"]=true;
             if(!mapped){
                 mappingSeed.reset();
                 event["stage"]="mapping";
@@ -1751,7 +2823,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 }
             }
             if(!leader&&!request&&start==Start::Remap&&
-               (!d.partition.faces.empty()||!d.partition.sockets.empty()||!d.partition.avoid.empty())){
+               (!d.partition.faces.empty()||!d.partition.sockets.empty()||!d.partition.avoid.empty()||
+                !d.partition.offsets.empty()||d.partition.handoffs||!d.partition.sites.empty())){
                 // A local change is one proposal, not a permanent override
                 // of subsequent independent starts.
                 mappingSeed.reset();
@@ -1759,7 +2832,53 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             if(e.conflict!=Conflict::Other)event["constraint"]=constraintName(e.conflict);
             if(!fb.links.empty())event["routed"]=true;
             auto& fail=fb.failure;
+            // Widen a site only on measured congestion. A pending serial
+            // attempt is not evidence that its banks need to be moved.
+            if(!cuts.empty()&&cuts.back().origin==version&&cuts.back().bus&&!leader&&fail.excess>0){
+                auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+                auto wider=cuts.back();
+                if(openAisle(wider.plan.floor,m,cache.prepared,min(limit,gridLimit))){
+                    wider.aisle=true;
+                    cuts.push_back(move(wider));
+                }
+            }
+            fb.describe(event);
+            if(auto& hit=fb.exits.tile){
+                TileScope scope(trial.s,*hit);
+                event["proof_scope"]="fixed_claims";
+                event["tile_conflict"]={{"cell",hit->cell},{"held",Board::describe(p,trial.s,hit->held)},
+                    {"requested",Board::describe(p,trial.s,hit->requested)},{"banks",scope.banks},{"tracks",scope.tracks}};
+                if(walkOrigin&&!rebuild){
+                    bool fresh=walkOrigin->conflicts.insert(*hit).second;
+                    event[fresh?"learned_conflict":"reused_conflict"]=true;
+                    if(walkOrigin->redirect({scope.tracks.begin(),scope.tracks.end()}))event["conflict_backtrack"]=true;
+                }
+                // Follow a new owner across the current region boundary.
+                // A second copy of the same domain would only replay its
+                // prefix; the parent retains its untried displacements.
+                bool outside=!region||ranges::any_of(scope.banks,[&](int i){
+                    return !region->state.section.banks.contains(i);
+                });
+                if(cfg.feedback&&mapped&&!scope.banks.empty()&&outside&&
+                   (version<stop||generation<cfg.rounds)){
+                    auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+                    // A changed pose will be scheduled and routed again.
+                    // Keep the original partition and all its other choices.
+                    queue->motions.emplace_back(m,context(m),vector<Point>{hit->cell},
+                                                installedPorts(trial.s),INT_MAX,scope.banks);
+                    RoutePressure conflict;
+                    conflict.version=version;
+                    for(int id:scope.tracks)conflict.blockedNets.insert(trial.s.tracks.at(id).key);
+                    for(int i:scope.banks)conflict.stops.push_back({-1,i,0});
+                    if(choices)choices->focus(d.partition,conflict.blockedNets);
+                    if(!leader&&!regroup&&repairs.empty()&&!powerRepair&&reopen(d,m,conflict)){
+                        event["regroup"]=pending;
+                        event["conflict_backtrack"]=true;
+                    }
+                }
+            }
             if(fail.excess>=0){
+                event["initial_excess"]=fail.initialExcess;
                 event["excess"]=fail.excess;event["peak_excess"]=fail.peak;
                 event["overloaded_resources"]=fail.resources.size();
                 event["conflicting_paths"]=fail.jobs.size();
@@ -1768,7 +2887,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 event["required_rate"]=e.requiredRate;
                 event["available_rate"]=e.availableRate;
             }
-            if(init&&e.release>=0&&d.partition.released.insert(e.release).second){
+            if(init&&releaseRow(d,e.release)){
                 // A failed component has no floorplan to perturb. Reopen
                 // its entire demand in the next mapping, including every
                 // contributor. Keep all other direct allocations intact.
@@ -1778,15 +2897,52 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 result.events.push_back(move(event));
                 continue;
             }
-            if(!mapped&&init&&!leader&&choices&&!choices->empty()&&version+cfg.samples<=stop){
-                auto next=choices->take();
+            if(!mapped&&init&&!leader&&choices&&!choices->empty(p)&&version+cfg.samples<=stop){
+                auto next=choices->take(p);
                 pending=move(next.action);
                 regroup=move(next.plan);
                 result.events.push_back(move(event));
                 continue;
             }
+            auto jointRepair=[&](const Mapping& m,const vector<Point>& hot){
+                if(m.banks.empty()||hot.empty()||(version>=stop&&generation==cfg.rounds))return;
+                vector<RegionMove> moves;
+                if(version<stop)moves=region?relieveRegion(m,context(m),trial.s,hot,region->state.section.banks):
+                                            relieveRegion(m,context(m),trial.s,hot);
+                for(auto& v:moves)event["joint_proposals"].push_back({{"banks",v.state.section.banks},{"shift",v.step}});
+                if(!region){
+                    MotionDomain domain(m,context(m),hot,installedPorts(trial.s));
+                    // Compare relief on the same one-step neighborhood.
+                    // A rigid translation of the entire plant cannot alter
+                    // distances between banks. Also price a relative move
+                    // before spending the next trial on that translation.
+                    if(version<stop&&(moves.empty()||moves.front().state.section.banks.size()==m.banks.size()||
+                                      domain.localRelief>moves.front().relief)){
+                        if(auto relative=moveFrom(domain,m)){
+                            event["relative_proposal"]=relative->state.section.banks;
+                            if(moves.empty()||relative->rank()<moves.front().rank())
+                                moves.insert(moves.begin(),move(*relative));
+                            else queue->regions.push_back(move(*relative));
+                        }
+                    }
+                    if(!domain.done())queue->motions.push_back(move(domain));
+                }
+                if(moves.empty())return;
+                // Prefer a pressure-reducing repair. Other displacements
+                // remain in the same branch, anchored to the original board.
+                auto& firstMove=moves.front();
+                bool immediate=firstMove.relief>0&&(feasible.empty()||
+                    (!firstMove.displaces&&firstMove.state.section.crossing.empty()));
+                if(immediate){
+                    auto next=firstMove.apply();
+                    repairs.insert(repairs.begin(),Repair{move(next),-1,Reason::Congestion,version,move(firstMove)});
+                }else event["deferred_boundary"]=true;
+                for(size_t i=moves.size();i>size_t(immediate);--i)queue->regions.push_back(move(moves[i-1]));
+            };
             if(probing){
                 if(trial.grid.gap)event["power_gap"]=*trial.grid.gap;
+                if(region&&mapped&&!fb.hot.empty())
+                    jointRepair(cache.rows(p,d.depth,d.opposed,d.gap,d.partition),fb.hot);
                 result.events.push_back(move(event));
                 continue;
             }
@@ -1809,6 +2965,13 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 next.routeLeg.reset();
                 if(!seen.contains(next.decisions().dump()))
                     repairs.push_back({move(next),-1,Reason::Controls,version});
+            }
+            if(cfg.feedback&&mapped&&!e.controlSites.empty()){
+                auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+                vector<Point> sites;
+                for(auto [x,y]:e.controlSites)sites.push_back({x,y});
+                event["control_sites"]=sites;
+                jointRepair(m,sites);
             }
             if(cfg.feedback&&mapped&&e.group>=0&&e.conflict==Conflict::FluidContact&&
                (init||shrinking)&&opened<0){
@@ -1835,6 +2998,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 else if(opened<0){
                     auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
                     changed=RoutePressure::openChannel(next.floor,m,{gap});
+                    if(changed<0)jointRepair(m,{gap});
                     // A gap inside a long row can survive every translation.
                     // Repack it with service positions and rebuild every net.
                     if(changed<0&&!leader){
@@ -1865,6 +3029,24 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     regroup=d;
                 }
             }
+            // The fixed stations have no feasible order. A different cut
+            // or mapping can change those very stations. Keep the other
+            // cuts and prioritize the banks involved in this circuit.
+            if(cfg.feedback&&mapped&&!leader&&!e.stations.empty()){
+                if(!regroup&&repairs.empty()&&!powerRepair){
+                    auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+                    RoutePressure conflict;
+                    conflict.version=version;
+                    conflict.blockedNets.insert(e.net);
+                    set<int> ids(e.stations.begin(),e.stations.end());
+                    int id=0;
+                    for(int i=0;i<int(m.banks.size());++i)
+                        for(size_t j=0;j<m.banks[i].tracks.size();++j,++id)
+                            if(ids.contains(id))conflict.stops.push_back({id,i,0});
+                    if(reopen(d,m,conflict))event["regroup"]=pending;
+                }
+                if(regroup)event["conflict_backtrack"]=true;
+            }
             if(!fb.exits.ids.empty()){
                 event["exits"]=fb.exits.ids;
                 event["exit_conflict"]=move(fb.exits.example);
@@ -1874,27 +3056,31 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 // trial budget. Rebinding recomputes ports and startup sites.
                 if(cfg.feedback&&fb.exits.reversible&&(init||shrinking)&&version<cfg.passes){
                     auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
-                    if(ranges::all_of(fb.exits.ids,[&](int id){return flip(d,m,id);})&&
+                    if(ranges::all_of(fb.exits.flips,[&](int id){return flip(d,m,id);})&&
                        !seen.contains(d.decisions().dump())){
                         event["exit_conflict"]["queued"]=true;
+                        event["exit_conflict"]["reversed"]=fb.exits.flips;
                         repairs.push_back({move(d),-1,Reason::Exit,version});
                     }
                 }
             }
             if(cfg.feedback&&!fb.links.empty()){
-                // A pair fighting over one cell contributes one excess,
-                // not two hits. Keep the original radius of two disputed
-                // pairs on a trim and ten before the first legal routing.
+                // A proof rules out the current requests. It says nothing
+                // about how close the rest of this trim is to routing.
+                // Only measured residual congestion can prioritize a small
+                // local repair over the other geometric proposals.
                 bool access=fail.job>=0;
-                bool nearEdge=shrinking&&!access&&fail.excess>0&&fail.excess<=2;
-                bool startup=!leader&&(access||(fail.excess>0&&fail.excess<=10))&&
-                             ((!access&&fail.excess<bestConflict)||(repairs.empty()&&init));
+                auto forced=fail.forcedResource>=0;
+                bool nearEdge=(shrinking||tree||pending=="share beacon sites")&&!access&&
+                    fail.excess>0&&fail.excess<=2;
+                bool startup=!leader&&(access||forced||(fail.excess>0&&(fail.excess<=Congestion::repairable||fail.stalled)))&&
+                             ((!access&&fail.excess>0&&fail.excess<bestConflict)||(repairs.empty()&&init));
                 if(nearEdge||startup){
-                    if(!access)bestConflict=fail.excess;
+                    if(fail.excess>0)bestConflict=fail.excess;
                     auto ids=affected(fb);
-                    shuffle(ids.begin(),ids.end(),edits);
+                    permute(ids,edits);
                     auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
-                    repairs.clear();
+                    retireRepairs();
                     if(!fb.hot.empty()){
                         auto v=d;
                         int j=RoutePressure::openChannel(v.floor,m,fb.hot);
@@ -1904,28 +3090,42 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                         }
                     }
                     auto spatial=repairs.size();
-                    for(int id:ids){
+                    // Widespread persistent congestion needs a free aisle
+                    // or a changed partition, not a sequence of port flips.
+                    if(access||fail.excess<=Congestion::repairable)for(int id:ids){
                         auto v=d;
                         if(flip(v,m,id)&&!seen.contains(v.decisions().dump()))repairs.push_back({move(v)});
                         if(repairs.size()==spatial+4)break;
                     }
                     event["affected"]=ids;
                 }
-                if(!leader&&!regroup&&repairs.empty()&&!powerRepair&&(access||fail.excess>0)){
+                // A large conflict can block every individual move. Its
+                // coupled repair has its own contact and cut calculation.
+                if(!fb.hot.empty()&&(init||shrinking||tree||nearEdge||startup||region)){
+                    auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
+                    jointRepair(m,fb.hot);
+                }
+                if(!leader&&!regroup&&repairs.empty()&&!powerRepair&&(access||forced||fail.excess>0)){
                     auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
                     RoutePressure conflict;
+                    conflict.version=version;
                     for(int id:affected(fb)){
-                        int group=trial.s.tracks.at(id).group;
+                        auto& track=trial.s.tracks.at(id);
+                        conflict.blockedNets.insert(track.key);
+                        int group=track.group;
                         if(group>=0)conflict.stops.push_back({id,group,0});
                     }
-                    if(reopen(d,m,conflict))event["regroup"]=pending;
+                    if(reopen(d,m,conflict)){
+                        event["regroup"]=pending;
+                        if(fb.fixedConflict())event["conflict_backtrack"]=true;
+                    }
                 }
             }
         }
         result.events.push_back(move(event));
         if(!cfg.feedback&&!leader)break;
     }
-    close(version,neighborhood.complete?"neighborhood scanned":!cfg.feedback?"feedback off":
+    close(version,neighborhood.complete&&cuts.empty()&&!pendingBoundaries()?"neighborhood scanned":!cfg.feedback?"feedback off":
           version>=cfg.passes?"budget":version>=stop?"other branches":"no more proposals");
 }
 
@@ -1957,11 +3157,24 @@ Batch fitBatch(const Problem& p,Settings cfg,int limit,int island,int generation
             }else explorer=cache.alternative(cfg,nullptr);
         }
     }
-    if(cache.restart&&cache.unfinished&&cfg.passes>cfg.samples){
-        parent=move(cache.unfinished);
+    auto& repairs=cache.areaRepairs;
+    // Only consume an over-area parent when it gets a real visit. A round
+    // spent sampling another branch cannot invalidate a possible shrink.
+    size_t awaitingRepair=0;
+    optional<FitWorkspace::Opening> opening;
+    if(cache.restart&&(!cache.unfinished.empty()||!repairs.empty())&&cfg.passes>cfg.samples){
+        if(!cache.unfinished.empty()){
+            opening=cache.resumeOpening();
+            parent=move(opening->seed);
+        }
+        else{
+            ranges::stable_sort(repairs,{},[](const FitResult& r){return r.score.bodyArea;});
+            parent=move(repairs.front());
+            repairs.pop_front();
+            awaitingRepair=repairs.size();
+        }
         cfg.shareBeacons=parent->plan.partition.beaconRows;
     }
-    cache.unfinished.reset();
     cache.explorers.clear();
     auto propose=[&](const FitResult& origin,int phase){
         auto d=origin.plan;
@@ -1976,10 +3189,69 @@ Batch fitBatch(const Problem& p,Settings cfg,int limit,int island,int generation
     }
     bool cover=!p.beacons.empty()&&cfg.feedback;
     int waiting=int(bool(change))+int(bool(explorer))+int(bool(other))+int(cover);
-    RemapQueue transfer{{},{},cfg.passes,island+generation*cfg.islands};
+    if(!cache.remaps){
+        cache.remaps=make_shared<RemapQueue>();
+        cache.remaps->rng.seed(unsigned(cfg.seed)+unsigned(island)*0x9e3779b9u);
+    }
+    auto& transfer=*cache.remaps;
+    transfer.offset=island+generation*cfg.islands;
+    transfer.cover.reset();
+    // Give a different partition its own opening, before any full route.
+    // One complete window stays available for the unchanged first start.
+    if(!generation&&!parent&&cfg.feedback&&cfg.passes>=2*cfg.samples){
+        optional<Remap> split;
+        {
+            Timer placing(&cache.placement);
+            mt19937 rng(startSeed(cfg,island,generation));
+            Arrangement root;
+            seedRows(root,p,cfg,island,rng);
+            // Repack supply sites with the newly exposed row boundaries.
+            // Local placement keeps its own turn, including on later splits.
+            root.grid=GridPolicy::Cover;
+            try{
+                auto& rows=cache.rows(p,root.depth,root.opposed,root.gap,root.partition,true);
+                int cells=0;
+                for(auto& b:rows.banks)cells+=b.size.x*b.size.y;
+                auto site=siteEnvelope(rows,cells,1,cfg.aspect?cfg.aspect:1.);
+                split=transfer.footprint(rows,root,cfg.aspect,max(site.x,site.y));
+            }catch(const Blocked&){
+                // The first ordinary trial owns this diagnostic and its edits.
+            }
+        }
+        if(split){
+            Settings part=cfg;
+            part.passes=cfg.samples;
+            refine(p,part,limit,island,generation,cache,nullptr,version,seen,result,0,&*split);
+        }
+    }
+    if(cfg.feedback&&cache.restart&&!parent&&cfg.passes>=2*cfg.samples){
+        // Resume the oldest unresolved partition alongside a fresh start.
+        // This uses the current batch's trials and cannot borrow a sample
+        // from a different branch or generation.
+        auto it=cache.boundaries.end();
+        for(auto i=cache.boundaries.begin();i!=cache.boundaries.end();++i)if(!i->second.empty()){
+            if(it==cache.boundaries.end()||i->second.lastVisit<it->second.lastVisit)it=i;
+        }
+        if(it!=cache.boundaries.end()){
+            auto part=cfg;
+            part.passes=max(cfg.samples,cfg.passes/(waiting+2));
+            it->second.lastVisit=generation;
+            refine(p,part,limit,island,generation,cache,nullptr,version,seen,result,0,
+                   nullptr,false,false,nullptr,false,it->first);
+        }
+    }
     refine(p,cfg,limit,island,generation,cache,parent?&*parent:nullptr,version,seen,result,waiting,
-           nullptr,false,false,&transfer);
-    if(!transfer.empty())++waiting;
+           nullptr,false,false,&transfer,awaitingRepair>0,{},opening?&*opening:nullptr);
+    // New parents discovered in this round are at the back of the queue.
+    while(awaitingRepair&&result.reviewed.empty()&&version+cfg.samples<cfg.passes){
+        auto seed=move(repairs.front());
+        repairs.pop_front();--awaitingRepair;
+        if(seen.contains(seed.plan.decisions(seed.forks).dump()))continue;
+        refine(p,cfg,limit,island,generation,cache,&seed,version,seen,result,waiting,
+               nullptr,false,false,&transfer,awaitingRepair>0);
+    }
+    if(!transfer.empty(p))++waiting;
+    if(transfer.packing)++waiting;
     if(!parent&&cfg.feedback&&cfg.aspect&&!cache.front.empty()&&
        ranges::none_of(cache.front,[&](const auto& point){return !cfg.band(point.metrics,true);})){
         propose(recommend(cache.front,cfg),0);
@@ -2005,26 +3277,47 @@ Batch fitBatch(const Problem& p,Settings cfg,int limit,int island,int generation
         visit(nullptr,&*transfer.cover,false,true);
         cover=false;
     }
-    if(!transfer.empty()){
+    if(transfer.packing&&version+cfg.samples<=cfg.passes){
+        auto proposal=move(*transfer.packing);
+        transfer.packing.reset();
+        visit(nullptr,&proposal,false,false);
+    }
+    if(!transfer.empty(p)){
         int end=version+max(cfg.samples,(cfg.passes-version)/waiting);
         end=min(end,cfg.passes);
         --waiting;
-        while(!transfer.empty()&&version+cfg.samples<=end){
-            auto next=transfer.take();
+        while(!transfer.empty(p)&&version+cfg.samples<=end){
+            auto next=transfer.take(p);
             Settings budget=cfg;
             int left=end-version;
             // The starts rotate their first decision. Share breadth across
             // them before shortening the local refinement of every sibling.
-            int perStart=1+int(transfer.pending.size())/cfg.islands;
+            // One topology can have many valid contexts. Count its first
+            // visit once when dividing breadth. Its sibling contexts stay
+            // queued for unused depth and for a failed first installation.
+            int peers=int(ranges::count(transfer.pending,next.repeat,&Remap::repeat));
+            int perStart=1+peers/cfg.islands;
             int branches=min(perStart,max(1,left/(cfg.samples+1)));
             budget.passes=version+left/branches;
             refine(p,budget,limit,island,generation,cache,nullptr,version,seen,result,0,&next,false,false,&transfer);
         }
     }
     if(change)visit(nullptr,&*change,false,false);
-    if(explorer)visit(&*explorer,nullptr,true,false);
+    if(explorer){
+        bool tighter=explorer->score.area<parent->score.area&&explorer->score.bodyArea<=parent->score.bodyArea;
+        visit(&*explorer,nullptr,!tighter,false);
+    }
     if(other)visit(&*other,nullptr,scanOther,false);
     if(cover)visit(nullptr,transfer.cover?&*transfer.cover:nullptr,false,true);
+    // A remap ends a sampling window, not the associated search. Resume
+    // pending products in their own windows when other starts return work.
+    if(cfg.feedback&&result.closed.empty()&&version+cfg.samples<=cfg.passes){
+        for(auto& [key,q]:cache.boundaries){
+            if(version+cfg.samples>cfg.passes)break;
+            if(!q.empty())refine(p,cfg,limit,island,generation,cache,nullptr,version,seen,
+                                 result,0,nullptr,false,false,nullptr,false,key);
+        }
+    }
     cache.restart=result.closed.empty();
     return result;
 }

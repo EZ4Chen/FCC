@@ -1,13 +1,8 @@
 #include <fcc/language.hpp>
 #include <fcc/factorio.hpp>
-#include <windows.h>
+#include <fcc/platform/measurement.hpp>
 
 namespace fcc {
-bool Evaluation::available()const{
-    return !root.empty()&&fs::is_regular_file(root/L".venv/Scripts/python.exe")&&
-           fs::is_regular_file(root/L"FactoryCC/tools/measure_closed.py")&&
-           fs::is_regular_file(root/L"FactoryBench/evaluator/blueprint.py");
-}
 // A measurement row describes one physical speed and power rating. Split
 // the verified receivers by actual coverage, preserving every entity ID,
 // assigned load, recipe and material boundary. The signed plan stays intact.
@@ -114,45 +109,14 @@ J Evaluation::run(const Result& result,const Progress& progress,Clock::time_poin
     } temp{folder};
     saveFile(folder/"request.json",J{{"layout",measurementLayout(result)},{"design",result.design},
               {"metrics",result.metrics},{"code",result.code}}.dump());
-    auto python=root/L".venv/Scripts/python.exe";
-    wstring cmd=L"python.exe -X utf8 -B -m FactoryCC tool measure_closed \""+folder.wstring()+L"\"";
     progress.stage(result.layout.at("startup").empty()?fcc::tr("FactoryBench 独立地图热启动 · 三个完整窗口","FactoryBench isolated map · warm start · three full windows"):
              fcc::tr("FactoryBench 独立地图冷启动 · 检查一次性投料与三个完整窗口","FactoryBench isolated map · cold start · check initial charge and three full windows"));
-    // Only the evaluation subprocess tree belongs to this job. The player's
-    // game and any separately started companion are never assigned to it.
-    struct Handle{
-        HANDLE h;
-        ~Handle(){if(h)CloseHandle(h);}
-    } group{CreateJobObjectW(nullptr,nullptr)};
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
-    policy.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if(!group.h||!SetInformationJobObject(group.h,JobObjectExtendedLimitInformation,&policy,sizeof(policy)))
-        throw runtime_error(fcc::tr("无法建立独立的 FactoryBench 验收进程组","Could not create an isolated FactoryBench process group"));
-    STARTUPINFOW info{};info.cb=sizeof(info);
-    PROCESS_INFORMATION child{};
-    ensure(CreateProcessW(python.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,
-           nullptr,root.c_str(),&info,&child)!=FALSE,fcc::tr("无法启动 FactoryBench","Could not start FactoryBench"));
-    Handle process{child.hProcess},thread{child.hThread};
-    if(!AssignProcessToJobObject(group.h,process.h)){
-        TerminateProcess(process.h,1);
-        throw runtime_error(fcc::tr("无法管理 FactoryBench 验收进程","Could not manage the FactoryBench process"));
-    }
-    ensure(ResumeThread(thread.h)!=DWORD(-1),fcc::tr("无法运行 FactoryBench","Could not run FactoryBench"));
-    stop_callback cancel(progress.stop,[&]{TerminateJobObject(group.h,1);});
-    auto left=chrono::ceil<chrono::milliseconds>(deadline-Clock::now()).count();
-    auto wait=left>0?WaitForSingleObject(process.h,DWORD(left)):WAIT_TIMEOUT;
-    if(wait==WAIT_TIMEOUT){
-        ensure(TerminateJobObject(group.h,1)&&WaitForSingleObject(process.h,3000)==WAIT_OBJECT_0,
-               fcc::tr("FactoryBench 验收超时，未能确认验收进程已退出","FactoryBench timed out. Could not confirm that the test process exited"));
-        throw expired();
-    }
-    ensure(wait==WAIT_OBJECT_0&&!progress.stop.stop_requested(),fcc::tr("验收中止","Acceptance cancelled"));
-    DWORD status=0;
-    ensure(GetExitCodeProcess(process.h,&status)!=FALSE,fcc::tr("无法读取 FactoryBench 退出状态","Could not read FactoryBench exit status"));
+    const auto status=platform::runMeasurement(root,folder,progress.stop,deadline);
+    if(!status)throw expired();
     ensure(fs::is_regular_file(folder/"report.json"),fcc::tr("FactoryBench 未提供验收报告","FactoryBench returned no acceptance report"));
     auto report=parse(readFile(folder/"report.json"));
     if(report.contains("error"))throw runtime_error(str(report.at("error")));
-    ensure(status==0,fcc::tr("FactoryBench 异常退出","FactoryBench exited unexpectedly"));
+    ensure(*status==0,fcc::tr("FactoryBench 异常退出","FactoryBench exited unexpectedly"));
     return report;
 }
 }

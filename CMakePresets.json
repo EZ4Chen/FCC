@@ -18,6 +18,26 @@
       "cacheVariables": {
         "FCC_CUDA": "OFF"
       }
+    },
+    {
+      "name": "linux-x64",
+      "generator": "Ninja",
+      "binaryDir": "build/linux-x64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "FCC_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "macos-universal",
+      "generator": "Ninja",
+      "binaryDir": "build/macos-universal",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0",
+        "FCC_CUDA": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -32,6 +52,16 @@
       "configurePreset": "cpu-dev",
       "configuration": "Release",
       "jobs": 4
+    },
+    {
+      "name": "linux-x64",
+      "configurePreset": "linux-x64",
+      "jobs": 2
+    },
+    {
+      "name": "macos-universal",
+      "configurePreset": "macos-universal",
+      "jobs": 2
     }
   ],
   "testPresets": [
@@ -47,6 +77,20 @@
       "name": "cpu-dev",
       "configurePreset": "cpu-dev",
       "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x64",
+      "configurePreset": "linux-x64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-universal",
+      "configurePreset": "macos-universal",
       "output": {
         "outputOnFailure": true
       }

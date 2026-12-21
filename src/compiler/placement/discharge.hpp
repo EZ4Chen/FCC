@@ -7,6 +7,7 @@ inline Bank Mapping::discharge(int id){
     const auto& m=p.module(id);
     struct Output {string key;double rate;};
     vector<Output> outputs;
+    bool produces=false,sorter=m.freshness.empty()&&p.buffer.slots>0;
     string input;
     double intake=0;
     for(auto& pin:m.pins){
@@ -20,12 +21,20 @@ inline Bank Mapping::discharge(int id){
         }
         q+=back;
         if(q<=eps)continue;
-        auto arm=p.hw.pick(key,q,1,false,true);
-        int count=max(1,int(ceil(q/min(arm.rate,p.hw.lane(key))-eps)));
-        if(count>32)throw Blocked(Conflict::Capacity,"inserter capacity",-1,key);
+        produces=true;
+        if(!sorter)continue;
+        // Only the relay needs a filtered pickup per withdrawal. A missing
+        // filter or an oversized relay must not veto independent transfers.
+        if(ranges::none_of(p.hw.arms,[&](auto& a){
+            return p.hw.usable(a,key,1,true,p.hw.layers(key));
+        })){sorter=false;continue;}
+        auto arm=p.hw.beltPick(key,q,1,true);
+        double needed=max(1.,ceil(q/min(arm.rate,p.hw.lane(key))-eps));
+        if(needed+outputs.size()>fcc::geometry::axisLimit){sorter=false;continue;}
+        int count=int(needed);
         for(int j=0;j<count;++j)outputs.push_back({key,q/count});
     }
-    if(outputs.empty()||!intake||!m.charge.empty()||feeds.split(id))throw Blocked("unsupported automatic discharge",-1,m.key);
+    if(!produces||!intake||!m.charge.empty()||feeds.split(id))throw Blocked("unsupported automatic discharge",-1,m.key);
     ranges::stable_sort(outputs,greater{},&Output::rate);
     auto transferFor=[&](int first,int filters){
         const Hardware::Arm* best=nullptr;
@@ -33,11 +42,11 @@ inline Bank Mapping::discharge(int id){
             double load=0;
             for(int j=first;j<int(outputs.size());++j)
                 load+=outputs[j].rate/(p.hw.hand(a,outputs[j].key)*a.swings);
-            if(load<=1+eps&&(!best||tie(a.swings,a.hand)>tie(best->swings,best->hand)))best=&a;
+            if(load<=1+eps&&(!best||a.cost()<best->cost()))best=&a;
         }
         return best;
     };
-    auto pickup=p.hw.pick(input,intake,1,false,m.filtered.contains(input));
+    auto pickup=p.hw.pick(input,intake,1,m.filtered.contains(input));
     int count=max(1,int(ceil(intake/pickup.rate-eps)));
     vector<string> modes;
     optional<Bank> staged;
@@ -48,13 +57,14 @@ inline Bank Mapping::discharge(int id){
             staged=stageTransfers(id,keys);
             if(staged)modes.push_back("staged");
         }
-        if(count<=2*m.dimensions.y&&intake<=p.hw.capacity(input,p.maxTier,true)+eps&&
+        if(sorter&&count<=2*m.dimensions.y&&intake<=p.hw.capacity(input,p.maxTier,true)+eps&&
            (outputs.size()<=2||transferFor(2,0)))modes.push_back("sorter");
     }
     // Every positive product and the incoming feed needs a separate
     // run. A side can admit at most two, even with unlimited arm speed.
     int minRuns=1+int(ranges::count_if(m.pins,[](auto& v){return v.amount>0;}));
-    if((m.draw.empty()||!m.freshness.empty())&&minRuns<=min(8,2*(m.dimensions.x+m.dimensions.y)))
+    int maxRuns=2*(min(2,m.dimensions.x)+min(2,m.dimensions.y));
+    if((m.draw.empty()||!m.freshness.empty())&&minRuns<=maxRuns)
         modes.push_back("parallel");
     if(modes.empty())throw Blocked(Conflict::Capacity,"inserter capacity",-1,input);
     auto mode=transfer(id,modes);
@@ -70,12 +80,12 @@ inline Bank Mapping::discharge(int id){
         auto [w,h]=m.dimensions;
         int slots=2*(w+h)-int(waste.size());
         auto divide=[&](const string& key,double q){
-            auto pick=p.hw.pick(key,q,1,false,m.filtered.contains(key));
             bool external=q<0&&!p.retention.contains(key)&&p.boundary.at(key)>0;
-            double speed=p.hw.movingRate(*pick.arm,key,external?p.maxTier:p.hw.count(),external);
+            auto pick=p.hw.beltPick(key,q,1,m.filtered.contains(key),external?p.maxTier:p.hw.count(),external);
+            double speed=pick.rate;
             double limit=external?p.hw.capacity(key,p.maxTier,true):p.hw.lane(key);
             if(q>0||(!p.centralized&&!p.entry(key).through))limit=min(limit,2*speed);
-            if(abs(q)>8*limit+eps)throw Blocked(Conflict::Capacity,"face capacity",-1,key);
+            if(abs(q)>(maxRuns-int(runs.size()))*limit+eps)throw Blocked(Conflict::Capacity,"face capacity",-1,key);
             int n=max(1,int(ceil(abs(q)/limit-eps)));
             int hands=max(1,int(ceil(abs(q)/(speed*n)-eps)));
             for(int j=0;j<n;++j)runs.push_back({key,q/n,hands,pick});
@@ -112,7 +122,7 @@ inline Bank Mapping::discharge(int id){
             }
             // Extra perishable belts add waiting stock and each requires
             // its own drain. Preserve pickup capacity on the other runs.
-            if(slots<2||runs.size()>=8||p.perish.contains(pin.key)||rate<=n*2*first->pick.rate+eps)continue;
+            if(slots<2||int(runs.size())>=maxRuns||p.perish.contains(pin.key)||rate<=n*2*first->pick.rate+eps)continue;
             int spare=slots;
             for(auto& r:runs)if(r.key!=pin.key&&abs(r.rate)>r.hands*r.pick.rate+eps)--spare;
             if(spare<2)continue;
@@ -130,7 +140,7 @@ inline Bank Mapping::discharge(int id){
         ranges::stable_sort(runs,greater{},[](auto& r){return pair{r.hands,abs(r.rate)};});
         // Each side can have two independent runs pointing outwards.
         // Pack required hands before spending spare slots on throughput.
-        array<int,8> sides{};
+        vector<int> sides(maxRuns);
         auto assign=[&](auto&& self,int j)->bool{
             if(j==int(runs.size()))return groups[0]>0;
             int n=runs[j].hands;
@@ -194,7 +204,7 @@ inline Bank Mapping::discharge(int id){
             auto& [key,q]=outputs[j];
             int dir=(j%2)?3:1;
             auto base=box+delta[dir];
-            auto pick=p.hw.pick(key,q,1,false,true);
+            auto pick=p.hw.beltPick(key,q,1,true);
             auto& track=b.tracks.emplace_back(Track{key,-1,dir,0,{{id,base+delta[dir],q,int(b.assets.size())}}});
             track.leaveOnTap=true;
             b.assets.push_back(Asset::straight(base,pick,(dir+2)%4,key));

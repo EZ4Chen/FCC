@@ -1,17 +1,25 @@
-execute_process(COMMAND "${APP}" --readme OUTPUT_VARIABLE guide ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
-# Shell UI culture can differ from the user's Windows display language.
-execute_process(COMMAND powershell.exe -NoProfile -NonInteractive -Command [=[
-  Add-Type -Name Locale -Namespace Fcc -MemberDefinition '[DllImport("kernel32.dll")] public static extern ushort GetUserDefaultUILanguage();'
-  [Globalization.CultureInfo]::GetCultureInfo([int][Fcc.Locale]::GetUserDefaultUILanguage()).TwoLetterISOLanguageName
-]=]
-  OUTPUT_VARIABLE lang OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-if(lang STREQUAL "zh")
-  file(READ "${ROOT}/docs/guide.md" expected)
+function(check_guide lang)
+  execute_process(COMMAND ${ARGN} "${APP}" --readme OUTPUT_VARIABLE guide ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
+  if(lang STREQUAL "zh")
+    file(READ "${ROOT}/docs/guide.md" expected)
+  else()
+    file(READ "${ROOT}/docs/guide-en.md" expected)
+  endif()
+  if(NOT guide STREQUAL expected)
+    message(FATAL_ERROR "The embedded guide is out of date for ${lang}")
+  endif()
+endfunction()
+if(WIN32)
+  # Shell UI culture can differ from the user's Windows display language.
+  execute_process(COMMAND powershell.exe -NoProfile -NonInteractive -Command [=[
+    Add-Type -Name Locale -Namespace Fcc -MemberDefinition '[DllImport("kernel32.dll")] public static extern ushort GetUserDefaultUILanguage();'
+    [Globalization.CultureInfo]::GetCultureInfo([int][Fcc.Locale]::GetUserDefaultUILanguage()).TwoLetterISOLanguageName
+  ]=]
+    OUTPUT_VARIABLE lang OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  check_guide("${lang}")
 else()
-  file(READ "${ROOT}/docs/guide-en.md" expected)
-endif()
-if(NOT guide STREQUAL expected)
-  message(FATAL_ERROR "The embedded guide is out of date")
+  check_guide(zh "${CMAKE_COMMAND}" -E env "LC_ALL=zh_CN.UTF-8")
+  check_guide(en "${CMAKE_COMMAND}" -E env "LC_ALL=en_US.UTF-8")
 endif()
 execute_process(COMMAND "${APP}" --licenses OUTPUT_VARIABLE licenses ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
 file(READ "${ROOT}/LICENSE" gpl)
@@ -19,7 +27,7 @@ string(FIND "${licenses}" "${gpl}" found)
 if(found EQUAL -1)
   message(FATAL_ERROR "Missing project license")
 endif()
-set(required "GPL-3.0-only" "cpp-httplib" "nlohmann/json" "zlib")
+set(required "GPL-3.0-only" "cpp-httplib" "nlohmann/json" "PicoSHA2" "cppcodec" "zlib")
 if(GPU)
   list(APPEND required "CUDA EULA")
 endif()

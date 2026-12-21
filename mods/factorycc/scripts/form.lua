@@ -31,14 +31,17 @@ return Locale.view(function(tr,lang)
   end
   local function used(c,k)
     if k=="buffers" then return #c.form.options.buffers>0 end
-    if k=="pumps" then
-      for _,v in pairs(c.form.outlet_rules or {}) do if v.kind=="fluid" then return true end end
+    if k=="pumps" or k=="tanks" then
+      local manual=c.form.settings.outlet_reserves or {}
+      for key,v in pairs(c.form.outlet_rules or {}) do
+        if v.kind=="fluid" and (v.automatic>0 or manual[key]) then return true end
+      end
       for _,charge in ipairs(c.form.startup or {}) do if charge.kind=="fluid" then return true end end
-      return false
+    end
+    if k=="pumps" then
+      return c.form.boundary_fluids and #c.form.options.pumps>0
     end
     if k=="tanks" then
-      for _,v in pairs(c.form.outlet_rules or {}) do if v.kind=="fluid" then return true end end
-      for _,charge in ipairs(c.form.startup or {}) do if charge.kind=="fluid" then return true end end
       return c.inventory or c.form.liquid_guards~=nil
     end
     if k=="chests" then return c.form.settings.delivery=="chest" end
@@ -166,11 +169,11 @@ return Locale.view(function(tr,lang)
     end
     if next(c.form.outlet_rules or {}) then
       label(parent,tr("厂内优先 · 外排保留量","Prioritize internal use · Discharge reserve"),W.GOLD,w)
-      label(parent,tr("留空自动计算。能稳定净增的回路从完工增量中分出少量成品，剩余用于扩产。手填时仍保留指定库存。","Leave blank to calculate automatically. Growing loops release a small share of each net gain and retain the rest for growth. Manual values keep the specified reserve."),W.DIM,w)
+      label(parent,tr("留空时，只为回流物料自动保留库存。普通物料可直接供给下游并外送余量。填写数量后，外送时会保留指定库存。","Leave blank to reserve stock only for recirculating materials. Other products can feed machines directly and send the remainder out. Enter an amount to keep that much stock before dispatch."),W.DIM,w)
       for _,key in ipairs(keys(c.form.outlet_rules)) do
         local v=c.form.outlet_rules[key]
         local e=integer(parent,title(v.kind,key),f.outlet_reserves and f.outlet_reserves[key],{cc="outlet_minimum",key=key})
-        label(e.parent,tr("自动 ","Auto ")..number(v.automatic),W.DIM)
+        label(e.parent,v.automatic>0 and tr("自动 ","Auto ")..number(v.automatic) or tr("默认不保留","No default reserve"),W.DIM)
       end
     end
     select_one(parent,tr("信号网络","Circuits"),{{"none",tr("无信号","None")},{"minimal",tr("最少信号","Minimal")},{"auto",tr("自动","Auto")},{"strong",tr("强控制","Strict")}},f.signals,
@@ -260,8 +263,18 @@ return Locale.view(function(tr,lang)
     end
     select_one(parent,tr("原料入口","Inlets"),{{"distributed",tr("分散输入 · 就近供货","Distributed · nearby")},{"centralized",tr("集中输入 · 同料并排","Grouped · same material")}},
       f.input_layout,{cc="setting",key="input_layout"})
-    select_one(parent,tr("单条入口带速上限","Inlet belt speed limit"),{{0,tr("按允许带组选择","From allowed belts")},{1,tr("15 / 秒","15 / s")},{2,tr("30 / 秒","30 / s")},{3,tr("45 / 秒","45 / s")},{4,tr("60 / 秒","60 / s")}},
-      f.input_tier,{cc="setting",key="input_tier"})
+    local speeds={{0,tr("按允许带组选择","From allowed belts")}}
+    local seen={[0]=true}
+    local function offer(speed)
+      if speed and not seen[speed] then
+        speeds[#speeds+1]={speed,number(speed)..tr(" / 秒"," / s")}
+        seen[speed]=true
+      end
+    end
+    for _,belt in ipairs(c.form.options.belts) do offer(belt.speed) end
+    offer(f.input_speed)
+    select_one(parent,tr("单条入口带速上限","Inlet belt speed limit"),speeds,
+      f.input_speed,{cc="setting",key="input_speed"})
     label(parent,f.input_layout=="centralized" and tr("同料入口并排，同种物品按入口均分需求。同侧不同原料组之间至少留两格。","Inlets for the same item sit together and split demand evenly. Different groups on the same edge are at least two tiles apart.")
       or tr("允许同种原料由多个入口供给不同机列。","Multiple inlets can feed the same material to different rows."),W.DIM,w)
     label(parent,tr("规划用量仅供参考。右栏填写每秒上限，留空不限。同料共用上限，贯通带只计本厂取用量。","Planned rates are for reference. Enter a shared limit per second on the right or leave blank for unlimited supply. Through belts count only local use."),W.DIM,w)
@@ -349,7 +362,7 @@ return Locale.view(function(tr,lang)
     if v.kind=="arm" then
       tip=tip..tr("\n默认臂长 ","\nDefault reach ")..W.count(v.reach," 格","tile")..tr("，伸缩 ",", extension ")..number(v.extension*60)..tr(" 格/秒。"," tiles/s.")
       if adjustable and v.adjustment then
-        tip=tip.."\nBob "..v.adjustment..(v.vectors.offset and tr(" · 可调落点"," · Adjustable drop") or tr(" · 默认落点"," · Default drop"))..tr("。格数按最外圈计算。",". Distance counts the outermost ring.")
+        tip=tip.."\n"..tr("可达 ","Reach ")..v.adjustment..(v.vectors.offset and tr(" · 可调落点"," · Adjustable drop") or tr(" · 默认落点"," · Default drop"))..tr("。格数按最外圈计算。",". Distance counts the outermost ring.")
       end
       tip=tip..tr("\n旋转与伸缩同时进行。实际搬运量还受供料、带速和抓取量影响。","\nRotation and extension happen together. Throughput also depends on supply, belt speed and hand size.")
     end
@@ -440,7 +453,7 @@ return Locale.view(function(tr,lang)
           if models then label(heading,multi and tr("品质可多选","Multiple qualities") or tr("单选","Choose one"),W.DIM) end
           if k=="arms" and c.form.settings.adjustable~=nil then
             heading.add{type="checkbox",state=c.form.settings.adjustable,tags={cc="adjustable"},
-              caption=tr("启用 Bob 可调取放","Enable Bob's Adjustable Inserters"),tooltip=tr("按队伍科技和各机型权限选择取放格，布局时一起考虑旋转角度、伸缩行程和落点。","Choose pickup and drop tiles within research and machine limits. Layout accounts for rotation, extension and drop position.")}
+              caption=tr("启用可调取放","Enable adjustable inserters"),tooltip=tr("按队伍科技和各机型权限选择取放格，布局时一起考虑旋转角度、伸缩行程和落点。","Choose pickup and drop tiles within research and machine limits. Layout accounts for rotation, extension and drop position.")}
           end
           if models then
             quality_rows(parent,c,k,models,multi,w)
@@ -614,7 +627,7 @@ return Locale.view(function(tr,lang)
     end
     local out={optimization=search,limit=f.limit,fixed_machines=f.fixed_machines,optimize_beacons=f.optimize_beacons,
       outlet_reserves=f.outlet_reserves,
-      delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,signals=f.signals,input_tier=f.input_tier,
+      delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,signals=f.signals,input_speed=f.input_speed,
       input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}
     if f.delivery=="belt" and c.sort_qualities then out.sort_qualities=true end
     if f.reliability then

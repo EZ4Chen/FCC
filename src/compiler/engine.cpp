@@ -1,5 +1,5 @@
 #include <fcc/language.hpp>
-#include <cstring>
+#include "physical.hpp"
 #include <memory>
 #include <deque>
 #include <mutex>
@@ -32,7 +32,7 @@ Trial evaluate(const Problem& p,Draft& d,int variant,int version,SearchWork* wor
     trial.wires=power(p,s,b,trial.grid,GridPolicy::Local,false);
     wiring.stop();
     RouteFeedback feedback;
-    trial.routed=route(p,s,b,variant,feedback,52,0,work);
+    trial.routed=route(p,s,b,feedback,52,5,work);
     trial.value=score(p,s);
     return trial;
 }
@@ -57,15 +57,19 @@ J replay(const Problem& p,const J& placement){
     auto trial=evaluate(p,d,variant,0);
     return {{"metrics",check(p,trial)},{"layout",materialize(p,trial.s,trial.wires)}};
 }
-struct WallTimes { Duration search{},paired{},replay{}; };
+struct SearchProfile {
+    Duration search{},paired{},replay{};
+    J pairedWork=J::object();
+};
 struct Plant {
     J selection;
     Problem problem;
 };
-J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,int limit,WallTimes& elapsed,
-           vector<FitWorkspace>& cache,J trace,J& selected){
+J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,int limit,SearchProfile& elapsed,
+           vector<FitWorkspace>& cache,J trace,J& selected,stop_token stop){
     vector<Solution> done;
     int jobs=int(cache.size()),count=int(plants.size());
+    auto owner=[&](int i){return cache[i].plant;};
     // Split an island's finite passes among the plants assigned to it.
     // A separate workspace keeps every mapping bound to its own machines.
     // Decisions between generations use only completed batches. Always
@@ -77,12 +81,20 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
     vector<Batch> paired(count);
     {
         Timer separate(&elapsed.paired);
-        for(int i=0;i<count;++i){
+        // Preserve each regular sample window. Share the remainder in
+        // windows that can actually reach the same acceptance threshold.
+        int perStart=(jobs+cfg.islands-1)/cfg.islands;
+        int pairQuota=min(cfg.passes,cfg.islands*max(0,cfg.passes-cfg.samples*perStart));
+        for(int i=0;i<count&&pairQuota-allocation.paired>=cfg.samples;++i){
             Settings budget=cfg;
-            budget.passes=cfg.passes/count+int(i<cfg.passes%count);
-            if(budget.passes)pairedCandidates(plants[i].problem,budget,limit,paired[i]);
+            int remaining=pairQuota-allocation.paired;
+            int windows=min(count-i,remaining/cfg.samples);
+            budget.passes=(remaining+windows-1)/windows;
+            pairedCandidates(plants[i].problem,budget,limit,paired[i],elapsed.pairedWork,stop);
             allocation.paired+=trials(paired[i]);
         }
+        for(int i=0;i<cfg.islands;++i)
+            allocation.limits[i]-=allocation.paired/cfg.islands+int(i<allocation.paired%cfg.islands);
     }
     Timer parallel(&elapsed.search);
     auto scheduleIsland=[&](int island,int gen){
@@ -93,28 +105,43 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         // A closed parent needs one visit, independent samples and a
         // proposal beyond the minimum. Avoid fragmenting the same budget
         // into branches that cannot possibly complete their sample set.
+        if(gen&&cfg.feedback&&active>1){
+            // A measured partial layout is the only route to a first
+            // delivery on this start. Let its grouping finish sampling
+            // before dividing another round among wholly blocked choices.
+            bool resume=ranges::none_of(order,[&](int i){return !cache[i].front.empty();})&&
+                        ranges::any_of(order,[&](int i){return !cache[i].unfinished.empty();});
+            if(resume){
+                auto tail=stable_partition(order.begin(),order.end(),[&](int i){return !cache[i].unfinished.empty();});
+                active=int(tail-order.begin());
+            }
+        }
         if(gen&&cfg.feedback&&active>1&&active*(cfg.samples+2)>quota){
             vector<int> rank(jobs,4),owners;
             vector<fcc::economy::Candidate> candidates;
             Settings::Rank best=Settings::worst;
             for(int i:order){
-                if(cache[i].unfinished)rank[i]=3;
+                if(!cache[i].unfinished.empty())rank[i]=3;
                 if(cache[i].front.empty())continue;
                 rank[i]=2;
                 auto& r=recommend(cache[i].front,cfg);
                 auto fit=cfg.preference(r.metrics);
                 if(fit>best)continue;
                 if(fit<best){best=fit;owners.clear();candidates.clear();}
-                auto& score=r.score;
                 owners.push_back(i);
-                candidates.push_back({score.bodyArea,score.effort,score.area,score.beacons,r.metrics.value("machine_count",0),cfg.shapeLoss(r.metrics)});
+                candidates.push_back(cfg.candidate(r.score,r.metrics));
             }
             if(!owners.empty()){
                 auto choice=fcc::economy::select(candidates);
                 for(auto k:choice.frontier)rank[owners[k]]=1;
                 rank[owners[choice.winner]]=0;
-                rotate(order.begin(),order.begin()+(gen-1)%active,order.end());
-                ranges::stable_sort(order,{},[&](int i){return rank[i];});
+            }
+            // An unfinished mapping with an audited installation also
+            // needs a parent visit and independent samples. Do not discard
+            // its evidence merely because no other mapping closed.
+            if(!owners.empty()||ranges::find(rank,3)!=rank.end()){
+                rotate(order.begin(),order.begin()+(gen-1)%active,order.begin()+active);
+                ranges::stable_sort(order.begin(),order.begin()+active,{},[&](int i){return rank[i];});
                 active=min(active,max(1,quota/(cfg.samples+2)));
             }
         }
@@ -132,6 +159,7 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         guide::CudaWorkspace gpu;
 #endif
         while(true){
+            fcc::checkStop(stop);
             int id;
             {
                 lock_guard guard(lock);
@@ -142,7 +170,7 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             Settings budget=cfg;
             // The first island of EACH machine allocation tries shared
             // rows. A global island parity would starve alternate counts.
-            budget.shareBeacons=(i/count+gen)%2==0;
+            budget.shareBeacons=(cache[i].start+gen)%2==0;
             budget.passes=passes[i];
             auto& b=batch[id];
             Timer total(&cache[i].worker);
@@ -150,7 +178,9 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             // An island can switch workers only after this batch closes.
             cache[i].cuda=&gpu;
 #endif
-            if(budget.passes)b=fitBatch(plants[i%count].problem,budget,limit,island,gen,cache[i]);
+            auto before=cache[i].channels.work.expanded;
+            if(budget.passes)b=fitBatch(plants[owner(i)].problem,budget,limit,island,gen,cache[i]);
+            b.expanded=cache[i].channels.work.expanded-before;
 #ifdef FCC_CUDA
             cache[i].cuda=nullptr;
 #endif
@@ -169,16 +199,16 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         int probe=-1;
         if(cfg.feedback&&!screened)for(int id:ready){
             int i=id%jobs;
-            auto& p=plants[i%count].problem;
+            auto& p=plants[owner(i)].problem;
             if(passes[i]<=cfg.samples||(!p.stochastic&&p.perish.empty()))continue;
             probe=i;
             cache[i].simulate=[&,i](const J& layout)->J{
                 if(!fcc::assessment::needsSimulation(production,layout))return {};
-                auto& plant=plants[i%count];
+                auto& plant=plants[owner(i)];
                 auto ir=production;
                 if(!ir.value("fixed_machines",true))restoreMachines(ir,plant.problem.hw,plant.selection);
                 if(layout.contains("freshness"))fcc::assessment::applyResearchFlows(ir,layout);
-                return fcc::assessment::simulate(ir,layout,fcc::assessment::measuredRoutes(ir,layout));
+                return fcc::assessment::simulate(ir,layout,fcc::assessment::measuredRoutes(ir,layout),stop);
             };
             break;
         }
@@ -221,14 +251,14 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         }
     };
     for(int gen=0;gen<=cfg.rounds;gen++)
-        for(int i=0;i<jobs;i++)collect(batch[gen*jobs+i],i%count);
+        for(int i=0;i<jobs;i++)collect(batch[gen*jobs+i],owner(i));
     for(int i=0;i<count;++i){
         int before=attempts;
-        pairedValid+=int(paired[i].reviewed.size());
+        pairedValid+=int(ranges::count_if(paired[i].closed,[](auto& r){return !r.metrics.contains("local_variant");}));
         collect(paired[i],i);
         pairedAttempts+=attempts-before;
     }
-    require(!cfg.budget||attempts<=cfg.budget,"automatic search exceeded budget");
+    require(attempts<=allocation.budget(),"search exceeded budget");
     Finalists pool;
     for(size_t i=0;i<done.size();++i){
         auto& r=done[i];
@@ -269,7 +299,9 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             auto rebuilt=replay(plants[owners[id]].problem,decisions);
             require(rebuilt["metrics"]["area"]==r.value.area&&rebuilt["metrics"]["body_area"]==r.value.bodyArea&&
                     rebuilt["metrics"]["bill"]==r.value.bill&&rebuilt["metrics"]["variable_us"]==r.value.effort.us&&
-                    rebuilt["metrics"]["unpriced_key"]==r.value.effort.unknown,"replay mismatch");
+                    rebuilt["metrics"]["unpriced_key"]==r.value.effort.unknown&&
+                    rebuilt["metrics"]["purchases"]==r.value.effort.purchases&&
+                    rebuilt["metrics"]["sizing"]==row.at("sizing"),"replay mismatch");
             row["layout"]=move(rebuilt["layout"]);front.push_back(move(row));
         }
     }
@@ -279,11 +311,117 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             {"branches",{{"sampled",sampled},{"incomplete",incomplete},{"scanned",scanned},{"budget_limited",limited}}},
             {"partitions",partitions.size()},{"valid",done.size()-variants},{"local_variants",variants},{"structures",structures.size()}};
 }
+// Count trial failures once. Reviewed layouts may also miss the sample
+// threshold, the user's preference class, or the final cost/area frontier.
+J searchDiagnostics(const J& report){
+    using fcc::tr;
+    map<string,int> rejected;
+    auto reason=[](const J& e){
+        auto error=e.value("error",""),constraint=e.value("constraint","");
+        if(error=="routing work limit")return tr("寻路预算耗尽","Routing work limit");
+        if(error=="routing congestion")return tr("带路拥堵","Belt congestion");
+        if(error=="routing access")return tr("带路端点受阻","Belt access");
+        if(error=="duplicate arrangement")return tr("重复布局","Duplicate layout");
+        if(error=="body area"||error=="routing grid size")return tr("面积限制","Area limit");
+        if(error.starts_with("occupied tile"))return tr("占地冲突","Overlapping entities");
+        if(constraint=="pipeline_extent")return tr("管网跨度超限","Pipeline extent exceeded");
+        if(error.starts_with("pipe ")||constraint=="fluid_contact")return tr("管道冲突","Pipe conflicts");
+        if(error.starts_with("beacon ")||constraint=="beacon")return tr("插件塔覆盖","Beacon coverage");
+        if(constraint=="capacity")return tr("搬运能力","Transfer capacity");
+        if(constraint=="interface")return tr("接口位置","Port placement");
+        if(constraint=="controls")return tr("信号控制","Circuit control");
+        if(constraint=="freshness")return tr("新鲜度","Freshness");
+        if(error.starts_with("power ")||e.contains("power_gap"))return tr("供电","Power");
+        if(error=="no supply fork site")return tr("分流位置","Splitter placement");
+        return tr("其他物理约束","Other physical constraints");
+    };
+    struct Inlets {
+        J inputs;
+        int attempts=0,passed=0;
+        map<string,int> failures;
+    };
+    map<string,Inlets> plans;
+    int extended=0,stalled=0,limited=0,roundLimited=0,fixed=0,branches=0,congested=0;
+    map<string,int> scopes;
+    int regions=0,largest=0,orderLimited=0,areaParents=0;
+    int footprintSplits=0,gapClosures=0;
+    int stationTrials=0,externalTrials=0,internalTrials=0,combinedTrials=0,resumed=0;
+    int learned=0,reused=0,backtracks=0,pageLimited=0;
+    long long stationProposals=0,jointProposals=0;
+    for(auto& e:report.at("trace")){
+        pageLimited+=e.value("order_page_limited",false);
+        if(!e.contains("request")||e.at("phase")=="validated")continue;
+        footprintSplits+=e.at("request")=="split by footprint";
+        gapClosures+=e.at("request")=="close interior gap";
+        if(e.contains("proof_scope"))++scopes[e.at("proof_scope").get<string>()];
+        if(e.contains("origin")&&e.contains("repair_excess_area"))++areaParents;
+        if(e.contains("order_search_limited"))++orderLimited;
+        learned+=e.value("learned_conflict",false);
+        reused+=e.value("reused_conflict",false);
+        backtracks+=e.value("conflict_backtrack",false);
+        stationProposals+=e.value("station_proposals",0LL);
+        if(e.contains("joint_proposals"))jointProposals+=e.at("joint_proposals").size();
+        if(e.contains("station_choice")){
+            ++stationTrials;
+            if(e.at("station_choice").contains("groups"))++internalTrials;
+            else if(e.at("station_choice").at("circuit")<0)++externalTrials;
+            if(e.at("station_choice").contains("joint"))++combinedTrials;
+            if(e.value("repair_generation",0)<e.value("generation",0))++resumed;
+        }
+        int moved=e.contains("relative_motion")?int(e.at("relative_motion").at("banks").size()):
+                  e.contains("region")?int(e.at("region").at("banks").size()):
+                  e.contains("moved_with")?1+int(e.at("moved_with").size()):0;
+        if(moved){++regions;largest=max(largest,moved);}
+        if(e.contains("inlet_plan")){
+            auto& proposed=e.at("inlet_plan");
+            auto& plan=plans[proposed.dump()];
+            if(!plan.attempts)plan.inputs=proposed;
+            ++plan.attempts;
+            if(e.contains("error"))++plan.failures[reason(e)];
+            else if(e.value("reviewed",false))++plan.passed;
+        }
+        extended+=e.value("routing_extended",false);
+        stalled+=e.value("routing_stalled",false);
+        limited+=e.value("routing_work_limited",false);
+        roundLimited+=e.value("routing_round_limited",false);
+        fixed+=e.value("routing_fixed_conflict",false);
+        if(e.at("request")=="route supply tree"&&e.value("takeoffs",0)>1){
+            ++branches;
+            congested+=e.value("error","")=="routing congestion";
+        }
+        if(e.contains("error"))++rejected[reason(e)];
+    }
+    int samples=report.at("feasible_seen").get<int>()-report.at("valid").get<int>();
+    auto& archive=report.at("archive");
+    int eligible=int(ranges::count_if(archive,[](auto& row){return row.value("eligible",false);}));
+    int preference=int(archive.size())-eligible,rank=eligible-int(report.at("frontier").size());
+    if(samples>0)rejected[tr("分支样本不足","Insufficient samples")]=samples;
+    if(preference>0)rejected[tr("偏好排序","Preference ranking")]=preference;
+    if(rank>0)rejected[tr("未进入候选前沿","Outside final frontier")]=rank;
+    J reasons=J::array();
+    for(auto& [label,n]:rejected)reasons.push_back({{"reason",label},{"count",n}});
+    J inlets=J::array();
+    for(auto& [_,plan]:plans)
+        inlets.push_back({{"inputs",move(plan.inputs)},{"attempts",plan.attempts},
+                          {"passed",plan.passed},{"failures",plan.failures}});
+    return {{"extended",extended},{"stalled",stalled},{"routing_work_limited",limited},
+            {"proof_scopes",move(scopes)},{"order_search_limited",orderLimited},
+            {"station_proposals",stationProposals},{"station_trials",stationTrials},{"external_trials",externalTrials},
+            {"internal_trials",internalTrials},{"joint_station_trials",combinedTrials},{"resumed_station_trials",resumed},
+            {"learned_conflicts",learned},{"reused_conflicts",reused},
+            {"conflict_backtracks",backtracks},{"order_page_limited",pageLimited},
+            {"joint_proposals",jointProposals},
+            {"joint_moves",regions},{"largest_region",largest},{"area_parents",areaParents},
+            {"footprint_splits",footprintSplits},{"interior_compactions",gapClosures},
+            {"routing_round_limited",roundLimited},{"routing_fixed_conflicts",fixed},{"bus_attempts",branches},
+            {"bus_congested",congested},{"rejections",move(reasons)},{"inlet_plans",move(inlets)}};
+}
 J search(const J& production,const Hardware& hardware,Guidance guide,bool compare,
          const J& config,bool profile,SearchObserver observer){
     Settings cfg{config.at("seed"),config.at("islands"),config.at("rounds"),config.at("samples"),
                  config.at("workers"),config.at("passes"),config.at("feedback")};
     cfg.budget=config.value("budget",0);
+    cfg.staticRanking=!config.value("external_review",false)&&!production.contains("risk_horizon");
     auto shape=config.value("shape",string("auto"));
     cfg.aspect=targetAspect(shape);
     int limit=config.value("max_area",300000);
@@ -294,15 +432,29 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     vector<Plant> plants;
     J trace=J::array();
     int least=INT_MAX,examined=0;
-    int slots=cfg.islands*max(1,cfg.passes/cfg.samples);
-    auto available=[&](){return int(plants.size())<slots&&examined<cfg.passes*cfg.islands;};
+    // An automatic start needs room to repair an interface before collecting
+    // a sample set. The alternate tower cover has its own independent set.
+    // Otherwise many machine counts get exactly the minimum number of trials
+    // and a single blocked face eliminates every count in the first round.
+    int window=cfg.samples;
+    if(cfg.budget&&cfg.feedback){
+        ++window;
+        if(ranges::any_of(production.at("modules"),[](const J& row){return row.contains("beacon");}))
+            window*=2;
+    }
+    int slots=cfg.islands*max(1,cfg.passes/window);
+    const auto stop=observer.progress?observer.progress->stop:stop_token{};
+    auto available=[&](){
+        fcc::checkStop(stop);
+        return int(plants.size())<slots&&examined<cfg.passes*cfg.islands;
+    };
     auto reject=[&](const J& selection,const Blocked& e){
         J rejected={{"phase","equipment rejected"},{"error",e.what()}};
         if(!e.net.empty())rejected["net"]=e.net;
         rejected.update(selection);
         trace.push_back(move(rejected));
     };
-    auto offerOne=[&](const J& ir,const J& selection,double scale){
+    auto offerOne=[&](const J& ir,const J& selection,bool* distinguish=nullptr){
         ++examined;
         int footprint=0;
         for(auto& m:ir.at("modules")){
@@ -318,8 +470,19 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
             return false;
         }
         try{
-            Problem problem(ir,hardware,scale,selection.value("buffer",""));
+            Problem problem(ir,hardware,selection.value("buffer",""));
+            if(distinguish)*distinguish=problem.usesTransferBoxes();
+            if(auto deficit=quotaDeficit(problem)){
+                if(distinguish)*distinguish=false;
+                J rejected={{"phase",ir.value("fixed_machines",true)?"infeasible":"equipment rejected"},
+                            {"reason","quota control"},{"error","missing completion signal or circuit device"},
+                            {"net",deficit->at("module")},{"capacity",move(*deficit)}};
+                rejected.update(selection);
+                trace.push_back(move(rejected));
+                return true;
+            }
             if(auto deficit=transferDeficit(problem)){
+                if(distinguish)*distinguish=false;
                 J rejected={{"phase",ir.value("fixed_machines",true)?"infeasible":"equipment rejected"},{"reason","transfer capacity"},
                             {"error","face capacity"},{"net",deficit->at("module")},{"capacity",move(*deficit)}};
                 rejected.update(selection);
@@ -330,6 +493,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
             plant.problem.guidance=guide;
             plant.problem.compareGuides=compare;
         }catch(const UnsupportedPorts& e){
+            if(distinguish)*distinguish=false;
             reject(selection,e);
             auto& event=trace.back();
             event["module"]=e.module;
@@ -344,21 +508,54 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     // wiring and the space needed to reach the belts. Compare real layouts
     // using the existing shared trial budget, including fixed-machine plans.
     bool limitedBoxes=false;
-    auto offer=[&](const J& ir,J selection,double scale){
-        if(hardware.buffers.size()<=1)return offerOne(ir,selection,scale);
+    int equivalentBoxes=0;
+    auto offer=[&](const J& ir,J selection){
+        if(hardware.buffers.size()<=1)return offerOne(ir,selection);
         bool possible=false;
-        for(auto& box:hardware.buffers){
+        size_t start=plants.size();
+        for(size_t i=0;i<hardware.buffers.size();++i){
+            bool redundant=false;
+            for(size_t j=start;j<plants.size();++j)
+                if(plants[j].problem.coversBuffer(hardware.buffers[i])){redundant=true;break;}
+            if(redundant){++equivalentBoxes;continue;}
             if(!available()){limitedBoxes=true;break;}
-            selection["buffer"]=box.name;
-            possible|=offerOne(ir,selection,scale);
+            selection["buffer"]=hardware.buffers[i].name;
+            // A priming capacity failure can occur in the constructor.
+            // Keep the remaining choices until independence is established.
+            bool distinguish=true;
+            possible|=offerOne(ir,selection,&distinguish);
             if(!possible)break; // equipment-independent machine footprint
+            if(!distinguish){
+                equivalentBoxes+=int(hardware.buffers.size()-i-1);
+                break;
+            }
         }
         return possible;
+    };
+    // Alternate new equipment with count changes on earlier assignments.
+    // A large transport estimate must not occupy every plant slot first.
+    struct CountWalk {J base,selection;MachineCounts range;Counts choice;};
+    deque<CountWalk> walks;
+    auto advance=[&](){
+        auto walk=move(walks.front());
+        walks.pop_front();
+        auto candidate=walk.base;
+        installCounts(candidate,walk.choice);
+        walk.selection["line_counts"]=walk.choice;
+        offer(candidate,walk.selection);
+        if(auto next=walk.range.next()){
+            walk.choice=move(*next);
+            walks.push_back(move(walk));
+        }
     };
     bool exhaustive=equipmentChoices(production,[&](const Equipment& choice){
         if(!available())return false;
         J selection=J::object();
-        if(production.value("fixed_machines",true)){offer(production,selection,inputScale(production));return true;}
+        if(production.value("fixed_machines",true)){
+            checkInputLimits(production);
+            offer(production,selection);
+            return true;
+        }
         if(!choice.empty())selection["equipment"]=choice;
         auto sized=production;
         MachineCounts counts;
@@ -367,35 +564,42 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
             trace.push_back({{"phase","equipment rejected"},{"equipment",choice},{"reason","production constraints"}});
             return true;
         }
-        double scale;
-        try{scale=inputScale(sized);}
+        try{checkInputLimits(sized);}
         catch(const Blocked& e){
             ++examined;
             reject(selection,e);
             return true;
         }
-        if(MachineCounts::fits(counts.nominal)&&!offer(sized,selection,scale)&&counts.minimum==counts.nominal)
+        if(MachineCounts::fits(counts.nominal)&&!offer(sized,selection)&&counts.minimum==counts.nominal)
             return true;
-        return counts.alternatives([&](const Counts& chosen){
-            if(!available())return false;
-            auto candidate=sized;
-            installCounts(candidate,chosen);
-            selection["line_counts"]=chosen;
-            offer(candidate,selection,scale);
-            return true;
-        });
+        if(!walks.empty()&&available())advance();
+        if(auto next=counts.next())
+            walks.push_back({move(sized),move(selection),move(counts),move(*next)});
+        return true;
     });
-    exhaustive=exhaustive&&!limitedBoxes;
+    while(!walks.empty()&&available())advance();
+    exhaustive=exhaustive&&walks.empty()&&!limitedBoxes;
     if(plants.empty()&&exhaustive&&least!=INT_MAX&&least>limit)
         trace.push_back({{"phase","infeasible"},{"reason","machine footprint"},{"machine_area",least},{"limit",limit}});
     if(!exhaustive)trace.push_back({{"phase","incomplete"},{"reason","equipment budget"}});
-    int jobs=plants.empty()?0:max(cfg.islands,int(plants.size()));
+    // Equipment order must not dictate the only pose stream a plant sees.
+    // Cross the starts with the feasible equipment choices when each can
+    // sample, trim each side and still probe a parent and a new movement.
+    int count=int(plants.size());
+    int depth=max(window,cfg.samples+2)+int(size(delta));
+    bool cross=cfg.feedback&&count>1&&cfg.passes/count>=depth;
+    int jobs=count==0?0:cross?cfg.islands*count:max(cfg.islands,count);
     vector<FitWorkspace> cache(jobs);
     observer.batches=jobs*(1+cfg.rounds);
-    for(auto& w:cache)w.observer=observer;
-    WallTimes elapsed;
+    for(int i=0;i<jobs;++i){
+        cache[i].plant=cross?i/cfg.islands:i%count;
+        cache[i].start=cross?i%cfg.islands:i/count;
+        cache[i].observer=observer;
+        cache[i].channels.work.stop=stop;
+    }
+    SearchProfile elapsed;
     J selected;
-    J report=optimize(production,plants,cfg,limit,elapsed,cache,move(trace),selected);
+    J report=optimize(production,plants,cfg,limit,elapsed,cache,move(trace),selected,stop);
     report["equipment_limited"]=!exhaustive;
     if(!production.value("fixed_machines",true)&&!report.at("frontier").empty()){
         J sized=production;
@@ -406,12 +610,42 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     report["shape"]["preference"]=shape;
     report["shape"]["target"]=cfg.aspect;
     if(profile){
-        J total=J::object();
-        for(auto& w:cache){
-            auto data=w.statistics();
-            for(auto& [k,n]:data.items())total[k]=total.value(k,0LL)+n.get<long long>();
-        }
+        J total=move(elapsed.pairedWork);
+        total["paired_routes"]=total.value("routes",0LL);
+        total["paired_route_expansions"]=total.value("route_expansions",0LL);
+        for(auto& w:cache)w.accumulateInto(total);
         total["search_wall_us"]=micros(elapsed.search);
+        total["equivalent_buffers_skipped"]=equivalentBoxes;
+        total["diagnostics"]=searchDiagnostics(report);
+        size_t pending=0,incomplete=0,partitions=0,remaps=0,supplies=0,grids=0,proposals=0;
+        size_t openings=0,motions=0,outlets=0,areaParents=0;
+        for(auto& workspace:cache){
+            openings+=workspace.unfinished.size();
+            areaParents+=workspace.areaRepairs.size();
+            auto countPending=[&](const BoundaryQueue& q){
+                pending+=q.orders.size();
+                motions+=q.motions.size();
+                outlets+=q.outlets.size();
+                supplies+=q.cuts.size();
+                grids+=q.grids.size();
+            };
+            for(auto& [_,q]:workspace.boundaries)countPending(q);
+            for(auto& v:workspace.unfinished)countPending(v.remaining);
+            if(auto& m=workspace.remaps){
+                partitions+=m->domains.size();
+                remaps+=m->pending.size();
+                proposals+=m->proposed;
+            }
+            incomplete+=workspace.capacities.incomplete.size();
+        }
+        total["diagnostics"]["pending_station_parents"]=pending;
+        total["diagnostics"]["pending_capacity_searches"]=incomplete;
+        // Count cursors and ready proposals, never multiply the domain
+        // sizes or infer physical infeasibility from lack of reviewed rows.
+        total["diagnostics"]["candidate_domains"]={{"mapping_proposals",proposals},
+            {"pending_mapping_domains",partitions},{"pending_remaps",remaps},
+            {"pending_supply_parents",supplies},{"pending_power_parents",grids},{"pending_sample_parents",openings},
+            {"pending_motion_domains",motions},{"pending_outlet_plans",outlets},{"pending_area_parents",areaParents}};
         total["paired_wall_us"]=micros(elapsed.paired);
         total["replay_wall_us"]=micros(elapsed.replay);
         for(auto key:{"attempts","feasible_seen","unique_layouts","branches","paired_attempts","paired_valid","local_variants","equipment_limited","allocation"})
@@ -460,7 +694,8 @@ J dispatch(J request,SearchObserver observer){
         placement.erase("line_counts");
     }
     require((hardware.buffers.size()>1)==placement.contains("buffer"),"missing or unexpected transfer chest choice");
-    Problem p(production,hardware,inputScale(production),placement.value("buffer",""));
+    checkInputLimits(production);
+    Problem p(production,hardware,placement.value("buffer",""));
     placement.erase("buffer");
     p.guidance=guide;
     auto response=replay(p,placement);
@@ -471,32 +706,21 @@ J dispatch(J request,SearchObserver observer){
     return response;
 }
 }
-// The caller supplies a length-delimited UTF-8 request. Both success and
-// diagnostic buffers belong to this library and must be released here.
-extern "C" __declspec(dllexport) int fcc_compile_v3(const char* bytes,size_t length,
-        char** data,size_t* size,int (*notify)(const void*,int,int) noexcept,const void* context) noexcept {
-    if(!data||!size)return -1;
-    *data=nullptr;*size=0;
-    auto send=[&](std::string_view message,int status){
-        auto buffer=std::make_unique<char[]>(message.size());
-        std::memcpy(buffer.get(),message.data(),message.size());
-        *size=message.size();
-        *data=buffer.release();
-        return status;
-    };
-    try{
-        if(!bytes||!length)return send("empty physical request",1);
-        try{
-            auto result=physical::dispatch(physical::J::parse(bytes,bytes+length),{notify,context});
-            return send(result.dump(),0);
-        }catch(const std::exception& e){
-            return send(e.what(),1);
-        }
-    }catch(...){
-        return -1;
-    }
+namespace fcc {
+bool cudaAvailable() noexcept {
+#ifdef FCC_CUDA
+    return guide::available();
+#else
+    return false;
+#endif
 }
 
-extern "C" __declspec(dllexport) void fcc_free_v1(char* data) noexcept {
-    delete[] data;
+string runPhysical(string_view request,const Progress* progress){
+    try{
+        return physical::dispatch(J::parse(request),{progress}).dump();
+    }catch(const Cancelled&){throw;}
+    catch(const exception& e){
+        throw invalid_argument(e.what());
+    }
+}
 }

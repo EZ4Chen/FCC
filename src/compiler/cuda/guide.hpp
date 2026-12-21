@@ -86,6 +86,7 @@ inline void cpu(Grid board,int cells,const Request* jobs,int count,int* out){
 #endif
 
 #ifdef FCC_CUDA
+bool available() noexcept;
 // One worker may run many independent guides. The owning scope ends
 // before a worker returns to the host or exits.
 class CudaWorkspace {

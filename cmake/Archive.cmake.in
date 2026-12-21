@@ -1,0 +1,17 @@
+# CPack runs after the build. Read the live identity instead of using the
+# commit that happened to be checked out when CMake configured the project.
+execute_process(COMMAND "@CMAKE_COMMAND@" -P "@generated@/distribution-${CPACK_BUILD_CONFIG}.cmake"
+  COMMAND_ERROR_IS_FATAL ANY)
+file(READ "@generated@/build.json" identity)
+string(JSON version GET "${identity}" version)
+string(JSON release GET "${identity}" release)
+if(version STREQUAL release)
+  set(CPACK_COMPONENTS_ALL Backend)
+  set(CPACK_PACKAGE_FILE_NAME "FactoryCC")
+  set(base "FactoryCC-Backend-${version}")
+else()
+  set(CPACK_COMPONENTS_ALL Backend Mod)
+  set(CPACK_PACKAGE_FILE_NAME "FactoryCC-${version}")
+  set(base "${CPACK_PACKAGE_FILE_NAME}")
+endif()
+set(CPACK_ARCHIVE_FILE_NAME "${base}-@fcc_target@")

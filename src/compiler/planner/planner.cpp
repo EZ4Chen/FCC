@@ -339,12 +339,6 @@ struct Reader {
             const auto& raw=data.contains("operation")?data.at("operation"):snap.at("recipes").at(recipe);
             if(!raw.value("enabled",true))throw Issue(Outcome::Infeasible,"RECIPE_LOCKED",
                 fcc::tr("当前阵营尚未解锁所选配方 ","The force has not unlocked the selected recipe: ")+recipe);
-            if(snap.contains("hardware")&&snap.at("hardware").contains("locked")){
-                auto& locked=snap.at("hardware").at("locked");
-                auto name=str(proto.at("name"));
-                if(locked.contains(name))throw Issue(Outcome::Infeasible,"MACHINE_LOCKED",
-                    fcc::tr("当前阵营尚未解锁计划设备 ","The force has not unlocked the planned machine: ")+name);
-            }
             bool towers=row.contains("beacon")&&!row.at("beacon").is_null()&&row.at("beacon").value("amount",0.)!=0;
             if(towers!=data.contains("beacon"))
                 throw Issue(Outcome::Failed,"BEACON_CAPTURE",recipe+fcc::tr(" 缺少与计划一致的插件塔实测数据。请用新版 Mod 重新导出快照。"," lacks beacon measurements matching the plan. Export a new snapshot with the current mod."),{{"line",key}});
@@ -387,24 +381,46 @@ struct Reader {
                 ensure(!selected.contains(k)||nearly(selected.at(k),raw.at("input_temperature")),fcc::tr("设备进液温度不符 ","Equipment inlet temperature mismatch: ")+recipe);
                 selected[k]=raw.at("input_temperature");
             }
+            double cycle=amount(raw.at("energy"),recipe),speed=amount(data.at("crafting_speed"),recipe);
+            const auto burner=data.find("fuel");
+            const bool burns=burner!=data.end()&&!burner->is_null();
+            const double fuelPerCraft=burns?amount(burner->at("per_second"),recipe)*cycle/speed:0.;
+            // FP counts one residue per unit of fuel. It belongs to the machine
+            // row, not the shared recipe, and receives no productivity or quality roll.
+            J rowProducts;
+            if(burns&&burner->contains("burnt_result")){
+                const auto& base=list(raw.at("products"));
+                rowProducts=base.empty()?J::array():base;
+                rowProducts.push_back({{"type","item"},{"name",str(burner->at("burnt_result"))},
+                                       {"amount",fuelPerCraft},{"ignored_by_productivity",fuelPerCraft}});
+            }
             auto grossIn=pins(ports,raw.at("ingredients"),false,0.,selected);
-            auto grossOut=pins(ports,raw.at("products"),true,bonus,selected,grades);
-            if(data.contains("perishable"))for(auto& [id,life]:data.at("perishable").items()){
-                ensure(life.is_object()&&life.contains("ticks"),fcc::tr("缺少易腐物料的过期去向，请重新采集 ","Missing expiry outcome. Capture a new snapshot for ")+id);
-                ensure(grossIn.contains(id)||grossOut.contains(id)||
-                       (data.contains("fuel")&&data.at("fuel").is_object()&&data.at("fuel").at("name")==id),
-                       fcc::tr("易腐物料不属于本工序 ","Perishable material does not belong to this step: ")+id);
-                auto& n=material(id,"item");
-                ensure(!n.contains("spoil")||n.at("spoil")==life,fcc::tr("同一物料的保质期定义不一致 ","Conflicting shelf lives for ")+id);
-                n["spoil"]=life;
+            auto grossOut=pins(ports,rowProducts.is_null()?raw.at("products"):rowProducts,true,bonus,selected,grades);
+            const auto perishable=data.find("perishable");
+            if(perishable!=data.end()){
+                ensure(perishable->is_object()||(perishable->is_array()&&perishable->empty()),
+                       fcc::tr("保质期采集记录无效，请重新采集 ","Invalid shelf-life data. Capture a new snapshot for ")+recipe);
+                for(auto& [id,life]:perishable->items()){
+                    ensure(life.is_object()&&life.contains("ticks"),fcc::tr("缺少易腐物料的过期去向，请重新采集 ","Missing expiry outcome. Capture a new snapshot for ")+id);
+                    ensure(grossIn.contains(id)||grossOut.contains(id)||
+                           (data.contains("fuel")&&data.at("fuel").is_object()&&data.at("fuel").at("name")==id),
+                           fcc::tr("易腐物料不属于本工序 ","Perishable material does not belong to this step: ")+id);
+                    auto& n=material(id,"item");
+                    ensure(!n.contains("spoil")||n.at("spoil")==life,fcc::tr("同一物料的保质期定义不一致 ","Conflicting shelf lives for ")+id);
+                    n["spoil"]=life;
+                }
             }
             for(auto& product:list(raw.at("products"))){
+                if(product.value("type","item")!="item")continue;
                 const auto id=str(product.at("name"));
+                // A captured row lists every item with a positive shelf life, even
+                // when the recipe sets freshness flags on other products too.
+                if(perishable!=data.end()&&!perishable->contains(id))continue;
                 J rule=J::object();
                 for(auto field:{"percent_spoiled","always_fresh","reset_freshness_on_craft"})
                     if(product.contains(field))rule[field]=product.at(field);
                 if(rule.empty())continue;
-                ensure(nets.at(id).contains("spoil"),fcc::tr("缺少易腐产物寿命，请重新采集 ","Missing shelf life. Capture a new snapshot for ")+id);
+                ensure(perishable!=data.end(),fcc::tr("缺少产物保质期采集记录，请重新采集 ","Missing shelf-life data. Capture a new snapshot for ")+id);
                 for(auto& pin:ports)if(pin.at("side")=="out"&&pin.at("net")==id){
                     ensure(!pin.contains("freshness")||pin.at("freshness")==rule,fcc::tr("同名产物的新鲜度规则冲突 ","Conflicting freshness rules for product ")+id);
                     pin["freshness"]=rule;
@@ -439,7 +455,7 @@ struct Reader {
                 auto& goal=raw.at("service");
                 auto k=str(goal.at("key"));
                 if(k=="custom-electric-power")objectives.try_emplace(k,0.);
-                ensure(grossOut.empty()&&serviceKey(k)&&objectives.contains(k)&&products.contains(k),
+                ensure(raw.at("products").empty()&&serviceKey(k)&&objectives.contains(k)&&products.contains(k),
                        recipe+fcc::tr(" 缺少对应的交付目标 "," lacks a matching delivery target for ")+k);
                 out[k]=amount(goal.at("amount"),k)*(1+bonus);
                 crafts=products.at(k)/out.at(k);
@@ -456,15 +472,17 @@ struct Reader {
             for(auto& [k,q]:in){op.needs.insert(k);q*=crafts;}
             for(auto& [k,q]:out){op.produces.insert(k);q*=crafts;}
             check(products,out,recipe);check(ingredients,in,recipe);
-            double cycle=amount(raw.at("energy"),recipe),speed=amount(data.at("crafting_speed"),recipe);
             double requested=amount(machine.at("amount"),key);
             ensure(requested<=4096,fcc::tr("机器数量超出物理编译器上限 ","Machine count exceeds the physical compiler limit: ")+key);
+            ensure(data.contains("peak_power_watts")&&data.at("peak_power_watts").is_number(),
+                   fcc::tr("缺少实测机器功率，请重新采集 ","Missing measured machine power. Capture again for ")+key);
             J m={{"id",key},{"machine",proto.at("name")},{"recipe",recipe},{"count",fcc::rates::required(requested,1.)},
                  {"crafts",crafts},{"cycle",cycle},{"speed",speed},{"bonus",bonus},
-                 {"watts",data.value("peak_power_watts",300000.)+proto.value("idle_power_watts",0.)},
+                 {"watts",data.at("peak_power_watts").get<double>()+proto.value("idle_power_watts",0.)},
                  {"size",{proto.at("width"),proto.at("height")}},{"upgrades",modules(machine,data,recipe)},
                  {"inventory",data.value("module_inventory",J(nullptr))},{"fluid_ports",proto.value("fluid_ports",J::array())},
                  {"machine_type",proto.value("type","assembling-machine")},{"electric",proto.at("electric")},{"ports",move(ports)}};
+            for(auto field:{"recipe_finished","circuit_reach"})if(proto.contains(field))m[field]=proto.at(field);
             if(quality(machine)!="normal")m["quality"]=quality(machine);
             if(data.contains("quality_modes"))m["quality_modes"]=data.at("quality_modes");
             if(quality(row.at("recipe"))!="normal")m["fixed_quality"]=quality(row.at("recipe"));
@@ -512,13 +530,13 @@ struct Reader {
                 for(auto& v:data.at("exposure"))if(nearly(v.at("bonus"),bonus,1.e-9)&&v.at("quality_probability")==effect)
                     m["exposure"].push_back({{"sources",v.at("sources")},{"speed",v.at("speed")},{"watts",v.at("watts")}});
             }
-            if(data.contains("fuel")&&!data.at("fuel").is_null()){
-                const auto& fuel=data.at("fuel");
-                string k=str(fuel.at("name"));
-                double q=amount(fuel.at("per_second"),recipe)*crafts*cycle/speed;
+            if(burns){
+                string k=str(burner->at("name"));
+                double q=fuelPerCraft*crafts;
                 auto& cfg=machine.at("fuel");
                 ensure(cfg.at("proto").at("name")==k&&nearly(q,amount(cfg.at("amount"),k),1.e-5),recipe+fcc::tr(" 燃料与实测能耗不符"," has fuel consumption inconsistent with measured power"));
-                m["fuel"]={{"net",k},{"amount",q/crafts}};
+                m["fuel"]={{"net",k},{"amount",fuelPerCraft}};
+                if(burner->contains("burnt_result"))m["fuel"]["burnt_result"]=burner->at("burnt_result");
                 material(k,"item");op.needs.insert(k);
             }
             op.module=move(m);operations.push_back(move(op));
@@ -649,14 +667,19 @@ struct Reader {
             bool heated=utility(floor,"ingredients","custom-heating-power")>0;
             for(auto& value:list(snap.at("ground_planets"))){
                 auto name=str(value);
-                if((!restricted||planets.contains(name))&&(name=="aquilo")==heated)eligible.insert(name);
+                bool cold=snap.contains("hardware")&&snap.at("hardware").contains("worlds")&&
+                    snap.at("hardware").at("worlds").contains(name)&&snap.at("hardware").at("worlds").at(name).value("heating",false);
+                if((!restricted||planets.contains(name))&&cold==heated)eligible.insert(name);
             }
             ensure(!eligible.empty(),fcc::tr("所选设备和工序没有共同适用的地面","No common ground location for the chosen machines and steps"));
             planets=move(eligible);restricted=true;
         }
         bool infer=planet=="auto";
-        if(planet=="auto")planet=restricted&&!planets.contains("nauvis")?*planets.begin():"nauvis";
-        ensure((!restricted||planets.contains(planet))&&(planet=="nauvis"||snap.at("mods").contains("space-age")),fcc::tr("星球不满足工序要求","Planet does not meet the step requirements"));
+        if(infer){
+            const auto home=snap.contains("hardware")?snap.at("hardware").value("home",""):string{};
+            planet=restricted&&!planets.contains(home)?*planets.begin():home;
+        }
+        ensure(!restricted||planets.contains(planet),fcc::tr("星球不满足工序要求","Planet does not meet the step requirements"));
         J doc={{"schema","factorycc.production.v1"},{"name",plan.value("name","")},{"planet",planet},
                {"mods",snap.at("mods")},{"nets",move(nets)},{"modules",move(rows)}};
         if(infer&&restricted)doc["eligible_planets"]=planets;
@@ -672,7 +695,7 @@ struct Reader {
         if(snap.contains("item_stack_sizes"))for(auto& [key,size]:snap.at("item_stack_sizes").items())
             if(doc.at("nets").contains(key)&&doc.at("nets").at(key).at("kind")=="item")
                 doc["nets"][key]["stack_size"]=size;
-        for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_tier","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
+        for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_speed","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
                     "regulation","signals","reserves","input_limits","optimize_beacons","optimization","freshness",
                     "reliability","risk_horizon","stack_multipliers","belt_stacks","material_qualities","sort_qualities"})if(snap.contains(k))doc[k]=snap.at(k);
         return doc;
@@ -947,7 +970,7 @@ J lower(const J& snapshot){
     if(!ir.contains("logistics"))ir["logistics"]="auto";
     if(!ir.contains("optimization"))ir["optimization"]={{"mode","auto"},{"auto_workers",true},{"auto_limit",!ir.contains("limit")}};
     const J initial={{"limit",12},{"delivery","belt"},{"regulation","off"},{"signals","auto"},{"input_layout","distributed"},
-                     {"input_tier",0},{"fixed_machines",true}};
+                     {"input_speed",0},{"fixed_machines",true}};
     for(auto& [key,value]:initial.items())if(!ir.contains(key))ir[key]=value;
     if(!ir.contains("risk_horizon"))for(auto& m:ir.at("modules"))
         if(ranges::any_of(m.at("ports"),probability::randomPin)){ir["risk_horizon"]=3600;break;}

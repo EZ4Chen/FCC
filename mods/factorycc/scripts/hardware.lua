@@ -1,53 +1,23 @@
-local function capture(force)
-  local items,reach={},{}
-  local known_items,available={},{}
-  for _,r in pairs(force.recipes) do
-    if not r.prototype.hidden then
-      for _,product in pairs(r.products) do
-        if product.type=="item" then
-          known_items[product.name]=true
-          if r.enabled then available[product.name]=true end
-        end
-      end
-    end
-  end
-  local locked={}
-  local function check_unlock(p)
-    local known=false
-    for _,stack in pairs(p.items_to_place_this or {}) do
-      if available[stack.name] then return end
-      known=known or known_items[stack.name]
-    end
-    if known then locked[p.name]=true end
-  end
-  local function known(id)
-    local t=force.technologies[id]
-    return t and t.researched or false
-  end
-  local function vectors(p)
-    if not script.active_mods.bobinserters or not p.allow_custom_vectors then return end
-    local v=p.inserter_pickup_position
-    local span=math.abs(v.y or v[2])
-    local long=known('bob-long-inserters-1')
-    local extended=known('bob-long-inserters-2')
-    return {short=span==1 or long or extended,long=span==2 or long,extended=span==3 or extended,
-      diagonal=known('bob-more-inserters-1'),free=known('bob-more-inserters-2'),offset=known('bob-near-inserters')}
-  end
+local pipeline=require("scripts.pipeline")
+local Hardware={}
+function Hardware.scan(c)
+  local items,reach={}, {}
   local function loc(v) return {v.x or v[1],v.y or v[2]} end
-  local qualities={}
-  for name,q in pairs(prototypes.quality) do
-    if q.level>0 and not q.hidden and force.is_quality_unlocked(name) then qualities[#qualities+1]=name end
-  end
-  table.sort(qualities)
+  local qualities=c.qualities
   -- Each variant carries measured values, not a vanilla quality multiplier.
   local function put(p,kind,d,measure)
     d.kind=kind
     d.size={p.tile_width,p.tile_height}
     if measure then
       for k,v in pairs(measure("normal")) do d[k]=v end
-      if not locked[p.name] and #qualities>0 then
+      if #qualities>1 then
         d.qualities={}
-        for _,q in ipairs(qualities) do d.qualities[q]=measure(q) end
+        for i=2,#qualities do
+          local q=qualities[i]
+          local value=measure(q)
+          value.quality_level=prototypes.quality[q].level
+          d.qualities[q]=value
+        end
       end
     end
     items[p.name]=d
@@ -68,10 +38,10 @@ local function capture(force)
     table.sort(next_groups)
     return next_groups
   end
-  for name,p in pairs(prototypes.entity) do
-    check_unlock(p)
+  for name,e in pairs(c.entities) do
+    local p=e.prototype
     local k=p.type
-    if k=='assembling-machine' or k=='furnace' or k=='electric-pole' then
+    if k=='assembling-machine' or k=='furnace' or k=='electric-pole' or k=='rocket-silo' then
       local length=p.get_max_circuit_wire_distance('normal')
       if length and length>0 then reach[name]=length end
     end
@@ -82,14 +52,16 @@ local function capture(force)
         put(p,'loader',{speed=p.belt_speed*480})
       end
     elseif p.items_to_place_this and not p.hidden then
-      if k=='container' and p.tile_width==1 and p.tile_height==1 and p.get_inventory_size(defines.inventory.chest,'normal') then
+      if k=='container' and p.get_inventory_size(defines.inventory.chest,'normal') then
         put(p,'startup-box',{},container(p))
-      elseif name=='requester-chest' and k=='logistic-container' and p.logistic_mode=='requester' then
-        put(p,'startup-box',{},container(p))
-      elseif name=='roboport' and k=='roboport' and p.electric_energy_source_prototype and prototypes.item['logistic-robot'] then
+      elseif k=='logistic-container' and p.logistic_mode=='requester' then
+        put(p,'requester',{},container(p))
+      elseif k=='logistic-robot' then
+        put(p,k,{})
+      elseif k=='roboport' and p.electric_energy_source_prototype then
         put(p,'roboport',{radius=p.logistic_radius,robots=p.get_inventory_size(defines.inventory.roboport_robot,'normal'),
           watts=p.get_max_energy_usage('normal')*60+p.electric_energy_source_prototype.drain*60})
-      elseif name=='pump' and k=='pump' and p.electric_energy_source_prototype then
+      elseif k=='pump' and p.electric_energy_source_prototype then
         local inputs,outputs
         for _,box in pairs(p.fluidbox_prototypes) do
           for _,v in ipairs(box.pipe_connections) do
@@ -103,8 +75,20 @@ local function capture(force)
               watts=p.get_max_energy_usage(q)*60+p.electric_energy_source_prototype.drain*60}
           end)
         end
-      elseif name=='decider-combinator' and k=='decider-combinator' then
-        put(p,'startup-control',{wire=p.get_max_circuit_wire_distance('normal')})
+      elseif k=='decider-combinator' or k=='arithmetic-combinator' or k=='constant-combinator' then
+        local source=p.electric_energy_source_prototype
+        put(p,k,{wire=p.get_max_circuit_wire_distance('normal'),
+          watts=source and (p.get_max_energy_usage('normal')+source.drain)*60 or 0})
+      elseif k=='lightning-attractor' then
+        put(p,k,{},function(q) return {radius=p.get_attraction_range_elongation(q)} end)
+      elseif k=='heat-pipe' and p.heat_buffer_prototype then
+        local core=p.heat_buffer_prototype
+        local ports={}
+        for _,v in pairs(core.connections) do ports[v.direction]=true end
+        if ports[0] and ports[4] and ports[8] and ports[12] then
+          put(p,k,{capacity=core.max_transfer*60,maximum=core.max_temperature,
+            gradient=core.min_temperature_gradient,radius=p.heating_radius or 0})
+        end
       elseif k=='transport-belt' then
         local underground=p.related_underground_belt
         put(p,'belt',{speed=p.belt_speed*480,tunnel=underground and underground.name,
@@ -114,10 +98,9 @@ local function capture(force)
       elseif k=='underground-belt' then
         put(p,'tunnel',{speed=p.belt_speed*480,span=p.max_underground_distance})
       elseif k=='inserter' and p.electric_energy_source_prototype then
-        local research=p.bulk and force.bulk_inserter_capacity_bonus or force.inserter_stack_size_bonus
         put(p,'arm',{pickup=loc(p.inserter_pickup_position),drop=loc(p.inserter_drop_position),
-          bulk=p.bulk,hand=1+p.inserter_stack_size_bonus+(p.uses_inserter_stack_size_bonus and research or 0),
-          full=p.wait_for_full_hand,vectors=vectors(p),filters=p.filter_count or 0,
+          bulk=p.bulk,hand=1+p.inserter_stack_size_bonus,
+          full=p.wait_for_full_hand,filters=p.filter_count or 0,
           belt_stack=p.inserter_max_belt_stack_size,match_stack=p.grab_less_to_match_belt_stack,
           idle_watts=p.electric_energy_source_prototype.drain*60},function(q)
             return {rotation=p.get_inserter_rotation_speed(q),extension=p.get_inserter_extension_speed(q),
@@ -140,7 +123,7 @@ local function capture(force)
           ports[#ports+1]={v.positions[1].x,v.positions[1].y,v.direction}
         end
         if supported and categories and #categories>0 then
-          put(p,'tank',{ports=ports,categories=categories},function(q)
+          put(p,'tank',{ports=ports,categories=categories,pipeline=pipeline(p,box.index)},function(q)
             return {wire=p.get_max_circuit_wire_distance(q),volume=box.get_volume(q)}
           end)
         end
@@ -155,15 +138,79 @@ local function capture(force)
             end
           end
         end
-        put(p,k,{span=p.max_underground_distance,links=links,categories=categories})
+        put(p,k,{span=p.max_underground_distance,links=links,categories=categories,pipeline=pipeline(p,1)})
       end
     end
   end
-  for name,v in pairs(items) do
-    if locked[name] then v.locked=true end
-    if v.kind=="belt" then v.open_inlet=locked["constant-combinator"] or locked[v.tunnel] end
-  end
-  return {schema='factorycc.hardware.v1',mods=script.active_mods,items=items,circuit_reach=reach,
-    belt_stack_limit=1+force.belt_stack_size_bonus,locked=locked}
+  return {items=items,reach=reach}
 end
-return capture
+
+-- Bob exposes technology permissions separately from the prototype's
+-- fixed stroke. Translate those permissions here, before projection.
+local function bob_vectors(force,p)
+  local v=p.inserter_pickup_position
+  local span=math.abs(v.y or v[2])
+  local function known(id)
+    local tech=force.technologies[id]
+    return tech and tech.researched or false
+  end
+  local long,extended=known('bob-long-inserters-1'),known('bob-long-inserters-2')
+  local rings={}
+  if span==1 or long or extended then rings[#rings+1]=1 end
+  if span==2 or long then rings[#rings+1]=2 end
+  if span==3 or extended then rings[#rings+1]=3 end
+  if #rings==0 then return end
+  return {rings=rings,
+    diagonal=known('bob-more-inserters-1'),free=known('bob-more-inserters-2'),offset=known('bob-near-inserters')}
+end
+
+function Hardware.project(c,force)
+  local known,available,locked={}, {}, {}
+  for id,r in pairs(c.recipes) do
+    local live=force.recipes[id]
+    if live and not r.hidden then
+      for _,product in pairs(r.products) do
+        if product.type=="item" then
+          known[product.name]=true
+          if live.enabled then available[product.name]=true end
+        end
+      end
+    end
+  end
+  for name,e in pairs(c.entities) do
+    for _,stack in pairs(e.placing or {}) do
+      if available[stack.name] then locked[name]=nil break end
+      if known[stack.name] then locked[name]=true end
+    end
+  end
+  local items,marker={},false
+  local grades={}
+  for i=2,#c.qualities do
+    local q=c.qualities[i]
+    if force.is_quality_unlocked(q) then grades[#grades+1]=q end
+  end
+  for name,base in pairs(c.hardware.items) do
+    local v={}
+    for k,value in pairs(base) do if k~="qualities" then v[k]=value end end
+    if locked[name] then v.locked=true
+    elseif base.qualities and #grades>0 then
+      v.qualities={}
+      for _,q in ipairs(grades) do v.qualities[q]=base.qualities[q] end
+    end
+    if v.kind=="arm" then
+      local p=c.entities[name].prototype
+      if p.uses_inserter_stack_size_bonus then
+        v.hand=v.hand+(p.bulk and force.bulk_inserter_capacity_bonus or force.inserter_stack_size_bonus)
+      end
+      -- Being writable alone grants no adjustable positions.
+      if p.allow_custom_vectors and script.active_mods.bobinserters then v.vectors=bob_vectors(force,p) end
+    elseif v.kind=="constant-combinator" and not v.locked and v.size[1]==1 and v.size[2]==1 then marker=true end
+    items[name]=v
+  end
+  for _,v in pairs(items) do
+    if v.kind=="belt" then v.open_inlet=not marker or not v.tunnel or locked[v.tunnel] end
+  end
+  return {schema='factorycc.hardware.v1',mods=script.active_mods,items=items,circuit_reach=c.hardware.reach,
+    home=c.home,worlds=c.worlds,belt_stack_limit=1+force.belt_stack_size_bonus,locked=locked}
+end
+return Hardware

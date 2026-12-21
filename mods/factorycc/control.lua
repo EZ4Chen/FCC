@@ -6,6 +6,7 @@ local Client=require("scripts.client")
 local Bench=require("scripts.workbench")
 local Form=require("scripts.form")
 local Diagnostics=require("scripts.diagnostics")
+local update_events
 local function state(player)
   storage.views=storage.views or {}
   local v=storage.views[player.index] or {}
@@ -45,18 +46,25 @@ local function refresh(player,s)
 end
 local function redraw(player,s)
   UI[Locale.code(player)].draw(player,s)
+  update_events()
   -- A paused first handshake may already have a reply by the time this
   -- screen is ready. Read the socket once, including after reopening it.
   if s.tab==4 then Client.wake(player.index) end
 end
 local function open(player)
-  local s=state(player)
-  Client.monitor(player.index,nil,true)
-  redraw(player,s)
-  Client.monitor(player.index)
+  redraw(player,state(player))
+end
+local function close(player)
+  local c=Client.players[player.index]
+  -- A closed handshake must not trigger a later scan. An accepted compile
+  -- may finish while the player is building and be inspected on reopening.
+  if c and c.pending and not c.form then Client.drop(player.index)
+  else Client.cancel_delivery(player.index) end
+  UI[Locale.code(player)].close(player)
+  update_events()
 end
 local function toggle(player)
-  if player.gui.screen.fcc_main then UI[Locale.code(player)].close(player)
+  if player.gui.screen.fcc_main then close(player)
   else open(player) end
 end
 local function setup(player)
@@ -76,7 +84,7 @@ local function init()
 end
 local function changed(e)
   local element=e.element
-  if not element or not element.valid or not element.tags.cc or element.get_mod()~=script.mod_name then return end
+  if not element or not element.valid or element.get_mod()~=script.mod_name or not element.tags.cc then return end
   local player=game.get_player(e.player_index)
   local c=Client.players[e.player_index]
   if not c or not c.form or Client.busy(c) then return end
@@ -84,10 +92,11 @@ local function changed(e)
 end
 local function click(event)
   local e=event.element
-  if not e or not e.valid then return end
-  if e.tags.cc=="device_grade" and event.button==defines.mouse_button_type.left then return changed(event) end
-  local a,id=e.tags.fcc,e.tags.id
-  if not a or e.get_mod()~=script.mod_name then return end
+  if not e or not e.valid or e.get_mod()~=script.mod_name then return end
+  local tags=e.tags
+  if tags.cc=="device_grade" and event.button==defines.mouse_button_type.left then return changed(event) end
+  local a,id=tags.fcc,tags.id
+  if not a then return end
   local player=game.get_player(event.player_index)
   if a=="surface" then
     if event.button==defines.mouse_button_type.right then Nav.finish(player,state(player),event) end
@@ -95,16 +104,11 @@ local function click(event)
   end
   if event.button==defines.mouse_button_type.right then return end
   if a=="toggle" then toggle(player) return end
-  if a=="close" then UI[Locale.code(player)].close(player) return end
+  if a=="close" then close(player) return end
   local s=state(player)
   if a=="diagnostic" then
     local ok,msg=pcall(Diagnostics.export,player.index)
     player.print("FactoryCC  "..tostring(msg),{game_state=false,color=ok and {0.58,0.92,0.64} or {1,0.55,0.45}})
-    return
-  end
-  if a=="health" then
-    Client.monitor(player.index,nil,true)
-    UI[Locale.code(player)].status(player)
     return
   end
   -- Only this button imports Planner data. Every other action operates
@@ -120,6 +124,7 @@ local function click(event)
     return
   end
   if a:sub(1,3)=="cc_" then
+    if a=="cc_connect" then s.tab=4 end
     local ok,err=pcall(Bench[Locale.code(player)].act,player,s,a,id)
     if not ok then Client.error(Client.players[player.index],err) end
     redraw(player,s)
@@ -139,7 +144,7 @@ local function click(event)
     Nav.move(player,s,dx*s.viewport.w/2,dy*s.viewport.h/2)
     return
   end
-  if s.tab==4 then Client.cancel_delivery(player.index) end
+  if s.tab==4 then Client.cancel_delivery(player.index) update_events() end
   if a~="rate" then
     s.pan=false
     if a~="line" and a~="net" and a~="back" and a~="tab" then Nav.reset(s) end
@@ -171,18 +176,15 @@ local function click(event)
   elseif a=="boundary" then s.hide=not s.hide s.part=1
   elseif a=="rate" then s.minute=not s.minute
   else return end
-  if s.tab==4 and s.packed then
-    local ok,err=pcall(Bench[Locale.code(player)].act,player,s,"cc_open")
-    if not ok then Client.error(Client.players[player.index],err) end
-  end
   redraw(player,s)
 end
 script.on_init(init)
 script.on_configuration_changed(init)
 -- A newly unlocked ingredient recipe can change the cost of any layout,
 -- even if the production graph itself has not changed.
-script.on_event({defines.events.on_research_finished,defines.events.on_research_reversed},function(event)
-  local force=event.research.force.index
+script.on_event({defines.events.on_research_finished,defines.events.on_research_reversed,
+  defines.events.on_force_reset,defines.events.on_technology_effects_reset,defines.events.on_forces_merged},function(event)
+  local force=(event.force or event.destination or event.research.force).index
   storage.research_epoch=storage.research_epoch or {}
   storage.research_epoch[force]=(storage.research_epoch[force] or 0)+1
 end)
@@ -193,7 +195,7 @@ script.on_event(defines.events.on_player_locale_changed,function(e)
 end)
 script.on_event(defines.events.on_player_removed,function(e)
   Client.drop(e.player_index)
-  Client.links[e.player_index]=nil
+  update_events()
   if storage.fcc_preferences then storage.fcc_preferences[e.player_index]=nil end
   storage.views[e.player_index]=nil
 end)
@@ -203,8 +205,7 @@ script.on_event("fcc-pan-start",Nav.start)
 script.on_event(defines.events.on_gui_click,click)
 script.on_event(defines.events.on_gui_closed,function(e)
   if e.element and e.element.valid and e.element.name=="fcc_main" then
-    local p=game.get_player(e.player_index)
-    UI[Locale.code(p)].close(p)
+    close(game.get_player(e.player_index))
   end
 end)
 script.on_event({defines.events.on_player_display_resolution_changed,defines.events.on_player_display_scale_changed},function(e)
@@ -220,7 +221,7 @@ script.on_event({defines.events.on_gui_checked_state_changed,defines.events.on_g
   defines.events.on_gui_text_changed},changed)
 local function advance(index,c,event)
   local p=game.get_player(index)
-  if not p or not p.connected then return end
+  if not p or not p.connected then Client.drop(index) return end
   local s=state(p)
   local ok,action=pcall(Client.advance,p,s,c,event)
   if not ok then Client.error(c,action) action=true end
@@ -231,40 +232,39 @@ local function advance(index,c,event)
   end
   if action then UI[Locale.code(p)].status(p) end
 end
-local function monitor(index,event)
-  local action=Client.monitor(index,event)
-  if not action then return end
-  local player=game.get_player(index)
-  if not player or not player.gui.screen.fcc_main then return end
-  local s=state(player)
-  if action=="expired" and s.tab==4 then UI[Locale.code(player)].draw(player,s)
-  else UI[Locale.code(player)].status(player) end
-end
-script.on_event(defines.events.on_udp_packet_received,function(e)
-  monitor(e.player_index,e)
+-- Network state is local to the running single-player game. The event
+-- handlers exist only during a transfer or while waiting for a job.
+local function packet(e)
   local c=Client.players[e.player_index]
   if c and (c.pending or c.poll_at) then advance(e.player_index,c,e) end
-end)
-local started=false
-script.on_event(defines.events.on_tick,function()
-  if not started then
-    started=true
-    -- A saved window can show a previous build even when the native
-    -- three-part Mod version stayed the same. Recreate it with this client.
-    for _,p in pairs(game.players) do
-      if p.gui.screen.fcc_main then UI[Locale.code(p)].close(p) open(p) end
-    end
-  end
-  for index,link in pairs(Client.links) do
-    if link.pending then monitor(index) end
-  end
+  update_events()
+end
+local function tick()
   for index,c in pairs(Client.players) do
     if c.pending or c.poll_at then advance(index,c) end
   end
-end)
--- This heartbeat only checks the local backend. It never exports a plan.
-script.on_nth_tick(360,function()
-  for _,p in pairs(game.connected_players) do
-    if p.gui.screen.fcc_main and Client.monitor(p.index,nil,true) then UI[Locale.code(p)].status(p) end
+  update_events()
+end
+local listening=false
+update_events=function()
+  local needed=false
+  for _,c in pairs(Client.players) do
+    if c.pending or c.poll_at then needed=true break end
   end
+  if needed==listening then return end
+  listening=needed
+  script.on_event(defines.events.on_tick,needed and tick or nil)
+  script.on_event(defines.events.on_udp_packet_received,needed and packet or nil)
+end
+
+-- A saved window can show an obsolete build or session. Single-player
+-- does not raise on_player_joined_game on load. Refresh once, offline.
+local function restore()
+  script.on_event(defines.events.on_tick,nil)
+  for _,p in pairs(game.players) do
+    if p.gui.screen.fcc_main then UI[Locale.code(p)].close(p) open(p) end
+  end
+end
+script.on_load(function()
+  if storage.views and next(storage.views) then script.on_event(defines.events.on_tick,restore) end
 end)

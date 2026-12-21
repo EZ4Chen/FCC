@@ -1,3 +1,4 @@
+cmake_minimum_required(VERSION 3.24)
 file(GLOB_RECURSE expected LIST_DIRECTORIES false RELATIVE "${ROOT}" "${ROOT}/*")
 list(APPEND expected "scripts/build.lua" "locale/zh-TW/fcc.cfg")
 list(TRANSFORM expected PREPEND "${NAME}/")

@@ -28,6 +28,24 @@ J circuit(){
                 row("grow",7,{pin("A",-6),pin("A",7),pin("B",-1),pin("B",.1)})})}};
 }
 void run(){
+    // A material can be both a product and an ingredient without having
+    // any return path. The optional outlet must not create a stock node.
+    auto branch=circuit();
+    branch["nets"]={{"ore",item(1.)},{"A",item(0,1.)},{"B",item(0,1.)}};
+    branch["modules"]={row("make",1,{pin("ore",-1),pin("A",5)}),
+                       row("finish",2,{pin("A",-4),pin("B",1)})};
+    for(auto kind:{"item","fluid"}){
+        branch["nets"]["A"]["kind"]=kind;
+        auto loops=retention::circulation(branch);
+        auto shared=retention::assess(branch,loops).at("A");
+        check(loops.empty()&&shared.first==8&&shared.exported&&shared.automatic()==0&&
+              retention::derive(branch,loops).empty(),"acyclic delivery acquired a loop reserve");
+        branch["outlet_reserves"]={{"A",7}};
+        auto manual=retention::derive(branch,loops).at("A");
+        check(!manual.returned&&manual.minimum==7&&manual.delivery==1&&manual.local==4&&manual.fresh==5,
+              "manual outlet contract changed the split");
+        branch.erase("outlet_reserves");
+    }
     auto s=circuit();
     auto ir=fcc::lower(s);
     auto& fill=ir.at("accumulation").at("B");

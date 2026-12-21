@@ -1,24 +1,52 @@
 #pragma once
+#include <limits>
 #include <vector>
 #include <functional>
 #include <string>
+#include <stop_token>
 // A grade is a real surface/underground prototype pair. Geometry and
 // tariffs are independent of its rank in the permitted speed order.
 struct ChannelRules {
-    // The integer-only DLL API has four fixed grades. The physical
-    // compiler builds its own rules from the allowed prototype pairs.
-    int layers=4,reach=11,padding=14;
-    int span[33]={0,5,7,9,11};
+    int layers,reach=0,padding=0;
+    std::vector<int> span;
     // Integer edge estimates are for proposing paths only. A zero entry
     // denotes an unavailable quote and is never a free transition.
     bool quoted=false;
-    int belt[33]={},mouth[33]={},bound[33]={};
+    std::vector<int> belt,mouth,bound;
+    explicit ChannelRules(int count):layers(count),span(count+1),belt(count+1),mouth(count+1),bound(count+1){}
+    // Standalone channel fixtures. Production supplies the measured grade table.
+    ChannelRules():ChannelRules(4){span={0,5,7,9,11};reach=11;padding=14;}
+    bool operator==(const ChannelRules&)const=default;
+    bool canIndex(int cells)const{
+        // Two axes per underground plane, plus the surface and mouth locks.
+        return cells>0&&layers>0&&2LL*(1LL+layers)<=std::numeric_limits<int>::max()/cells;
+    }
 };
-struct Request { int a,h,b,end,minLevel,maxLevel,axis,line,band; };
+struct Request {
+    int a,h,b,end,minLevel,maxLevel,axis,line,band;
+    bool operator==(const Request& r)const{
+        return a==r.a&&h==r.h&&b==r.b&&end==r.end&&minLevel==r.minLevel&&maxLevel==r.maxLevel&&
+               axis==r.axis&&line==r.line&&band==r.band;
+    }
+};
 struct Step { int cell,dir,kind,level; };
 // A row owns both pickup tiles. It may give up the surface between them by
 // taking a complete tunnel on one available layer. A zero level stays above.
-struct Crossing { int first,dir,length,minLevel,level=0; bool fixed=false; };
+struct Crossing {
+    int first,dir,length,minLevel,level=0;
+    bool fixed=false;
+    bool operator==(const Crossing& c)const{
+        return first==c.first&&dir==c.dir&&length==c.length&&minLevel==c.minLevel&&level==c.level&&fixed==c.fixed;
+    }
+};
+// Count actual graph searches, including failed paths, repricing and local
+// branch negotiations. A reused path expands no states.
+struct ChannelWork {
+    long long searches=0,expanded=0,splits=0;
+    // Included in the totals above, not an independent work allowance.
+    long long cutChecks=0,cutExpansions=0;
+    std::stop_token stop;
+};
 // The first negotiation sweep depends on the static board, then on the
 // solutions of earlier requests in order. A changed resource invalidates all
 // states whose straight jump or surface step could have inspected that cell.
@@ -31,10 +59,13 @@ struct ChannelMemo {
         std::vector<int> resources;
     };
     int stride=0,mode=-1;
+    bool guided=false;
+    ChannelRules rules{0};
     std::vector<unsigned char> wall;
     std::vector<int> locks,openings;
     std::vector<Connection> prefix;
-    long long routed=0,reused=0,epochs=0,polished=0,skipped=0;
+    ChannelWork work;
+    long long lookups=0,reused=0,epochs=0,polished=0,skipped=0;
 };
 struct ChannelPath {std::vector<Step> tiles;std::vector<int> use;};
 // These cells become available only in a priced exchange. Their pipe
@@ -64,8 +95,20 @@ struct RouteExchange {
 };
 struct Congestion {
     // Best epoch, with one entry per overloaded physical resource.
-    int job=-1,excess=-1,peak=0;
+    int job=-1,excess=-1,peak=0,initialExcess=-1;
+    static constexpr int repairable=10;
+    int rounds=0;
+    // A forced collision proves a conflict on this fixed board only.
+    // Stagnation describes a trend. Exhaustion has no infeasibility proof.
+    int forcedResource=-1;
+    // Two proven users of the same surface resource. Other participants
+    // in the congested epoch need not have a mandatory claim.
+    std::vector<int> witness;
+    bool extended=false,stalled=false,workLimited=false,roundLimited=false;
     std::vector<int> jobs,resources;
+    // One incidence list per resource in the same best epoch. A route
+    // touching two congested cells does not merge all other participants.
+    std::vector<std::vector<int>> claims;
     // History across epochs. Path hits identify the jobs involved and
     // deliberately do not stand in for the amount of excess occupation.
     int hits=0,overloaded=0,worst=0;
@@ -75,6 +118,4 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
         Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats,
         Congestion* feedback,std::vector<Crossing>* crossings=nullptr,ChannelMemo* memo=nullptr,const int* guides=nullptr,
         const ChannelRules& rules=ChannelRules{},RouteExchange* exchange=nullptr,
-        const QuoteRoutes& quote={},const RouteAccess* access=nullptr);
-extern "C" __declspec(dllexport) int solve(int w,int n,const unsigned char *wall,int *locks,int m,
-        Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats);
+        const QuoteRoutes& quote={},const RouteAccess* access=nullptr,ChannelWork* localWork=nullptr);

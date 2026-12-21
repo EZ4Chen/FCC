@@ -41,7 +41,7 @@ class Program {
     vector<const Process*> rows;
     map<string,int> products;
     vector<int> basic,freeId;
-    vector<double> table,rhs,reward;
+    vector<double> table,rhs,reward,units;
     int n=0,m=0;
     double* row(int i){return table.data()+size_t(i)*n;}
     static constexpr double eps=1e-10;
@@ -83,6 +83,33 @@ class Program {
         }
         throw invalid_argument(fcc::tr("采集工时求解未收敛","Acquisition time solver did not converge"));
     }
+    // In the final dictionary a column for a nonbasic process slack
+    // is a column of the inverse basis. Use it once on the residuals of
+    // both binding systems (prices and runs), evaluated in original units.
+    void refineBasis(const Amounts& demand){
+        vector<double> balance(n),cost(n);
+        for(auto& [key,q]:demand)balance[products.at(key)]=q;
+        vector<double> price(n);
+        for(int i=0;i<m;++i)if(basic[i]<n)price[basic[i]]=rhs[i]*units[basic[i]];
+        for(int j=0;j<n;++j)if(freeId[j]>=n){
+            auto& p=*rows[freeId[j]-n];
+            cost[j]=p.seconds;
+            auto account=[&](int k,double q){
+                balance[k]+=q*reward[j];
+                cost[j]-=q*price[k];
+            };
+            for(auto& [key,q]:p.out)if(auto t=products.find(key);t!=products.end())account(t->second,q);
+            for(auto& [key,q]:p.in)account(products.at(key),-q);
+        }
+        for(int i=0;i<m;++i)if(basic[i]<n){
+            double residual=balance[basic[i]]*units[basic[i]];
+            for(int j=0;j<n;++j)if(freeId[j]>=n){
+                reward[j]-=row(i)[j]*residual;
+                rhs[i]+=row(i)[j]*cost[j];
+            }
+            rhs[i]=max(0.,rhs[i]);
+        }
+    }
 public:
     Program(const vector<Process>& processes,const map<string,vector<int>>& makers,const Amounts& demand){
         // Backward slice only after forward reachability. A closed catalyst
@@ -116,7 +143,17 @@ public:
             for(auto& [key,q]:p.in)row(i)[products.at(key)]-=q;
         }
         for(auto& [key,q]:demand)reward[products.at(key)]=q;
+        // Scale each material and its demand together. Its reported
+        // shadow price must be converted back to the original unit.
+        units.assign(n,0.);
+        for(int i=0;i<m;++i)for(int j=0;j<n;++j)units[j]=max(units[j],abs(row(i)[j]));
+        for(int j=0;j<n;++j){
+            units[j]=units[j]>0?1./units[j]:1.;
+            reward[j]*=units[j];
+        }
+        for(int i=0;i<m;++i)for(int j=0;j<n;++j)row(i)[j]*=units[j];
         optimize();
+        refineBasis(demand);
     }
     Usage verify(const Amounts& demand,bool details)const{
         Usage result;
@@ -137,7 +174,7 @@ public:
         }
         // Certify both the resource balance and the recovered objective.
         vector<double> prices(n);
-        for(int k=0;k<m;++k)if(basic[k]<n)prices[basic[k]]=rhs[k];
+        for(int k=0;k<m;++k)if(basic[k]<n)prices[basic[k]]=rhs[k]*units[basic[k]];
         double dual=0;
         for(auto& [key,q]:demand){
             dual+=prices[products.at(key)]*q;
@@ -180,7 +217,7 @@ struct Book::Catalog {
     map<string,vector<int>> makers;
     string planet;
     bool captured;
-    explicit Catalog(const Json& ir):planet(ir.value("planet","nauvis")),captured(ir.contains("construction")){
+    explicit Catalog(const Json& ir):planet(ir.value("planet","")),captured(ir.contains("construction")){
         if(!captured)return;
         auto& doc=ir.at("construction");
         check(doc.is_object()&&doc.at("placing").is_object()&&doc.at("processes").is_object()&&
@@ -251,8 +288,46 @@ struct Book::Catalog {
 };
 
 Book::Book(const Json& ir):data(make_shared<Catalog>(ir)){}
+bool Book::captured()const{return data->captured;}
 Effort Book::evaluate(const Bill& bill)const{return data->quote(bill,false).effort;}
-Json Book::describe(const Json& entities,size_t fixed)const{
+
+// Keep the actual purchase counts separate from the known mining subtotal.
+// A quality with no measured level can cancel only against itself.
+void Effort::record(const Bill& bill,const map<string,int>& levels){
+    purchases.clear();
+    for(const auto& [part,count]:bill)if(count){
+        auto level=levels.find(part.quality);
+        string key=(part.entity?"entity/":"item/")+part.name;
+        bool known=level!=levels.end()&&level->second>=0;
+        if(!known)key="unranked/"+part.quality+"/"+key;
+        purchases.emplace_back(move(key),known?level->second:0,count);
+    }
+    ranges::sort(purchases,greater<>{});
+}
+bool Effort::fewerPremium(const Effort& other)const{
+    if(purchases.empty()||other.purchases.empty()||(comparable(other)&&us))return false;
+    // For every prototype and quality threshold require no more units at
+    // or above it. A saved legendary hand cannot pay for another machine.
+    size_t i=0,j=0;
+    bool saved=false;
+    while(i<purchases.size()||j<other.purchases.size()){
+        if(j==other.purchases.size())return false;
+        auto& key=get<0>(other.purchases[j]);
+        if(i<purchases.size()&&get<0>(purchases[i])>key)return false;
+        int64_t margin=0;
+        auto level=[&](const Purchases& list,size_t index){
+            return index<list.size()&&get<0>(list[index])==key?get<1>(list[index]):-1;
+        };
+        for(int q;(q=max(level(purchases,i),level(other.purchases,j)))>=0;){
+            while(level(other.purchases,j)==q)margin+=get<2>(other.purchases[j++]);
+            while(level(purchases,i)==q)margin-=get<2>(purchases[i++]);
+            if(margin<0)return false;
+            if(q>0&&margin>0)saved=true;
+        }
+    }
+    return saved;
+}
+Json Book::describe(const Json& entities,size_t fixed,const Json& changes)const{
     check(entities.is_array()&&fixed<=entities.size(),fcc::tr("蓝图设备清单无效","Invalid blueprint equipment list"));
     Bill all,variable;
     for(size_t i=0;i<entities.size();++i){
@@ -265,6 +340,24 @@ Json Book::describe(const Json& entities,size_t fixed)const{
         if(i>=fixed)add(variable);
     }
     auto total=data->quote(all,true),layout=data->quote(variable,true);
+    // Reverse only the recorded substitutions on the selected geometry.
+    // Quote the whole factory again so shared ingredients are debited once.
+    Json saving=nullptr;
+    if(!changes.empty()){
+        auto before=all;
+        auto part=[](const Json& v){return Part{v.at("name"),v.at("quality"),true};};
+        for(auto& change:changes){
+            auto to=part(change.at("to"));
+            int count=change.at("count");
+            check(count>0&&before[to]>=count,fcc::tr("设备调整与蓝图不一致","Equipment changes differ from the blueprint"));
+            if(!(before[to]-=count))before.erase(to);
+        }
+        for(auto& change:changes)before[part(change.at("from"))]+=change.at("count").get<int>();
+        if(data->captured){
+            auto prior=evaluate(before);
+            if(prior.comparable(total.effort))saving=prior.us-total.effort.us;
+        }
+    }
     Json sources=Json::array();
     for(auto& p:data->processes)if(p.seconds>0&&total.usage.steps.contains(p.name)){
         double runs=total.usage.steps.at(p.name);
@@ -273,7 +366,7 @@ Json Book::describe(const Json& entities,size_t fixed)const{
     return {{"planet",data->planet},{"captured",data->captured},{"items",move(total.parts)},
             {"unpriced",move(total.unknown)},{"variable_unpriced",move(layout.unknown)},
             {"raw",total.usage.raw},{"sources",move(sources)},{"processes",total.usage.steps},
-            {"total_us",total.effort.us},{"variable_us",layout.effort.us}};
+            {"total_us",total.effort.us},{"variable_us",layout.effort.us},{"sizing_saved_us",saving}};
 }
 Json Balance::report(int a,const Effort& work,double shape)const{
     auto [loss,total,_]=rank(a,work,shape);
@@ -288,26 +381,32 @@ Selection select(const vector<Candidate>& options){
     iota(order.begin(),order.end(),0);
     // A complete bill already includes the machines, towers and both sets
     // of modules. A cheaper, smaller plant must survive even if it moved a
-    // purchase from belts to a tower. Where no common price exists, compare
-    // physical counts before using space to break the remaining ties.
+    // purchase from belts to a tower. With incomparable prices, fewer
+    // towers alone cannot justify any number of extra transport devices.
     const auto& base=options.front().effort;
     if(options.front().machines&&ranges::any_of(options,[&](const auto& v){
         return !v.effort.comparable(base)||!v.effort.us;
     })){
-        map<int,int> fewest;
-        for(auto& v:options){
-            auto [it,inserted]=fewest.emplace(v.machines,v.towers);
-            if(!inserted)it->second=min(it->second,v.towers);
-        }
-        int best=numeric_limits<int>::max();
-        for(auto& [machines,towers]:fewest){
-            if(towers>=best)towers=-1;
-            else best=towers;
-        }
-        erase_if(order,[&](size_t id){auto& v=options[id];return v.towers!=fewest.at(v.machines);});
+        erase_if(order,[&](size_t id){
+            auto& v=options[id];
+            return ranges::any_of(options,[&](auto& other){
+                return other.machines<=v.machines&&other.towers<=v.towers&&
+                       other.infrastructure<=v.infrastructure&&
+                       (other.machines<v.machines||other.towers<v.towers);
+            });
+        });
     }
+    auto eligible=order;
+    erase_if(order,[&](size_t id){
+        auto& v=options[id];
+        if(v.effort.purchases.empty()||(v.effort.unknown.empty()&&v.effort.us))return false;
+        return ranges::any_of(eligible,[&](size_t other){
+            auto& w=options[other];
+            return w.body<=v.body&&w.shape<=v.shape&&w.effort.fewerPremium(v.effort);
+        });
+    });
     stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
-        auto key=[](auto& v){return tuple{v.body,v.effort.us,v.shape,!v.effort.unknown.empty(),v.towers,v.machines,v.occupied};};
+        auto key=[](auto& v){return tuple{v.body,v.effort.us,v.shape,!v.effort.unknown.empty(),v.tieBreak()};};
         return key(options[a])<key(options[b]);
     });
     // The known subtotal of an incomplete bill is a lower bound. When a
@@ -329,12 +428,12 @@ Selection select(const vector<Candidate>& options){
         // subtotal. Shape and occupied space are still measurable.
         result.winner=*ranges::min_element(order,{},[&](size_t id){
             auto& v=options[id];
-            return tuple{balance.rank(v.body,v.effort,v.shape),!v.effort.unknown.empty(),v.occupied,v.towers};
+            return tuple{balance.rank(v.body,v.effort,v.shape),!v.effort.unknown.empty(),v.tieBreak()};
         });
         result.frontier.push_back(result.winner);
         return result;
     }
-    auto rank=[&](size_t id){auto& v=options[id];return balance.rank(v.body,v.effort,v.shape);};
+    auto rank=[&](size_t id){auto& v=options[id];return pair{balance.rank(v.body,v.effort,v.shape),v.tieBreak()};};
     for(auto id:order){
         auto& v=options[id];
         // Area order is monotone. A smaller plant dominates this one

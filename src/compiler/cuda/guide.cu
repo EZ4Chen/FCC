@@ -86,7 +86,7 @@ void CudaWorkspace::close(){
 
 // An installed CUDA runtime alone does not ensure that this build's
 // distance kernel is loadable on the active device.
-extern "C" __declspec(dllexport) int fcc_cuda_available_v1() noexcept{
+bool available() noexcept{
     cudaFuncAttributes attributes{};
     return cudaFuncGetAttributes(&attributes,paths)==cudaSuccess;
 }

@@ -2,10 +2,17 @@
 #include "service.hpp"
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace fcc {
 namespace {
+// Probing the kernel can create a CUDA context. A listening backend should
+// only pay that cost on the first request for device capabilities.
+bool gpuAvailable() noexcept {
+    static const bool available=fcc::cudaAvailable();
+    return available;
+}
 struct Ticket {
     Language lang=language;
     string name=id(),snapshot,request,hash,stage=fcc::tr("已接受","Accepted"),result,error;
@@ -24,11 +31,12 @@ struct Scope {
     Clock::time_point seen=Clock::now();
     string snapshot;
     shared_ptr<const Plan> plan;
+    optional<stop_source> preparing;
     // The two frontends display one design at a time. Keep a small, bounded
     // retry window, retiring request IDs and their heavy layouts together.
     static constexpr size_t history=4;
     deque<shared_ptr<Ticket>> tasks;
-    bool busy()const{return !tasks.empty()&&!tasks.back()->done;}
+    bool busy()const{return preparing||(!tasks.empty()&&!tasks.back()->done);}
     shared_ptr<const Ticket> latest(const string& key)const{
         for(auto i=tasks.rbegin();i!=tasks.rend();++i)
             if((*i)->snapshot==snapshot&&(*i)->result==key&&(*i)->output)return *i;
@@ -58,10 +66,22 @@ struct Jobs::State {
     mutex guard;
     map<string,Scope> scopes;
     shared_ptr<Ticket> active;
+    bool restoring=false,closing=false;
     jthread worker;
-    const bool gpu=fcc::cudaAvailable();
     explicit State(Compiler b):backend(move(b)){}
     ~State(){if(worker.joinable()){worker.request_stop();worker.join();}}
+    void stop(){
+        lock_guard lock(guard);
+        closing=true;
+        for(auto& [_,s]:scopes)if(s.preparing)s.preparing->request_stop();
+        if(worker.joinable())worker.request_stop();
+    }
+    static J busy(){
+        return failed(tr("本机编译器正在处理另一项任务","The local compiler is busy with another job"),"busy");
+    }
+    static J expired(){
+        return failed(tr("会话已失效，请重新连接","Session expired. Reconnect to continue"),"session");
+    }
     J hello(const string& peer,int player,const J& msg){
         // Both clients send the complete build ID, even for a public release.
         // No session is allocated for a missing ID or the wrong transport.
@@ -75,6 +95,15 @@ struct Jobs::State {
             return failed(string(fcc::tr("构建不匹配。后端 " FCC_BUILD "，","Build mismatch. Backend " FCC_BUILD ", "))+(web?fcc::tr("网页 ","Web client "):"Mod ")+client+
                 (web?fcc::tr("。请刷新网页。",". Refresh the page."):fcc::tr("。请关闭旧后端，使用与 Mod 同一套构建的程序。",". Close the old backend and start the one packaged with this mod.")),"build");
         }
+        // Driver discovery and the optional bench probe must not hold up a
+        // disconnect, or progress callbacks on a job that is already running.
+        J modes=J::array({"static"}),guides=J::array({"off","cpu"});
+        if(backend.hasBench()){modes.push_back("warm");modes.push_back("cold");}
+        if(gpuAvailable())guides.push_back("cuda");
+        auto response=backendInfo();
+        string session=id();
+        lock_guard lock(guard);
+        if(closing)return expired();
         for(auto i=scopes.begin();i!=scopes.end();){
             bool busy=i->second.busy();
             if(!busy&&Clock::now()-i->second.seen>chrono::hours(8))i=scopes.erase(i);
@@ -85,29 +114,24 @@ struct Jobs::State {
             for(auto i=scopes.begin();i!=scopes.end();++i)
                 if(!i->second.busy()&&
                    (it==scopes.end()||i->second.seen<it->second.seen))it=i;
-            if(it!=scopes.end())scopes.erase(it);
+            if(it==scopes.end())return busy();
+            scopes.erase(it);
         }
-        string session=id();
         auto& s=scopes[session];
         s.player=player;s.peer=peer;
-        J modes=J::array({"static"}),guides=J::array({"off","cpu"});
-        if(backend.hasBench()){modes.push_back("warm");modes.push_back("cold");}
-        if(gpu)guides.push_back("cuda");
-        auto response=buildInfo();
-        response.update(J{{"session",session},{"page_size",pageSize},
-            {"operations",{"prepare","compile","status","verify","blueprint"}},{"accepts",modes},{"guides",guides}});
+        response.update(J{{"session",session},
+            {"operations",{"prepare","compile","status","verify","blueprint","disconnect"}},{"accepts",modes},{"guides",guides}});
         return success(move(response));
     }
-    J submit(Scope& s,const string& sid,const string& request,const J& msg){
+    J submit(Scope& s,const string& sid,const string& request,const J& msg,const string& hash){
         bool verify=msg.at("op")=="verify";
         if(verify)keys(msg,{"op","result_id","accept"},fcc::tr("复核","Verification"));
         else keys(msg,{"op","snapshot_id","settings","accept"},fcc::tr("编译","Compilation"));
-        string hash=digest(msg);
         for(auto& old:s.tasks)if(old->snapshot==s.snapshot&&old->request==request){
             ensure(old->hash==hash,fcc::tr("同一请求编号不能更换参数","Cannot change parameters for the same request ID"));
             return success({{"job_id",old->name}});
         }
-        if(active)return failed(fcc::tr("本机编译器正在处理另一项任务","The local compiler is busy with another job"),"busy");
+        if(active||restoring||s.preparing)return busy();
         string mode=str(msg.at("accept"));
         ensure(mode=="static"||((mode=="warm"||mode=="cold")&&backend.hasBench()),fcc::tr("验收方式不可用","This acceptance method is unavailable"));
         auto job=make_shared<Ticket>();
@@ -129,7 +153,7 @@ struct Jobs::State {
         if(worker.joinable())worker.join();
         auto options=msg.value("settings",J::object());
         if(!verify&&options.contains("optimization")&&options.at("optimization").value("guide","")=="cuda")
-            ensure(gpu,fcc::tr("当前编译器或显卡不支持 CUDA 反向距离","This compiler or GPU does not support CUDA reverse distances"));
+            ensure(gpuAvailable(),fcc::tr("当前编译器或显卡不支持 CUDA 反向距离","This compiler or GPU does not support CUDA reverse distances"));
         // Work is private to the accepted snapshot, even when the user imports
         // another factory before this job finishes. Only publication takes the lock.
         jthread task([this,sid,job,plan,previous,mode,peer=s.peer,options=move(options)](stop_token stop){
@@ -151,7 +175,7 @@ struct Jobs::State {
                 auto& m=plan->source.at("modules");
                 J context={{"accept",mode},{"steps",m.size()},{"materials",plan->source.at("nets").size()},
                            {"attempts",job->attempts},{"completed",job->completed},{"batches",job->batches}};
-                return diagnostic(peer,operation,job->stage,gpu,e,elapsed(job->start),move(context));
+                return diagnostic(peer,operation,job->stage,gpuAvailable(),e,elapsed(job->start),move(context));
             };
             try{
                 result=make_shared<Result>(previous?backend.verify(previous->design,mode,progress):
@@ -168,10 +192,14 @@ struct Jobs::State {
                 if(result->report.at("passed")!=true)
                     problem=describe(Issue(Outcome::Failed,"ASSESSMENT_FAILED",fcc::tr("蓝图未通过验收，请检查报告中的产量和控制记录。","The blueprint failed acceptance. Check the output and control logs in the report.")));
             }catch(const exception& e){
-                if(stop.stop_requested())return;
-                result.reset();problem=describe(e);
+                result.reset();
+                if(!stop.stop_requested())problem=describe(e);
             }
             lock_guard lock(guard);
+            // A disconnected client no longer owns the snapshot. Keep the
+            // worker slot occupied until this thread reaches publication.
+            active.reset();
+            if(stop.stop_requested())return;
             job->elapsedMs=elapsed(job->start);job->done=true;
             auto& scope=scopes.at(sid);
             if(scope.snapshot!=job->snapshot){
@@ -185,61 +213,99 @@ struct Jobs::State {
             }
             job->problem=move(problem);
             while(scope.tasks.size()>Scope::history)scope.tasks.pop_front();
-            active.reset();
         });
         worker=move(task);
         s.tasks.push_back(job);active=job;
         return success({{"job_id",job->name}});
     }
+    J prepare(unique_lock<mutex>& lock,const string& sid,bool web,const J& body){
+        if(scopes.at(sid).preparing)return busy();
+        // Never keep a reference into scopes across unlock. Disconnect revokes
+        // this import, even while the snapshot is being parsed or replayed.
+        auto stop=scopes.at(sid).preparing.emplace().get_token();
+        struct Reservation {
+            State& owner;
+            unique_lock<mutex>& lock;
+            const string& sid;
+            bool replay=false;
+            ~Reservation(){
+                if(!lock.owns_lock())lock.lock();
+                if(replay)owner.restoring=false;
+                auto i=owner.scopes.find(sid);
+                if(i!=owner.scopes.end())i->second.preparing.reset();
+            }
+        } reservation{*this,lock,sid};
+        lock.unlock();
+        J document;
+        const bool file=web&&body.contains("document");
+        if(file){
+            keys(body,{"op","document"},tr("文件导入","File import"));
+            document=parse(body.at("document").get_ref<const string&>());
+        }else keys(body,{"op","snapshot"},tr("导入","Import"));
+        const J& snapshot=file?document:body.at("snapshot");
+        const bool replay=file&&snapshot.is_object()&&snapshot.value("schema","")=="factorycc.synthesis.v1";
+        if(replay){
+            lock.lock();
+            if(stop.stop_requested())return expired();
+            if(active||restoring)return busy();
+            restoring=reservation.replay=true;
+            lock.unlock();
+        }
+        if(stop.stop_requested())return expired();
+        auto plan=make_shared<Plan>(backend.prepare(replay?snapshot.at("production"):snapshot));
+        const auto snapshotId=id();
+        J response=plan->form;
+        response["snapshot_id"]=snapshotId;
+        shared_ptr<Ticket> saved;
+        if(replay&&!stop.stop_requested()){
+            auto result=make_shared<Result>(backend.verify(snapshot,"static",{[](string){},{},stop}));
+            saved=make_shared<Ticket>();
+            saved->snapshot=snapshotId;saved->result=id();saved->output=result;saved->done=true;
+            response["restored"]={{"result_id",saved->result},{"summary",result->summary},{"assessment",result->report}};
+        }
+        lock.lock();
+        if(stop.stop_requested())return expired();
+        auto& s=scopes.at(sid);
+        s.snapshot=snapshotId;s.plan=move(plan);
+        erase_if(s.tasks,[](auto& v){return v->done;});
+        if(saved)s.tasks.push_back(move(saved));
+        return success(move(response));
+    }
     J handle(const string& peer,int player,const string& sid,const string& rid,const J& body){
         ensure(player>0&&validId(sid)&&!rid.empty()&&validId(rid),fcc::tr("无效的会话或请求编号","Invalid session or request ID"));
         string op=str(body.at("op"));
-        unique_lock lock(guard);
+        const bool submission=op=="compile"||op=="verify";
+        const auto hash=submission?digest(body):string{};
         if(op=="hello"){
             ensure(sid.empty(),fcc::tr("请先发起新的握手","Start a new handshake first"));
             return hello(peer,player,body);
         }
+        unique_lock lock(guard);
+        if(closing)return expired();
         auto it=scopes.find(sid);
         const bool attached=it!=scopes.end()&&it->second.player==player&&it->second.peer==peer;
         // A visible status indicator must never allocate a session, keep an
         // idle one alive, or disclose another player's job or factory.
         if(op=="health"){
             keys(body,{"op"},fcc::tr("后端状态","Backend status"));
-            auto response=buildInfo();
-            response.update(J{{"busy",bool(active)},{"cuda",gpu},{"attached",attached}});
+            auto response=backendInfo();
+            const bool working=active||restoring;
+            lock.unlock();
+            response.update(J{{"busy",working},{"cuda",gpuAvailable()},{"attached",attached}});
             return success(move(response));
         }
-        if(!attached)
-            return failed(fcc::tr("会话已失效，请重新连接","Session expired. Reconnect to continue"),"session");
+        if(!attached)return expired();
+        if(op=="disconnect"){
+            keys(body,{"op"},fcc::tr("断开连接","Disconnect"));
+            auto& s=it->second;
+            if(s.preparing)s.preparing->request_stop();
+            if(!s.tasks.empty()&&s.tasks.back()==active)worker.request_stop();
+            scopes.erase(it);
+            return success(J::object());
+        }
         auto& s=it->second;s.seen=Clock::now();
-        if(op=="prepare"){
-            // The browser transfers file text unchanged, including signed numbers
-            // and integer tokens that ECMAScript cannot represent exactly.
-            J document;
-            bool file=peer=="web"&&body.contains("document");
-            if(file){
-                keys(body,{"op","document"},fcc::tr("文件导入","File import"));
-                document=parse(str(body.at("document")));
-            }else keys(body,{"op","snapshot"},fcc::tr("导入","Import"));
-            const J& snapshot=file?document:body.at("snapshot");
-            bool replay=file&&snapshot.is_object()&&snapshot.value("schema","")=="factorycc.synthesis.v1";
-            if(replay&&active)return failed(fcc::tr("本机编译器正在处理另一项任务","The local compiler is busy with another job"),"busy");
-            auto plan=make_shared<Plan>(backend.prepare(replay?snapshot.at("production"):snapshot));
-            shared_ptr<const Result> restored;
-            if(replay)restored=make_shared<Result>(backend.verify(snapshot,"static",{[](string){},{}}));
-            s.snapshot=id();s.plan=plan;
-            erase_if(s.tasks,[](auto& v){return v->done;});
-            J response=plan->form;
-            response["snapshot_id"]=s.snapshot;
-            if(restored){
-                auto saved=make_shared<Ticket>();
-                saved->snapshot=s.snapshot;saved->result=id();saved->output=restored;saved->done=true;
-                s.tasks.push_back(saved);
-                response["restored"]={{"result_id",saved->result},{"summary",restored->summary},{"assessment",restored->report}};
-            }
-            return success(move(response));
-        }
-        if(op=="compile"||op=="verify")return submit(s,sid,rid,body);
+        if(op=="prepare")return prepare(lock,sid,peer=="web",body);
+        if(submission)return submit(s,sid,rid,body,hash);
         if(op=="status"){
             keys(body,{"op","job_id"},fcc::tr("进度","Progress"));
             string jobId=str(body.at("job_id"));
@@ -285,16 +351,16 @@ struct Jobs::State {
 };
 Jobs::Jobs(Compiler b):state(make_unique<State>(move(b))){}
 Jobs::~Jobs()=default;
-bool Jobs::cudaAvailable()const{return state->gpu;}
+void Jobs::stop(){state->stop();}
 J Jobs::call(const string& peer,int player,const string& sid,const string& rid,const J& body){
     auto start=Clock::now();
     string op=body.contains("op")&&body.at("op").is_string()?str(body.at("op")):"";
     auto stage=requestStage(op);
     auto explain=[&](const exception& e,const string& kind){
-        auto detail=diagnostic(peer,op,stage,state->gpu,e,elapsed(start));
+        auto detail=diagnostic(peer,op,stage,gpuAvailable(),e,elapsed(start));
         J r=failed(str(detail.at("error")),detail.at("outcome")=="failed"?kind:"rejected");
         r["outcome"]=detail.at("outcome");
-        if(op=="hello")r.update(buildInfo());
+        if(op=="hello")r.update(backendInfo());
         r["diagnostic"]=move(detail);return r;
     };
     try{

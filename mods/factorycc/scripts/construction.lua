@@ -43,13 +43,11 @@ end
 local function standards()
   local drills={}
   for name,e in pairs(prototypes.entity) do
-    if e.type=="mining-drill" and e.mining_speed>0 then
-      local standard=name=="electric-mining-drill" or name=="pumpjack"
+    if e.type=="mining-drill" and not e.hidden and e.items_to_place_this and e.mining_speed>0 then
       for category in pairs(e.resource_categories or {}) do
         local old=drills[category]
-        if not old or standard or (not old.standard and
-           (e.mining_speed<old.speed or e.mining_speed==old.speed and name<old.name)) then
-          drills[category]={name=name,speed=e.mining_speed,standard=standard}
+        if not old or e.mining_speed>old.speed or e.mining_speed==old.speed and name<old.name then
+          drills[category]={name=name,speed=e.mining_speed}
         end
       end
     end
@@ -58,8 +56,13 @@ local function standards()
 end
 local function extract(processes)
   local drills=standards()
-  local pump=prototypes.entity["offshore-pump"]
-  local water=pump and pump.get_pumping_speed("normal")
+  local pump,water=nil,0
+  for name,e in pairs(prototypes.entity) do
+    if e.type=="offshore-pump" and e.items_to_place_this and not e.hidden then
+      local rate=e.get_pumping_speed("normal")
+      if rate and rate>0 and (rate>water or rate==water and name<pump.name) then pump,water=e,rate end
+    end
+  end
   for name,p in pairs(game.planets) do
     local gen=p.prototype.map_gen_settings or {}
     local auto=gen.autoplace_settings or {}
@@ -89,10 +92,12 @@ local function extract(processes)
     end
   end
 end
-return function(force)
+local Construction={}
+function Construction.scan(c)
   local placing,processes={},{}
-  for name,e in pairs(prototypes.entity) do
-    for _,item in pairs(e.items_to_place_this or {}) do
+  for name,spec in pairs(c.entities) do
+    local e=spec.prototype
+    for _,item in pairs(spec.placing or {}) do
       if not placing[name] or item.name==name then placing[name]={name=item.name,count=item.count} end
     end
     if placing[name] and (e.type=="arithmetic-combinator" or e.type=="decider-combinator") and e.electric_energy_source_prototype then
@@ -100,11 +105,17 @@ return function(force)
     end
   end
   extract(processes)
-  for name,r in pairs(prototypes.recipe) do
+  return {placing=placing,extraction=processes}
+end
+function Construction.project(c,force)
+  local processes={}
+  for key,v in pairs(c.construction.extraction) do processes[key]=v end
+  for name,r in pairs(c.recipes) do
     local actual=force.recipes[name]
     if actual and actual.enabled and not r.hidden then
       processes["craft/"..name]=recipe_process(r,actual.productivity_bonus)
     end
   end
-  return {placing=placing,processes=processes}
+  return {placing=c.construction.placing,processes=processes}
 end
+return Construction

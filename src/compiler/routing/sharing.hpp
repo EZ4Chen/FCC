@@ -6,7 +6,7 @@ namespace physical {
 
 // A pickup consumes its whole hand at once. Keep integer credits in units
 // of 1/denominator of an item, allowing for two outstanding full swings.
-pair<int,int> shareRatio(double fraction,int hands){
+inline pair<int,int> shareRatio(double fraction,int hands){
     int limit=int(INT_MAX/(4LL*hands+16));
     // Continued fractions preserve exact small splits such as 1/10 and
     // 5/59, without introducing an arbitrary decimal time base.
@@ -27,12 +27,12 @@ pair<int,int> shareRatio(double fraction,int hands){
 // carrying the same item. A downstream pickup cannot starve an earlier
 // one. Even a faster upstream row is harmless when its entire peak draw
 // fits into the allocation of all rows making the same product.
-vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
+inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
     vector<FeedShare> result;
     if(p.feeds.empty())return result;
     for(auto& line:s.circuits){
         auto spec=p.feeds.find(line.key);
-        if(spec==p.feeds.end()||line.fluid||line.through||line.output||p.retention.contains(line.key))continue;
+        if(spec==p.feeds.end()||line.fluid||line.through||p.retention.contains(line.key))continue;
         auto& path=line.path;
         map<Point,int> order;
         for(int i=0;i<int(path.size());++i){
@@ -46,27 +46,37 @@ vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
         };
         map<fcc::sharing::Delivery,Group> groups;
         int first=int(path.size()),last=-1,producer=-1;
-        double total=0;
+        // The end of a shared belt receives the residual, without an
+        // arm. Never count the whole factory's export on each route.
+        double total=line.output;
+        if(line.output>0){
+            last=int(path.size())-1;
+            auto& outlet=groups[{line.key}];
+            outlet.need=line.output;
+            outlet.last=last;
+        }
         for(int id:line.tracks)for(auto& u:s.tracks[id].taps){
             int at=order.at(u.p);
             if(u.amount>0){producer=max(producer,at);continue;}
             first=min(first,at);last=max(last,at);total-=u.amount;
-            if(u.machine<0)continue;
-            auto use=spec->second.find(p.owner.at(u.machine));
-            if(use==spec->second.end())continue;
-            auto& group=groups[use->second];
+            if(u.machine<0&&u.chest<0)continue;
+            auto use=u.machine>=0?spec->second.find(p.owner.at(u.machine)):spec->second.end();
+            if(u.chest<0&&use==spec->second.end())continue;
+            auto& group=u.chest>=0?groups[{line.key}]:groups[use->second];
             group.need-=u.amount;
             group.last=max(group.last,at);
             group.taps.emplace_back(at,&u);
         }
         if(groups.size()<2)continue;
         for(auto& [name,g]:groups){
+            if(g.taps.empty())continue;
             int other=-1;
             for(auto& [key,v]:groups)if(key!=name)other=max(other,v.last);
             double peak=0;
             vector<int> arms;
             for(auto [at,t]:g.taps){
-                if(p.signalMode=="strong"||at<=other)peak+=peakRate(p,s,*t);
+                if(p.signalMode=="strong"||at<=other)
+                    peak+=t->chest>=0?s.assets.at(t->arm).armRate(p.hw,line.key):peakRate(p,s,*t);
                 arms.push_back(t->arm);
             }
             if(fcc::rates::atMost(peak,g.need))continue;
@@ -105,16 +115,16 @@ vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
 // pulses and the inventory reading on isolated networks, including on
 // sites that also have a return loop or reserve wiring.
 using MeterWire=array<int,4>;
-ReservePin meterPin(const Problem& p,const FactoryState& s,int i){
+inline ReservePin meterPin(const Problem& p,const FactoryState& s,int i){
     auto& a=s.assets.at(i);
-    if(p.hw.twoTiles(a.name))return {meterCenter2(a.p,a.dir),min(6.,p.hw.controlWire)};
+    if(p.hw.twoTiles(a.name))return {meterCenter2(a.p,a.dir),p.hw.circuitReach.at(a.name)};
     if(auto arm=p.hw.arm(a.name))return {a.p*2+Point{1,1},arm->wire};
     auto it=p.hw.circuitReach.find(a.name);
     if(it==p.hw.circuitReach.end())throw Blocked("missing circuit reach",-1,a.name);
     auto n=p.hw.side(a.name);
     return {a.p*2+Point{n,n},it->second};
 }
-vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
+inline vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
     vector<MeterWire> wires;
     if(s.meters.empty())return wires;
     int first=int(s.machines.size())+1;
@@ -137,7 +147,8 @@ vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
                 nodes.push_back(i);
         vector<ReservePin> points;
         for(int i:nodes)points.push_back(pin(i));
-        vector<int> degree(nodes.size());
+        // Circuit connectors have their own reach. Copper pole degree
+        // does not bound the number of red or green connections here.
         vector<int> tree{0};
         int left=int(targets.size());
         while(left){
@@ -146,7 +157,6 @@ vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
             int end=-1;
             for(size_t i=0;i<queue.size()&&end<0;i++){
                 int a=queue[i];
-                if(degree[a]>=5)continue;
                 for(int b=1;b<int(nodes.size());++b){
                     if(parent[b]>=0||!points[a].reaches(points[b]))continue;
                     parent[b]=a;
@@ -154,11 +164,11 @@ vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
                     queue.push_back(b);
                 }
             }
-            if(end<0)throw Blocked(Conflict::Controls,"pickup signal out of reach",-1,s.assets[start].net);
+            if(end<0)throw controlObstruction("pickup signal out of reach",s.assets[start].net,{s.assets[start].p});
             for(int j=end;parent[j]!=j;j=parent[j]){
                 int a=parent[j];
                 wires.push_back({nodes[a],color+(output&&!a?2:0),nodes[j],color});
-                ++degree[a];++degree[j];tree.push_back(j);used.insert(nodes[j]);
+                tree.push_back(j);used.insert(nodes[j]);
             }
             --left;
         }
@@ -182,10 +192,10 @@ vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
     return wires;
 }
 
-void placeFeedMeters(const Problem& p,FactoryState& s,Board& board,bool planPower){
+inline void placeFeedMeters(const Problem& p,FactoryState& s,Board& board,bool planPower){
     auto shares=feedShares(p,s);
     if(shares.empty())return;
-    if(p.hw.controlWire<=0)throw Blocked("missing pickup control",-1,s.assets[shares.front().arrivals].net);
+    if(p.hw.controlWire<=0||p.hw.arithmeticWire<=0)throw Blocked("missing pickup control",-1,s.assets[shares.front().arrivals].net);
     auto powered=controlSpace(p,s,board);
     struct Slot {Point a,b,center;int dir;};
     vector<Slot> slots;
@@ -197,7 +207,7 @@ void placeFeedMeters(const Problem& p,FactoryState& s,Board& board,bool planPowe
     }
     auto open=[&](const Slot& a){return clear(a.a)&&clear(a.b);};
     auto overlap=[](const Slot& a,const Slot& b){return a.a==b.a||a.a==b.b||a.b==b.a||a.b==b.b;};
-    auto span=2*min(6.,p.hw.controlWire);
+    auto span=2*min(p.hw.arithmeticWire,p.hw.controlWire);
     for(auto& share:shares){
         Point center=s.assets.at(share.pickups.front()).p*2+Point{1,1};
         Point sensor=meterPin(p,s,share.stock).center2;
@@ -208,7 +218,7 @@ void placeFeedMeters(const Problem& p,FactoryState& s,Board& board,bool planPowe
             return tuple{bounds.area(),reach,distance(a.center,center),a.a,a.dir};
         };
         ranges::sort(slots,{},rank);
-        auto put=[&](const Slot& slot,const char* name){
+        auto put=[&](const Slot& slot,const string& name){
             board.claim(slot.a);board.claim(slot.b);
             return s.add(slot.a,name,slot.dir);
         };
@@ -218,14 +228,15 @@ void placeFeedMeters(const Problem& p,FactoryState& s,Board& board,bool planPowe
                 for(auto& slot:slots){
                     if(!open(slot)||overlap(slot,gate)||length2(slot.center,gate.center)>span*span)continue;
                     for(auto prior:nearby)if(!overlap(*prior,slot)){
-                        int a=put(*prior,"arithmetic-combinator"),b=put(slot,"arithmetic-combinator");
-                        s.meters.push_back({move(share),a,b,put(gate,"decider-combinator")});
+                        int a=put(*prior,p.hw.arithmetic),b=put(slot,p.hw.arithmetic);
+                        s.meters.push_back({move(share),a,b,put(gate,p.hw.decider)});
                         return;
                     }
                     nearby.push_back(&slot);
                 }
             }
-            throw Blocked(Conflict::Controls,"no powered pickup counter site",-1,s.assets[share.arrivals].net);
+            throw controlObstruction("no powered pickup counter site",s.assets[share.arrivals].net,
+                                     {s.assets[share.arrivals].p,s.assets[share.stock].p});
         };
         place();
     }
@@ -233,7 +244,7 @@ void placeFeedMeters(const Problem& p,FactoryState& s,Board& board,bool planPowe
 
 // Long links need a relay near each terminal even if the nearest power
 // source is a substation beyond the terminal's circuit wire range.
-vector<ReservePin> meterRelays(const Problem& p,const FactoryState& s){
+inline vector<ReservePin> meterRelays(const Problem& p,const FactoryState& s){
     set<int> terminals;
     auto link=[&](int a,int b){
         if(meterPin(p,s,a).reaches(meterPin(p,s,b)))return;
@@ -249,7 +260,7 @@ vector<ReservePin> meterRelays(const Problem& p,const FactoryState& s){
     return result;
 }
 
-void reviewFeedMeters(const Problem& p,const FactoryState& s,set<int>& used){
+inline void reviewFeedMeters(const Problem& p,const FactoryState& s,set<int>& used){
     auto shares=feedShares(p,s);
     require(shares.size()==s.meters.size(),"wrong pickup counter count");
     for(size_t i=0;i<shares.size();++i){
@@ -257,7 +268,7 @@ void reviewFeedMeters(const Problem& p,const FactoryState& s,set<int>& used){
         require(shares[i]==m.share,"pickup counter does not match physical demand");
         for(int j:{m.credit,m.debit,m.gate}){
             auto& a=s.assets.at(j);
-            require(a.name==(j==m.gate?"decider-combinator":"arithmetic-combinator")&&
+            require(a.name==(j==m.gate?p.hw.decider:p.hw.arithmetic)&&
                     used.insert(j).second&&(a.dir==0||a.dir==1),"bad pickup counter");
             require(ranges::any_of(s.assets,[&](const Asset& e){
                 auto pole=p.hw.pole(e.name);
@@ -273,7 +284,7 @@ void reviewFeedMeters(const Problem& p,const FactoryState& s,set<int>& used){
         Pin u{a,i},v{b,j};
         require(i>=1&&i<=4&&j>=1&&j<=2&&(i-1)%2==j-1&&u!=v&&
                 meterPin(p,s,a).reaches(meterPin(p,s,b))&&graph[u].insert(v).second&&
-                graph[v].insert(u).second&&graph[u].size()<=5&&graph[v].size()<=5,
+                graph[v].insert(u).second,
                 "invalid pickup wire");
     }
     int first=int(s.machines.size())+1;
@@ -305,7 +316,7 @@ void reviewFeedMeters(const Problem& p,const FactoryState& s,set<int>& used){
     require(graph.empty(),"unused pickup wire");
 }
 
-void emitFeedMeters(const Problem& p,const FactoryState& s,int first,J& layout){
+inline void emitFeedMeters(const Problem& p,const FactoryState& s,int first,J& layout){
     if(s.meters.empty())return;
     auto& entities=layout.at("entities");
     const J value={{"type","virtual"},{"name","signal-X"}};

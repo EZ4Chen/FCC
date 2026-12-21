@@ -20,8 +20,10 @@ struct Evidence {
 };
 // Rebuild occupancy and connectivity from individual devices, installed assets
 // and sockets only. No packing group or router cache enters this function.
-Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,TransportDemand* demand=nullptr){
+inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,TransportDemand* demand=nullptr,
+                       vector<double>* traffic=nullptr){
     Board b(p,s);b.machines(p,s);
+    if(traffic)traffic->assign(s.assets.size(),0.);
     set<int> powered;
     vector<int> degree(s.assets.size());
     int poleCount=0;
@@ -73,10 +75,10 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     for(int i=0;i<int(s.assets.size());++i)if(auto& a=s.assets[i];a.beacon>=0){
         supply(a.p,p.beacons.at(a.beacon).side);used.insert(i);
     }
-    reviewClocks(p,s,used);
+    reviewMachineControls(p,s,used);
     for(auto& [key,slots]:s.growth)for(int i:slots){
         auto& a=s.assets.at(i);
-        require(a.name=="decider-combinator"&&used.insert(i).second,"invalid growth control");
+        require(a.name==p.hw.decider&&used.insert(i).second,"invalid growth control");
         auto end=secondCell(a.p,a.dir);
         require(ranges::any_of(powered,[&](int j){
             auto& e=s.assets.at(j);auto& pole=*p.hw.pole(e.name);
@@ -89,11 +91,11 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     if(p.heat)heating::review(p,s,&used);
     if(p.lightning){
         vector<Point> rods;
-        for(int i=0;i<int(s.assets.size());i++)if(s.assets[i].name=="lightning-rod"){
+        for(int i=0;i<int(s.assets.size());i++)if(s.assets[i].name==p.hw.attractor){
             supply(s.assets[i].p);rods.push_back(s.assets[i].p);used.insert(i);
         }
         for(int y=0;y<s.height;y++)for(int x=0;x<s.width;x++)
-            require(ranges::any_of(rods,[&](Point q){return protectedBy({x,y},q);}),
+            require(ranges::any_of(rods,[&](Point q){return protectedBy({x,y},q,p.hw.lightningRange);}),
                     "unprotected site");
     }
     auto inside=[&](Point q,int id){
@@ -144,7 +146,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 vector<string> reserved;
                 for(auto& [k,q]:here)if(!further.contains(k))reserved.push_back(k);
                 double load=0;
-                for(auto& [k,q]:further)load+=q/arm.armRate(p.hw,true,k);
+                for(auto& [k,q]:further)load+=q/arm.armRate(p.hw,k);
                 require(load>0&&load<=1+eps&&reserved==stage.reserved,"invalid sorting capacity or filter");
             }
             for(auto& [k,q]:here)further[k]+=q;
@@ -156,12 +158,13 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         return inside(q,machine);
     };
     map<int,double> relayLoads;
-    set<tuple<string,int,int>> directEdges;
+    // Distinct physical arms can carry disjoint shares of the same logical
+    // edge. The rate ledger balances their sum. Each arm is still exclusive.
     for(auto& link:s.direct){
         auto& a=s.assets.at(link.arm);supply(a.p);
         auto& f=link.flow;
-        require(directEdges.emplace(f.key,f.from,f.to).second&&p.hw.arm(a.name)&&!p.hw.at(a.name).full&&
-                a.net==f.key&&f.rate<=a.armRate(p.hw,true)+eps&&
+        require(f.from!=f.to&&f.rate>0&&p.hw.arm(a.name)&&!p.hw.at(a.name).full&&
+                a.net==f.key&&f.rate<=a.armRate(p.hw)+eps&&
                 inside(a.pickup(p.hw),link.flow.from)&&inside(a.drop(p.hw),link.flow.to)
                 &&used.insert(link.arm).second,"invalid direct handoff");
     }
@@ -215,10 +218,11 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             if(open){
                 require(c.span==1&&c.marker<0&&a.name==p.hw.belts.at(c.tier).name&&a.dir==dir&&
                         !a.kind&&!b2.kind,"incorrect surface inlet");
-            }else{
+            }else if(c.fluid&&p.hw.marker.empty())require(c.marker<0,"unexpected fluid marker");
+            else{
                 auto& marker=s.assets.at(c.marker);
                 int markerOffset=distance(marker.p,c.boundary);
-                require(marker.name=="constant-combinator"&&marker.net==c.key&&markerOffset>0&&
+                require(marker.name==p.hw.marker&&marker.net==c.key&&markerOffset>0&&
                         markerOffset<c.span&&marker.p==c.boundary+delta[dir]*markerOffset&&
                         used.insert(c.marker).second,"missing input signal");
             }
@@ -232,7 +236,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         auto* load=demand?&(*demand)[c.key]:nullptr;
         if(load){
             ++load->circuits;
-            if(c.fluid)load->peak=max(load->peak,max(c.input,c.output)/(c.mouths()*fluidPortRate));
+            if(c.fluid)load->peak=max(load->peak,max(c.input,c.output)/(c.mouths(p.hw)*p.hw.boundaryRate()));
         }
         map<int,int> index;
         int tail=c.tracks.back();
@@ -252,7 +256,8 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
         map<int,int> leaf;
         set<int> branches;
         if(!c.branches.empty()){
-            require(!c.fluid&&c.input>0&&!c.output&&partner<0,"invalid supply tree");
+            require(!c.fluid&&!c.output&&partner<0&&!c.laneSupply&&
+                    (c.input>0||s.tracks.at(c.tracks.front()).rate()>0),"invalid supply tree");
             for(auto& branch:c.branches){
                 require(!branch.path.empty()&&branches.insert(branch.track).second&&
                         ranges::find(c.tracks,branch.track)!=c.tracks.end(),"invalid takeoff");
@@ -297,7 +302,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             if(controlled){
                 auto& valve=s.assets.at(c.outletPump);
                 auto d=delta[c.inward];
-                require(valve.name=="pump"&&valve.net==c.key&&valve.dir==c.inward&&
+                require(valve.name==p.hw.pump&&valve.net==c.key&&valve.dir==c.inward&&
                         at(c.boundary-d)==c.outletPump&&at(c.boundary-d*2)==c.outletPump&&
                         s.assets.at(c.path[0]).p==c.boundary&&s.assets.at(c.path[1]).p==c.boundary-d*3&&
                         used.insert(c.outletPump).second,"invalid outlet pump");
@@ -350,6 +355,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
             }
             auto laneLoads=c.laneSupply?installedLaneLoads(p,s,c):map<Point,double>{};
             auto directed=[&](const vector<int>& path,double flow,double output,bool through){
+                Point stop=s.assets.at(path.front()).p;
                 // Local shipments exclude spare capacity sent to the next copy.
                 double transit=through?max(0.,p.hw.capacity(c.key,c.tier,true)-c.input):0.;
                 bool mixed=false;
@@ -366,7 +372,17 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     double used=max(flow,nextFlow)+transit;
                     if(c.laneSupply)used=laneLoads.at(a.p);
                     require(min(flow,nextFlow)>=-eps&&used<=capacity+eps,"insufficient belt capacity");
+                    if(traffic)(*traffic)[path[i]]+=max(0.,nextFlow);
                     if(load)load->peak=max(load->peak,used/capacity);
+                    if(load){
+                        // Keep the installed order, including junctions. The
+                        // next segment carries the balance AFTER this tap.
+                        if(transfers.contains(path[i])||i+1==int(path.size())){
+                            load->ordered+=distance(stop,a.p);
+                            stop=a.p;
+                        }
+                        if(i+1<int(path.size()))load->segment(a.p,s.assets.at(path[i+1]).p,nextFlow);
+                    }
                     if((c.input||c.output)&&a.p==c.boundary)require(tier==c.tier,"loader grade mismatch");
                     flow=nextFlow;
                     if(i+1==int(path.size())){
@@ -380,7 +396,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                                other.dir==(a.dir+2)%4)break;
                             if(ranges::any_of(terminal.taps,[&](auto& tap){return tap.arm==next;}))break;
                         }
-                        if(next>=0&&!p.hw.pole(s.assets[next].name)&&s.assets[next].name!="lightning-rod"&&s.assets[next].name!="heat-pipe"&&
+                        if(next>=0&&!p.hw.pole(s.assets[next].name)&&s.assets[next].name!=p.hw.attractor&&s.assets[next].name!=p.hw.heatPipe&&
                            ranges::none_of(s.cleanup,[&](auto& outlet){return outlet.arm==next;}))
                             throw Blocked("unintended side feed at "+to_string(a.p.x)+","+to_string(a.p.y)+
                                           " into "+s.assets[next].name,-1,c.key);
@@ -402,8 +418,15 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                 require(abs(flow-output)<=eps,"outstanding belt flow");
             };
             directed(c.path,c.input,c.output,c.through);
-            for(auto& branch:c.branches)
-                directed(branch.path,-s.tracks.at(branch.track).rate(),0.,false);
+            for(auto& branch:c.branches){
+                double flow=-s.tracks.at(branch.track).rate();
+                if(load){
+                    auto origin=s.assets.at(branch.splitter).other(),head=s.assets.at(branch.path.front()).p;
+                    load->segment(origin,head,flow);
+                    load->ordered+=distance(origin,head);
+                }
+                directed(branch.path,flow,0.,false);
+            }
         }
         int previous=-1;
         for(int t:c.tracks)for(auto& tap:s.tracks.at(t).taps){
@@ -471,7 +494,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
                     supply(feed.p);
                 }
                 combined+=needed;
-                if(combined>feed.armRate(p.hw,true,c.key)+eps)throw Blocked(Conflict::Capacity,"inserter capacity",-1,c.key);
+                if(combined>feed.armRate(p.hw,c.key)+eps)throw Blocked(Conflict::Capacity,"inserter capacity",-1,c.key);
                 dst=nearMachine;
             }
             require(src==tap.p&&reaches(dst,tap.machine,tap.amount>0),
@@ -516,7 +539,7 @@ Evidence review(const Problem& p,const FactoryState& s,const Wires& wires,Transp
     return {score(p,s,geometry.body.area()),move(verified),geometry};
 }
 
-J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
+inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     J entities=J::array(),loads=J::array(),ports=J::array(),links=J::array(),flows=J::array(),paths=J::array();
     int first=int(s.machines.size())+1;
     bool dynamic=p.stochastic||!p.perish.empty();
@@ -580,6 +603,15 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         if(!p.module(machine).grades.contains(key))x.update(J{{"quality",p.itemQuality(key)},{"comparator","="}});
         return x;
     };
+    // A common output arm may collect every product but never the fuel.
+    for(auto [machine,belt,arm]:s.collection.sources){
+        const auto& fuel=p.module(machine).fuel;
+        if(arm<0||fuel.empty())continue;
+        if(!p.hw.at(s.assets.at(arm).name).filters)throw Blocked("selective transfer requires filtered inserter",-1,fuel);
+        auto& e=entities.at(first-1+arm);
+        e["use_filters"]=true;e["filter_mode"]="blacklist";
+        e["filters"]=J::array({itemFilter(machine,fuel,1)});
+    }
     for(const auto& stage:s.sorters)if(stage.relay>=0&&!stage.reserved.empty()){
         auto& e=entities.at(first-1+stage.relay);
         e["use_filters"]=true;e["filter_mode"]="blacklist";
@@ -618,7 +650,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             entities.at(first-1+u.chest)["bar"]=slots;
         }
     }
-    for(auto& a:s.direct)if(p.perish.contains(a.flow.key))
+    for(auto& a:s.direct)if(p.module(a.flow.from).filtered.contains(a.flow.key))
         filter({a.flow.from,{},a.flow.rate,a.arm},a.flow.key);
     for(auto [a,b]:wires)links.push_back({a+first,5,b+first,5});
     for(auto& f:s.shipments)flows.push_back({f.key,f.from+1,f.to+1,s.researchRate(p,f.key,f.to,f.rate)});
@@ -648,7 +680,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         auto& f=a.flow;
         auto& arm=s.assets.at(a.arm);
         paths.push_back({{"key",f.key},{"tier",0},{"assets",J::array({a.arm+first})},
-                         {"capacity",arm.armRate(p.hw,true)},
+                         {"capacity",arm.armRate(p.hw)},
                          {"taps",J::array()},{"direct",J::array({f.from+1,f.to+1,f.rate})}});
         if(dynamic)paths.back()["transport"]={{"rate",f.rate},{"seconds",halfSwing(p,s,a.arm)},{"slots",0}};
     }
@@ -693,7 +725,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             int id=ids.at(c.boundary);
             J port={{"item",c.key},{"role",c.input?"input":"output"},{"edge",edgeName[c.input?c.inward:(c.inward+2)%4]},
                     {"entity_id",to_string(id)},{"position",entities.at(id-1).at("position")},
-                    {"required_rate",(required+c.output)/c.mouths()}};
+                    {"required_rate",(required+c.output)/c.mouths(p.hw)}};
             if(c.input){
                 if(c.marker>=0){
                     int marker=c.marker+first;
@@ -703,7 +735,7 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                     if(c.fluid){signal["type"]="fluid";signal["name"]=p.prototype(c.key);}
                     J section={{"index",1},{"filters",J::array({signal})}};
                     label["control_behavior"]["sections"]["sections"]=J::array({section});
-                }else port["surface_inlet"]=true;
+                }else if(!c.fluid)port["surface_inlet"]=true;
                 if(c.through){
                     int end=c.path.back()+first;
                     double speed=p.hw.capacity(c.key,c.tier,true);
@@ -714,7 +746,9 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                 }
             }
             if(c.fluid){
-                port["material_type"]="fluid";port["rate"]=fluidPortRate;
+                port["material_type"]="fluid";
+                if(p.hw.pumpPerTick>0)port["rate"]=p.hw.boundaryRate();
+                else port["unrated"]=true;
                 port["net"]=c.key;port["item"]=p.prototype(c.key);
                 if(p.fluidTemperatures.contains(c.key))port["temperature"]=p.fluidTemperatures.at(c.key);
             }
@@ -730,7 +764,9 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                 }
                 if(p.hw.layers(c.key)>1)port["stack_height"]=p.hw.layers(c.key);
                 port["capacity"]=p.hw.capacity(c.key,c.tier,true);
-                port["loader"]=kit.loader;port["rate"]=floor(kit.loaderSpeed)==kit.loaderSpeed?J(int(kit.loaderSpeed)):J(kit.loaderSpeed);}
+                if(!kit.loader.empty())port["loader"]=kit.loader;
+                port["rate"]=kit.loader.empty()?kit.speed:kit.loaderSpeed;
+            }
             ports.push_back(port);
             for(auto q:c.parallel){
                 auto other=ids.at(q);
@@ -741,13 +777,35 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             }
         }
     }
+    // Physical inputs to the independent blueprint check. They contain
+    // no wire assignment, combinator IDs, instructions or clock ratios.
+    J inputs;
+    if(p.quota||!p.feeds.empty()||!p.reserves.empty()){
+        for(int id=0;id<int(s.machines.size());++id)
+            inputs["capacity"].push_back(s.machines[id].capacity(p.module(id)));
+        for(int id:FluidGraph::competing(p,s))inputs["competing"].push_back(id+1);
+        for(auto& r:p.reserves)if(r.release)
+            for(int id:r.consumers)inputs["protected"].push_back(id+1);
+        for(auto& share:feedShares(p,s)){
+            int hands=0;
+            vector<int> pickups;
+            for(int i:share.pickups){
+                auto& arm=s.assets.at(i);
+                hands+=p.hw.hand(p.hw.at(arm.name),s.assets.at(share.arrivals).net);
+                pickups.push_back(first+i);
+            }
+            inputs["picks"].push_back({{"pickups",pickups},{"hands",hands},{"arrivals",first+share.arrivals},
+                {"stock",first+share.stock},{"part",share.part},{"total",share.total},{"watermark",share.watermark},
+                {"item",s.assets.at(share.arrivals).net}});
+        }
+    }
     J startWires=J::array();
     auto startup=emitStartup(p,s,entities,first,startWires);
     auto network=emitNetwork(p,s,entities,first);
     J signalWires=J::array();
     J retention=J::array();
     auto reserves=emitReserves(p,s,entities,signalWires,retention);
-    auto controls=emitClocks(p,s,entities,first);
+    auto controls=emitMachineControls(p,s,entities,first,signalWires);
     double armWatts=0;
     for(auto& asset:s.assets)if(auto arm=p.hw.arm(asset.name))armWatts+=arm->watts;
     double towers=0;
@@ -757,16 +815,18 @@ J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         auto& m=p.module(i);
         machineWatts+=s.machines[i].rating(m).watts-m.watts;
     }
-    double installed=(machineWatts+towers)*1.6+max(s.machines.size()*1100000.,armWatts)+2000000.+5000.*s.quotas.size();
-    installed+=5000.*ranges::count_if(s.quotas,[](auto& q){return q.gate>=0;});
-    installed+=3*5000.*s.meters.size();
-    installed+=10000.*s.growth.size();
+    // Separate the benchmark supply margin from installed control loads.
+    double installed=(machineWatts+towers)*1.6+max(s.machines.size()*1100000.,armWatts)+2000000.;
     installed+=s.roboports.size()*p.hw.hubWatts;
-    installed+=ranges::count(s.assets,string("pump"),&Asset::name)*p.hw.pumpWatts+5000.*(s.fills.size()+(p.requester?s.charges.size():0));
+    for(auto& a:s.assets){
+        if(a.name==p.hw.pump)installed+=p.hw.pumpWatts;
+        if(auto i=p.hw.controlWatts.find(a.name);i!=p.hw.controlWatts.end())installed+=i->second;
+    }
     J layout={{"retention",move(retention)},{"startup_network",move(network)},{"startup",move(startup)},{"startup_wires",move(startWires)},{"reserves",move(reserves)},{"reserve_wires",move(signalWires)},
             {"quota_wires",move(controls)},{"entities",move(entities)},{"machines",move(loads)},{"ports",move(ports)},{"copper",move(links)},
             {"stock",move(stock)},{"shipments",move(flows)},{"paths",move(paths)},{"width",s.width},{"height",s.height},
             {"anchor",s.anchor},{"watts",int64_t(ceil(installed))}};
+    if(!inputs.empty())layout["signal_inputs"]=move(inputs);
     if(!networks.empty())layout["fluid_networks"]=move(networks);
     if(!s.collection.sources.empty())layout["sorting"]=describeCollection(p,s,first);
     if(p.heat)layout["heat"]=heating::review(p,s);

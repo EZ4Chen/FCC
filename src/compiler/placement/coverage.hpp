@@ -1,5 +1,5 @@
 #pragma once
-#include "search/state.hpp"
+#include "routing/transfer.hpp"
 #include <bit>
 
 namespace physical {
@@ -12,34 +12,11 @@ struct BeaconSite {
     }
 };
 
-// Every substitution preserves the occupied tile and the two hand endpoints.
-vector<pair<double,Asset>> receiverArms(const Problem& p,const Module& m,const Asset& a,const string& key){
-    auto& old=p.hw.at(a.name);
-    vector<pair<double,Asset>> choices{{a.armRate(p.hw,false,key),a}};
-    for(auto& spec:p.hw.arms){
-        if(spec.full||spec.name==a.name||spec.hand<a.stack||(m.filtered.contains(key)&&!spec.filters))continue;
-        Asset alt=a;
-        if(a.stroke.active()){
-            if(!a.stroke.legal(spec,a.dir))continue;
-            alt.name=spec.name;
-        }else{
-            if(!spec.covers(old.reach))continue;
-            alt=Asset::straight(a.p,{&spec,old.reach},a.dir,key,a.stack);
-        }
-        double rate=alt.armRate(p.hw,false,key);
-        if(rate>choices.front().first+eps)choices.emplace_back(rate,move(alt));
-    }
-    stable_sort(choices.begin()+1,choices.end(),[&](const auto& x,const auto& y){
-        return p.hw.at(x.second.name).weight<p.hw.at(y.second.name).weight;
-    });
-    return choices;
-}
-
 // A bank can redistribute work only between receivers belonging to the
 // SAME Planner line. Its aggregate input and output contracts stay fixed.
 // Dedicated transfers and partitioned inlets have their own flow contracts.
 template<class Bank>
-void mixCoverage(const Problem& p,Bank& bank,const vector<BeaconSite>& sites,int stripX,vector<int>& best){
+inline void mixCoverage(const Problem& p,Bank& bank,const vector<BeaconSite>& sites,int stripX,vector<int>& best){
     const int n=int(bank.devices.size());
     if(!bank.direct.empty()||!bank.deposits.empty())return;
     struct GroupBudget {double work=0,capacity=0;};
@@ -71,7 +48,7 @@ void mixCoverage(const Problem& p,Bank& bank,const vector<BeaconSite>& sites,int
             auto& a=bank.assets.at(u.arm);
             auto& hand=pickups[i].emplace_back();
             hand.arm=u.arm;hand.units=abs(u.amount)/bank.devices[i].second.load;
-            hand.choices=receiverArms(p,*line[i],a,t.key);
+            hand.choices=receiverArms(p,*line[i],a,t.key,u.amount<0&&p.boundary.at(t.key)>0);
         }
     }
     vector<double> limit(n,numeric_limits<double>::infinity());

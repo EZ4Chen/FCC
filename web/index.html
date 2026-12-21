@@ -52,7 +52,7 @@
           </div>
           <div id="retentionBlock" hidden>
             <h3 data-en="Internal priority · Discharge reserve">厂内优先 · 外排保留量</h3>
-            <p data-en="Leave blank to calculate automatically. Growing loops release a small share of each net gain and retain the rest for growth. Manual values keep the specified reserve." class="note">留空自动计算。能稳定净增的回路从完工增量中分出少量成品，剩余用于扩产。手填时仍保留指定库存。</p>
+            <p data-en="Leave blank to reserve stock only for recirculating materials. Other products can feed machines directly and send the remainder out. Enter an amount to keep that much stock before dispatch." class="note">留空时，只为回流物料自动保留库存。普通物料可直接供给下游并外送余量。填写数量后，外送时会保留指定库存。</p>
             <div id="retentionRows"></div>
           </div>
           <p data-en="FactoryCC recommends a feasible layout by balancing main area and resource gathering time." class="note">从满足生产计划的方案中，综合比较主体面积与建造采集工时，推荐一张蓝图。</p>
@@ -79,7 +79,7 @@
           <label id="planetOption" data-en="Production planet (FP omitted location)" hidden>生产星球（FP 未导出地区）<select id="planet"></select></label>
           <label data-en="Inlets">原料入口<select id="input_layout"><option data-en="Distributed · nearby" value="distributed">分散输入 · 就近供货</option><option data-en="Grouped · same material" value="centralized">集中输入 · 同料并排</option></select></label>
           <p id="gap" class="note"></p>
-          <label data-en="Belt limit">单条入口带速上限<select id="input_tier"><option data-en="Use allowed belts" value="0">由允许的设备决定</option><option data-en="15 / s" value="1">15 / 秒</option><option data-en="30 / s" value="2">30 / 秒</option><option data-en="45 / s" value="3">45 / 秒</option><option data-en="60 / s" value="4">60 / 秒</option></select></label>
+          <label data-en="Belt limit">单条入口带速上限<select id="input_speed"></select></label>
           <hr><h3 data-en="Input sides and limits">进料方向与供料上限</h3>
           <p data-en="Planned rates are for reference. Inlets for the same material share one limit per second. Leave blank for unlimited supply. Through belts count only local use." class="note">规划用量仅供参考。同种原料的所有入口共用每秒上限，留空不限。贯通带只计本厂取用量。</p>
           <div id="edges"></div>
@@ -101,7 +101,7 @@
           </div>
         </section>
         <section id="hardware" hidden>
-          <p class="note" id="catalog"></p><label data-en=" Use Bob&#x27;s Adjustable Inserters" id="armOption" hidden><input type="checkbox" id="adjustable"> Bob 机械臂参与布局</label><div id="deviceRows"></div>
+          <p class="note" id="catalog"></p><label data-en=" Enable adjustable inserters" id="armOption" hidden><input type="checkbox" id="adjustable"> 启用可调取放</label><div id="deviceRows"></div>
           <details id="rejected" hidden><summary data-en="Unavailable equipment">不可用的设备</summary><div></div></details>
         </section>
         <section id="advanced" hidden>

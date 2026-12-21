@@ -1,48 +1,49 @@
-install(TARGETS FactoryCC fcc_engine RUNTIME DESTINATION . COMPONENT Backend)
-
-# Stage only the distributable mod. No build scripts or test hooks are included.
+# Both the compiler and the Mod consume a single source identity. Platform
+# and optional features describe the backend package, never the Mod.
 set(mod_zip "${mod_root}/${mod_name}.zip")
-file(GLOB_RECURSE files CONFIGURE_DEPENDS RELATIVE "${mod_source}"
-  "${mod_source}/*.lua" "${mod_source}/*.cfg" "${mod_source}/*.png"
-  "${mod_source}/changelog.txt")
-file(MAKE_DIRECTORY "${mod_root}")
-set(staged_files "${mod_stage}/scripts/build.lua" "${mod_stage}/info.json")
-set(archive_files "${mod_name}/scripts/build.lua" "${mod_name}/info.json")
-foreach(name IN LISTS files)
-  configure_file("${mod_source}/${name}" "${mod_stage}/${name}" COPYONLY)
-  list(APPEND staged_files "${mod_stage}/${name}")
-  list(APPEND archive_files "${mod_name}/${name}")
-endforeach()
-# Factorio resolves native strings by the full locale, unlike our Lua views.
-# Both Chinese locales use the same Simplified Chinese catalog.
-set(zh_tw "locale/zh-TW/fcc.cfg")
-configure_file("${mod_source}/locale/zh-CN/fcc.cfg" "${mod_stage}/${zh_tw}" COPYONLY)
-list(APPEND staged_files "${mod_stage}/${zh_tw}")
-list(APPEND archive_files "${mod_name}/${zh_tw}")
-add_custom_command(OUTPUT "${mod_zip}"
-  COMMAND "${CMAKE_COMMAND}" -E tar cf "${mod_zip}" --format=zip -- ${archive_files}
-  WORKING_DIRECTORY "${mod_root}"
-  DEPENDS ${staged_files} "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
-add_custom_target(factorio_mod ALL DEPENDS "${mod_zip}")
+add_custom_target(factorio_mod ALL
+  COMMAND "${CMAKE_COMMAND}" "-DIDENTITY=${generated}/build.json"
+          "-DBUNDLE=${FCC_MOD_BUNDLE}" "-DDESTINATION=${mod_root}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildMod.cmake"
+  BYPRODUCTS "${mod_zip}" VERBATIM)
 add_dependencies(factorio_mod fcc_identity)
 
-# Keep the exact pair and its Factorio-compatible zip together even when
-# two revisions share the same public version.
 set(dist "${CMAKE_CURRENT_BINARY_DIR}/dist/$<CONFIG>")
+if(APPLE)
+  set(app_bundle "$<TARGET_BUNDLE_DIR:FactoryCC>")
+endif()
 add_custom_target(fcc_distribution ALL
   COMMAND "${CMAKE_COMMAND}" "-DIDENTITY=${generated}/build.json" "-DDIST=${dist}"
-          "-DAPP=$<TARGET_FILE:FactoryCC>" "-DENGINE=$<TARGET_FILE:fcc_engine>"
-          "-DMOD=${mod_zip}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Stage.cmake"
+          "-DAPP=$<TARGET_FILE:FactoryCC>" "-DBUNDLE=${app_bundle}" "-DMOD=${mod_zip}" "-DOS=${fcc_os}"
+          "-DARCH=${fcc_arch}" "-DGPU=${FCC_CUDA}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Stage.cmake"
   DEPENDS FactoryCC factorio_mod VERBATIM)
 
-if(FCC_CUDA)
-  install(FILES "${mod_zip}" DESTINATION . COMPONENT Mod)
+# CTest and CPack check the very same files, even after an incremental build.
+set(check_distribution "${generated}/distribution-$<CONFIG>.cmake")
+file(GENERATE OUTPUT "${check_distribution}" CONTENT
+"set(backend [==[$<TARGET_FILE:FactoryCC>]==])
+set(BUNDLE [==[${app_bundle}]==])
+set(mod [==[${mod_zip}]==])
+set(DIST [==[${dist}]==])
+set(IDENTITY [==[${generated}/build.json]==])
+set(OS [==[${fcc_os}]==])
+set(ARCH [==[${fcc_arch}]==])
+set(GPU [==[${FCC_CUDA}]==])
+include([==[${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckDistribution.cmake]==])
+")
+install(TARGETS FactoryCC
+  RUNTIME DESTINATION . COMPONENT Backend
+  BUNDLE DESTINATION . COMPONENT Backend)
+install(FILES "${mod_zip}" DESTINATION . COMPONENT Mod)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(CPACK_GENERATOR TGZ)
+else()
   set(CPACK_GENERATOR ZIP)
-  # Release artifacts use separate channels. An internal test zip travels
-  # with its Mod and keeps the build name when extracted.
-  set(CPACK_PROJECT_CONFIG_FILE "${generated}/package.cmake")
-  set(CPACK_ARCHIVE_COMPONENT_INSTALL ON)
-  set(CPACK_COMPONENTS_GROUPING ALL_COMPONENTS_IN_ONE)
-  set(CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY ON)
-  include(CPack)
 endif()
+set(CPACK_PACKAGE_CHECKSUM SHA256)
+set(CPACK_ARCHIVE_COMPONENT_INSTALL ON)
+set(CPACK_COMPONENTS_GROUPING ALL_COMPONENTS_IN_ONE)
+set(CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY ON)
+set(CPACK_PROJECT_CONFIG_FILE "${generated}/package.cmake")
+configure_file("${CMAKE_CURRENT_LIST_DIR}/Archive.cmake.in" "${CPACK_PROJECT_CONFIG_FILE}" @ONLY)
+include(CPack)

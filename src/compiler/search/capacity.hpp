@@ -3,42 +3,68 @@
 
 namespace physical {
 
-// Bound the number of occupied perimeter positions, independently of the
-// layout. A short arm blocks a second base behind it. In its place allow
-// even two long arms, and let mixed belts divide their swing time freely.
-// Adjustable arms can approach from other angles, so this bound is invalid.
+// A partially loaded delivery machine needs a completion signal and a
+// debit wire, even when the other machines in its row run continuously.
+// Certify that need only if no measured beacon exposure can remove it.
+optional<J> quotaDeficit(const Problem& p){
+    if(!p.quota)return {};
+    for(const auto& m:p.modules){
+        if(!ranges::any_of(m.pins,[&](const Pin& pin){
+            return pin.amount>0&&p.boundary.at(pin.key)<0;
+        }))continue;
+        double minimum=m.cap;
+        for(auto& [_,r]:m.measured)minimum=min(minimum,r.cap);
+        for(auto& [_,r]:m.exposure)minimum=min(minimum,r.cap);
+        if(m.crafts>=m.count*(minimum-eps))continue;
+        double wire=min(m.wire,p.hw.arithmeticWire);
+        double nearest=(min(m.dimensions.x,m.dimensions.y)+1)*.5;
+        if(!m.finished||p.hw.markerWire<=0||wire+eps<nearest)
+            return J{{"module",m.key},{"machine",m.name},{"completion",m.finished},
+                     {"marker_wire",p.hw.markerWire},{"wire",wire},{"minimum_wire",nearest}};
+    }
+    return {};
+}
+
+// Count columns normal to the machine boundary. A short arm uses the
+// next tile as its hand target. Longer fixed arms can share a column,
+// but each base and direction can serve only one transfer at a time.
 optional<J> transferDeficit(const Problem& p){
     if(p.hw.adjustable||p.hw.arms.empty())return {};
+    const int depth=ranges::max(p.hw.arms,{},&Hardware::Arm::reach).reach;
     for(auto& m:p.modules){
         auto [w,h]=m.dimensions;
         int positions=2*(w+h)*m.count;
-        double inputSlots=0,outputSlots=0,input=0,output=0,binLoad=0;
+        double inputSlots=0,outputSlots=0,input=0,output=0,longShare=0;
         for(auto& pin:m.pins)if(!pin.fluid){
-            double peak=0,shared=0;
+            double peak=0,extended=0;
             for(auto& a:p.hw.arms){
-                double rate=p.hw.hand(a,pin.key)*a.swings;
+                double rate=p.hw.beltRate(a,pin.key);
                 peak=max(peak,rate);
-                shared=max(shared,a.reach==2?2*rate:p.hw.beltRate(a,pin.key));
+                if(a.reach>1)extended=max(extended,rate);
             }
-            peak=max(peak,shared);
-            // With k dedicated positions the remaining load costs at least
-            // (q-k*peak)/shared. Its minimum is at floor(q/peak) or ceil.
-            auto slots=[&](double q){
-                double whole=floor(q/peak);
-                return whole+min(1.,(q-whole*peak)/shared);
-            };
+            longShare=max(longShare,extended/peak);
             double back=m.draw.contains(pin.key)?m.draw.at(pin.key):0.;
             double in=(back?back:max(0.,-pin.amount))*m.crafts;
             double out=max(0.,pin.amount+back)*m.crafts;
             input+=in;output+=out;
-            inputSlots+=slots(in);
-            outputSlots+=slots(out);
-            binLoad+=out/peak;
+            inputSlots+=in/peak;
+            outputSlots+=out/peak;
         }
-        // Only outgoing items may bypass the perimeter. Even a perfect
-        // discharge bin cannot help the inserters feeding the machine.
-        bool bin=m.ejection&&binLoad<=4*m.count+eps;
-        double need=inputSlots+(bin?0.:outputSlots);
+        // A bound in units of the fastest measured hand for each item.
+        // Allow ideal mixing and free delivery, even at belt endpoints.
+        auto capacity=[&](int reserved){
+            int free=depth-reserved;
+            double extended=free*longShare;
+            if(reserved&&free<2)return extended;
+            return max(extended,1.+max(0,free-2)*longShare);
+        };
+        const double column=capacity(0);
+        const bool bin=m.ejection&&outputSlots<=4*m.count+eps;
+        double in=inputSlots/column,out=bin?0.:outputSlots/column;
+        // Every column carrying an opposite-direction hand loses at least
+        // that base. Fractional leftovers cannot use the same fixed arm.
+        const double loss=1.-capacity(1)/column;
+        double need=max({in+out,in+ceil(out-eps)*loss,out+ceil(in-eps)*loss});
         if(need<=positions+eps)continue;
         return J{{"module",m.key},{"recipe",m.recipe},{"machine",m.name},{"count",m.count},
                  {"input_only",bin},
@@ -67,41 +93,38 @@ int sizeRow(const Hardware& hw,J& row,const J& nets,int index){
         row.erase("exposure");
         for(auto k:{"machine","speed","watts","size","upgrades","inventory","fluid_ports","bonus"})
             row[k]=chosen.at(k);
-        for(auto k:{"module_slots","electric","machine_type","quality"}){
+        for(auto k:{"module_slots","electric","machine_type","quality","circuit_reach","recipe_finished"}){
             if(chosen.contains(k))row[k]=chosen.at(k);
             else row.erase(k);
         }
     }
     row.erase("equipment");
     double crafts=row.at("crafts");
-    vector<pair<double,string>> rates;
-    int liquids=0;
-    for(auto& port:row.at("ports")){
-        auto& net=nets.at(port.at("net").get<string>());
-        if(net.at("kind")=="fluid"){++liquids;continue;}
-        rates.emplace_back(crafts*port.at("amount").get<double>(),port.at("net").get<string>());
-    }
-    if(row.contains("fuel"))rates.emplace_back(crafts*row["fuel"]["amount"].get<double>(),row["fuel"]["net"].get<string>());
-    ranges::sort(rates,greater<>());
-    // A manifold leaves one clear face. The second belt on each free face
-    // uses a long arm, so throughput can require more machines than speed.
-    int width=row.at("size").at(0);
-    int floorCount=1;
-    for(int i=0;i<int(rates.size());++i){
-        auto& [rate,key]=rates[i];
-        double limit=i<(liquids==1?1:2)?min(4.8,hw.limit(1,key)):hw.limit(2,key);
-        // Multiple independent arms fit on a large open face. Leave a
-        // physical slot for the secondary feeder and for any crossed pipe.
-        if(width>=4&&liquids&&i==0&&rates.size()<=2)
-            limit=min(hw.lane(key),min(4.8,hw.limit(1,key))*(width-1));
-        if(limit>0)floorCount=max(floorCount,int(ceil(rate/limit-1e-9)));
-    }
     double speed=row.at("speed");
     require(isfinite(speed)&&speed>0,"invalid equipment rating");
     int minimum=fcc::beacons::required(row,speed);
-    bool isolated=minimum==1&&width>=3&&
-        (!liquids||(liquids==1&&(rates.size()==1||(width>=4&&rates.size()>=4))));
-    row["count"]=max(minimum,isolated?1:floorCount);
+    // Retain a separate single-lane candidate alongside the exact speed
+    // minimum. A layout can still group lanes or fit several hands per face.
+    int transport=minimum;
+    auto sizeTransfer=[&](const J& port,bool output){
+        string key=port.at("net");
+        const auto& net=nets.at(key);
+        if(net.at("kind")=="fluid")return;
+        int tier=(!output&&net.at("supply").get<double>()>0)?hw.inputGrade:hw.count();
+        int height=output?hw.layers(key):1;
+        double limit=0;
+        for(auto& arm:hw.arms){
+            if(height>1?!hw.stacks(arm,key):arm.full)continue;
+            limit=max(limit,hw.movingRate(arm,key,tier,false,height>1?height:0));
+        }
+        if(limit>0){
+            double count=ceil(crafts*port.at("amount").get<double>()/limit-1.e-9);
+            transport=max(transport,int(min(count,4096.)));
+        }
+    };
+    for(auto& port:row.at("ports"))sizeTransfer(port,port.at("side")=="out");
+    if(row.contains("fuel"))sizeTransfer(row.at("fuel"),false);
+    row["count"]=transport;
     return minimum;
 }
 
@@ -119,7 +142,7 @@ bool poolable(const J& a,const J& b){
 // A producer that can cover a whole row of consumers by direct insertion
 // cannot also serve a belt during the same cycle. Reserve independent
 // capacity for the remaining cut before integer rounding. Do this only for
-// dry pairs whose dominant transfer would otherwise exceed a blue lane.
+// dry pairs whose dominant transfer would otherwise exceed the fastest available lane.
 struct DirectLoad {
     double rate=0;
     int count=0,width=0;
@@ -144,41 +167,55 @@ void reserveDirect(J& row,DirectLoad load,double maxTransfer){
 
 using Counts=vector<int>;
 struct MachineCounts {
-    Counts nominal,minimum;
-    vector<Counts> other;
+    Counts nominal,minimum,maximum;
+    vector<Counts> seeds;
+    Counts cursor;
+    size_t seed=0;
     static bool fits(const Counts& v){return accumulate(v.begin(),v.end(),0LL)<=4096;}
     bool covers(const Counts& v)const{
         if(v.size()!=nominal.size()||!fits(v))return false;
-        for(size_t i=0;i<v.size();++i)if(v[i]<minimum[i])return false;
+        for(size_t i=0;i<v.size();++i)if(v[i]<minimum[i]||v[i]>maximum[i])return false;
         return true;
     }
-    bool listed(const Counts& v)const{
-        for(size_t i=0;i<v.size();++i)if(v[i]>nominal[i])return ranges::find(other,v)!=other.end();
-        return true;
-    }
-    void add(const Counts& v){
-        if(covers(v)&&!listed(v))other.push_back(v);
-    }
-    // Probe both the nearest reduction and the fastest measured combination.
-    // Visit the remaining integer allocations lazily under the same budget.
-    template<class Visit>
-    bool alternatives(Visit visit)const{
+    // Measured speeds give the lower bound. Requested and single-hand
+    // allocations give endpoints to explore, not an exhaustive whitelist.
+    void prepare(const Counts& requested,const Counts& transport){
+        maximum=nominal;
+        for(size_t i=0;i<maximum.size();++i){
+            maximum[i]=max(maximum[i],transport[i]);
+            if(requested.size()==nominal.size())maximum[i]=max(maximum[i],requested[i]);
+        }
+        auto keep=[&](const Counts& v){
+            if(v!=nominal&&covers(v)&&ranges::find(seeds,v)==seeds.end())seeds.push_back(v);
+        };
         Counts near=nominal;
         for(size_t i=0;i<near.size();++i)if(near[i]>minimum[i])--near[i];
-        if(near!=nominal&&fits(near)&&!visit(near))return false;
-        if(minimum!=near&&!visit(minimum))return false;
-        for(auto& v:other)if(!visit(v))return false;
-        if(minimum==nominal)return true;
-        Counts v=minimum;
-        int total=accumulate(v.begin(),v.end(),0);
+        keep(near);keep(minimum);
+        // Try one extra machine at the largest relative transfer deficit
+        // before committing to every row's one-arm estimate.
+        size_t tight=0;
+        for(size_t i=1;i<nominal.size();++i)
+            if(1LL*transport[i]*nominal[tight]>1LL*transport[tight]*nominal[i])tight=i;
+        if(!nominal.empty()&&transport[tight]>nominal[tight]){
+            auto extra=nominal;
+            ++extra[tight];keep(extra);
+        }
+        keep(requested);keep(transport);
+        cursor=minimum;
+    }
+    // A lazy mixed-radix walk over the remaining integer allocations.
+    // The total bound cuts off a suffix only when all its increments exceed it.
+    optional<Counts> next(){
+        if(seed<seeds.size())return seeds[seed++];
+        int total=accumulate(cursor.begin(),cursor.end(),0);
         while(true){
             size_t i=0;
-            while(i<v.size()&&(v[i]==nominal[i]||total==4096)){
-                total-=v[i]-minimum[i];v[i]=minimum[i];++i;
+            while(i<cursor.size()&&(cursor[i]==maximum[i]||total==4096)){
+                total-=cursor[i]-minimum[i];cursor[i]=minimum[i];++i;
             }
-            if(i==v.size())return true;
-            ++v[i];++total;
-            if(v!=nominal&&v!=near&&!visit(v))return false;
+            if(i==cursor.size())return nullopt;
+            ++cursor[i];++total;
+            if(cursor!=nominal&&ranges::find(seeds,cursor)==seeds.end())return cursor;
         }
     }
 };
@@ -347,22 +384,18 @@ bool sizeMachines(J& production,const Hardware& hw,const Equipment& choice,Machi
         installed.push_back(move(row));
     }
     if(!MachineCounts::fits(counts.minimum))return false;
-    counts.add(requested);
-    counts.add(transport);
+    counts.prepare(requested,transport);
     rows=move(installed);
     return true;
 }
-// All count allocations of a rebalanced equipment choice draw the same
-// external rates. Only explicit limits can give a quota clock headroom.
-double inputScale(const J& ir){
-    if(!ir.contains("input_limits")||ir.at("input_limits").empty())return 1.;
-    double scale=numeric_limits<double>::infinity();
+// All count allocations of a rebalanced choice draw the same external
+// rates. A limit is a feasibility constraint, never an output target.
+void checkInputLimits(const J& ir){
+    if(!ir.contains("input_limits"))return;
     for(auto& [key,value]:ir.at("input_limits").items()){
         double supply=ir.at("nets").at(key).at("supply"),ceiling=value;
         if(supply<=0||!fcc::rates::atMost(supply,ceiling))throw Blocked("input limit",-1,key);
-        scale=min(scale,ceiling/supply);
     }
-    return scale;
 }
 void restoreMachines(J& production,const Hardware& hw,const J& selection){
     auto choice=selection.value("equipment",Equipment{});
@@ -382,7 +415,7 @@ void restoreMachines(J& production,const Hardware& hw,const J& selection){
             ranges::all_of(supplied,[](const J& v){return v.is_number_integer()&&v>0&&v<=4096;}),
             "invalid machine counts");
     auto chosen=supplied.get<Counts>();
-    require(chosen!=counts.nominal&&counts.covers(chosen)&&counts.listed(chosen),"unavailable machine counts");
+    require(chosen!=counts.nominal&&counts.covers(chosen),"unavailable machine counts");
     installCounts(production,chosen);
 }
 

@@ -2,6 +2,32 @@
 #include "search/state.hpp"
 
 namespace physical {
+// Every substitution preserves the occupied tile and the two hand endpoints.
+inline vector<pair<double,Asset>> receiverArms(const Problem& p,const Module& m,const Asset& a,const string& key,bool intake){
+    auto& old=p.hw.at(a.name);
+    int tier=intake?p.maxTier:p.hw.count();
+    vector<pair<double,Asset>> choices{{a.movingRate(p.hw,key,tier,intake),a}};
+    if(old.full)return choices;
+    for(auto& spec:p.hw.arms){
+        if(spec.full||spec.name==a.name||spec.hand<a.stack||(m.filtered.contains(key)&&!spec.filters))continue;
+        Asset alt=a;
+        if(a.stroke.active()){
+            if(!a.stroke.legal(spec,a.dir))continue;
+            alt.name=spec.name;
+        }else{
+            if(!spec.covers(old.reach))continue;
+            alt=Asset::straight(a.p,{&spec,old.reach},a.dir,key,a.stack);
+            alt.bank=a.bank;
+        }
+        double rate=alt.movingRate(p.hw,key,tier,intake);
+        if(rate>choices.front().first+eps)choices.emplace_back(rate,move(alt));
+    }
+    stable_sort(choices.begin()+1,choices.end(),[&](const auto& x,const auto& y){
+        return p.hw.at(x.second.name).cost()<p.hw.at(y.second.name).cost();
+    });
+    return choices;
+}
+
 // A pick is selected in local bank coordinates. Only the finished bank
 // is rotated, so a placement never changes the chosen lane or swing time.
 struct Transfer {
@@ -9,35 +35,35 @@ struct Transfer {
     Point tap{};
     double capacity=0;
     int price=INT_MAX;
-    bool better(int weight,double rate)const{
-        return weight<price||(weight==price&&rate>capacity+eps);
+    tuple<int,int,double> cost{INT_MAX,INT_MAX,0};
+    bool better(const Hardware::Arm& a,double rate)const{
+        return a.cost()<cost||(a.cost()==cost&&rate>capacity+eps);
     }
-    void consider(const Hardware& hw,const string& key,Point base,int dir,Point belt,Point machine,
+    void consider(const Problem& p,const string& key,Point base,int dir,Point belt,Point machine,
                   Point outward,double load,bool filtered){
+        const auto& hw=p.hw;
+        bool intake=load<0&&p.boundary.at(key)>0;
         Stroke candidate{belt-base,machine-base,{}};
         if(load>0)swap(candidate.from,candidate.to);
         int height=load>0?hw.layers(key):1;
         for(auto& a:hw.arms){
-            if(!a.spans||a.weight>price||(height>1?!hw.stacks(a,key):a.full)||(filtered&&a.filters<=0))continue;
+            if(a.rings.empty()||a.cost()>cost||(height>1?!hw.stacks(a,key):a.full)||(filtered&&a.filters<=0))continue;
             candidate.bias=load>0?outward:(a.offset?Point{}:delta[dir]*-1);
             if(!candidate.legal(a,dir))continue;
-            double rate=candidate.rate(a,height>1?height:hw.hand(a,key));
-            // Leave a margin for belt tracking and interrupted pickups.
-            if(rate+eps<abs(load)*1.25||!better(a.weight,rate))continue;
-            capacity=rate;price=a.weight;tap=belt;
+            double rate=hw.movingRate(a,key,intake?p.maxTier:hw.count(),intake,height>1?height:0,0.,candidate.swings(a));
+            if(rate+eps<abs(load)||!better(a,rate))continue;
+            capacity=rate;price=a.weight;cost=a.cost();tap=belt;
             arm={base,a.name,dir,0,{},height>1?height:0};
             arm.stroke=candidate;
         }
     }
     // A tile on the edge of a multi-tile machine is a legal transfer
     // position. An adjacent corner may swing faster than its centre.
-    void face(const Hardware& hw,const string& key,Point base,int dir,Point belt,Point origin,int z,
+    void face(const Problem& p,const string& key,Point base,int dir,Point belt,Point origin,Point extent,
               Point outward,double load,bool filtered){
-        auto shift=base-origin;
-        for(int j=0;j<z;++j){
-            Point local=outward.x?Point{outward.x<0?0:z-1,j}:Point{j,outward.y<0?0:z-1};
-            if(abs(local.x-shift.x)>3||abs(local.y-shift.y)>3)continue;
-            consider(hw,key,base,dir,belt,origin+local,outward,load,filtered);
+        for(int j=0;j<(outward.x?extent.y:extent.x);++j){
+            Point local=outward.x?Point{outward.x<0?0:extent.x-1,j}:Point{j,outward.y<0?0:extent.y-1};
+            consider(p,key,base,dir,belt,origin+local,outward,load,filtered);
         }
     }
 };

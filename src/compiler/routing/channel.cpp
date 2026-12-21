@@ -5,16 +5,23 @@
 #include <queue>
 #include <tuple>
 #include <limits>
+#include <map>
+#include <stdexcept>
 #include <vector>
 #include <cstdint>
 #include <cmath>
+#include <fcc/cancellation.hpp>
 using namespace std;
 
 #include "routing/channel.hpp"
+#include "routing/conflicts.hpp"
+#include "cuda/guide.hpp"
 using Route=ChannelPath;
 struct Entry {
     int cost,actual,state;
+    bool deferred=false;
     bool operator<(const Entry &e)const {
+        if(deferred!=e.deferred)return deferred;
         if(cost!=e.cost)return cost>e.cost;
         if(actual!=e.actual)return actual<e.actual;
         return state>e.state;
@@ -22,25 +29,74 @@ struct Entry {
 };
 struct Maze {
     const ChannelRules& rules;
+    ChannelWork& work;
     int w,n,disc,offset[4],endpoints;
     const unsigned char *wall;
     vector<int> busy,price,parent,span,level;
+    vector<int> charged,prefix;
     // Higher words decrease for successive requests. A score from a prior
     // request is always larger than any cost in the current one.
     vector<uint64_t> dist;
     uint64_t serial=0;
     vector<Entry> heap;
-    // Marks belong to one expanded state, including any underground mouths.
+    // Only resources that have actually caused a self-intersection enter
+    // the state. An empty history uses the original four labels per tile.
+    // Sparse extra labels avoid allocating a board for every subset.
+    struct Refinement {
+        int first;
+        struct Extra {int state,mask,previous;};
+        vector<Extra> labels;
+        vector<int> head;
+        explicit Refinement(int count):first(count),head(count,-1){}
+        map<vector<int>,int> masks;
+        vector<vector<int>> used{{}};
+        int include(int mask,int resource){
+            auto list=used[mask];
+            auto it=lower_bound(list.begin(),list.end(),resource);
+            if(it!=list.end()&&*it==resource)return -1;
+            list.insert(it,resource);
+            auto [found,newMask]=masks.try_emplace(list,int(used.size()));
+            if(newMask)used.push_back(move(list));
+            return found->second;
+        }
+        // A cheaper prefix at the same heading dominates only when its
+        // tracked resources are a subset. Untracked collisions are checked
+        // on the witness and refine the next relaxation.
+        int label(int state,int mask,uint64_t cost,const vector<uint64_t>& dist){
+            if(!mask)return state;
+            int same=-1;
+            for(int i=head[state];i>=0;i=labels[i].previous){
+                auto& v=labels[i];
+                if(v.mask==mask)same=first+i;
+                if(dist[first+i]<=cost&&ranges::includes(used[mask],used[v.mask]))return -1;
+            }
+            if(same>=0)return same;
+            labels.push_back({state,mask,head[state]});
+            head[state]=int(labels.size())-1;
+            return first+head[state];
+        }
+        int physical(int id)const{return id<first?id:labels[id-first].state;}
+        int history(int id)const{return id<first?0:labels[id-first].mask;}
+    };
+    vector<unsigned char> claimed;
     vector<uint32_t> recent;
     uint32_t epoch=0;
+    // Physical work is measured separately. Charge first-sweep cache
+    // hits at their cold cost for the decision to stop so that a replay
+    // without the cache has the identical budget.
+    long long initialWork=0,allowance=0,reusedWork=0;
+    bool opening=true;
+    long long spent()const{return work.expanded-initialWork+reusedWork;}
+    bool limited=false;
     const int* hint=nullptr;
     int stuck=0;
     bool compact,tariff=false;
     int refine;
-    Maze(int stride,int size,int depth,const unsigned char *blocked,const ChannelRules& profile):
-        rules(profile),w(stride),n(size),disc(depth),endpoints((1+rules.layers*2)*n),
+    Maze(int stride,int size,int depth,const unsigned char *blocked,const ChannelRules& profile,ChannelWork& counter):
+        rules(profile),work(counter),w(stride),n(size),disc(depth),endpoints((1+rules.layers*2)*n),
         wall(blocked),busy(endpoints+n),price(busy.size()),
-        parent(4*n),span(4*n),level(4*n),dist(4*n,UINT64_MAX),recent(n){
+        parent(4*n),span(4*n),level(4*n),charged(rules.layers+1),prefix(rules.layers+1),
+        dist(4*n,UINT64_MAX),claimed(endpoints),recent(n){
         refine=(disc-1)/8;
         disc-=refine*8;
         compact=disc>4;
@@ -87,7 +143,42 @@ struct Maze {
         }
         occupy(c,1);
     }
-    bool route(const Request& t, Route& r,int penalty,vector<int>* expanded=nullptr){
+    // Each refinement strengthens the relaxation by one necessary
+    // constraint. An elementary path is present in every relaxation. Only
+    // a path with no duplicate resource can be installed.
+    int overlap(const Route& r){
+        int conflict=-1;
+        for(int k:r.use){
+            if(claimed[k]&1){conflict=k;break;}
+            claimed[k]|=1;
+        }
+        for(int k:r.use)claimed[k]&=2;
+        return conflict;
+    }
+    bool route(const Request& t,Route& r,int penalty,vector<int>* expanded=nullptr){
+        limited=false;
+        if(!search<false>(t,r,penalty,expanded,nullptr))return false;
+        int k=overlap(r);
+        if(k<0)return true;
+        vector<int> tracked;
+        bool found=false;
+        do{
+            if(claimed[k])throw logic_error("reused a tracked channel resource");
+            claimed[k]=2;
+            tracked.push_back(k);
+            ++work.splits;
+            Refinement labels{4*n};
+            if(!search<true>(t,r,penalty,expanded,&labels))break;
+            k=overlap(r);
+            found=k<0;
+        }while(!found);
+        for(int id:tracked)claimed[id]=0;
+        return found;
+    }
+    template<bool refined>
+    bool search(const Request& t,Route& r,int penalty,vector<int>* expanded,Refinement* labels){
+        ++work.searches;
+        auto physical=[&](int id){return refined?labels->physical(id):id;};
         if(!serial){fill(dist.begin(),dist.end(),UINT64_MAX);}
         serial-=uint64_t{1}<<32;
         heap.clear();
@@ -103,6 +194,16 @@ struct Maze {
         int unit=tariff?rules.belt[t.minLevel]:10;
         auto arrival=[&](int q){return tariff&&q==t.b?unit:0;};
         auto man=[&](int p){return abs(p%w-x)+abs(p/w-y);};
+        // Keep the same directional search on long connections as in
+        // compact mode. Inside one tunnel span, let the negotiated prices
+        // decide where a deep search should turn or surface.
+        auto estimate=[&](int q,int heading){
+            if(hint&&!tariff)return hint[q*4+heading];
+            int distance=man(q);
+            if(tariff)return distance*rules.bound[t.minLevel];
+            if(refine<5)return distance*12;
+            return 12*distance-3*min(distance,rules.reach);
+        };
         auto fee=[&](int p){return price[p]+penalty*busy[p];};
         auto bias=[&](int q){
             if(t.axis<0)return 0;
@@ -114,34 +215,72 @@ struct Maze {
         heap.push_back({0,0,src});
         int nearest=10000000;
         int landing=-1,landingLength=0,landingGrade=0,bestCost=100000000;
+        // Local overlap affects priority only. A deferred prefix remains
+        // reachable, so its witness can still reveal a missing resource.
+        constexpr uint64_t delayed=uint64_t{1}<<31;
+        bool landingDeferred=false;
         while(!heap.empty()){
             pop_heap(heap.begin(),heap.end());Entry e=heap.back();heap.pop_back();
-            int s=e.state,p=s/4,h=s%4;
-            if(dist[s]!=serial+e.actual)continue;
-            if(e.cost>=bestCost)break;
+            int s=e.state,raw=physical(s),p=raw/4,h=raw%4;
+            auto rank=serial+(e.deferred?delayed:0);
+            if(dist[s]!=rank+e.actual)continue;
+            if(landing>=0&&pair{e.deferred,e.cost}>=pair{landingDeferred,bestCost})break;
             if(p==t.b){if((h+2)%4!=t.end){dest=s;landing=-1;break;}continue;}
-            if(expanded)expanded->push_back(s);
+            // Complete the first ordinary sweep for a comparable conflict
+            // census. Every refinement, subsequent sweep and optional
+            // reroute draws from the same remaining expansion budget.
+            if((refined||!opening)&&spent()>=allowance){limited=true;return false;}
+            ++work.expanded;
+            if((work.expanded&4095)==0)fcc::checkStop(work.stop);
+            if(expanded)expanded->push_back(raw);
             if(man(p)<nearest){nearest=man(p);stuck=p;}
-            // A dominated transition cannot change the route. On first
-            // improvement mark the states in jump range just once for
-            // all legal headings, jump lengths and tunnel grades.
             bool marked=false;
+            // A transition adds its landing cell, outlet and the exact
+            // underground interval. The source surface was consumed on
+            // arrival. Different grades can now lead to different states.
+            auto extend=[&](int q,int a,int jump,int tier,bool sink){
+                int mask=labels->history(s);
+                auto add=[&](int k){
+                    if(mask>=0&&claimed[k])mask=labels->include(mask,k);
+                };
+                if(!sink)add(q);
+                if(jump>1){
+                    add(q-offset[a]);
+                    int origin=n*(1+a%2+2*(tier-1))+p;
+                    for(int i=0;i<jump;++i)add(origin+i*offset[a]);
+                }
+                return mask;
+            };
             auto relax=[&](int q,int a,int jump,int tier,int v){
-                int z=q*4+a;
-                if(v>=100000000||serial+v>=dist[z])return;
-                if(hint&&hint[z]>=100000000) return;
-                if(!marked){
+                int target=q*4+a;
+                if(v>=100000000||rank+v>=dist[target])return;
+                if(hint&&hint[target]>=100000000)return;
+                int z=target;
+                if constexpr(refined){
+                    int mask=extend(q,a,jump,tier,false);
+                    if(mask<0)return;
+                    z=labels->label(target,mask,rank+v,dist);
+                    if(z<0)return;
+                    if(size_t(z)==dist.size()){
+                        dist.push_back(UINT64_MAX);parent.push_back(-1);
+                        span.push_back(0);level.push_back(0);
+                    }
+                    if(rank+v>=dist[z])return;
+                }
+                if(!e.deferred&&!marked){
                     marked=true;
                     if(++epoch==0){fill(recent.begin(),recent.end(),0);++epoch;}
                     for(int u=s,k=0;u!=-1&&k<rules.reach+2;u=parent[u],++k){
-                        recent[u/4]=epoch;
-                        if(u!=src&&span[u]>1)recent[u/4-offset[u%4]]=epoch;
+                        int node=physical(u);
+                        recent[node/4]=epoch;
+                        if(u!=src&&span[u]>1)recent[node/4-offset[node%4]]=epoch;
                     }
                 }
-                if(recent[q]==epoch||(jump>1&&recent[q-offset[a]]==epoch))return;
-                parent[z]=s;span[z]=jump;level[z]=tier;dist[z]=serial+v;
-                int estimate=hint&&!tariff?hint[z]:man(q)*(tariff?rules.bound[t.minLevel]:refine>=5?9:12);
-                heap.push_back({v+estimate,v,z});
+                bool defer=e.deferred||recent[q]==epoch||(jump>1&&recent[q-offset[a]]==epoch);
+                auto next=serial+(defer?delayed:0)+v;
+                if(next>=dist[z])return;
+                parent[z]=s;span[z]=jump;level[z]=tier;dist[z]=next;
+                heap.push_back({v+estimate(q,a),v,z,defer});
                 push_heap(heap.begin(),heap.end());
             };
             for(int a:{h,(h+1)%4,(h+3)%4}){
@@ -155,7 +294,6 @@ struct Maze {
             // Test the geometry once per outlet, independent of grade. Only a
             // legal outlet needs a buried price. Extend each layer's prefix
             // lazily and stop when its nonnegative lower bound cannot win.
-            int charged[33],prefix[33];
             for(int layer=t.minLevel;layer<=t.maxLevel;++layer){charged[layer]=0;prefix[layer]=0;}
             for(int len=1;len<=rules.reach;++len){
                 int u=p+inc*len,q=u+inc;
@@ -169,7 +307,7 @@ struct Maze {
                 // cells alone cannot improve this heading, leave every layer's
                 // lazy prefix untouched until the next competitive outlet.
                 int base=e.actual+mouth+after+(tariff?(sink?0:arrival(q)):10*(len+!sink)+portals-disc*len);
-                if(sink?base>=bestCost:serial+base>=dist[q*4+h])continue;
+                if(sink?pair{e.deferred,base}>=pair{landingDeferred,bestCost}&&landing>=0:rank+base>=dist[q*4+h])continue;
                 int best=100000000,choice=0;
                 for(int layer=t.minLevel;layer<=t.maxLevel;++layer){
                     if(rules.span[layer]<len)continue;
@@ -184,13 +322,23 @@ struct Maze {
                         if(extra>=10000000)break;
                     }
                     charged[layer]=len+1;
-                    if(extra<10000000&&extra+premium<best){best=extra+premium;choice=layer;}
+                    if(extra>=10000000||extra+premium>=best)continue;
+                    if constexpr(refined){
+                        if(!sink){
+                            if(extra+premium<10000000)relax(q,h,len+1,layer,base+extra+premium);
+                            continue;
+                        }
+                        if(extend(q,h,len+1,layer,true)<0)continue;
+                    }
+                    best=extra+premium;choice=layer;
                 }
                 if(!choice)continue;
                 if(sink){
                     // A correctly oriented final outlet is itself the socket.
                     int v=base+best;
-                    if(v<bestCost){bestCost=v;landing=s;landingLength=len;landingGrade=choice;}
+                    if(v<100000000&&(landing<0||pair{e.deferred,v}<pair{landingDeferred,bestCost})){
+                        bestCost=v;landing=s;landingLength=len;landingGrade=choice;landingDeferred=e.deferred;
+                    }
                 }else if(best<10000000)relax(q,h,len+1,choice,base+best);
             }
         }
@@ -198,16 +346,16 @@ struct Maze {
         r.tiles.clear();r.use.clear();
         if(landing!=-1){
             dest=landing;
-            int p=dest/4,a=t.end;
+            int p=physical(dest)/4,a=t.end;
             r.tiles.push_back({t.b,a,2,landingGrade});r.use.push_back(t.b);
             r.tiles.push_back({p,a,1,landingGrade});r.use.push_back(p);
             int base=n*(1+(a%2)+2*(landingGrade-1));
             for(int k=0;k<=landingLength;k++)r.use.push_back(base+p+k*offset[a]);
         }else{r.tiles.push_back({t.b,t.end,0,t.minLevel});r.use.push_back(t.b);}
         for(int z=dest;z!=src;z=parent[z]){
-            int p=parent[z]/4,a=z%4,len=span[z],grade=level[z];
+            int p=physical(parent[z])/4,a=physical(z)%4,len=span[z],grade=level[z];
             if(len>1){
-                int exit=z/4-offset[a];
+                int exit=physical(z)/4-offset[a];
                 r.tiles.push_back({exit,a,2,grade});r.use.push_back(exit);
                 int base=n*(1+(a%2)+2*(grade-1));
                 for(int k=0;k<len;k++)r.use.push_back(base+p+k*offset[a]);
@@ -216,6 +364,76 @@ struct Maze {
         }
         reverse(r.tiles.begin(),r.tiles.end());
         return true;
+    }
+};
+
+// A proof concerns this installation only. Remove every movable path,
+// retain immutable walls, locks and terminal claims. Reverse reachability
+// even permits self-intersections and free underground layers. If two jobs
+// cannot avoid the same surface tile in this superset, they cannot coexist.
+struct MandatoryUses {
+    vector<int> witness;
+    vector<unsigned char> fixed;
+    vector<int> visited,queue;
+    map<int,map<int,bool>> required;
+    int stamp=0;
+    long long nextCheck=0;
+    bool unavoidable(Maze& grid,const Request& t,int cell){
+        if(t.a==cell||t.b==cell)return true;
+        auto saved=fixed[cell];
+        fixed[cell]=1;
+        int span=0;
+        for(int grade=t.minLevel;grade<=t.maxLevel;++grade)span=max(span,grid.rules.span[grade]);
+        guide::Grid reverse{fixed.data(),grid.w,min(grid.rules.reach,span)};
+        ++stamp;
+        queue.clear();
+        auto add=[&](int state,int){
+            if(visited[state]==stamp)return;
+            visited[state]=stamp;
+            queue.push_back(state);
+        };
+        for(int h=0;h<4;++h)if((h+2)%4!=t.end)add(4*t.b+h,0);
+        int source=4*t.a+t.h;
+        ++grid.work.searches;
+        ++grid.work.cutChecks;
+        auto before=grid.work.expanded;
+        for(size_t i=0;i<queue.size()&&visited[source]!=stamp;++i){
+            ++grid.work.expanded;
+            reverse.back(queue[i],0,t,add);
+        }
+        fixed[cell]=saved;
+        grid.work.cutExpansions+=grid.work.expanded-before;
+        return visited[source]!=stamp;
+    }
+    int prove(Maze& grid,const vector<int>& over,const vector<int>& jobs,const Request* requests,
+              const vector<Route>& paths,const int* locks,int m,const vector<Crossing>* gaps){
+        // Buy at most one full reverse traversal per board's worth of
+        // repeated negotiation. A skipped check makes no inference.
+        const auto board=4LL*grid.n;
+        if(grid.spent()<nextCheck||grid.spent()+board>grid.allowance)return -1;
+        if(fixed.empty()){
+            fixed=physical::RouteFacts{grid.w,{grid.wall,size_t(grid.n)},{requests,paths.size()},
+                {locks,size_t(m)},gaps?span<const Crossing>(*gaps):span<const Crossing>{}}.fixed();
+            visited.resize(board);
+        }
+        for(int k:over)if(k<grid.n){
+            auto& known=required[k];
+            int first=-1;
+            for(int j:jobs)if(ranges::find(paths[j].use,k)!=paths[j].use.end()){
+                auto it=known.find(j);
+                if(it==known.end()){
+                    if(grid.spent()<nextCheck||grid.spent()+board>grid.allowance)return -1;
+                    bool forced=unavoidable(grid,requests[j],k);
+                    it=known.emplace(j,forced).first;
+                    nextCheck=grid.spent()+board;
+                }
+                if(it->second){
+                    if(first>=0){witness={first,j};return k;}
+                    first=j;
+                }
+            }
+        }
+        return -1;
     }
 };
 
@@ -233,28 +451,38 @@ struct Changes {
         int inc[4]={-w,1,w,-1};
         for(int h=0;h<4;++h){
             int at=q-inc[h];
-            dirty[at]|=15;
-            for(int j=2;j<=reach+1;j++)dirty[q-j*inc[h]]|=static_cast<unsigned char>(1<<h);
+            if(at>=0&&at<n)dirty[at]|=15;
+            for(int j=2;j<=reach+1;j++){
+                int p=q-j*inc[h];
+                if(p<0||p>=n)break;
+                dirty[p]|=static_cast<unsigned char>(1<<h);
+            }
         }
+    }
+    // Unchanged runs of tunnel and surface occupancy still exert exactly
+    // the same pressure. Only the edited interval can affect a later leg.
+    void difference(const vector<int>& old,const vector<int>& next){
+        size_t i=0,a=old.size(),b=next.size();
+        while(i<a&&i<b&&old[i]==next[i])++i;
+        while(a>i&&b>i&&old[a-1]==next[b-1]){--a;--b;}
+        for(size_t j=i;j<a;++j)invalidate(old[j]);
+        for(size_t j=i;j<b;++j)invalidate(next[j]);
     }
     void changed(vector<int>& old,const vector<int>& next){
-        if(compare&&old!=next){
-            for(int i:old)invalidate(i);
-            for(int i:next)invalidate(i);
-        }
+        if(compare)difference(old,next);
         old=next;
     }
-    Changes(ChannelMemo* store,const Maze& grid,const int* locks,int m,vector<Crossing>* gaps):
+    Changes(ChannelMemo* store,const Maze& grid,const int* locks,int m,vector<Crossing>* gaps,int mode,bool guided):
         memo(store),n(grid.n),w(grid.w),reach(grid.rules.reach){
         if(!memo)return;
-        int mode=grid.refine<7?min(grid.refine,5):min(grid.refine,9);
-        compare=memo->stride==w&&memo->mode==mode&&int(memo->wall.size())==n;
+        compare=memo->stride==w&&memo->mode==mode&&memo->guided==guided&&
+                memo->rules==grid.rules&&int(memo->wall.size())==n;
         if(compare){
             dirty.resize(n);
             for(int u=0;u<n;++u)if(memo->wall[u]!=grid.wall[u])invalidate(u);
         }else memo->prefix.clear();
         memo->wall.assign(grid.wall,grid.wall+n);
-        memo->stride=w;memo->mode=mode;
+        memo->stride=w;memo->mode=mode;memo->guided=guided;memo->rules=grid.rules;
         vector<int> reserved;
         if(m)reserved.assign(locks,locks+m);
         changed(memo->locks,reserved);
@@ -263,29 +491,24 @@ struct Changes {
         changed(memo->openings,reserved);
     }
     bool initial(Maze& grid,const Request& job,Route& out,int penalty){
+        ++memo->lookups;
         auto& routes=memo->prefix;
         bool old=position<int(routes.size());
         if(!old)routes.emplace_back();
         auto& c=routes[position++];
-        auto& prev=c.request;
-        if(old&&compare&&prev.a==job.a&&prev.b==job.b&&prev.h==job.h&&prev.end==job.end&&
-           prev.minLevel==job.minLevel&&prev.maxLevel==job.maxLevel&&prev.axis==job.axis&&
-           prev.band==job.band&&prev.line==job.line&&
+        if(old&&compare&&c.request==job&&grid.spent()+static_cast<long long>(c.expanded.size())<=grid.allowance&&
            none_of(c.expanded.begin(),c.expanded.end(),[&](int s){return dirty[s/4]&(1<<(s%4));})){
+            grid.reusedWork+=c.expanded.size();
             out.tiles=c.tiles;out.use=c.resources;
             ++memo->reused;
             return true;
         }
-        ++memo->routed;
         c.request=job;c.expanded.clear();
         if(!grid.route(job,out,penalty,&c.expanded)){
             routes.resize(position-1);
             return false;
         }
-        if(compare&&old&&out.use!=c.resources){
-            for(int i:c.resources)invalidate(i);
-            for(int i:out.use)invalidate(i);
-        }
+        if(compare&&old)difference(c.resources,out.use);
         c.tiles=out.tiles;c.resources=out.use;
         return true;
     }
@@ -443,19 +666,36 @@ void exchangeRoutes(Maze& grid,Request* jobs,vector<Route>& paths,vector<int>& p
 
 int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
         Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats,
-        Congestion* feedback,vector<Crossing>* crossings,ChannelMemo* memo,const int* guides,const ChannelRules& rules,RouteExchange* exchange,const QuoteRoutes& quote,const RouteAccess* access){
+        Congestion* feedback,vector<Crossing>* crossings,ChannelMemo* memo,const int* guides,const ChannelRules& rules,RouteExchange* exchange,const QuoteRoutes& quote,const RouteAccess* access,ChannelWork* localWork){
     try{
-        Maze grid(w,n,discount,wall,rules);
+        if(!rules.canIndex(n))return -3;
+        ChannelWork unused;
+        Maze grid(w,n,discount,wall,rules,memo?memo->work:localWork?*localWork:unused);
+        // Each path uses its two surface endpoints even when it starts
+        // or ends underground. A zero-length path claims its tile once.
+        // Only immutable crossings and locks can join this lower bound.
+        int forced=-1;
+        auto reserve=[&](int k){if(++grid.busy[k]>1)forced=k;};
         for(int i=0;i<m;i++){
             grid.price[locks[i]]=10000000;
-            ++grid.busy[locks[i]];
+            reserve(locks[i]);
         }
-        if(crossings)for(auto& c:*crossings)grid.occupy(c,1);
+        if(crossings)for(auto& c:*crossings)if(c.fixed)grid.resources(c,c.level,reserve);
+        vector<unsigned char> hot(n),scheduled(count);
+        auto endpoint=[&](int k){
+            if(grid.busy[k]||hot[k])forced=k;
+            hot[k]=1;
+        };
+        for(int i=0;i<count;++i){
+            endpoint(jobs[i].a);
+            if(jobs[i].b!=jobs[i].a)endpoint(jobs[i].b);
+        }
+        if(crossings)for(auto& c:*crossings)if(!c.fixed)grid.occupy(c,1);
         // A far-away wall can change a reverse potential without changing
         // any locally inspected cell. Reuse only across identical terrain.
         if(guides&&memo&&(int(memo->wall.size())!=n||!equal(memo->wall.begin(),memo->wall.end(),wall)))
             memo->prefix.clear();
-        Changes changes(memo,grid,locks,m,crossings);
+        Changes changes(memo,grid,locks,m,crossings,discount,guides!=nullptr);
         vector<Route> paths(count);
         if(feedback){*feedback={};feedback->contention.assign(count,0);}
         vector<int> order(count);
@@ -465,27 +705,45 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
         };
         stable_sort(order.begin(),order.end(),[&](int a,int b){return length(a)<length(b);});
         tuple<int,int,int> best{numeric_limits<int>::max(),0,0};
-        int stall=0;
-        vector<int> over;
-        const bool deep=grid.refine>=5;
-        if(deep)rounds*=2;
-        for(int epoch=0;epoch<rounds;epoch++){
+        int stall=0,unchanged=0;
+        vector<int> over,lastOver,lastJobs;
+        auto last=best;
+        // Refinement controls the price model and final polishing. Extra
+        // negotiation is a separate decision, made on the live board.
+        const bool detailed=grid.refine>=5;
+        constexpr int cycle=12;
+        const int window=min(cycle,rounds-1);
+        int limit=rounds,prior=0;
+        // Charge actual graph expansions, not wall time. A full sweep visits
+        // four headings per tile. A nearly connected layout can spend the
+        // same extension as the round-based rule below.
+        grid.initialWork=grid.work.expanded;
+        const long long allowance=4LL*n*rounds;
+        grid.allowance=allowance;
+        MandatoryUses mandatory;mandatory.nextCheck=4LL*n;
+        for(int epoch=0;epoch<limit;epoch++){
+            fcc::checkStop(grid.work.stop);
             if(memo)++memo->epochs;
             stats[0]=epoch+1;
+            if(feedback)feedback->rounds=epoch+1;
             int penalty=grid.refine>=4?min(340,23+epoch*5):grid.compact?min(380,36+epoch*7):min(780,64+epoch*21);
-            if(deep)penalty=min(200,15+epoch*2);
+            if(detailed)penalty=min(200,15+epoch*2);
             for(int j:order){
                 grid.hint=guides?guides+size_t(j)*4*n:nullptr;
                 auto &r=paths[j];
                 if(epoch)stats[1]++;
                 for(int k:r.use)--grid.busy[k];
-                if(epoch&&memo)++memo->routed;
                 if(!(memo&&!epoch?changes.initial(grid,jobs[j],r,penalty):grid.route(jobs[j],r,penalty))){
-                    if(feedback)feedback->job=j;
+                    if(grid.limited&&epoch){
+                        if(feedback)feedback->workLimited=true;
+                        return -2;
+                    }
+                    if(feedback){feedback->job=j;feedback->workLimited=grid.limited;}
                     stats[3]=grid.stuck;return -1;
                 }
                 for(int k:r.use)++grid.busy[k];
             }
+            grid.opening=false;
             if(crossings)for(auto& c:*crossings)grid.choose(c,penalty);
             order.clear();
             over.clear();
@@ -509,16 +767,24 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
             for(int k:over){
                 int extra=grid.busy[k]-1;
                 excess+=extra;peak=max(peak,extra);
-                grid.price[k]+=extra*(deep?38:grid.refine>=4?32:22);
+                grid.price[k]+=extra*(detailed?38:grid.refine>=4?32:22);
             }
             stats[2]+=excess;
             auto load=tuple{excess,peak,int(over.size())};
+            if(excess&&forced<0&&detailed)
+                forced=mandatory.prove(grid,over,order,jobs,paths,locks,m,crossings);
             if(feedback){
+                if(!epoch)feedback->initialExcess=excess;
                 feedback->overloaded+=int(over.size());
                 feedback->worst=max(feedback->worst,peak);
-                if(load<best){
+                if(load<best||forced>=0){
                     feedback->excess=excess;feedback->peak=peak;
                     feedback->jobs=order;feedback->resources=over;
+                    feedback->claims.assign(over.size(),{});
+                    for(int j:order)for(int k:paths[j].use)if(grid.busy[k]>1){
+                        auto index=lower_bound(over.begin(),over.end(),k)-over.begin();
+                        feedback->claims[index].push_back(j);
+                    }
                 }
             }
             if(!excess){
@@ -545,7 +811,10 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
                     fill(grid.price.begin(),grid.price.end(),0);
                     for(int j=0;j<m;j++)grid.price[locks[j]]=10000000;
                     grid.disc=grid.refine%3;
-                    grid.tariff=grid.refine>=7&&rules.quoted;
+                    // Ordinary candidates have only one refinement pass. Price
+                    // the actual surface tiles and both mouths in that pass.
+                    // An exchange also evaluates the unpriced reference below.
+                    grid.tariff=rules.quoted&&(!exchange||grid.refine>=7);
                     vector<int> priority(count);
                     auto cost=[&](const Route& r){
                         int v=0,prev=-1;
@@ -561,9 +830,73 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
                         }
                         return v;
                     };
+                    // The price bound says nothing about bends. Ties may
+                    // simplify a route only without trading extra distance
+                    // or extra underground pairs for fewer turns.
+                    auto geometry=[&](int j,const Route& r){
+                        int steps=0,turns=0,pairs=0,cell=jobs[j].a,dir=jobs[j].h;
+                        for(auto p:r.tiles){
+                            steps+=abs(p.cell/w-cell/w)+abs(p.cell%w-cell%w);
+                            turns+=p.dir!=dir;
+                            pairs+=p.kind==1;
+                            cell=p.cell;dir=p.dir;
+                        }
+                        return array{steps,turns,pairs};
+                    };
+                    auto simpler=[&](int j,const Route& candidate){
+                        auto old=geometry(j,paths[j]),next=geometry(j,candidate);
+                        return next!=old&&next[0]<=old[0]&&next[1]<=old[1]&&next[2]<=old[2];
+                    };
                     vector<int> prices(count);
+                    // Lower bound for this pass's integer cost(), never a
+                    // construction quote. A path of length L covers L+1 cells.
+                    // Relax walls, headings and exact spans: one belt covers
+                    // one cell, a pair of mouths covers up to span+1. Allow
+                    // overshoot and minimize (cost, pairs) lexicographically.
+                    using Minimum=pair<long long,int>;
+                    vector<Minimum> cover;
+                    auto optimal=[&](int j){
+                        auto& t=jobs[j];
+                        int d=length(j);
+                        int belt=grid.tariff?rules.belt[t.minLevel]:1;
+                        if(!belt||prices[j]<0)return false;
+                        auto [distance,turns,pairs]=geometry(j,paths[j]);
+                        if(distance!=d)return false;
+                        // A shortest path must visit every direction of
+                        // nonzero displacement, in one of the two orders.
+                        auto bend=[](int a,int b){int n=abs(a-b);return min(n,4-n);};
+                        int dx=t.b%w-t.a%w,dy=t.b/w-t.a/w;
+                        int x=dx>0?1:3,y=dy>0?2:0;
+                        auto via=[&](int a,int b){return bend(t.h,a)+bend(a,b)+bend(b,t.end);};
+                        int least=dx&&dy?min(via(x,y),via(y,x)):dx?via(x,x):dy?via(y,y):bend(t.h,t.end);
+                        if(turns!=least)return false;
+                        cover.clear();cover.emplace_back(0,0);
+                        for(int k=1;k<=d+1;++k){
+                            auto best=cover.back();
+                            best.first+=belt;
+                            for(int l=t.minLevel;l<=t.maxLevel;++l){
+                                int span=min(rules.reach,rules.span[l]);
+                                if(span<2)continue;
+                                int mouth=grid.tariff?rules.mouth[l]:(grid.refine>=7?grid.refine:4);
+                                if(!mouth)return false;
+                                auto tunnel=cover[max(0,k-span-1)];
+                                tunnel.first+=2LL*mouth;++tunnel.second;
+                                best=min(best,tunnel);
+                            }
+                            cover.push_back(best);
+                        }
+                        auto bound=cover.back();
+                        if(!grid.tariff)bound.first+=d;
+                        // Equal cost alone does not rule out a simpler route.
+                        return bound==Minimum{prices[j],pairs};
+                    };
                     auto polish=[&](){
                         bool modified=false;
+                        // A reversed sweep starts at the last examined path.
+                        // With its own footprint removed, the same board and
+                        // tariff give the same optimum until another leg moves.
+                        vector<int> examined(count,-1);
+                        int revision=0;
                         for(int j=0;j<count;j++){
                             priority[j]=j;
                             prices[j]=cost(paths[j]);
@@ -573,24 +906,24 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
                         for(int sweep=0;sweep<(grid.refine>=7?3:2);sweep++){
                             bool changed=false;
                             for(int j:priority){
+                                if(examined[j]==revision)continue;
                                 auto &r=paths[j];
-                                // Minimum work per tile of progress across every
-                                // legal layer, including the outlet's next step.
-                                int cells=length(j)+1;
-                                int stride=max(10,rules.reach+1);
-                                int bound=grid.tariff?rules.bound[jobs[j].minLevel]*cells:
-                                    length(j)+(8*cells+stride-1)/stride;
-                                if(prices[j]>=0&&prices[j]<=bound){if(memo)++memo->skipped;continue;}
+                                if(optimal(j)){
+                                    if(memo)++memo->skipped;
+                                    continue;
+                                }
                                 if(memo)++memo->polished;
                                 for(int k:r.use)--grid.busy[k];
                                 grid.hint=guides?guides+size_t(j)*4*n:nullptr;
                                 Route trial;
-                                if(grid.route(jobs[j],trial,10000000)&&cost(trial)>=0&&(prices[j]<0||cost(trial)<prices[j])){
+                                int next=grid.route(jobs[j],trial,10000000)?cost(trial):-1;
+                                if(next>=0&&(prices[j]<0||next<prices[j]||(next==prices[j]&&simpler(j,trial)))){
                                     bool legal=true;
                                     for(int k:trial.use)if(grid.busy[k]++)legal=false;
                                     for(int k:trial.use)--grid.busy[k];
-                                    if(legal){prices[j]=cost(trial);r=move(trial);changed=true;}
+                                    if(legal){prices[j]=next;r=move(trial);changed=true;++revision;}
                                 }
+                                examined[j]=revision;
                                 for(int k:r.use)++grid.busy[k];
                             }
                             if(!changed)break;
@@ -652,30 +985,76 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
                 return i;
             }
             if(load<best){stall=0;best=load;stats[3]=over.front()%n;}
-            else if(++stall>=(deep?66:grid.refine>=4?30:grid.compact?18:10))break;
-            if(epoch%4==3){
-                for(int j=0;j<count;j++){
-                    bool near=false;
-                    for(int k:paths[j].use)if(k<n && (grid.busy[k+1]>1||grid.busy[k-1]>1||
-                        grid.busy[k+w]>1||grid.busy[k-w]>1)){near=true;break;}
-                    if(near && find(order.begin(),order.end(),j)==order.end())order.push_back(j);
+            else ++stall;
+            // Report the proving sweep so layout repair sees its actual jobs.
+            // No price update can remove two mandatory claims on one tile.
+            if(forced>=0){
+                if(feedback){
+                    feedback->forcedResource=forced;
+                    feedback->witness=move(mandatory.witness);
+                    if(feedback->witness.empty()&&forced<n)
+                        for(int j=0;j<count&&feedback->witness.size()<2;++j)
+                            if(jobs[j].a==forced||jobs[j].b==forced)feedback->witness.push_back(j);
+                }
+                stats[3]=forced%n;
+                return -2;
+            }
+            // The same participants can eventually take a longer path:
+            // prices and the epoch penalty still change on each sweep.
+            unchanged=(load==last&&over==lastOver&&order==lastJobs)?unchanged+1:0;
+            last=load;lastOver=over;lastJobs=order;
+            bool near=get<0>(best)<=2;
+            if(detailed&&grid.spent()>=grid.allowance){
+                if(feedback)feedback->workLimited=true;
+                return -2;
+            }
+            int patience=detailed?(near?66:2*cycle):grid.refine>=4?30:grid.compact?18:10;
+            if(feedback&&(stall>=patience||unchanged>=(near?2:1)*cycle))feedback->stalled=true;
+            if(epoch+1==rounds-window)prior=get<0>(best);
+            if(detailed&&epoch+1==rounds&&window>0){
+                // A last pair is worth another negotiation. Otherwise the
+                // observed rate of progress must cover the remaining excess
+                // within one more sweep budget. Never restart the paths.
+                int left=get<0>(best);
+                if(left<=2||1LL*(prior-left)*rounds>=1LL*left*window){
+                    limit+=rounds;
+                    grid.allowance+=allowance;
+                    if(feedback)feedback->extended=true;
                 }
             }
-            if(deep && epoch%12==11){
-                // Free the blockades as well as contested routes, retaining prices on scarce tiles.
+            if(epoch%4==3){
+                // An occupied tunnel may block a landing even when the
+                // surface itself is clear. Expand around the conflicting
+                // resources, including all affected grades at that point.
+                fill(hot.begin(),hot.end(),0);
+                for(int k:over){
+                    int q=k%n;
+                    hot[q]=1;
+                    for(int inc:grid.offset)if(q+inc>=0&&q+inc<n)hot[q+inc]=1;
+                }
+                fill(scheduled.begin(),scheduled.end(),0);
+                for(int j:order)scheduled[j]=1;
+                for(int j=0;j<count;j++){
+                    if(scheduled[j])continue;
+                    for(int k:paths[j].use)if(hot[k%n]){order.push_back(j);break;}
+                }
+            }
+            if(detailed && (epoch+1)%cycle==0){
                 for(size_t k=0;k<grid.price.size();k++)if(grid.price[k]<10000000)grid.price[k]=grid.price[k]*4/5;
-                order.clear();
-                for(int j=0;j<count;j++)order.push_back(j);
+                // Let local repairs finish the price cycle. Only the first
+                // complete cycle without progress reopens settled paths.
+                // Reorder the affected subset even while it is converging.
+                if(stall>=cycle&&stall<2*cycle){
+                    order.clear();
+                    for(int j=0;j<count;j++)order.push_back(j);
+                }
                 stable_sort(order.begin(),order.end(),[&](int a,int b){
-                    return ((epoch/12)%2!=0)?length(a)>length(b):length(a)<length(b);});
+                    return ((epoch/cycle)%2!=0)?length(a)>length(b):length(a)<length(b);});
             }
             if(epoch%2==0)reverse(order.begin(),order.end());
         }
+        if(feedback)feedback->roundLimited=true;
         return -2;
-    }catch(...){return -3;}
-}
-
-extern "C" __declspec(dllexport) int solve(int w,int n,const unsigned char *wall,int *locks,int m,
-        Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats){
-    return routeChannels(w,n,wall,locks,m,jobs,count,rounds,discount,steps,capacity,ends,stats,nullptr);
+    }catch(const fcc::Cancelled&){throw;}
+    catch(...){return -3;}
 }

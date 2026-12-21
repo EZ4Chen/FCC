@@ -3,7 +3,7 @@
 namespace physical {
 // Build both rows *before* choosing the shared effects. Each row keeps its
 // own tracks, so neither a recipe match nor a shared material is required.
-vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
+inline vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
     vector<int> consumed(p.owner.size());
     struct Side {
         const Row* row;
@@ -15,7 +15,7 @@ vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
     for(auto& row:graph.rows){
         auto& m=p.module(row.devices.front());
         if(m.beacon<0||!row.via.empty()||(!m.charge.empty()&&m.sharedCharge.empty())||
-           !row.suppliers.empty()||m.size<2)continue;
+           !row.suppliers.empty()||m.size<2||m.dimensions.x!=m.dimensions.y||!p.hw.limit(1))continue;
         if(ranges::any_of(row.devices,[&](int i){
             return choice.cuts.contains(i)||(!feeds.shares.empty()&&!feeds.shares[i].empty());
         }))continue;
@@ -32,7 +32,7 @@ vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
             }else side.solids.push_back(x.key);
             double peak=0;
             for(int id:row.devices)peak=max(peak,abs(graph.rate(p,id,x.key)));
-            double capacity=x.fluid?fluidPortRate:p.boundary.at(x.key)>0?
+            double capacity=x.fluid?p.hw.boundaryRate():p.boundary.at(x.key)>0?
                 p.hw.capacity(x.key,p.maxTier,true):p.hw.lane(x.key);
             if(!x.fluid&&graph.carried.contains(x.key)&&graph.carried.at(x.key)>
                (choice.balanced?1.:2.)*capacity+eps)capacity/=2;
@@ -105,8 +105,10 @@ vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
                 int arm=-1;
                 if(!face.fluid){
                     if(p.hw.limit(1,inner)+eps<abs(amount))return {};
-                    auto pick=p.hw.pick(inner,amount,1,false,m.filtered.contains(inner));
-                    if(pick.rate+eps<abs(amount)*m.cap/graph.load[id])return {};
+                    double peak=amount*m.cap/graph.load[id];
+                    bool intake=peak<0&&p.boundary.at(inner)>0;
+                    auto pick=p.hw.beltPick(inner,peak,1,m.filtered.contains(inner),intake?p.maxTier:p.hw.count(),intake);
+                    if(pick.rate+eps<abs(peak))return {};
                     arm=int(b.assets.size());
                     b.assets.push_back(Asset::straight({edge,y},pick,1,inner));
                 }
@@ -137,7 +139,7 @@ vector<int> Mapping::pairBeacons(int depth,const Partition& choice){
                 auto pos=machine.origin;
                 for(int y=max(0,u.p.y-3);y<=min(joined.size.y-1,u.p.y+3);++y)if(!taken[y]){
                     Transfer match;
-                    match.face(p.hw,t.key,{x,y},sign>0?3:1,u.p,pos,m.size,{sign,0},
+                    match.face(p,t.key,{x,y},sign>0?3:1,u.p,pos,m.dimensions,{sign,0},
                                u.amount*machine.capacity(m)/machine.load,m.filtered.contains(t.key));
                     if(match.price!=INT_MAX)options[i].push_back(move(match));
                 }

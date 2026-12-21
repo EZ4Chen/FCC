@@ -4,7 +4,7 @@
 
 namespace physical {
 
-// Two parallel strings of small machines can share a straight collector.
+// Two parallel strings of machines can share a straight collector.
 // Local mouths mix ingredients at each edge. Assigned interfaces use
 // separate belts that visit both rows. A second stage takes its intermediate
 // directly and draws the common ingredient next to the collector.
@@ -12,12 +12,17 @@ struct PairedRows {
     const Problem& p;
     Netlist graph;
     string primary,shared,product;
-    int pairs=0,inletTier=0,outletTier=0;
+    int pairs=0,inletTier=0,outletTier=0,sharedTier=0;
+    // Distances from the outer belt towards the shared collector. The
+    // local mixer needs two underground mouths, a marker and a crossing.
+    static constexpr int mixDepth=4;
+    Point source{},sink{};
+    int pitch=0,handoff=0,discharge=0;
     bool direct=false,wrapPrimary=false;
 
     bool routed()const{return p.centralized||!p.entries.empty();}
     explicit PairedRows(const Problem& problem):p(problem),graph(p){
-        if(p.hw.limit(2)==0||ranges::any_of(p.hw.belts,[](auto& b){return b.open;}))return;
+        if(!routed()&&p.hw.marker.empty())return;
         if(p.inventory||p.quota||!p.surplus.empty()||graph.rows.size()!=1||p.productDir()!=1)return;
         auto& row=graph.rows[0];
         if(row.coupled())return;
@@ -27,37 +32,49 @@ struct PairedRows {
         auto& sources=direct?row.suppliers:row.devices;
         auto& first=p.module(sources.front());
         auto& last=p.module(row.devices.front());
-        if(first.size!=2||last.size!=2||first.pins.size()!=3||last.pins.size()!=3||
+        if(first.pins.size()!=3||last.pins.size()!=3||
            first.count!=n||last.count!=n)return;
-        for(auto& m:p.modules)for(auto& pin:m.pins)if(pin.fluid)return;
+        for(auto& m:p.modules)if(!Netlist::plainItemFlow(p,m))return;
+        source=first.extent(0);sink=last.extent(0);
+        // Independent long and short hands need two base tiles and two
+        // target depths. A single mixed pickup only needs one of each.
+        if(!p.hw.limit(1)||(routed()&&(source.x<2||source.y<2))||
+           (direct&&(sink.x<2||sink.y<2||!p.hw.limit(2))))return;
+        pitch=max({2,source.x,sink.x}); // two distinct taps on the collector
+        handoff=2+source.y;
+        discharge=handoff+(direct?1+sink.y:0);
+        if(!routed()&&discharge<mixDepth)return; // mirrored mixers would overlap
         for(auto& a:first.pins)if(a.amount<0){
             if((direct&&ranges::any_of(last.pins,[&](auto& x){return x.amount<0&&x.key==a.key;}))||
                (!direct&&a.slot==1))shared=a.key;
             else primary=a.key;
         }
         for(auto& a:last.pins)if(a.amount>0)product=a.key;
-        if(shared.empty()||primary.empty()||product.empty())return;
+        if(shared.empty()||primary.empty()||product.empty()||shared==primary||
+           p.boundary.at(primary)<=0||p.boundary.at(shared)<=0)return;
         if(routed()&&!direct&&p.boundary.at(primary)/p.hw.layers(primary)<p.boundary.at(shared)/p.hw.layers(shared))
             swap(primary,shared);
-        double peak=0;
-        int level=1;
-        for(auto& a:first.pins)if(a.amount<0){
-            peak=max(peak,-a.amount*first.crafts);
-            level=max(level,p.hw.tier(a.key,-a.amount*first.crafts,true));
-        }
         double produced=-p.boundary.at(product);
         outletTier=p.hw.tier(product,produced,true);
         if(produced<=0||outletTier>p.hw.count())return;
         double cap=p.hw.capacity(primary,p.maxTier,true);
         if(routed()){
+            if(!p.hw.limit(2))return;
             double q=p.boundary.at(primary);
             if(q<=0||q>2*cap+eps||p.boundary.at(shared)<=0||p.boundary.at(shared)>p.hw.capacity(shared,p.maxTier,true)+eps)return;
             wrapPrimary=q<=cap+eps;
             inletTier=p.hw.tier(primary,wrapPrimary?q:q/2,true);
+            sharedTier=p.hw.tier(shared,p.boundary.at(shared),true);
         }else{
-            inletTier=level;
-            if(inletTier>p.hw.count()||peak/n>1.6)return;
-            if(direct&&-graph.rate(p,row.devices.front(),shared)*n>p.hw.capacity(shared,1,true)+eps)return;
+            for(auto& a:first.pins)if(a.amount<0)
+                inletTier=max(inletTier,p.hw.tier(a.key,-a.amount*first.crafts,true));
+            if(inletTier>p.hw.count())return;
+            if(direct){
+                double q=0;
+                for(int id:row.devices)q-=graph.rate(p,id,shared);
+                sharedTier=p.hw.tier(shared,q,true);
+                if(sharedTier>p.maxTier)return;
+            }
         }
         pairs=n/2;
     }
@@ -72,8 +89,9 @@ struct PairedRows {
         return d;
     }
 
-    void build(int tier,int phase,int version,bool spaced,bool prune,Trial& trial,
+    void build(int tier,int phase,int version,bool spaced,bool prune,Trial& trial,RouteFeedback& feedback,SearchWork* work=nullptr,
                LocalFrontier* local=nullptr,LocalFrontier* alternative=nullptr)const{
+        Timer placing(work?&work->placement:nullptr);
         require(pairs>0&&inletTier<=tier&&tier<=p.hw.count()&&phase>=0&&phase<2,
                 "invalid opposed row contract");
         // Two phases may build at the same time. DirectSites populates its
@@ -81,17 +99,21 @@ struct PairedRows {
         DirectSites sites{p};
         auto& row=graph.rows[0];
         auto& s=trial.s;
-        SupplySpacing spacing(p.hw,2,pairs,s.powerPrototype);
+        SupplySpacing spacing(p.hw,pitch,pairs,s.powerPrototype);
         auto offset=[&](int j){return spaced?spacing.offset(j):0;};
         bool assigned=routed();
         require(!assigned||tier==inletTier,"invalid inlet tier");
         require(assigned||(trial.forks.sites.empty()&&!trial.routeLeg),"invalid mixed belt decision");
-        int left=assigned?6:3;
-        int right=left+2*pairs+offset(pairs-1);
+        // The inlet turn occupies the first pickup square of a local row.
+        int left=assigned?6:3+int(source.x==1);
+        int right=left+pitch*pairs+offset(pairs-1);
         int pad=assigned&&(p.entry(shared).dir%2==0||p.entry(primary).dir%2==0)?1:0;
+        int inset=int(assigned)+pad;
+        int firstLane=inset+discharge+1;
         s.version=version;
         s.width=right+(assigned?1+int(wrapPrimary):0);
-        s.height=(direct?18:11)+2*(int(assigned)+pad);
+        s.height=2*firstLane+1+int(direct);
+        if(!fcc::geometry::fits(s.width,s.height))throw Blocked("body area");
         s.anchor=assigned?Point{}:Point{1,0};
         s.machines.resize(p.owner.size());
         auto track=[&](const string& key,int level,int d){
@@ -107,66 +129,75 @@ struct PairedRows {
             auto& t=s.tracks[ids.front()];
             double q=0;
             for(int id:ids)q-=s.tracks[id].rate();
+            int span=dir==1?2:mixDepth-1;
             int level=p.hw.tier(t.key,q,true);
-            level=t.key==primary?min(p.maxTier,t.tier):min({level,p.maxTier,t.tier});
-            if(level>p.maxTier)throw Blocked(Conflict::Capacity,"boundary belt capacity",-1,t.key);
+            int ceiling=min(p.maxTier,t.tier);
+            if(level>ceiling)throw Blocked(Conflict::Capacity,"boundary belt capacity",-1,t.key);
+            // Only this mouth needs a tunnel. An open surface grade
+            // elsewhere in the player's catalog cannot veto the layout.
+            while(level<=ceiling&&p.hw.belts[level].span<span)++level;
+            if(level>ceiling)throw Blocked("short inlet tunnel");
             auto& c=s.circuits.emplace_back(Circuit{t.key,false,level,move(ids),q,0,start,{}});
             c.inward=dir;
-            c.span=dir==1?2:3;
-            if(c.span>p.hw.belts.at(level).span)throw Blocked("short inlet tunnel");
-            c.marker=s.add(start+delta[dir]*(c.span-1),"constant-combinator",dir,0,t.key);
+            c.span=span;
+            c.marker=s.add(start+delta[dir]*(c.span-1),p.hw.marker,dir,0,t.key);
             belt(c,start,dir,1);belt(c,start+delta[dir]*c.span,dir,2);
             return c;
         };
         int collector=track(product,outletTier,1);
-        int sharedTier=assigned?p.hw.tier(shared,p.boundary.at(shared),true):1;
         int fuel=direct?track(shared,sharedTier,assigned?3:1):-1;
-        int center=(direct?(assigned?10:8):(assigned?6:5))+pad;
+        int center=firstLane+int(direct&&assigned);
         int middle=center+(assigned?-1:1);
         array<int,2> outer{},inner{};
         for(int side=0;side<2;side++){
             int dir=side?2:0;
-            auto y=[&](int a){a+=int(assigned)+pad;return side?s.height-1-a:a;};
+            auto y=[&](int a){a+=inset;return side?s.height-1-a:a;};
+            auto origin=[&](int depth,Point extent){return y(depth)-side*(extent.y-1);};
             int a=outer[side]=track(primary,tier,assigned?(side&&wrapPrimary?3:1):dir);
             int b=inner[side]=track(shared,assigned?sharedTier:tier,assigned?(side&&!direct?3:1):dir);
             auto& main=s.tracks[a];auto& aux=s.tracks[b];
             if(!assigned){
                 main.mate=b;aux.mate=a;
-                main.entry=1;main.feed={0,y(4)};
-                aux.entry=3;aux.feed={2,y(4)};
+                main.entry=1;main.feed={0,y(mixDepth)};
+                aux.entry=3;aux.feed={2,y(mixDepth)};
             }
             for(int j=0;j<pairs;j++){
                 int index=j+side*pairs;
                 int id=row.devices[index],src=direct?row.suppliers[index]:id;
-                int x=left+2*j+offset(j),u=x+(j||assigned?phase:1),v=x+(phase^side);
-                s.machines[src]={{x,y(2)-side},0,graph.load[src]};
+                int x=left+pitch*j+offset(j);
+                if(sink.x==1)x+=phase^side; // stagger single-tile faces
+                int u=x+(j||assigned?phase:1)*(source.x-1);
+                int v=x+(phase^side)*(sink.x-1);
+                s.machines[src]={{x,origin(2,source)},0,graph.load[src]};
                 double q=graph.rate(p,src,primary),r=graph.rate(p,src,shared);
                 if(assigned){
-                    int f=2*x+1-u;
+                    int f=2*x+source.x-1-u;
                     int take=s.addArm({u,y(1)},p.hw.pick(primary,q,2),dir,primary);
-                    int other=s.addArm({f,y(1)},p.hw.pick(shared,r,1,abs(r)<=.45),dir,shared);
+                    int other=s.addArm({f,y(1)},p.hw.pick(shared,r,1),dir,shared);
                     main.taps.push_back({src,{u,y(-1)},q,take});
                     aux.taps.push_back({src,{f,y(0)},r,other});
                 }else{
-                    int arm=s.addArm({u,y(1)},p.hw.pick(primary,-q-r,1,-q-r<=.7),dir,primary);
+                    auto pick=Asset::sharedPickup(p.hw,1,primary,q,shared,r,tier);
+                    if(!pick.arm)throw Blocked(Conflict::Capacity,"shared inserter capacity",-1,primary);
+                    int arm=s.addArm({u,y(1)},pick,dir,primary);
                     main.taps.push_back({src,{u,y(0)},q,arm});
                     aux.taps.push_back({src,{u,y(0)},r,arm});
                 }
                 if(direct){
-                    s.machines[id]={{x,y(5)-side},0,graph.load[id]};
+                    s.machines[id]={{x,origin(handoff+1,sink)},0,graph.load[id]};
                     auto& edge=row.edges.at(index);
-                    Point base{u,y(4)};
+                    Point base{u,y(handoff)};
                     auto* arm=sites.at(edge,s.machines[src].origin,s.machines[id].origin,base);
                     if(!arm)throw Blocked(Conflict::Interface,"unreachable paired handoff",-1,row.via);
                     s.direct.push_back({edge,int(s.assets.size())});
                     auto& installed=s.assets.emplace_back(*arm);
                     installed.p=base;installed.net=row.via;
-                    int f=2*x+1-v;
-                    int take=s.addArm({f,y(7)},p.hw.pick(shared,graph.rate(p,id,shared),abs(y(7)-middle)),2-dir,shared);
+                    int f=2*x+sink.x-1-v;
+                    int take=s.addArm({f,y(discharge)},p.hw.pick(shared,graph.rate(p,id,shared),abs(y(discharge)-middle)),2-dir,shared);
                     s.tracks[fuel].taps.push_back({id,{f,middle},graph.rate(p,id,shared),take});
                 }
-                auto type=p.hw.pick(product,graph.rate(p,id,product),abs(y(direct?7:4)-center),graph.rate(p,id,product)<=.7);
-                int drop=s.addArm({v,y(direct?7:4)},type,dir,product);
+                auto type=p.hw.pick(product,graph.rate(p,id,product),abs(y(discharge)-center));
+                int drop=s.addArm({v,y(discharge)},type,dir,product);
                 s.tracks[collector].taps.push_back({id,{v,center},graph.rate(p,id,product),drop});
             }
             if(assigned)continue;
@@ -178,7 +209,7 @@ struct PairedRows {
             auto common=[&](Point q,int d){
                 c.path.push_back(s.add(q,p.hw.belts.at(tier).name,d,0,c.key));
             };
-            for(int j=4;j>1;j--)common({1,y(j)},dir);
+            for(int j=mixDepth;j>1;j--)common({1,y(j)},dir);
             common({1,y(1)},1);common({2,y(1)},1);common({3,y(1)},dir);
             for(int x=3;x<s.width;x++)common({x,y(0)},1);
             inlet({b},{2,y(0)},2-dir);
@@ -219,8 +250,8 @@ struct PairedRows {
             layout.pruneGrid=prune;
             layout.exchange=true;
             layout.routeLeg=trial.routeLeg;
-            RouteFeedback feedback;
-            layout.realize(p,trial,feedback,nullptr,local!=nullptr,local,alternative);
+            placing.stop();
+            layout.realize(p,trial,feedback,work,local!=nullptr,local,alternative);
             for(int i:s.circuits.back().path)if(s.assets[i].dir!=1||s.assets[i].kind!=0)
                 throw Blocked("bent opposed output");
             return;
@@ -235,12 +266,17 @@ struct PairedRows {
         output.opposedOutput=true;
         for(int x=left;x<s.width;x++)belt(output,{x,center},1);
         s.shipments=solve_static({p,s}).shipments;
+        placing.stop();
+        Timer sizing(work?&work->equipment:nullptr);
         trial.sizing=sizeEquipment(p,s);
+        sizing.stop();
         Board board(p,s);
         board.machines(p,s);
         for(int i=0;i<int(s.assets.size());i++)board.claim(s.assets[i].p,i);
+        Timer wiring(work?&work->power:nullptr);
         trial.wires=power(p,s,board,trial.grid,spaced?GridPolicy::Cover:GridPolicy::Local,prune);
         heating::route(p,s,board);
+        PowerGrid{p,s,board,{},trial.grid}.sizePoles(trial.wires,trial.sizing);
         trial.value=score(p,s);
     }
 };
@@ -261,37 +297,40 @@ J replayPaired(const Problem& p,const J& placement){
     }
     if(placement.contains("power_entry"))exact["power_entry"]=placement.at("power_entry");
     require(exact==placement,"incomplete paired rows");
-    rows.build(tier,phase,0,spaced,prune,t);
+    RouteFeedback feedback;
+    rows.build(tier,phase,0,spaced,prune,t,feedback);
     compactEntry(p,t,&placement);
     return {{"metrics",check(p,t)},{"layout",materialize(p,t.s,t.wires)}};
 }
 
-// Enumerate the entire finite family, including both offsets of the arm
-// pattern. An exhausted budget cannot publish a partially checked set.
-void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& result){
+// A belt grade and arm phase are independent trials. Visit the smallest
+// sufficient grades first, even when there is only one trial left.
+void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& result,J& totals,std::stop_token stop){
     auto& trace=result.events;
     // The local mixed-belt pattern has fixed mouths on three sides.
-    if(!p.perish.empty()||!p.beacons.empty()||!p.reserves.empty()||!p.retention.empty()||(cfg.aspect&&!p.centralized&&p.entries.empty())||p.modules.size()>2||p.modules.front().size!=2)return;
+    if(!p.perish.empty()||!p.beacons.empty()||!p.reserves.empty()||!p.retention.empty()||p.modules.size()>2)return;
     PairedRows rows(p);
     if(!rows.pairs)return;
+    // Simultaneous arm offsets must never mutate the same route cache.
+    array<SearchWork,2> phaseWork;
+    for(auto& work:phaseWork)work.channels.work.stop=stop;
     struct Group {Solution main;vector<Solution> variants;};
     vector<Group> local,trees;
     int version=0;
     int maxTier=rows.routed()?rows.inletTier:p.hw.count();
-    int batch=2*(maxTier-rows.inletTier+1);
+    bool complete=true;
     auto family=[&](const string& prototype,bool spaced){
-        if(spaced&&!SupplySpacing(p.hw,2,rows.pairs,prototype).offset(rows.pairs-1))return;
-        // Reserve both arm phases and every admissible grade together.
-        // Do not begin an optional family that cannot close on this budget.
-        if(version+batch>cfg.passes){
-            if(local.empty())trace.push_back({{"phase","incomplete"},{"pending","paired rows"},{"feasible_seen",0}});
-            return;
-        }
+        if(spaced&&!SupplySpacing(p.hw,rows.pitch,rows.pairs,prototype).offset(rows.pairs-1))return;
         struct Attempt {J event;optional<Group> feasible,tree;};
         auto evaluate=[&,lang=fcc::language](int tier,int phase){
             fcc::LanguageScope locale(lang);
+            auto& work=phaseWork[phase];
+            fcc::checkStop(stop);
+            Timer worker(&work.worker);
+            RouteFeedback feedback;
             int id=version+phase+1;
-            J e={{"phase","screened"},{"request",spaced?"space paired rows":"paired rows"},{"version",id}};
+            J e={{"phase","screened"},{"request",spaced?"space paired rows":"paired rows"},{"version",id},
+                 {"generation",0},{"island",0},{"branch",-1},{"tier",tier},{"arm_phase",phase}};
             Trial trial;
             if(!prototype.empty()){
                 trial.s.powerPrototype=prototype;
@@ -299,15 +338,16 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
             }
             try{
                 LocalFrontier splits{cfg,limit},options{cfg,limit};
-                rows.build(tier,phase,id,spaced,cfg.feedback,trial,cfg.feedback?&options:nullptr,cfg.feedback?&splits:nullptr);
+                rows.build(tier,phase,id,spaced,cfg.feedback,trial,feedback,&work,
+                           cfg.feedback?&options:nullptr,cfg.feedback?&splits:nullptr);
+                Timer review(&work.review);
                 if(cfg.feedback&&!trial.powerEntry)compactEntry(p,trial);
                 options.resolve(p,trial);
                 auto candidate=[&](const Trial& t,const LocalFrontier& choices)->optional<Group>{
                     if(t.value.bodyArea>limit)return {};
                     J metrics=check(p,t);
-                    J origin={{"version",id},{"island",0},{"generation",0}};
+                    J origin={{"version",id},{"island",0},{"generation",0},{"branch",-1}};
                     metrics.update(origin);
-                    metrics["sizing"]={{"saving",t.sizing.saving}};
                     if(spaced)metrics["power"]["policy"]="spaced";
                     auto plan=rows.decisions(tier,phase,spaced,cfg.feedback,{},prototype);
                     vector<Solution> variants;
@@ -321,8 +361,10 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
                 if(!standard)standard=exchange(joint,nullopt);
                 if(!standard)throw Blocked("body area");
                 e.update(standard->main.metrics);
+                feedback.describe(e);
                 return Attempt{move(e),move(standard),move(joint)};
             }catch(const Blocked& b){
+                feedback.describe(e);
                 e["phase"]="blocked";e["error"]=b.what();
                 if(trial.grid.gap)e["power_gap"]=*trial.grid.gap;
             }
@@ -337,25 +379,29 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
             // Island workers have joined. The two independently routed arm
             // offsets may now use two of the same workers. Commit in phase
             // order so ties, ids and diagnostic traces remain deterministic.
+            int phases=min(2,cfg.passes-version);
+            if(phases<2)complete=false;
+            if(!phases)break;
             future<Attempt> other;
-            if(cfg.workers>1&&rows.routed())other=async(launch::async,evaluate,tier,1);
+            if(phases==2&&cfg.workers>1&&rows.routed())other=async(launch::async,evaluate,tier,1);
             publish(evaluate(tier,0));
-            publish(other.valid()?other.get():evaluate(tier,1));
-            version+=2;
+            if(phases==2)publish(other.valid()?other.get():evaluate(tier,1));
+            version+=phases;
         }
     };
     family({},false);
+    const int firstTrials=version;
     if(cfg.feedback){
         if(local.empty())family({},true);
         // A mixed layout with a legal grid need not minimize the plant
         // bill. Compete on each distinct reach and footprint, including
         // the corresponding pitch when a straight row cannot be powered.
         for(auto& name:p.hw.powerOptions()){
-            if(version+batch>cfg.passes)break;
-            if(int(local.size())>=batch&&all_of(local.begin(),local.begin()+batch,[&](auto& solution){
+            if(int(local.size())>=firstTrials&&all_of(local.begin(),local.begin()+firstTrials,[&](auto& solution){
                 auto& supply=solution.main.metrics.at("power").at("installed");
                 return supply.size()==1&&supply.contains(name)&&!solution.main.placement.contains("service_strips");
             }))continue;
+            if(version==cfg.passes){complete=false;break;}
             auto before=local.size();
             family(name,false);
             if(local.size()==before)family(name,true);
@@ -364,12 +410,27 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
     // Price the multi-row move independently of the incumbent. Keep the
     // ordinary arrangement available when a straighter trunk costs more.
     for(auto& t:trees){
-        if(version==cfg.passes)break;
+        if(version==cfg.passes){complete=false;break;}
         t.main.metrics["version"]=++version;
         auto e=t.main.metrics;e["phase"]="screened";e["request"]="joint takeoffs";
         trace.push_back(move(e));
         local.push_back(move(t));
     }
+    for(auto& w:phaseWork){
+        w.accumulateInto(totals);
+        result.expanded+=w.channels.work.expanded;
+    }
+    set<size_t> identities;
+    for(auto& g:local){
+        identities.insert(g.main.identity);
+        result.reviewed.push_back(g.main.identity);
+    }
+    J summary={{"generation",0},{"island",0},{"branch",-1},{"family","paired rows"},
+               {"reason",complete?"neighborhood complete":"budget"}};
+    bool ready=Batch::sampleStatus(summary,cfg,version,version,local.size(),identities.size(),complete);
+    if(!ready)summary["pending"]="paired rows";
+    trace.push_back(move(summary));
+    if(!ready)return;
     for(auto& [candidate,variants]:local){
         for(auto& v:variants){
             v.metrics["version"]=candidate.metrics.at("version");
@@ -378,7 +439,6 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
         auto e=candidate.metrics;
         e["phase"]="validated";e["samples"]=local.size();e["request"]="paired rows";
         trace.push_back(move(e));
-        result.reviewed.push_back(candidate.identity);
         result.closed.push_back(move(candidate));
     }
 }

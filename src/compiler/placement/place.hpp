@@ -1,8 +1,9 @@
 #pragma once
 #include "search/state.hpp"
+#include "placement/transport.hpp"
 #include "cuda/guide.hpp"
 namespace physical {
-Point sizeOf(const Module& m,int n){
+inline Point sizeOf(const Module& m,int n){
     int left=0,right=0,above=0,below=0;
     for(auto& pin:m.pins){
         if(pin.fluid){if(pin.slot<3)above=2;else below=2;}
@@ -12,7 +13,7 @@ Point sizeOf(const Module& m,int n){
     }
     return {max(1,left)+m.size+max(1,right),m.size*n+above+below};
 }
-void pack(const Problem& p,Draft& d,FactoryState& s){
+inline void pack(const Problem& p,Draft& d,FactoryState& s){
     int a=0,wide=0;
     for(auto& g:d.groups){
         auto [w,h]=sizeOf(p.module(g.first),g.n);wide=max(wide,w);a+=(w+d.gap)*(h+2+d.gap);
@@ -33,7 +34,7 @@ void pack(const Problem& p,Draft& d,FactoryState& s){
     }
     require(1LL*s.width*s.height<=300000,"factory exceeds native routing grid");
 }
-void place(const Problem& p,const Draft& d,FactoryState& s){
+inline void place(const Problem& p,const Draft& d,FactoryState& s){
     s.machines.resize(p.owner.size());
     for(int j=0;j<int(d.groups.size());++j){
         auto& g=d.groups[j];auto& m=p.module(g.first);
@@ -56,7 +57,7 @@ void place(const Problem& p,const Draft& d,FactoryState& s){
             int slot=pin.slot;
             if(!pin.fluid&&g.variant%2&&slot<2&&
                ranges::any_of(m.pins,[](auto& x){return !x.fluid&&x.slot==1;})&&
-               ranges::all_of(m.pins,[&](auto& x){return x.fluid||x.slot!=0||-x.amount*m.crafts/m.count<=2.5;}))
+               ranges::all_of(m.pins,[&](auto& x){return x.fluid||x.slot!=0||-x.amount*m.crafts/m.count<=p.hw.limit(2,x.key)+eps;}))
                 slot=1-slot;
             bool reverse=!pin.fluid&&slot!=4&&slot!=3&&(g.variant&2);
             Track t{pin.key,j,pin.fluid?-1:direction(slot==3?1:reverse?0:2),0,{}};
@@ -74,7 +75,7 @@ void place(const Problem& p,const Draft& d,FactoryState& s){
                     int facing=slot==3?0:(slot==2?1:3);
                     if(slot==3){ax=left+1;ay=y-1;}
                     pt=slot==3?pos(ax,ay-1):pos(ax+dx*(far?2:1),ay);
-                    arm=s.addArm(pos(ax,ay),p.hw.pick(pin.key,q,far?2:1,false,m.filtered.contains(pin.key)),direction(facing),pin.key);
+                    arm=s.addArm(pos(ax,ay),p.hw.pick(pin.key,q,far?2:1,m.filtered.contains(pin.key)),direction(facing),pin.key);
                 }
                 t.taps.push_back({g.first+i,pt,q,arm});
             }
@@ -86,15 +87,22 @@ void place(const Problem& p,const Draft& d,FactoryState& s){
 
 // Logistic coverage is a square. Doubled coordinates keep even and odd
 // footprints on their exact half-tile centres.
-int hubRange2(const Hardware& hw,Point hub,Point box){
+inline int hubRange2(const Hardware& hw,Point hub,Point box){
     Point d=(hub-box)*2+Point{hw.hubSize-1,hw.hubSize-1};
     return max(abs(d.x),abs(d.y));
 }
-bool hubCovers(const Hardware& hw,Point hub,Point box){
+inline bool hubCovers(const Hardware& hw,Point hub,Point box){
     return hubRange2(hw,hub,box)<2*hw.hubRadius;
 }
-bool hubLink(const Hardware& hw,Point a,Point b){
+inline bool hubLink(const Hardware& hw,Point a,Point b){
     return hypot(double(a.x-b.x),double(a.y-b.y))<=2*hw.hubRadius;
+}
+
+// The external connector in the fixture is centred 2.5 tiles above the
+// top edge. The available wire determines how far the entry can move in.
+inline int entryDepth(int height,const Hardware::Pole& pole){
+    constexpr double lead=2.5;
+    return min(height-pole.size,int(floor(clamp(pole.wire-lead-.5*pole.size+eps,0.,double(height)))));
 }
 
 struct Board {
@@ -103,19 +111,27 @@ struct Board {
     vector<unsigned char> wall;
     vector<int> surface;
     Board(const Problem& p,const FactoryState& s):pad(p.hw.channels.padding),w(s.width+2*pad),n(w*(s.height+2*pad)),wall(n,1),surface(n,-1){
+        require(p.hw.channels.canIndex(n),"routing grid exceeds resource index range");
         for(int y=0;y<s.height;y++)fill_n(wall.begin()+index({0,y}),s.width,uint8_t{0});
     }
     int index(Point p)const{return (p.y+pad)*w+p.x+pad;}
     Point point(int i)const{return {i%w-pad,i/w-pad};}
+    bool freeSquare(Point q,int size,int width,int height)const{
+        if(q.x<0||q.y<0||q.x+size>width||q.y+size>height)return false;
+        for(int y=0;y<size;++y)for(int x=0;x<size;++x)
+            if(wall[index(q+Point{x,y})])return false;
+        return true;
+    }
     void claim(Point p,int id=-2){
         int at=index(p);
-        if(wall.at(at))throw Blocked("occupied tile "+to_string(p.x)+","+to_string(p.y)+" ids "+to_string(surface[at])+","+to_string(id));
+        if(wall.at(at))throw OccupiedTile(p,surface[at],id);
         wall[at]=1;surface[at]=id;
     }
+    void claim(Point p,Reservation r){claim(p,r.stamp());}
     void machines(const Problem& p,const FactoryState& s){
         for(int i=0;i<int(s.machines.size());++i){
             auto dim=p.module(i).extent(s.machines[i].turn);
-            for(int y=0;y<dim.y;++y)for(int x=0;x<dim.x;++x)claim(s.machines[i].origin+Point{x,y});
+            for(int y=0;y<dim.y;++y)for(int x=0;x<dim.x;++x)claim(s.machines[i].origin+Point{x,y},{Reservation::Machine,i});
         }
     }
     // Keep the spacer between two pipe mouths free even if a supply
@@ -128,7 +144,7 @@ struct Board {
             outlets.insert(laneAt(c.boundary,d));
         if(outlets.empty())return;
         for(int i=*outlets.begin()+1;i<*outlets.rbegin();++i)
-            if(!outlets.contains(i))claim(s.edge(d,i));
+            if(!outlets.contains(i))claim(s.edge(d,i),{Reservation::Gap,d});
     }
     // A grouped interface reserves the two empty slots and the signal
     // positions behind them, even after the working routing board is rebuilt.
@@ -150,7 +166,7 @@ struct Board {
                         require(pos-last>inletGap,"missing inlet clearance");
                         for(int i=1;i<=inletGap;++i){
                             Point q=s.edge(d,pos-i);
-                            claim(q);claim(q+delta[d]);
+                            claim(q,{Reservation::Gap,d});claim(q+delta[d],{Reservation::Gap,d});
                         }
                     }
                 }
@@ -174,9 +190,11 @@ struct Board {
                 return pair{group[group.size()/2],string_view(c->key)};
             });
         }
-        constexpr int inf=100000000;
-        vector<int> prev(m,inf),cost(m);
-        vector<int> parent(k*m,-1),spans(k*m);
+        // Minimize extra belt grades, then distance to the actual terminals.
+        using Price=pair<int,long long>;
+        const Price inf{INT_MAX,0};
+        vector<Price> prev(m,inf),cost(m);
+        vector<int> parent(k*m,-1),spans(k*m),grades(k*m);
         auto clear=[&](int j){
             Point q=s.edge(d,j+1);
             return !wall[index(q)]&&!wall[index(q+delta[d])];
@@ -202,13 +220,17 @@ struct Board {
                 auto& t=s.tracks[track];
                 if(t.bypass==Point{})for(auto& tap:t.taps)headers.insert(tap.p);
             }
-            int reach=min(depth-(c.through?4:2),c.fluid?p.hw.pipeReach:p.hw.belts.at(c.tier).span);
-            bool open=!c.fluid&&p.hw.belts.at(c.tier).open;
-            if(open)reach=1;
+            // Flow sets a minimum speed. A different allowed kit can span a
+            // blocked approach without changing the number of withdrawals.
+            // Through belts already promise their full capacity downstream.
+            const bool open=!c.fluid&&p.hw.belts.at(c.tier).open;
+            int reach=depth-(c.through?4:2);
+            if(c.fluid)reach=min(reach,p.hw.pipeReach);
+            else reach=min(reach,max(int(open),p.hw.channels.reach));
             for(int j=0;j<m;j++){
                 if(j>=pitch&&(adjacent||best<0||prev[j-pitch]<prev[best]))best=j-pitch;
                 cost[j]=inf;
-                if((i&&best<0)||!clear(j))continue;
+                if((i&&(best<0||prev[best]==inf))||!clear(j))continue;
                 if(p.centralized&&i&&!adjacent){
                     bool room=true;
                     for(int gap=1;gap<=inletGap;++gap)if(!clear(j-gap))room=false;
@@ -234,7 +256,16 @@ struct Board {
                     shift=length-2+(estimate==guide::unreachable?10000+shift:estimate/3);
                     if(c.through)shift+=3*abs(laneAt(s.tracks[c.tracks.back()].end(),d)-j-1);
                 }
-                cost[j]=i==0?shift:min(inf,prev[best]+shift);
+                int grade=c.tier;
+                if(!c.fluid&&length>1){
+                    int last=c.through?c.tier:p.maxTier;
+                    while(grade<=last&&(p.hw.belts.at(grade).open||p.hw.belts.at(grade).span<length))++grade;
+                    if(grade>last)continue;
+                }
+                grades[i*m+j]=grade;
+                cost[j]=i?prev[best]:Price{};
+                cost[j].first+=grade-c.tier;
+                cost[j].second+=shift;
                 parent[i*m+j]=best;
                 spans[i*m+j]=length;
             }
@@ -243,12 +274,13 @@ struct Board {
         int j=int(min_element(prev.begin(),prev.end())-prev.begin());
         if(prev[j]>=inf)throw Blocked("insufficient inlet space");
         for(int i=k-1;i>=0;--i){
-            auto& c=*ports[i];c.boundary=s.edge(d,j+1);c.span=spans[i*m+j];
-            claim(c.boundary);claim(c.boundary+delta[d]);
-            if(c.span>1)claim(c.inlet()-delta[d]);
-            if(!c.fluid||!wall[index(c.inlet())])claim(c.inlet());
-            if(c.through){claim(s.outlet(c));claim(s.outlet(c)-delta[d]);}
-            if(c.span>1)c.marker=s.add(c.boundary+delta[d],"constant-combinator",d,0,c.key);
+            auto& c=*ports[i];c.boundary=s.edge(d,j+1);c.span=spans[i*m+j];c.tier=grades[i*m+j];
+            Reservation in{Reservation::Inlet,int(&c-s.circuits.data())};
+            claim(c.boundary,in);claim(c.boundary+delta[d],in);
+            if(c.span>1)claim(c.inlet()-delta[d],in);
+            if(!c.fluid||!wall[index(c.inlet())])claim(c.inlet(),in);
+            if(c.through){claim(s.outlet(c),in);claim(s.outlet(c)-delta[d],in);}
+            if(c.span>1&&!p.hw.marker.empty())c.marker=s.add(c.boundary+delta[d],p.hw.marker,d,0,c.key);
             j=parent[i*m+j];
         }
         protectGaps(p,s,d);
@@ -285,8 +317,8 @@ struct Board {
         }
         if(best==LLONG_MAX)throw Blocked("no edge for the startup provider");
         claim(input);claim(marker);
-        s.provider=s.add(input,"passive-provider-chest");
-        s.providerMark=s.add(marker,"constant-combinator");
+        s.provider=s.add(input,p.hw.provider);
+        s.providerMark=s.add(marker,p.hw.marker);
         // Grow one connected cover. A candidate must reach a requester
         // or bring the network closer to the next uncovered destination.
         vector<Point> sites;
@@ -321,69 +353,168 @@ struct Board {
             if(!chosen)throw Blocked("no connected coverage for startup requesters");
             Point q=*chosen;
             for(int y=0;y<side;++y)for(int x=0;x<side;++x)claim(q+Point{x,y});
-            s.roboports.push_back(s.add(q,"roboport"));
+            s.roboports.push_back(s.add(q,p.hw.hub));
             erase_if(pending,[&](Point box){return hubCovers(hw,q,box);});
             erase_if(sites,[&](Point t){return abs(q.x-t.x)<side&&abs(q.y-t.y)<side;});
         }
     }
-    // Resolve one witness on failure. The routing grid itself stays compact.
-    J occupant(const Problem& p,const FactoryState& s,Point q,const set<int>& starts,int checked)const{
-        auto inside=[&](Point a,int size){
-            return q.x>=a.x&&q.y>=a.y&&q.x<a.x+size&&q.y<a.y+size;
-        };
-        if(q.x<0||q.y<0||q.x>=s.width||q.y>=s.height)return "boundary";
-        for(int j=0;j<int(s.machines.size());++j){
-            auto d=p.module(j).extent(s.machines[j].turn),r=q-s.machines[j].origin;
-            if(r.x>=0&&r.y>=0&&r.x<d.x&&r.y<d.y)return {{"machine",j+1},{"line",p.module(j).key}};
+    static J describe(const Problem& p,const FactoryState& s,Reservation r){
+        int i=r.id;
+        switch(r.kind){
+        case Reservation::Machine:
+            return {{"machine",i+1},{"line",p.module(i).key},{"group",s.machines.at(i).bank}};
+        case Reservation::Device:{
+            auto& a=s.assets.at(i);
+            return {{"device",a.name},{"asset",i},{"material",a.net},{"group",a.bank}};
         }
-        for(auto& a:s.assets)if(inside(a.p,p.hw.side(a.name))||
-           (p.hw.twoTiles(a.name)&&q==secondCell(a.p,a.dir)))return {{"device",a.name},{"material",a.net}};
-        for(int j=0;j<int(s.tracks.size());++j){
-            auto& t=s.tracks[j];
-            if(t.dir<0){
-                if(ranges::find(t.manifold,q)==t.manifold.end()&&ranges::none_of(t.taps,[&](auto& u){
-                    return u.p==q||u.p+t.bypass==q;
-                }))continue;
-            }else{
-                Point first=starts.contains(j)?t.taps.front().p:t.start();
-                if(t.mate>=0&&q!=t.feed){
-                    if(t.mate<j)continue;
-                    first=t.feed+delta[t.entry];
-                }
-                Point last=t.mate<0&&!t.ordered&&j>=checked?t.taps.back().p:t.end();
-                if(distance(first,q)+distance(q,last)!=distance(first,last))continue;
-            }
-            return {{"track",j},{"group",t.group},{"material",t.key}};
+        case Reservation::Track:{
+            auto& t=s.tracks.at(i);
+            return {{"track",i},{"group",t.group},{"material",t.key}};
         }
-        return inside({0,0},p.hw.supply(s.powerPrototype).front().size)?"supply":"port";
+        case Reservation::Inlet:case Reservation::Outlet:case Reservation::Approach:{
+            auto& c=s.circuits.at(i);
+            return {{"circuit",i},{"material",c.key},{"boundary",c.boundary},{"direction",c.inward},
+                    {"port",r.kind==Reservation::Inlet?"inlet":r.kind==Reservation::Outlet?"outlet":"approach"}};
+        }
+        case Reservation::Gap:return {{"gap",i}};
+        case Reservation::Collection:return {{"collection",i}};
+        case Reservation::Power:return "power";
+        default:return i==-1?"boundary":"reserved";
+        }
     }
-    void reserve(const Problem& p,FactoryState& s,ExitConflicts* conflicts=nullptr,int leaf=-1){
+    // Ordered outlet assignment with fixed edge, pitch and surplus slots.
+    // For a displacement bound D, the earliest legal lane of each outlet
+    // leaves a superset of the suffix choices of every later lane. Thus
+    // earliest placement decides feasibility exactly, monotonically in D.
+    // Only reassign a side where a rigid claim invalidates a target.
+    int assignOutlets(FactoryState& s)const{
+        auto accepts=[&](const Circuit& c,Point q){
+            if(wall[index(q)])return false;
+            auto approach=q-delta[c.inward];
+            int cell=index(approach);
+            if(!wall[cell])return true;
+            if(c.fluid)return false;
+            int tail=c.tracks.back();
+            return s.tracks.at(tail).end()==approach&&
+                   Reservation::read(surface[cell])==Reservation{Reservation::Track,tail};
+        };
+        array<bool,4> blocked{};
+        for(auto& c:s.circuits)if(c.range.pitch&&!c.fluid&&!accepts(c,c.boundary))blocked[c.inward]=true;
+        int changed=0;
+        for(int dir=0;dir<4;++dir)if(blocked[dir]){
+            vector<Circuit*> side;
+            for(auto& c:s.circuits)if(c.inward==dir&&c.range.pitch)side.push_back(&c);
+            auto lane=[&](Circuit* c){return laneAt(c->boundary,dir);};
+            ranges::sort(side,{},lane);
+            vector<int> positions(side.size());
+            auto fits=[&](int radius){
+                int last=-s.lanes(dir);
+                for(size_t i=0;i<side.size();++i){
+                    auto c=side[i];
+                    int target=lane(c),reach=c->fluid?0:radius;
+                    int lo=max({last+c->range.pitch,c->range.lo,target-reach});
+                    int hi=min(c->range.hi,target+reach);
+                    while(lo<=hi&&!accepts(*c,s.edge((dir+2)%4,lo)))++lo;
+                    if(lo>hi)return false;
+                    positions[i]=last=lo;
+                }
+                return true;
+            };
+            int low=0,high=s.lanes(dir);
+            if(!fits(high))continue; // report the concrete conflicting pair below
+            while(low+1<high){
+                int mid=low+(high-low)/2;
+                if(fits(mid))high=mid;else low=mid;
+            }
+            fits(high);
+            // The earliest prefix gives an attainable lower limit for
+            // each outlet. Work back from the right so unaffected outlets
+            // keep their targets whenever the remaining interval permits.
+            for(size_t i=side.size();i-->0;){
+                auto c=side[i];
+                int target=lane(c),lo=positions[i];
+                int hi=min(c->range.hi,target+(c->fluid?0:high));
+                if(i+1<side.size())hi=min(hi,positions[i+1]-side[i+1]->range.pitch);
+                int closest=clamp(target,lo,hi);
+                for(int step=0;step<=hi-lo;++step){
+                    int left=closest-step,right=closest+step;
+                    if(left>=lo&&accepts(*c,s.edge((dir+2)%4,left))){positions[i]=left;break;}
+                    if(step&&right<=hi&&accepts(*c,s.edge((dir+2)%4,right))){positions[i]=right;break;}
+                }
+            }
+            for(size_t i=0;i<side.size();++i){
+                changed+=positions[i]!=lane(side[i]);
+                side[i]->boundary=s.edge((dir+2)%4,positions[i]);
+            }
+        }
+        return changed;
+    }
+    // A free approach can require several existing reservations to move.
+    // Seed a unit-capacity matching with the exits already claimed. Only
+    // exit reservations may move, not the fixed body of the same track.
+    // The matching proposes a NEW trial. It never edits an installation.
+    vector<int> matchExits(const FactoryState& s,const set<int>& starts,const set<int>& leaves,
+                          const vector<int>& missing)const{
+        CapacityFlow match;
+        map<Point,int> cells;
+        vector<pair<int,CapacityFlow::Edge>> reverse;
+        set<int> absent(missing.begin(),missing.end());
+        auto cell=[&](Point q){
+            auto [it,fresh]=cells.try_emplace(q);
+            if(fresh)it->second=match.node();
+            return it->second;
+        };
+        for(int i=0;i<int(s.tracks.size());++i){
+            auto& t=s.tracks[i];
+            if(t.dir<0||t.ordered||t.mate>=0||t.leaveOnTap||t.separateInlet||leaves.contains(i))continue;
+            const bool movable=!t.sortedStart()&&(starts.contains(i)||t.enterOnTap);
+            if(!movable&&!absent.contains(i))continue;
+            int id=match.node(),used=!absent.contains(i);
+            match.link(match.source,id,1,used);
+            if(used){
+                int slot=cell(t.end());
+                match.link(id,slot,1,1);
+                match.link(slot,match.sink,1,1);
+            }
+            if(movable)reverse.emplace_back(i,match.link(id,cell(t.taps.front().p-delta[t.dir]),1));
+            if(!used)match.link(id,cell(t.end()),1);
+        }
+        for(auto& [q,id]:cells)if(!wall.at(index(q)))match.link(id,match.sink,1);
+        if(match.solve(0.)!=double(missing.size()))return {};
+        vector<int> result;
+        for(auto& [i,edge]:reverse)if(match.amount(edge)>0.)result.push_back(i);
+        return result;
+    }
+    void reserve(const Problem& p,FactoryState& s,ExitConflicts* conflicts=nullptr,const set<int>& leaves={}){
         machines(p,s);
         for(auto& a:s.assets){
-            if(a.branchSide)claim(a.other());
-            if(p.hw.twoTiles(a.name))claim(secondCell(a.p,a.dir));
+            Reservation device{Reservation::Device,int(&a-s.assets.data())};
+            if(a.branchSide)claim(a.other(),device);
+            if(p.hw.twoTiles(a.name))claim(secondCell(a.p,a.dir),device);
             int side=p.hw.side(a.name);
-            for(int x=0;x<side;++x)for(int y=0;y<side;++y)claim(a.p+Point{x,y});
+            for(int x=0;x<side;++x)for(int y=0;y<side;++y)claim(a.p+Point{x,y},device);
         }
         for(auto& link:s.collection.links){
-            claim(link.start(s.assets.at(link.from)));
-            claim(link.end(s.assets.at(link.to)));
+            Reservation linkEnd{Reservation::Collection,int(&link-s.collection.links.data())};
+            claim(link.start(s.assets.at(link.from)),linkEnd);
+            claim(link.end(s.assets.at(link.to)),linkEnd);
         }
         set<int> starts;
         if(conflicts)for(auto& c:s.circuits)if(!c.fluid&&!c.input)starts.insert(c.tracks.at(0));
         for(int i=0;i<int(s.tracks.size());i++){
             auto& t=s.tracks[i];
+            Reservation track{Reservation::Track,i};
             if(t.dir<0){
                 for(auto& u:t.taps){
-                    claim(u.p);
-                    if(t.bypass!=Point{})claim(u.p+t.bypass);
+                    claim(u.p,track);
+                    if(t.bypass!=Point{})claim(u.p+t.bypass,track);
                 }
-                for(auto q:t.manifold)claim(q);
+                for(auto q:t.manifold)claim(q,track);
                 continue;
             }
             Point head=starts.contains(i)?t.taps.front().p:t.start();
             if(t.mate>=0){
-                claim(t.feed);
+                claim(t.feed,track);
                 if(t.mate<i)continue;
                 head=t.feed+delta[t.entry];
             }
@@ -399,60 +530,73 @@ struct Board {
                     for(int k=1;k<distance(a,z);++k)below.insert(a+delta[t.dir]*k);
             }
             for(Point q=head;;q=q+delta[t.dir]){
-                if(!below.contains(q))claim(q);
+                if(!below.contains(q))claim(q,track);
                 if(q==last)break;
             }
         }
+        int reassigned=assignOutlets(s);
+        if(conflicts){
+            conflicts->reassigned=reassigned;
+            // A different outlet assignment also changes which exits and
+            // input lanes are free. Do not schedule their repairs twice.
+            if(conflicts->pendingOutlets())return;
+        }
         for(auto& c:s.circuits)if(c.output){
-            claim(c.boundary);
+            int id=int(&c-s.circuits.data());
+            claim(c.boundary,{Reservation::Outlet,id});
+            Reservation approach{Reservation::Approach,id};
             auto q=c.boundary-delta[c.inward];
             if(c.fluid&&p.retention.contains(c.key)){
                 Point second=q-delta[c.inward];
-                claim(q);claim(second);claim(second-delta[c.inward]);
-                c.outletPump=s.add({min(q.x,second.x),min(q.y,second.y)},"pump",c.inward,0,c.key);
+                claim(q,approach);claim(second,approach);claim(second-delta[c.inward],approach);
+                c.outletPump=s.add({min(q.x,second.x),min(q.y,second.y)},p.hw.pump,c.inward,0,c.key);
                 continue;
             }
             auto& tail=s.tracks[c.tracks.back()];
-            // The last pickup may also be the penultimate output belt.
-            if(!tail.leaveOnTap||tail.end()!=q)claim(q);
+            // The path owns one tile when the row exit coincides with
+            // its own outlet approach. This includes a turn after a single
+            // tap. Reserving it twice creates a conflict in both directions.
+            if(c.fluid||tail.end()!=q)claim(q,approach);
         }
-        int size=p.hw.supply(s.powerPrototype).front().size;
-        for(int y=0;y<size;++y)for(int x=0;x<size;++x)claim({x,y});
         if(conflicts){
             for(int i=0;i<int(s.tracks.size());++i){
                 auto& t=s.tracks[i];
                 if(t.dir<0||t.ordered||t.mate>=0||t.leaveOnTap||t.separateInlet)continue;
-                if(!wall.at(index(t.end()))){claim(t.end());continue;}
+                if(!wall.at(index(t.end()))){claim(t.end(),{Reservation::Track,i});continue;}
                 // A priority outlet terminates at its last pickup. It needs
                 // no outgoing connection. Review still rejects side feeds.
-                if(i==leaf)continue;
+                if(leaves.contains(i))continue;
                 Point opposite=t.taps.front().p-delta[t.dir];
                 bool free=!wall.at(index(opposite));
                 // With two fixed ends a reversal still requires both cells.
                 bool reversible=free&&(starts.contains(i)||t.enterOnTap);
                 if(conflicts->ids.empty()||(conflicts->reversible&&!reversible)){
                     conflicts->example={{"material",t.key},{"track",i},{"group",t.group},
-                        {"cell",t.end()},{"owner",occupant(p,s,t.end(),starts,i)},
+                        {"cell",t.end()},{"owner",describe(p,s,Reservation::read(surface[index(t.end())]))},
                         {"opposite",opposite},{"reversible",reversible}};
-                    if(!free)conflicts->example["opposite_owner"]=occupant(p,s,opposite,starts,i);
+                    if(!free)conflicts->example["opposite_owner"]=describe(p,s,Reservation::read(surface[index(opposite)]));
                 }
                 conflicts->ids.push_back(i);
                 conflicts->reversible&=reversible;
             }
-            if(!conflicts->ids.empty())throw Blocked("occupied exit",-1,conflicts->example.at("material").get<string>());
+            if(!conflicts->ids.empty()){
+                conflicts->flips=matchExits(s,starts,leaves,conflicts->ids);
+                conflicts->reversible=!conflicts->flips.empty();
+                throw Blocked("occupied exit",-1,conflicts->example.at("material").get<string>());
+            }
         }
         for(auto& t:s.tracks)if(t.separateInlet&&t.entry>=0&&t.mate<0){
             Point ahead=t.taps.back().p+delta[t.dir];
-            if(!wall.at(index(ahead)))claim(ahead);
+            if(!wall.at(index(ahead)))claim(ahead,{Reservation::Track,int(&t-s.tracks.data())});
         }
         protectOutletGaps(p,s);
         reserveInputs(p,s);
-        for(auto& c:s.circuits)if(c.fluid&&c.mouths()>1){
+        for(auto& c:s.circuits)if(c.fluid&&c.mouths(p.hw)>1){
             if(c.outletPump>=0)throw Blocked(Conflict::Capacity,"fluid port capacity",-1,c.key);
             c.parallel.clear();
             int side=c.input?c.inward:(c.inward+2)%4;
             int lane=laneAt(c.boundary,side);
-            int left=c.mouths()-1;
+            int left=c.mouths(p.hw)-1;
             // Even a single extra inlet must join the plain pipe behind
             // the primary underground pair. An outlet joins at the edge.
             for(int sign:{1,-1})for(int i=1;left;i++){
@@ -463,7 +607,7 @@ struct Board {
                 bool clear=true;
                 for(int j=0;j<=depth;++j)if(wall[index(q+delta[side]*j)]){clear=false;break;}
                 if(!clear)break;
-                for(int j=0;j<=depth;++j)claim(q+delta[side]*j);
+                for(int j=0;j<=depth;++j)claim(q+delta[side]*j,{c.input?Reservation::Inlet:Reservation::Outlet,int(&c-s.circuits.data())});
                 c.parallel.push_back(q);--left;
             }
             if(left)throw Blocked("insufficient boundary space",-1,c.key);
@@ -485,17 +629,27 @@ struct Board {
             if(x<0)throw Blocked("no space for startup port",-1,key);
             // Keep the source isolated from the return, including the
             // two side connectors of a diagonally ported storage tank.
-            for(int y=0;y<depth;++y)for(int i=-1;i<=side;++i)claim({x+i,y});
+            for(int y=0;y<depth;++y)for(int i=-1;i<=side;++i)claim({x+i,y},{Reservation::Inlet,int(circuit-s.circuits.begin())});
             int valve=x+input,control=valve+(input>side/2?-1:1);
             int port=s.add({valve,0},p.hw.pipe,0,0,key);
-            int pump=s.add({valve,1},"pump",2,0,key);
+            int pump=s.add({valve,1},p.hw.pump,2,0,key);
             int tank=s.add({x,3},p.hw.tank.name,0,0,key);
-            int latch=s.add({control,1},"decider-combinator",0,0,key);
-            int marker=s.add({control,0},"constant-combinator",0,0,key);
+            int latch=s.add({control,1},p.hw.decider,0,0,key);
+            int marker=s.add({control,0},p.hw.marker,0,0,key);
             int threshold=p.primingCutoff(key);
             s.fills.push_back({key,port,pump,tank,latch,marker,threshold,{x+outlet,depth-1}});
         }
-        logistics(p,s);
+        // Rigid endpoints take precedence over a movable electrical entry.
+        // Reserve a complete legal footprint before committing any paths.
+        auto& pole=p.hw.supply(s.powerPrototype).front();
+        for(int y=0;y<=entryDepth(s.height,pole);++y)for(int x=0;x<=s.width-pole.size;++x){
+            if(!freeSquare({x,y},pole.size,s.width,s.height))continue;
+            s.anchor={x,y};
+            for(int i=0;i<pole.size;++i)for(int j=0;j<pole.size;++j)claim(s.anchor+Point{i,j},{Reservation::Power,0});
+            logistics(p,s);
+            return;
+        }
+        throw Blocked("power inlet footprint");
     }
 };
 

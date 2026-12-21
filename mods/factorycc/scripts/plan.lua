@@ -232,12 +232,6 @@ function P.context(player,g)
   local signature={force.index,force.inserter_stack_size_bonus,force.bulk_inserter_capacity_bonus,force.belt_stack_size_bonus,
     force.laboratory_speed_modifier,force.laboratory_productivity_bonus,
     storage.research_epoch and storage.research_epoch[force.index] or 0}
-  if script.active_mods.bobinserters then
-    for _,id in ipairs({"bob-long-inserters-1","bob-long-inserters-2","bob-more-inserters-1","bob-more-inserters-2","bob-near-inserters"}) do
-      local t=force.technologies[id]
-      signature[#signature+1]=t and t.researched and "y" or "n"
-    end
-  end
   for _,l in ipairs(g.lines) do
     local r=force.recipes[l.recipe]
     signature[#signature+1]=r and (r.enabled and "y" or "n")..r.productivity_bonus or "-"

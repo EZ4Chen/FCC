@@ -1,6 +1,7 @@
 #include <fcc/language.hpp>
 #include "emit/blueprint.hpp"
 #include "assessment/variability.hpp"
+#include "assessment/signals.hpp"
 #include <fcc/bench.hpp>
 #include <fcc/build.hpp>
 #include <format>
@@ -118,7 +119,7 @@ void annotate(J& layout,Language target){
                 str(charge.at("material")),charge.at("count").get<int>()));
     }
 }
-string blueprint(const J& ir,const J& layout){
+string blueprint(const J& ir,const J& layout,J& signals){
     auto entities=layout.at("entities");
     // Mods can change a vanilla furnace into a recipe-selectable assembler.
     // Use the installed prototype per line, including for modded furnaces.
@@ -126,13 +127,11 @@ string blueprint(const J& ir,const J& layout){
     string pad;
     int grid=1;
     for(auto& m:ir.at("modules")){
-        auto name=str(m.at("machine"));
         if(m.contains("landing")){
             pad=str(m.at("id"));
             grid=m.at("landing").at("grid");
         }
-        if(m.contains("machine_type")?m.at("machine_type")!="assembling-machine":
-           one(name,{"electric-furnace","steel-furnace","stone-furnace","recycler"}))
+        if(m.value("machine_type","assembling-machine")!="assembling-machine")
             automatic.insert(str(m.at("id")));
     }
     size_t index=0;
@@ -159,6 +158,8 @@ string blueprint(const J& ir,const J& layout){
     string text=R"({"blueprint":{"item":"blueprint","label":)"+J(name).dump()+R"(,"version":)"+
          to_string((2LL<<48)+(1LL<<32))+R"(,"entities":)"+canonical(entities);
     auto links=wires(layout,true);
+    auto checked=fcc::signals::assess(ir,layout,entities,links);
+    if(!checked.empty())signals.update(checked);
     if(!links.empty())text+=R"(,"wires":)"+canonical(links);
     if(ranges::any_of(layout.at("ports"),[](const J& p){return p.contains("continuation");}))
         text+=R"(,"snap-to-grid":)"+canonical({{"x",layout.at("width")},{"y",layout.at("height")}});
@@ -173,6 +174,9 @@ J rating(const J& ir,const J& hardware,const J& layout,const J& towers){
         machines+=m.at("watts").get<double>()*m.at("count").get<int>();
     if(!towers.is_null())machines+=towers.at("machine_delta_watts").get<double>();
     map<pair<string,string>,double> ratings,idle;
+    set<string> controls;
+    if(hardware.contains("startup"))for(auto& item:hardware.at("startup"))
+        if(one(str(item.at("kind")),{"arithmetic-combinator","decider-combinator"}))controls.insert(str(item.at("name")));
     for(auto group:{"arms","pumps","startup"})if(hardware.contains(group))for(auto& e:hardware.at(group))
         if(e.contains("watts")){
             auto key=pair{e.value("prototype",str(e.at("name"))),e.value("quality","normal")};
@@ -194,7 +198,7 @@ J rating(const J& ir,const J& hardware,const J& layout,const J& towers){
         auto name=str(entities[i].at("name"));
         auto key=pair{name,entities[i].value("quality","normal")};
         if(auto it=ratings.find(key);it!=ratings.end()){logistics+=it->second;floor+=idle.at(key);}
-        else if(name=="arithmetic-combinator"||name=="decider-combinator"){
+        else if(controls.contains(name)){
             if(ir.contains("construction")){
                 auto& placing=ir.at("construction").at("placing");
                 if(placing.contains(name)&&placing.at(name).contains("watts")){
@@ -224,8 +228,11 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     auto proof=audit(ir,hardware,layout,metrics);
     if(ir.contains("hardware")&&ir.at("hardware").contains("locked")){
         auto& locked=ir.at("hardware").at("locked");
-        for(auto& e:layout.at("entities")){
-            auto name=str(e.at("name"));
+        // audit() matched the first entities to the planned machines. Players
+        // can supply those machines before unlocking their crafting recipes.
+        const auto& entities=layout.at("entities");
+        for(size_t i=layout.at("machines").size();i<entities.size();++i){
+            auto name=str(entities.at(i).at("name"));
             if(locked.contains(name))throw Issue(Outcome::Infeasible,"TECH_REQUIRED",fcc::tr("当前阵营尚未解锁蓝图所需设备 ","A required blueprint entity is locked for this force: ")+name);
         }
     }
@@ -256,7 +263,9 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         result.summary["variability"]=assessment::variability(ir,assessment::measuredRoutes(ir,layout));
     result.summary["signals"]={{"mode",mode},{"links",signal.size()}};
     if(ir.contains("objectives"))result.summary["services"]=proof.at("services");
-    auto construction=economy::Book(ir).describe(layout.at("entities"),beacons::joint(source)?0:layout.at("machines").size());
+    result.summary["sizing"]=metrics.at("sizing");
+    auto construction=economy::Book(ir).describe(layout.at("entities"),beacons::joint(source)?0:layout.at("machines").size(),
+                                                metrics.at("sizing").at("changes"));
     ensure(construction.at("variable_us")==metrics.at("variable_us"),fcc::tr("蓝图建造工时与搜索结果不一致","Blueprint construction time differs from the search result"));
     result.summary["construction"]=move(construction);
     result.summary["rated_power"]=rating(ir,hardware,layout,proof.at("beacons"));
@@ -302,7 +311,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     if(layout.contains("feed_shares"))result.summary["feed_shares"]=layout.at("feed_shares");
     if(layout.contains("fluid_networks"))result.summary["fluid_networks"]=layout.at("fluid_networks");
     if(layout.contains("cleanup"))result.summary["cleanup"]=layout.at("cleanup");
-    for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization"})result.summary[k]=metrics.at(k);
+    for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization","topology"})result.summary[k]=metrics.at(k);
     if(metrics.contains("exchange"))result.summary["exchange"]=metrics.at("exchange");
     result.summary.update(J{{"machines",layout.at("machines").size()},{"entities",layout.at("entities").size()},
         {"ports",layout.at("ports")},{"targets",boundary(ir,"demand")},{"surplus",boundary(ir,"surplus")},{"inputs",boundary(ir,"supply")},
@@ -424,7 +433,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     result.summary["branches"]=branches.size();
     result.summary["branch_flows"]=move(branches);
     map<pair<string,string>,vector<double>> groups;
-    for(auto& p:result.summary["ports"])if(p.at("role")=="input"&&p.contains("loader")){
+    for(auto& p:result.summary["ports"])if(p.at("role")=="input"&&p.value("material_type","item")=="item"){
         if(ir.value("input_layout","distributed")=="centralized"){
             double q=p.at("required_rate");
             ensure(q<=p.at("capacity").get<double>()+1.e-6,fcc::tr("取料量超过入口带速","Pickup rate exceeds inlet belt speed"));
@@ -439,7 +448,8 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
             {"count",ports.size()},{"per_port",target},{"max_deviation",error}});
     }
     if(language!=designLanguage)annotate(layout,language);
-    result.code=blueprint(ir,layout);
+    result.code=blueprint(ir,layout,result.summary.at("signals"));
+    if(result.summary.at("signals").contains("audit"))proof["signals"]=result.summary.at("signals").at("audit");
     stamp["body_area"]=metrics.at("body_area");
     stamp["static"]=move(proof);
     result.report={{"compiler",buildInfo()},{"mode","static"},{"passed",true},{"attempts",J::array({stamp})},{"accepted",sig}};

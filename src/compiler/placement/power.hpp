@@ -7,33 +7,89 @@
 
 namespace physical {
 // Half-tile integer coordinates handle both square substations and thin poles.
-Point center2(Point q,const Hardware::Pole& pole){
+inline Point center2(Point q,const Hardware::Pole& pole){
     return q*2+Point{pole.size,pole.size};
 }
 // A pole supplies a multi-tile load when its supply square includes
 // any occupied tile of the load. Both even and odd side lengths occur.
-bool covers(Point pt,Point origin,const Hardware::Pole& pole,Point extent){
+inline bool covers(Point pt,Point origin,const Hardware::Pole& pole,Point extent){
     Point d=pt*2+extent-center2(origin,pole);
     return max(abs(d.x)-extent.x,abs(d.y)-extent.y)<=2*pole.radius-1+eps;
 }
-bool covers(Point pt,Point origin,const Hardware::Pole& pole,int side=1){
+inline bool covers(Point pt,Point origin,const Hardware::Pole& pole,int side=1){
     return covers(pt,origin,pole,Point{side,side});
 }
 enum class GridPolicy { Local, Cover, Reserve };
 struct GridReport {
-    int relays=0,removed=0;
+    int relays=0,removed=0,shifted=0;
     optional<Point> gap;
+    set<Point> excluded;
+    vector<Point> placed;
 };
 // The site limit bounds area. A single half-tile axis can still
 // exceed 46,340, so widen before multiplying and when ranking edges.
-int64_t separation2(Point x,Point y){
+inline int64_t separation2(Point x,Point y){
     Point v=x-y;return int64_t(v.x)*v.x+int64_t(v.y)*v.y;
 }
-bool copperLength(int64_t squared,const Hardware::Pole& a,const Hardware::Pole& b){
+inline bool copperLength(int64_t squared,const Hardware::Pole& a,const Hardware::Pole& b){
     double reach=2*min(a.wire,b.wire);
     return squared<=reach*reach+eps;
 }
-void coverSite(const Problem& p,FactoryState& s,Board& b,const vector<int>& poles);
+inline void coverSite(const Problem& p,FactoryState& s,Board& b,const vector<int>& poles);
+
+// An interior tap can often slide along the same straight belt and the
+// same machine face. Keep both route endpoints and every withdrawal in
+// order. Only move when this opens a better shared supply position.
+inline int openPowerSites(const Problem& p,FactoryState& s,Board& occupied){
+    int moves=0;
+    for(auto& track:s.tracks){
+        if(track.dir<0||track.mate>=0||track.ordered||track.underArms||
+           track.port!=retention::Port::none||track.taps.size()<3)continue;
+        auto axis=delta[track.dir];
+        for(int i=1;i+1<int(track.taps.size());++i){
+            auto& tap=track.taps[i];
+            auto& before=track.taps[i-1];auto& after=track.taps[i+1];
+            if(tap.machine<0||tap.arm<0||tap.chest>=0||tap.buffer>=0||tap.across>=0||
+               tap.relay>=0||tap.sorted>=0||before.arm<0||after.arm<0)continue;
+            auto& arm=s.assets.at(tap.arm);
+            if(!p.hw.arm(arm.name)||arm.stroke.active()||arm.dir%2==track.dir%2)continue;
+            auto& machine=s.machines[tap.machine];
+            auto corner=machine.origin;
+            auto end=corner+p.module(tap.machine).extent(machine.turn);
+            auto pin=tap.amount<0?arm.drop(p.hw):arm.pickup(p.hw);
+            auto left=s.assets.at(before.arm).p,right=s.assets.at(after.arm).p;
+            auto belt=[&](Point q){
+                int id=occupied.surface.at(occupied.index(q));
+                if(id<0)return -1;
+                auto& a=s.assets[id];
+                return a.kind==0&&a.dir==track.dir&&p.hw.grades.contains(a.name)&&
+                       !a.branchSide?id:-1;
+            };
+            int source=belt(tap.p);
+            if(source<0)continue;
+            for(Point step:{axis,axis*-1}){
+                auto target=pin+step,base=arm.p+step,q=tap.p+step;
+                if(target.x<corner.x||target.x>=end.x||target.y<corner.y||target.y>=end.y||
+                   q==before.p||q==after.p||!occupied.freeSquare(base,1,s.width,s.height))continue;
+                int to=belt(q);
+                if(to<0||s.assets[to].name!=s.assets[source].name)continue;
+                int old=occupied.index(arm.p),next=occupied.index(base);
+                occupied.wall[old]=0;occupied.wall[next]=1;
+                bool opens=ranges::any_of(p.hw.supply(s.powerPrototype),[&](auto& pole){
+                    auto shared=[&](Point post){return covers(left,post,pole)&&covers(right,post,pole);};
+                    return shared(arm.p)&&!shared(base)&&covers(base,arm.p,pole)&&
+                           occupied.freeSquare(arm.p,pole.size,s.width,s.height);
+                });
+                if(!opens){occupied.wall[old]=1;occupied.wall[next]=0;continue;}
+                occupied.surface[old]=-1;occupied.surface[next]=tap.arm;
+                arm.p=base;tap.p=q;
+                ++moves;
+                break;
+            }
+        }
+    }
+    return moves;
+}
 
 struct PowerGrid {
     using Pole=Hardware::Pole;
@@ -51,48 +107,69 @@ struct PowerGrid {
     const Pole& type(int id)const{return *p.hw.pole(s.assets[id].name);}
     Point center(int id)const{return center2(s.assets[id].p,type(id));}
     bool fits(Point q,int size)const{
-        if(q.x<0||q.y<0||q.x+size>s.width||q.y+size>s.height)return false;
-        int k=b.index(q);
-        return !b.wall[k]&&(size==1||(!b.wall[k+1]&&!b.wall[k+b.w]&&!b.wall[k+b.w+1]));
+        return !report.excluded.contains(q)&&b.freeSquare(q,size,s.width,s.height);
     }
     int add(Point q,const Pole& pole){
         int id=s.add(q,pole.name);
         for(int y=0;y<pole.size;++y)for(int x=0;x<pole.size;++x)b.claim(q+Point{x,y},id);
         pending.push_back(id);
+        report.placed.push_back(q);
         return id;
     }
     void root(bool coverEntry){
-        // Let the external connection share a pole with local loads. Keep
-        // the same top-edge reach as compactEntry and the fixture.
-        if(coverEntry&&!s.serviceStrip.empty()){
+        // Score every reachable entry against the actual rectangular loads.
+        // Rectangle differences count a load once, independent of its area.
+        if(coverEntry){
+            vector<Load> loads;
+            Bounds envelope;
+            demand([&](Load load){
+                loads.push_back(load);
+                envelope.include(load.pos,load.side);
+                envelope.include(load.pos+load.tail,load.side);
+            });
+            set<Point> strips(s.serviceStrip.begin(),s.serviceStrip.end());
             const Pole* best=nullptr;
             Point pos{};
             int score=0;
+            tuple<int,bool,int64_t,int,int> tie{};
             for(auto& pole:options){
-                vector<int> gain(4*s.width);
-                demand([&](auto load){
-                    int reach=int(ceil(pole.radius))+pole.size;
-                    for(int y=max(0,load.pos.y-reach);y<min(4,s.height);++y)
-                    for(int x=max(0,load.pos.x-reach);x<min(s.width,load.pos.x+load.side+load.tail.x+reach);++x)
-                        if(load.served({x,y},pole))++gain[y*s.width+x];
-                });
-                for(auto q:s.serviceStrip)if(q.y<4){
-                    int i=q.y*s.width+q.x;
-                    if(!gain[i]||(best&&gain[i]*best->weight<=score*pole.weight))continue;
-                    if(fits(q,pole.size)){best=&pole;pos=q;score=gain[i];}
+                int rows=entryDepth(s.height,pole)+1,cols=s.width-pole.size+1;
+                if(rows<=0||cols<=0||loads.empty())continue;
+                int stride=cols+1;
+                vector<int> gain((rows+1)*stride);
+                for(auto load:loads){
+                    auto [lo,hi]=load.sites(pole,cols,rows);
+                    if(hi.x<=lo.x||hi.y<=lo.y)continue;
+                    ++gain[lo.y*stride+lo.x];--gain[lo.y*stride+hi.x];
+                    --gain[hi.y*stride+lo.x];++gain[hi.y*stride+hi.x];
+                }
+                for(int y=0;y<rows;++y)for(int x=0;x<cols;++x){
+                    int i=y*stride+x;
+                    if(x)gain[i]+=gain[i-1];
+                    if(y)gain[i]+=gain[i-stride];
+                    if(x&&y)gain[i]-=gain[i-stride-1];
+                    int n=gain[i];
+                    if(!n||(pole.connections==1&&n<int(loads.size())))continue;
+                    int64_t diff=best?int64_t(n)*best->weight-int64_t(score)*pole.weight:1;
+                    Point q{x,y};
+                    if(diff<0||!fits(q,pole.size))continue;
+                    auto bounds=envelope;bounds.include(q,pole.size);
+                    auto key=tuple{bounds.area(),!strips.contains(q),
+                                   separation2(center2(q,pole),envelope.lo+envelope.hi),y,x};
+                    if(diff>0||key<tie){best=&pole;pos=q;score=n;tie=key;}
                 }
             }
             if(best){s.anchor=pos;add(pos,*best);return;}
         }
         // The external supply is outside the top edge. The placement pass
         // reserves this footprint before it gives the board to the router.
-        for(auto& pole:options)if(fits(s.anchor,pole.size)){
+        for(auto& pole:options)if(s.anchor.y<=entryDepth(s.height,pole)&&fits(s.anchor,pole.size)){
             add(s.anchor,pole);
             return;
         }
         // A fixed paired production row has no pre-reserved service square.
-        for(int y=0;y<min(s.height,4);++y)for(int x=0;x<s.width;++x)
-            for(auto& pole:options)if(fits({x,y},pole.size)){
+        for(auto& pole:options)for(int y=0;y<=entryDepth(s.height,pole);++y)
+            for(int x=0;x<=s.width-pole.size;++x)if(fits({x,y},pole.size)){
                 s.anchor={x,y};
                 add(s.anchor,pole);
                 return;
@@ -157,6 +234,14 @@ struct PowerGrid {
         Point pos;
         int side;
         Point tail{};
+        // Half-open rectangle of pole origins that cover at least one tile.
+        Bounds sites(const Pole& pole,int cols,int rows)const{
+            double reach=min<double>(pole.radius,fcc::geometry::axisLimit);
+            int lo=int(ceil((pole.size-1)*.5-reach-eps));
+            int hi=int(floor((pole.size-1)*.5+reach+eps));
+            return {{max(0,pos.x-hi),max(0,pos.y-hi)},
+                    {min(cols,pos.x+side+tail.x-lo),min(rows,pos.y+side+tail.y-lo)}};
+        }
         bool served(Point post,const Pole& pole)const{
             return covers(pos,post,pole,Point{side,side}+tail);
         }
@@ -167,9 +252,56 @@ struct PowerGrid {
             visit(Load{s.machines[i].origin,1,d-Point{1,1}});
         }
         for(auto& a:s.assets){
-            if(a.name=="arithmetic-combinator"||(a.name=="decider-combinator"&&a.net.empty()))
+            if(a.name==p.hw.arithmetic||(a.name==p.hw.decider&&a.net.empty()))
                 visit(Load{a.p,1,secondCell(a.p,a.dir)-a.p});
             else if(p.hw.poweredPort(a.name))visit(Load{a.p,p.hw.side(a.name)});
+        }
+    }
+    // Once the tree and controls are complete, a quality bonus only matters
+    // where it is actually needed for coverage, copper or a signal relay.
+    void sizePoles(const vector<array<int,2>>& wires,EquipmentChange& changes){
+        if(!s.powerPrototype.empty()||ranges::none_of(options,[&](auto& a){return p.hw.level(a.name)>0;}))return;
+        vector<int> poles;
+        for(int i=0;i<int(s.assets.size());++i)if(p.hw.pole(s.assets[i].name))poles.push_back(i);
+        vector<Load> loads;
+        demand([&](Load item){loads.push_back(item);});
+        vector<int> count(loads.size());
+        for(int id:poles)for(size_t j=0;j<loads.size();++j)
+            count[j]+=loads[j].served(s.assets[id].p,type(id));
+        set<int> signals;
+        int first=int(s.machines.size())+1;
+        for(auto [a,z,color]:s.signals){signals.insert(a-first);signals.insert(z-first);}
+        for(auto [a,i,z,j]:s.meterWires){signals.insert(a);signals.insert(z);}
+        for(int id:poles){
+            auto& site=s.assets[id];
+            const auto& old=type(id);
+            if(!p.hw.level(old.name))continue;
+            int degree=site.p==s.anchor;
+            int64_t span=0;
+            for(auto [i,j]:wires)if(i==id||j==id){
+                int other=i==id?j:i;
+                ++degree;
+                span=max(span,separation2(center2(site.p,old),center2(s.assets[other].p,type(other))));
+            }
+            auto best=&old;
+            for(auto& pole:options){
+                if(p.hw.prototype(pole.name)!=p.hw.prototype(old.name)||p.hw.level(pole.name)>=p.hw.level(best->name)||
+                   pole.size!=old.size||pole.connections<degree||!copperLength(span,pole,pole))continue;
+                if(site.p==s.anchor&&site.p.y>entryDepth(s.height,pole))continue;
+                if(signals.contains(id)&&(!p.hw.circuitReach.contains(pole.name)||
+                   p.hw.circuitReach.at(pole.name)<p.hw.circuitReach.at(old.name)))continue;
+                bool valid=true;
+                for(size_t j=0;j<loads.size();++j)if(count[j]==1&&loads[j].served(site.p,old)&&!loads[j].served(site.p,pole)){
+                    valid=false;break;
+                }
+                if(valid)best=&pole;
+            }
+            if(best==&old)continue;
+            for(size_t j=0;j<loads.size();++j)
+                count[j]+=int(loads[j].served(site.p,*best))-int(loads[j].served(site.p,old));
+            changes.record(p.hw,site.name,best->name);
+            site.name=best->name;
+            ++changes.poles;
         }
     }
     void cover(){
@@ -180,17 +312,19 @@ struct PowerGrid {
         });
         if(loads.empty())return;
 
-        struct Site {Point pos;const Pole* pole;int gain=0;};
+        struct Site {
+            Point pos;
+            const Pole* pole;
+            int gain=0;
+            pair<bool,int64_t> link{true,numeric_limits<int64_t>::max()};
+        };
         vector<Site> sites;
         vector<int> index(options.size()*s.width*s.height,-1);
         auto update=[&](Load load,int change){
             int offset=0;
             for(auto& pole:options){
-                int lo=int(ceil((pole.size-1)*.5-pole.radius-eps));
-                int hi=int(floor((pole.size-1)*.5+pole.radius+eps));
-                int x0=max(0,load.pos.x-hi),x1=min(s.width-pole.size,load.pos.x+load.side-1+load.tail.x-lo);
-                int y0=max(0,load.pos.y-hi),y1=min(s.height-pole.size,load.pos.y+load.side-1+load.tail.y-lo);
-                for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
+                auto [lo,hi]=load.sites(pole,s.width-pole.size+1,s.height-pole.size+1);
+                for(int y=lo.y;y<hi.y;++y)for(int x=lo.x;x<hi.x;++x){
                     int& id=index[offset+y*s.width+x];
                     if(id<0){
                         if(change<0||!fits({x,y},pole.size))continue;
@@ -203,19 +337,56 @@ struct PowerGrid {
             }
         };
         for(auto load:loads)update(load,1);
+        // Track copper components while choosing sites. For equal coverage,
+        // a pole that joins two banks can save an otherwise necessary relay.
+        // connect() still builds and checks the actual degree-limited tree.
+        vector<int> component{0},seen{0};
+        int groups=1,stamp=0;
+        auto contacts=[&](const Site& site){
+            ++stamp;
+            int count=0;
+            for(size_t i=0;i<pending.size();++i){
+                int id=pending[i];
+                if(seen[component[i]]==stamp||!copperLength(separation2(center(id),
+                   center2(site.pos,*site.pole)),type(id),*site.pole))continue;
+                seen[component[i]]=stamp;
+                if(++count==min(groups,site.pole->connections))break;
+            }
+            return count;
+        };
         while(!loads.empty()){
             Site* best=nullptr;
-            int64_t nearest=numeric_limits<int64_t>::max();
+            int joined=0;
+            int last=pending.back();
             for(auto& site:sites){
                 if(!site.gain||!fits(site.pos,site.pole->size))continue;
-                int gain=best?site.gain*best->pole->weight-best->gain*site.pole->weight:1;
+                // A previously installed neighbour may be closer than the
+                // most recent pole. Count a direct copper edge only when
+                // both ends can span it. connect() enforces socket counts.
+                auto d=separation2(center(last),center2(site.pos,*site.pole));
+                site.link=min(site.link,pair{!copperLength(d,type(last),*site.pole),d});
+                int64_t gain=best?int64_t(site.gain)*best->pole->weight-
+                                  int64_t(best->gain)*site.pole->weight:1;
                 if(gain<0)continue;
-                // Break equal cover prices by the distance to the last
-                // placed pole. The copper tree is checked independently.
-                auto d=separation2(center(pending.back()),center2(site.pos,*site.pole));
-                if(gain>0||d<nearest){best=&site;nearest=d;}
+                int links=site.link.first?0:groups==1?1:contacts(site);
+                if(gain>0||links>joined||(links==joined&&site.link<best->link)){
+                    best=&site;joined=links;
+                }
             }
             if(!best)fail("power coverage",loads.front().pos);
+            if(joined){
+                int label=component.front();
+                if(groups>1){
+                    contacts(*best);
+                    label=int(find(seen.begin(),seen.end(),stamp)-seen.begin());
+                    for(int& id:component)if(seen[id]==stamp)id=label;
+                }
+                component.push_back(label);
+            }else{
+                component.push_back(int(seen.size()));
+                seen.push_back(0);
+            }
+            groups+=1-joined;
             add(best->pos,*best->pole);
             erase_if(loads,[&](Load load){
                 if(!load.served(best->pos,*best->pole))return false;
@@ -225,7 +396,8 @@ struct PowerGrid {
         }
     }
     ReservePin relay(Point pos,const Pole& pole)const{
-        return {center2(pos,pole),p.hw.circuitReach.at(pole.name)};
+        auto it=p.hw.circuitReach.find(pole.name);
+        return {center2(pos,pole),it==p.hw.circuitReach.end()?0.:it->second};
     }
     // A large substation can power a control outside the reach of its
     // red/green wire. Include these loads before building the copper tree.
@@ -243,7 +415,9 @@ struct PowerGrid {
             const Pole* selected=nullptr;
             pair<int,int64_t> rank{INT_MAX,INT64_MAX};
             for(auto& pole:options){
-                int reach=int(ceil(min(pin.reach,p.hw.circuitReach.at(pole.name))))+1;
+                auto it=p.hw.circuitReach.find(pole.name);
+                if(it==p.hw.circuitReach.end()||it->second<=0)continue;
+                int reach=int(ceil(min(pin.reach,it->second)+.5*pole.size));
                 for(int y=max(0,mid.y-reach);y<=min(s.height-pole.size,mid.y+reach);++y)
                 for(int x=max(0,mid.x-reach);x<=min(s.width-pole.size,mid.x+reach);++x){
                     Point pos{x,y};
@@ -347,6 +521,69 @@ struct PowerGrid {
         s.assets.resize(base+tree.size());
         for(auto& edge:wires)for(int& id:edge)id=remap[id-base];
     }
+    // A closer relay is sufficient, but not necessary, for a connection.
+    // Search outward from every tree socket. Vertices are (site, pole type);
+    // a different footprint or wire reach at the same tile is a different move.
+    struct Relay {Point pos;const Pole* pole;};
+    struct Bridge {int from,to;vector<Relay> path;};
+    template<class Visit>
+    bool relaySites(Point start,const Pole& source,Visit visit)const{
+        size_t offset=0;
+        auto from=center2(start,source);
+        for(auto& pole:options){
+            if(pole.connections>=2){
+                int r=int(ceil(min<double>(max(s.width,s.height),min(source.wire,pole.wire))+
+                               .5*abs(source.size-pole.size)));
+                for(int y=max(0,start.y-r);y<=min(s.height-pole.size,start.y+r);++y)
+                for(int x=max(0,start.x-r);x<=min(s.width-pole.size,start.x+r);++x){
+                    Point q{x,y};
+                    if(copperLength(separation2(from,center2(q,pole)),source,pole)&&
+                       visit(offset+y*s.width+x,q,pole))return true;
+                }
+            }
+            offset+=size_t(s.width)*s.height;
+        }
+        return false;
+    }
+    optional<Bridge> bridge(const vector<int>& tree,const vector<int>& degree)const{
+        struct Step {Relay post;int parent;};
+        vector<Step> wave;
+        const size_t area=size_t(s.width)*s.height;
+        vector<int> target(area*options.size(),-1);
+        vector<bool> seen(target.size());
+        for(int j:pending)relaySites(s.assets[j].p,type(j),[&](size_t id,Point,const Pole&){
+            target[id]=j;return false;
+        });
+        bool large=ranges::any_of(options,[](auto& pole){return pole.size>1;});
+        Bridge result{};
+        auto extend=[&](Point p0,const Pole& source,int parent){
+            return relaySites(p0,source,[&](size_t id,Point q,const Pole& pole){
+                if(seen[id])return false;
+                if(!fits(q,pole.size)){seen[id]=true;return false;}
+                // A large footprint may intersect a different site on this path.
+                if(large)for(int k=parent;k>=0;k=wave[k].parent){
+                    auto [pos,other]=wave[k].post;
+                    if(q.x<pos.x+other->size&&q.y<pos.y+other->size&&
+                       pos.x<q.x+pole.size&&pos.y<q.y+pole.size)return false;
+                }
+                seen[id]=true;
+                wave.push_back({{q,&pole},parent});
+                if(target[id]<0)return false;
+                result.to=target[id];
+                int k=int(wave.size())-1;
+                for(;k>=0;k=wave[k].parent)result.path.push_back(wave[k].post);
+                result.from=~k;
+                ranges::reverse(result.path);
+                return true;
+            });
+        };
+        for(int id:tree)if(degree[id]<type(id).connections&&extend(s.assets[id].p,type(id),~id))return result;
+        for(int i=0;i<int(wave.size());++i){
+            auto post=wave[i].post;
+            if(extend(post.pos,*post.pole,i))return result;
+        }
+        return {};
+    }
     vector<array<int,2>> connect(bool reduce){
         vector<array<int,2>> wires;
         vector<int> tree{pending.front()};
@@ -376,7 +613,7 @@ struct PowerGrid {
                     auto d=separation2(center(i),center(j));
                     edge=min(edge,Edge{!copperLength(d,type(i),type(j)),d,k});
                 };
-                if(edge.parent>=0&&!available(tree[edge.parent])){
+                if(edge.parent<0||!available(tree[edge.parent])){
                     edge=Edge{};
                     for(int k=0;k<int(tree.size());++k)consider(k);
                 }else consider(int(tree.size())-1);
@@ -388,23 +625,32 @@ struct PowerGrid {
                 Point q{};
                 const Pole* chosen=nullptr;
                 auto best=next.distance;
-                for(auto& pole:options)if(pole.connections>=2){
-                    int radius=int(ceil(min(type(from).wire,pole.wire)))+1;
-                    Point start=s.assets[from].p;
-                    for(int y=max(0,start.y-radius);y<=min(s.height-pole.size,start.y+radius);++y)
-                    for(int x=max(0,start.x-radius);x<=min(s.width-pole.size,start.x+radius);++x){
-                        Point c=center2({x,y},pole);
-                        if(!fits({x,y},pole.size)||!copperLength(separation2(c,center(from)),type(from),pole))continue;
-                        auto d=separation2(c,center(to));
-                        if(d<best){q={x,y};best=d;chosen=&pole;}
+                relaySites(s.assets[from].p,type(from),[&](size_t,Point pos,const Pole& pole){
+                    auto d=separation2(center2(pos,pole),center(to));
+                    if(d<best&&fits(pos,pole.size)){q=pos;best=d;chosen=&pole;}
+                    return false;
+                });
+                if(chosen){
+                    ++report.relays;
+                    to=add(q,*chosen);degree.resize(s.assets.size());
+                }else{
+                    auto path=bridge(tree,degree);
+                    if(!path){
+                        Point mid=center(from)+center(to);
+                        fail("power bridge",{mid.x/4,mid.y/4});
                     }
+                    from=path->from;to=path->to;
+                    for(auto [pos,pole]:path->path){
+                        int id=add(pos,*pole);
+                        pending.pop_back();
+                        degree.resize(s.assets.size());
+                        ++report.relays;
+                        ++degree[from];++degree[id];wires.push_back({from,id});
+                        tree.push_back(id);from=id;
+                    }
+                    // Several vertices entered the tree in one expansion.
+                    for(int j:pending)bestEdge[j-base]=Edge{};
                 }
-                if(!chosen){
-                    Point mid=center(from)+center(to);
-                    fail("power bridge",{mid.x/4,mid.y/4});
-                }
-                ++report.relays;
-                to=add(q,*chosen);degree.resize(s.assets.size());
             }
             ++degree[from];++degree[to];wires.push_back({from,to});tree.push_back(to);erase(pending,to);
         }
@@ -413,8 +659,10 @@ struct PowerGrid {
         return wires;
     }
 };
-vector<array<int,2>> power(const Problem& p,FactoryState& s,Board& b,GridReport& report,GridPolicy policy,bool reduce,
+inline vector<array<int,2>> power(const Problem& p,FactoryState& s,Board& b,GridReport& report,GridPolicy policy,bool reduce,
                            vector<ReservePin> controls={}){
+    report.placed.clear();
+    report.gap.reset();
     PowerGrid grid{p,s,b,{},report};
     grid.controls=move(controls);
     if(policy==GridPolicy::Reserve){
@@ -428,29 +676,30 @@ vector<array<int,2>> power(const Problem& p,FactoryState& s,Board& b,GridReport&
     return grid.connect(reduce);
 }
 
-// Fulgora's lightning rod extends the search for a strike by 15 tiles.
-// Cover even the edge of the plant, so a strike near it sees an attractor.
-bool protectedBy(Point p,Point rod){
-    return separation2(p,rod)<=15*15;
+// Keep every site within the measured attraction extension of a rod.
+inline bool protectedBy(Point p,Point rod,double radius){
+    return separation2(p,rod)<=radius*radius+eps;
 }
-void coverSite(const Problem& problem,FactoryState& s,Board& b,const vector<int>& poles){
+inline void coverSite(const Problem& problem,FactoryState& s,Board& b,const vector<int>& poles){
+    const double radius=problem.hw.lightningRange;
+    const int limit=int(ceil(min(radius,double(max(s.width,s.height)))));
     vector<Point> unprotected;
     for(int y=0;y<s.height;y++)for(int x=0;x<s.width;x++)unprotected.push_back({x,y});
     while(!unprotected.empty()){
         int best=0;Point chosen{};
-        for(int y=-15;y<=15;y++)for(int x=-15;x<=15;x++){
+        for(int y=-limit;y<=limit;y++)for(int x=-limit;x<=limit;x++){
             Point q=unprotected.back()+Point{x,y};
             if(q.x<0||q.y<0||q.x>=s.width||q.y>=s.height||b.wall[b.index(q)]||
-               !protectedBy(unprotected.back(),q))continue;
+               !protectedBy(unprotected.back(),q,radius))continue;
             if(!ranges::any_of(poles,[&](int id){
                 auto& a=s.assets[id];return covers(q,a.p,*problem.hw.pole(a.name));
             }))continue;
-            int score=int(ranges::count_if(unprotected,[&](Point p){return protectedBy(p,q);}));
+            int score=int(ranges::count_if(unprotected,[&](Point p){return protectedBy(p,q,radius);}));
             if(score>best){best=score;chosen=q;}
         }
         if(!best)throw Blocked("lightning coverage");
-        b.claim(chosen);s.add(chosen,"lightning-rod");
-        erase_if(unprotected,[&](Point p){return protectedBy(p,chosen);});
+        b.claim(chosen);s.add(chosen,problem.hw.attractor);
+        erase_if(unprotected,[&](Point p){return protectedBy(p,chosen,radius);});
     }
 }
 

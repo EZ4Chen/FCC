@@ -2,6 +2,32 @@
 #include "search/state.hpp"
 
 namespace physical {
+template<class F>
+inline void tankPorts(const Hardware::Tank& t,Point origin,int turn,F visit){
+    Point center=origin+Point{t.size/2,t.size/2};
+    for(auto [x,y,d]:t.ports){
+        int face=(d/4+turn)%4;
+        visit(center+rotateBy({x,y},turn)+delta[face],face);
+    }
+}
+
+struct PipelineExtent {
+    double limit=numeric_limits<double>::infinity();
+    double left=limit,top=limit,right=-limit,bottom=-limit;
+    void include(const PipelineBox& box,Point origin,Point size,int turn){
+        limit=min(limit,box.limit);
+        auto [x,y,u,v]=box.bounds;
+        for(int i=0;i<turn;++i){
+            tie(x,y)=pair{-y,x};
+            tie(u,v)=pair{-v,u};
+        }
+        double cx=origin.x+size.x*.5,cy=origin.y+size.y*.5;
+        left=min(left,cx+min(x,u));right=max(right,cx+max(x,u));
+        top=min(top,cy+min(y,v));bottom=max(bottom,cy+max(y,v));
+    }
+    double span()const{return max(right-left,bottom-top);}
+};
+
 // Pipe and box identities come from the installed geometry. Only two-way
 // contacts are free passages for the router. Valves remain directed edges.
 struct FluidGraph {
@@ -55,12 +81,14 @@ struct FluidGraph {
             }
         }
         map<pair<Point,Point>,Contact> faces;
+        vector<tuple<int,int,const PipelineBox*>> machines;
         for(int i=0;i<int(s.machines.size());++i){
             auto& mod=p.module(i);auto& m=s.machines[i];
             map<int,int> boxes;
             for(auto& port:mod.sockets){
                 if(!boxes.contains(port.box))boxes[port.box]=node(port.key);
                 int box=boxes.at(port.box);
+                if(port.accepts&&port.emits)machines.emplace_back(box,i,&port.pipeline.value());
                 int d=port.towardMachine(mod.size,m.turn);
                 Point q=m.origin+mod.face(port.slot,m.turn),inside=q+delta[d];
                 if(auto it=tiles.find(q);it!=tiles.end()){
@@ -85,8 +113,8 @@ struct FluidGraph {
         }
         for(auto& c:s.circuits)if(c.fluid&&(c.input||c.output)){
             int tap=pipes.at(c.path.at(c.outletPump>=0?1:0));
-            require(c.parallel.size()+1==size_t(c.mouths()),"missing fluid boundary mouths");
-            double rate=(c.input-c.output)/c.mouths();
+            require(c.parallel.size()+1==size_t(c.mouths(p.hw)),"missing fluid boundary mouths");
+            double rate=(c.input-c.output)/c.mouths(p.hw);
             terminals.push_back({tap,-1,rate});
             for(auto q:c.parallel){
                 int other=pipes.at(tiles.at(q));
@@ -94,6 +122,35 @@ struct FluidGraph {
                 terminals.push_back({other,-1,rate});
             }
         }
+        // Measure two-way segments before the flow audit joins directed
+        // edges for reporting. A pump or a one-way input separates extents.
+        map<int,PipelineExtent> extents;
+        for(auto [id,n]:pipes){
+            auto& a=s.assets[id];
+            auto& box=a.name==p.hw.pipe?p.hw.pipeBox:p.hw.buriedBox;
+            extents[root(n)].include(box.value(),a.p,{1,1},a.dir);
+        }
+        for(auto [n,id,box]:machines){
+            auto& m=s.machines[id];
+            extents[root(n)].include(*box,m.origin,p.module(id).extent(m.turn),m.turn);
+        }
+        if(!s.tanks.empty()||!s.fills.empty()){
+            auto& t=p.hw.tank;
+            auto measure=[&](int id){
+                auto& a=s.assets.at(id);
+                tankPorts(t,a.p,a.dir,[&](Point q,int face){
+                    auto it=tiles.find(q);
+                    if(it==tiles.end())return;
+                    auto& pipe=s.assets[it->second];
+                    if(pipe.name==p.hw.pipe||pipe.dir==(face+2)%4)
+                        extents[root(pipes.at(it->second))].include(p.hw.tankBox.value(),a.p,{t.size,t.size},a.dir);
+                });
+            };
+            for(int id:s.tanks)measure(id);
+            for(auto& fill:s.fills)measure(fill.tank);
+        }
+        for(auto& [id,extent]:extents)if(extent.span()>extent.limit)
+            throw Blocked(Conflict::Pipeline,"pipeline extent exceeded",-1,keys[id]);
     }
     // Balancing the planned flows is insufficient when a faster consumer
     // can drain another product's supply. Follow each installed source,
@@ -105,13 +162,14 @@ struct FluidGraph {
         }))return result;
         FluidGraph graph(p,s);
         map<int,vector<int>> edges,loads;
-        set<int> sources;
+        set<int> sources,outlets;
         for(auto [from,to]:graph.valves)edges[graph.root(from)].push_back(graph.root(to));
         for(auto& t:graph.terminals){
             int n=graph.root(t.node);
             auto it=p.feeds.find(graph.keys[n]);
             if(it==p.feeds.end())continue;
             if(t.rate>0)sources.insert(n);
+            if(t.rate<0&&t.machine<0&&!p.retention.contains(graph.keys[n]))outlets.insert(n);
             if(t.rate<0&&t.machine>=0&&it->second.contains(p.owner[t.machine]))
                 loads[n].push_back(t.machine);
         }
@@ -124,6 +182,7 @@ struct FluidGraph {
             for(size_t i=0;i<queue.size();++i){
                 int at=queue[i];
                 if(!visited.insert(at).second)continue;
+                if(outlets.contains(at))deliveries.insert(fcc::sharing::Delivery{key});
                 for(int next:edges[at])queue.push_back(next);
                 for(int id:loads[at]){
                     deliveries.insert(users.at(p.owner[id]));
@@ -134,7 +193,7 @@ struct FluidGraph {
             for(int id:members){
                 const auto& machine=s.machines[id];
                 const auto& m=p.module(id);
-                if(machine.load>=machine.capacity(m)-eps)continue;
+                if(fcc::rates::atMost(machine.capacity(m),machine.load))continue;
                 if(p.signalMode=="none"||m.thermal||m.laboratory)
                     throw Blocked("shared fluid draw needs separate supply or machine control",-1,key);
                 result.insert(id);

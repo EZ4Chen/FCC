@@ -79,7 +79,7 @@ struct MixedBank {
                 if(!m.ejection){
                     double total=0;
                     for(auto& pin:m.pins)if(pin.amount>0)total+=pin.amount*m.cap;
-                    auto pick=p.hw.pick({},total);
+                    auto pick=p.hw.mixedPick(total,!m.fuel.empty());
                     // A mixed hand may have just one item. Never rely on
                     // filling it with different products on the same swing.
                     if(pick.arm->swings+eps<total)throw Blocked(Conflict::Capacity,"inserter capacity",-1,m.key);
@@ -93,7 +93,7 @@ struct MixedBank {
                     auto& t=bank.tracks[tid];
                     double q=graph.rate(p,id,t.key);
                     ++reach;
-                    auto pick=p.hw.pick(t.key,-q,reach,false,m.filtered.contains(t.key));
+                    auto pick=p.hw.beltPick(t.key,q,reach,m.filtered.contains(t.key),p.maxTier,true);
                     if(pick.rate+eps< -q)throw Blocked(Conflict::Capacity,"inserter capacity",-1,t.key);
                     Point base{near+sign*size.x,origin.y+reach-1};
                     t.taps.push_back({id,base+delta[inward]*reach,q,int(bank.assets.size())});

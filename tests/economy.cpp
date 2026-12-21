@@ -51,6 +51,15 @@ void quote(){
     auto old=Book(Json::object()).describe(entities,1);
     expect(!old.at("captured").get<bool>()&&old.at("unpriced").size()==old.at("items").size(),
            "an absent catalog is not evidence of free equipment");
+    auto swap=Json::parse(R"([{"from":{"name":"drill","quality":"normal"},
+        "to":{"name":"belt","quality":"normal"},"count":1}])");
+    auto one=Json::array({Json{{"name","belt"}}});
+    expect(book.describe(one,0,swap).at("sizing_saved_us")==1000000,"wrong whole-bill equipment delta");
+    swap[0]["from"]["quality"]="rare";
+    expect(book.describe(one,0,swap).at("sizing_saved_us").is_null(),"assigned a price to an unknown quality");
+    swap[0]["count"]=2;
+    try{book.describe(one,0,swap);}catch(const std::invalid_argument&){return;}
+    throw std::runtime_error("an uninstalled device appeared in equipment savings");
 }
 void balance(){
     std::vector<Candidate> points;
@@ -80,6 +89,60 @@ void balance(){
     expect(select(points).winner==1,"an extra shared tower can save both space and construction work");
     for(auto& v:points)v.effort={};
     expect(select(points).winner==0,"do not assume extra hardware costs nothing without a price book");
+    points[0].infrastructure=95;
+    points[1].infrastructure=50;
+    points[0].effort={100,"module"};
+    points[1].effort={500,"inserter"};
+    choice=select(points);
+    expect(!choice.balance.priced()&&choice.winner==1,"a tower saving eliminated a smaller plant using fewer belts");
+    points[0].body=points[1].body;
+    points[0].routes={80,4,3,0};
+    points[1].routes={60,5,2,0};
+    expect(select(points).winner==1,"the measured routes did not break a tie between unpriced layouts");
+    for(auto& v:points)v.effort={10,{}};
+    points[0].occupied=100;
+    expect(select(points).winner==1,"an equal-price route was ranked by occupied area before measured length");
+    std::reverse(points.begin(),points.end());
+    expect(select(points).winner==0,"route ties depend on the arrival order");
+}
+void qualityPurchases(){
+    std::map<std::string,int> levels{{"normal",0},{"rare",2},{"legendary",5}};
+    auto make=[&](Bill parts){
+        Effort work=Book(production()).evaluate(parts);
+        work.record(parts,levels);
+        return work;
+    };
+    auto plain=make({{{"belt","normal",true},3}});
+    auto samePrice=plain;
+    samePrice.record({{{"different-part","normal",true},1}},levels);
+    expect(plain==samePrice,"part names changed an equal measured cost");
+    auto rare=make({{{"belt","normal",true},2},{{"belt","rare",true},1}});
+    auto premium=make({{{"belt","normal",true},1},{{"belt","legendary",true},2}});
+    expect(plain.us>rare.us&&rare.us>premium.us&&!rare.comparable(premium),"lost actual unpriced items");
+    expect(plain.fewerPremium(rare)&&rare.fewerPremium(premium)&&!premium.fewerPremium(rare),
+           "grade savings were confused with missing prices");
+    auto more=make({{{"belt","normal",true},4}});
+    auto trade=make({{{"belt","rare",true},3}});
+    expect(!more.fewerPremium(rare)&&!trade.fewerPremium(premium)&&!premium.fewerPremium(trade),
+           "incomparable quality purchases were ranked");
+    expect(select({{20,premium,20,0},{20,rare,20,0}}).winner==1,"higher grade won on its lower known subtotal");
+    expect(select({{19,premium,20,0},{20,rare,20,0}}).winner==0,"quality erased a space tradeoff");
+}
+void materialUnits(){
+    // One and a half extraction runs per part. Changing a fluid's unit
+    // must leave both the physical balance and the optimum unchanged.
+    for(double unit:{1.,1e-11,1e8}){
+        auto ir=production();
+        ir["construction"]["processes"]=Json::parse(R"({
+          "source":{"inputs":{},"outputs":{"fluid/gas":2},"seconds":1},
+          "mix":{"inputs":{"fluid/gas":3},"outputs":{"item/frame":1}}
+        })");
+        auto& processes=ir["construction"]["processes"];
+        processes["source"]["outputs"]["fluid/gas"]=2*unit;
+        processes["mix"]["inputs"]["fluid/gas"]=3*unit;
+        auto result=Book(ir).evaluate({{{"tower","normal",true},301}});
+        expect(result.unknown.empty()&&result.us==451500000,"material units changed the acquisition objective");
+    }
 }
 void tradeoffs(){
     // The C/D pair alone favors D. The complete four-point frontier
@@ -100,6 +163,6 @@ void tradeoffs(){
 }
 }
 int main(){
-    try{quote();balance();tradeoffs();}
+    try{quote();materialUnits();balance();qualityPurchases();tradeoffs();}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

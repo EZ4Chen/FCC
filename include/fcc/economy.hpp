@@ -24,17 +24,24 @@ void addModules(Bill&,const Json& requests);
 struct Effort {
     Micros us=0;
     std::string unknown;
+    using Purchases=std::vector<std::tuple<std::string,int,std::int64_t>>;
+    Purchases purchases;
+    void record(const Bill&,const std::map<std::string,int>& levels);
+    bool fewerPremium(const Effort& other)const;
     bool comparable(const Effort& other)const{return unknown==other.unknown;}
     bool cheaper(const Effort& other)const{return comparable(other)&&us<other.us;}
-    auto operator<=>(const Effort&) const=default;
+    bool operator==(const Effort& other)const{
+        return us==other.us&&comparable(other)&&(us||purchases==other.purchases);
+    }
 };
 class Book {
     struct Catalog;
     std::shared_ptr<const Catalog> data;
 public:
     explicit Book(const Json& production);
+    bool captured()const;
     Effort evaluate(const Bill&)const;
-    Json describe(const Json& entities,size_t fixed)const;
+    Json describe(const Json& entities,size_t fixed,const Json& changes=Json::array())const;
 };
 
 // Compare closed layouts with the same hard logistics obligations.
@@ -58,12 +65,22 @@ struct Balance {
     }
     Json report(int a,const Effort& work,double shape=0)const;
 };
+// Only used between equal economic and shape scores. Measure the routes
+// on the installed grid, independent of how the search constructed them.
+using RouteOrder=std::tuple<int,int,int,int>;
+inline RouteOrder routeOrder(const Json& metrics){
+    const auto& r=metrics.at("topology");
+    return {r.at("steps"),r.at("turns"),r.at("underground_pairs"),r.at("single_beacons")};
+}
 struct Candidate {
     int body;
     Effort effort;
     int occupied,towers;
     int machines=0;
     double shape=0;
+    RouteOrder routes{};
+    int infrastructure=0;
+    auto tieBreak()const{return std::tuple{routes,towers,machines,occupied};}
 };
 struct Selection {
     Balance balance;
@@ -74,8 +91,8 @@ Selection select(const std::vector<Candidate>&);
 // A local rewrite has no knowledge of the two global minima. Only a
 // dominating installation can replace the reference without keeping both.
 inline bool dominates(int a,const Effort& work,int prior,const Effort& previous){
-    return work.comparable(previous)&&a<=prior&&work.us<=previous.us&&
-           (a<prior||work.us<previous.us);
+    return a<=prior&&((work.comparable(previous)&&work.us<=previous.us&&
+           (a<prior||work.us<previous.us))||work.fewerPremium(previous));
 }
 // Called within one feasible inlet and machine allocation. The
 // projection lets the solver retain the actual replayable installations.

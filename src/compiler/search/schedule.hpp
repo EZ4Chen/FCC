@@ -7,7 +7,7 @@ namespace physical {
 // The last product can take the residual flow without a gate. Prefer
 // leaving the larger bank there: stopping many arms at once amplifies
 // each pulse and can starve a small consumer between two full swings.
-map<int,int> freePickups(const Problem& p,const FactoryState& s,const Circuit& c){
+inline map<int,int> freePickups(const Problem& p,const FactoryState& s,const Circuit& c){
     auto it=p.feeds.find(c.key);
     if(it==p.feeds.end()||c.fluid||c.through||c.output||p.retention.contains(c.key))return {};
     struct Bank {int arms=0;double planned=0,peak=0;set<int> tracks;};
@@ -28,9 +28,28 @@ map<int,int> freePickups(const Problem& p,const FactoryState& s,const Circuit& c
     return savings;
 }
 
-// Choose a traversal over oriented row ports. The stations on a belt share
-// a single upstream inventory, so the source prefix precedes withdrawals.
-void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
+// A regrouping moves circuit indices. Look up an unchanged traversal by
+// its physical members, never by its former position in the circuit array.
+struct ParentOrders {
+    map<int,const vector<int>*> byFirst;
+    set<int> reversed;
+    bool reuse(FactoryState& s,Circuit& c)const{
+        if(byFirst.empty())return false;
+        auto found=byFirst.find(ranges::min(c.tracks));
+        if(found==byFirst.end()||!ranges::is_permutation(*found->second,c.tracks))return false;
+        c.tracks=*found->second;
+        for(int id:c.tracks)if(reversed.contains(id)){
+            auto& t=s.tracks[id];
+            ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
+        }
+        return true;
+    }
+};
+
+// Rank traversals over oriented row ports. An available source is a
+// preference. A legal prefix can withdraw before another source arrives.
+inline void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter,SupplyChoices* choices,
+                       const ParentOrders& parent={}){
     for(auto& c:s.circuits)if(!c.fluid){
         int n=int(c.tracks.size());
         // A single free-edge feed is already facing its chosen inlet.
@@ -40,19 +59,46 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
             auto& t=s.tracks.at(c.tracks.front());
             if(t.sortedStart()||(t.separateInlet&&t.mate<0&&t.entry==c.inward&&t.dir==t.entry))continue;
         }
-        // The supply DP already chose the required interleaving when the
-        // total would overflow a lane. Keep it, including on long chains.
-        if(c.input==0||sharedInlet(s,c)){
-            double q=c.input;
-            for(int id:c.tracks)if(s.tracks[id].rate()>0)q+=s.tracks[id].rate();
-            double capacity=p.hw.capacity(c.key,c.tier)*(c.laneSupply?2.:1.);
-            if(q>(c.through?c.input:capacity)+eps)continue;
+        // The grade of the first witness is not the ceiling on another
+        // order. A through connection reserves the unused inlet capacity.
+        bool feed=c.input>0&&!sharedInlet(s,c);
+        double cap=c.through?c.input:p.hw.capacity(c.key,c.input?p.maxTier:p.hw.count(),
+                                                 feed||c.laneSupply||c.opposedOutput);
+        vector<int> sinks;
+        double supplied=c.input;
+        for(int id:c.tracks){
+            double q=s.tracks[id].rate();
+            if(q>0)supplied+=q;
+            else sinks.push_back(id);
         }
+        bool mixed=!sinks.empty()&&sinks.size()!=c.tracks.size()&&!c.laneSupply;
+        Withdrawals demand(p,s,sinks);
+        OrderCursor domain;
+        domain.inlet=c.input;domain.residual=c.output;domain.cap=cap;domain.tolerance=eps;
+        domain.depositPrefix=c.laneSupply;
+        if(mixed)domain.planned=demand.planned;
+        for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            domain.stops.push_back({id,demand.station(id,t.rate()>0),t.mate<0&&!t.ordered&&!t.sortedStart()});
+        }
+        auto defer=[&]{
+            if(choices&&(n>1||domain.stops.front().reversible))choices->cursors.push_back(move(domain));
+        };
+        // Keep the other circuits as the first witness only. Their full
+        // oriented cursors stay open under the new allocation.
+        if(parent.reuse(s,c)){defer();continue;}
         auto savings=freePickups(p,s,c);
+        // A shared meter needs a cut after the last deposit and before
+        // the first pickup. Ordinary serial supply has no such preference:
+        // opening a larger belt must not demote a short legal interleaving.
+        const bool preferPrefix=p.retention.contains(c.key)||!savings.empty()||
+            (p.feeds.contains(c.key)&&(c.output>0||p.signalMode=="strong"));
         auto saved=[&](int id){auto it=savings.find(id);return it==savings.end()?0:it->second;};
         // Allocation already found a capacity-feasible order. Bound exact
         // optimization on long chains by optimizing orientation in that order.
         if(n>exactStops){
+            defer();
+            if(mixed)continue; // keep the feasible allocation, including its interleaving
             vector<int> order=c.tracks;
             if(!savings.empty())ranges::stable_sort(order,{},saved);
             stable_partition(order.begin(),order.end(),[&](int id){return s.tracks[id].mate<0;});
@@ -73,7 +119,7 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
         auto exit=[&](int v){auto& t=track(v);return (v%2!=0)?t.start():t.end();};
         auto noise=[&](){return jitter?int(rng()%jitter):0;};
         int src=0,mask=(1<<n)-1;
-        int intake[3]{};
+        auto stop=[&](int i)->const SupplyStop&{return domain.stops[i].flow;};
         double available=c.input;
         vector<double> full(n);
         for(int i=0;i<n;i++){
@@ -82,45 +128,84 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
                 full[i]+=peakRate(p,s,u);
             }
             if(t.rate()>0){src|=1<<i;available+=full[i];}
-            intake[t.intakeOrder]|=1<<i;
             if(t.mate>=0)for(auto& u:t.taps)
-                if(abs(u.amount)>s.assets[u.arm].armRate(p.hw,false,t.key)+eps)
+                if(abs(u.amount)>s.assets[u.arm].armRate(p.hw,t.key)+eps)
                     throw Blocked(Conflict::Capacity,"paired pickup capacity",t.group,c.key);
         }
         vector<int> dist(4*n*n);
         for(int u=0;u<n*2;u++)for(int v=0;v<n*2;v++)
             dist[u*2*n+v]=distance(exit(u),entry(v))+noise();
-        struct Path {int cost=INT_MAX,prev=-1;};
+        // A priority violation is a preference, not a distance in tiles.
+        // Compare it separately so map size cannot turn it into a cutoff.
+        struct Path {
+            int cost=INT_MAX,prev=-1,skips=0;
+            auto rank()const{return pair{skips,cost};}
+        };
         vector<Path> dp((mask+1)*2*n);
         auto at=[&](int used,int v)->Path&{return dp[used*2*n+v];};
         for(int used=0;used<mask;used++){
-            int next=(src&~used)?(src&~used):(mask&~used);
-            // Shared tails can take the residual from either feeder. Give
-            // whole consumers and limited supplements first access.
-            for(int group:intake)if(next&group){next&=group;break;}
+            int next=mask&~used;
+            // Only the two-lane deposit model requires a contiguous prefix
+            // (LaneSupply::pass). Ordinary serial belts use signed flow.
+            if(c.laneSupply&&(src&next))next&=src;
+            double level=c.input;
+            int priority=INT_MAX;
+            for(int i=0;i<n;++i){
+                if(used&(1<<i))level+=stop(i).amount;
+                if(next&(1<<i))priority=min(priority,track(2*i).intakeOrder);
+            }
+            if(mixed&&!(src&next)&&!tailFits(n,stop,
+                [&](int i){return (next>>i)&1;},demand.planned,c.output,cap,eps))continue;
             for(int v=0;v<2*n;v++){
                 int bit=1<<(v/2);
                 if(!(bit&next)||((track(v).ordered||track(v).sortedStart())&&v%2)||(track(v).mate>=0&&(v%2||(used|bit)!=mask)))continue;
-                int penalty=(!(bit&src)&&full[v/2]>=available-eps&&(used|bit)!=mask)?1000:0;
+                if(mixed&&!stop(v/2).fits(level,cap,eps,(used|bit)==mask,v%2!=0))continue;
+                int skips=int(track(v).intakeOrder>priority);
+                if(!(bit&src)){
+                    skips+=int(full[v/2]>=available-eps&&(used|bit)!=mask);
+                    skips+=int(preferPrefix&&(src&next)&&supplied<=cap+eps);
+                }
                 auto& to=at(used|bit,v);
-                if(!used)to.cost=(c.input?edgeDistance(entry(v),c.inward,s.width,s.height):0)+noise()+penalty;
+                if(!used)to={(c.input?edgeDistance(entry(v),c.inward,s.width,s.height):0)+noise(),-1,skips};
                 else for(int u=0;u<2*n;u++){
                     auto& from=at(used,u);
                     if(from.cost==INT_MAX)continue;
-                    int d=from.cost+dist[u*2*n+v]+penalty;
-                    if(d<to.cost)to={d,u};
+                    Path candidate{from.cost+dist[u*2*n+v],u,from.skips+skips};
+                    if(to.cost==INT_MAX||candidate.rank()<to.rank())to=candidate;
                 }
             }
         }
-        int best=INT_MAX,last=-1,free=-1;
+        int last=-1;
+        tuple<int,int,int> best;
         for(int u=0;u<2*n;u++)if(at(mask,u).cost<INT_MAX){
             int cost=at(mask,u).cost;
             if(c.output&&p.surplus.contains(c.key))cost+=distance(exit(u),c.boundary);
             else if(c.output||c.through)cost+=edgeDistance(exit(u),(c.inward+2)%4,s.width,s.height);
-            int count=saved(c.tracks[u/2]);
-            if(count>free||(count==free&&cost<best)){free=count;best=cost;last=u;}
+            auto rank=tuple{-saved(c.tracks[u/2]),at(mask,u).skips,cost};
+            if(last<0||rank<best){best=rank;last=u;}
         }
         if(last<0)throw Blocked("unreachable terminal",-1,c.key);
+        if(choices&&n>1){
+            vector<int> ends{last};
+            for(int u=0;u<2*n;++u)if(u!=last&&at(mask,u).cost!=INT_MAX)ends.push_back(u);
+            stable_sort(ends.begin()+1,ends.end(),[&](int a,int b){return at(mask,a).rank()<at(mask,b).rank();});
+            bool primary=true;
+            stationPaths(mask,2*n,ends,choices->limit+1,at,
+                [](int used,int v){return used^(1<<(v/2));},[&](auto& path){
+                    if(exchange(primary,false))return;
+                    SupplyOrder candidate{0};
+                    int previous=-1;
+                    for(int v:path){
+                        if(previous>=0)candidate.cost+=distance(exit(previous),entry(v));
+                        int id=c.tracks[v/2];
+                        candidate.tracks.push_back(id);
+                        if(v%2)candidate.reversed.insert(id);
+                        previous=v;
+                    }
+                    choices->orders.push_back(move(candidate));
+                });
+        }
+        defer();
         vector<int> order;
         while(mask){
             int u=last;
@@ -135,7 +220,7 @@ void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
 }
 // Reversing a whole producing row exchanges its two lanes without moving
 // a machine or a hand. Keep the shorter traversal on equal loads.
-void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
+inline void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
     vector<int> deposits;
     for(int id:c.tracks)if(s.tracks[id].rate()>0)deposits.push_back(id);
     vector<DepositLoad> loads;
@@ -152,7 +237,7 @@ void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
         ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
     }
 }
-void assignPorts(const Problem& p,FactoryState& s,const set<string>& expedited={}){
+inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expedited={}){
     for(auto& c:s.circuits)if(!c.fluid){
         if(c.laneSupply){
             LaneSupply load;
@@ -167,6 +252,7 @@ void assignPorts(const Problem& p,FactoryState& s,const set<string>& expedited={
             if(c.tier>p.hw.count())throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
         }
         bool timed=expedited.contains(c.key);
+        c.expedited=timed;
         if(timed)c.tier=c.input?p.maxTier:p.hw.count();
         if(c.laneSupply||timed){
             for(int id:c.tracks)s.tracks[id].tier=c.tier;
@@ -194,9 +280,60 @@ void assignPorts(const Problem& p,FactoryState& s,const set<string>& expedited={
     }
     boundaryTargets(p,s,true);
 }
-void schedule(const Problem& p,FactoryState& s,mt19937& rng,int jitter){
-    orderStops(p,s,rng,jitter);
+// Prices are only a source of neighbouring memberships. The incumbent's
+// chain, branch and bus choices remain available to the physical search.
+inline void proposeGroups(const Problem& p,const FactoryState& s,const InternalStations& selected,SupplyChoices& choices){
+    InternalStations paths;
+    for(auto& c:s.circuits)if(!c.fluid&&!c.input&&!c.output&&!selected.contains(c.key))
+        paths[c.key].push_back(c.tracks);
+    for(auto& [key,current]:paths){
+        auto parent=membership(current);
+        vector<int> ids;
+        for(auto& g:parent)ids.insert(ids.end(),g.begin(),g.end());
+        ranges::sort(ids);
+        if(ids.size()<4||!plainStations(p,s,key,ids))continue;
+        auto rate=[&](int id){return s.tracks[id].rate();};
+        auto reach=[&](int i,int j){
+            auto& a=s.tracks[i].taps;
+            auto& b=s.tracks[j].taps;
+            return min({distance(a.front().p,b.front().p),distance(a.front().p,b.back().p),
+                        distance(a.back().p,b.front().p),distance(a.back().p,b.back().p)});
+        };
+        auto offer=[&](SupplyGroups groups){
+            if(groups.empty())return;
+            groups=membership(move(groups));
+            if(groups==parent||!independentGroups(s,ids,groups))return;
+            auto& values=choices.internal[key];
+            if(ranges::none_of(values,[&](auto& v){return v.groups==groups;}))
+                values.push_back({0,{},{},move(groups)});
+        };
+        // Limit optional proposal tables by their own size, not by a
+        // machine count or the amount of material. Replay has no such bound.
+        constexpr size_t page=1u<<exactStops;
+        size_t sources=ranges::count_if(ids,[&](int id){return rate(id)>0;});
+        size_t sinks=ids.size()-sources;
+        if(sources<2||sinks<2)continue;
+        SupplyGroups nearby;
+        if(sources<=page/sinks)nearby=deliveryGroups(ids,rate,reach,eps);
+        offer(nearby);
+        if(ids.size()>page/ids.size())continue;
+        // A serial parent has no pair of circuits to exchange yet. Project
+        // its actual traversal onto the proposed components, so even that
+        // parent can offer a different assignment in the same search axis.
+        if(current.size()==1&&!nearby.empty()){
+            map<int,int> order;
+            for(int id:current.front())order.emplace(id,int(order.size()));
+            for(auto& group:nearby)ranges::sort(group,{},[&](int id){return order.at(id);});
+        }
+        auto& pathsToSwap=current.size()==1?nearby:current;
+        if(pathsToSwap.size()>1)offer(stationExchange(pathsToSwap,rate,[&](int i,int j){
+            return distance(s.tracks[i].end(),s.tracks[j].start());
+        },eps));
+    }
+}
+inline void schedule(const Problem& p,FactoryState& s,mt19937& rng,int jitter,SupplyChoices* choices,
+                     const ParentOrders& parent={}){
+    orderStops(p,s,rng,jitter,choices,parent);
     for(auto& c:s.circuits)if(c.laneSupply)balanceDeposits(p,s,c);
-    assignPorts(p,s);
 }
 }

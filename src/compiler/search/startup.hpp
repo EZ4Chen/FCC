@@ -7,7 +7,7 @@ namespace physical {
 // An ordered positive return releases its surplus past its own withdrawal.
 // A consumer, another line or a new belt starts a different segment. Equal
 // returns, probabilistic returns and general cycles require separate charges.
-set<pair<int,string>> chargeHeads(const Problem& p,const FactoryState& s){
+inline set<pair<int,string>> chargeHeads(const Problem& p,const FactoryState& s){
     set<pair<int,string>> heads;
     for(auto& m:p.modules)for(auto& [key,_]:m.charge)
         for(int i=m.first;i<m.first+m.count;++i)heads.emplace(i,key);
@@ -38,7 +38,7 @@ set<pair<int,string>> chargeHeads(const Problem& p,const FactoryState& s){
 }
 
 template<class Supply,class Inside>
-void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply supply,Inside inside){
+inline void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply supply,Inside inside){
     auto pending=chargeHeads(p,s);
     auto use=[&](int id,const string& name,const string& key)->const Asset&{
         auto& a=s.assets.at(id);
@@ -51,7 +51,7 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
                 "invalid initial charge");
         auto& box=use(c.box,p.starterBox(),c.key);
         auto& arm=use(c.arm,s.assets.at(c.arm).name,c.key);
-        auto& tag=use(c.indicator,p.requester?"decider-combinator":"constant-combinator",c.key);
+        auto& tag=use(c.indicator,p.requester?p.hw.decider:p.hw.marker,c.key);
         if(p.requester)require(min({p.hw.at(arm.name).wire,p.hw.boxWire,p.hw.controlWire})>=sqrt(1.25),
                                 "priming chest circuit wire reach");
         require(p.hw.at(arm.name).filters>0&&arm.stack==1&&arm.pickup(p.hw)==box.p&&
@@ -59,13 +59,13 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
     }
     require(pending.empty(),"missing startup box");
     if(p.requester&&!s.charges.empty()){
-        Point source=use(s.provider,"passive-provider-chest","").p;
-        Point marker=use(s.providerMark,"constant-combinator","").p;
+        Point source=use(s.provider,p.hw.provider,"").p;
+        Point marker=use(s.providerMark,p.hw.marker,"").p;
         require(distance(marker,source)==1&&(source.x==0||source.y==0||
                 source.x==s.width-1||source.y==s.height-1),"inaccessible startup provider");
         vector<Point> linked;
         for(int id:s.roboports){
-            Point q=use(id,"roboport","").p;
+            Point q=use(id,p.hw.hub,"").p;
             require(linked.empty()?hubCovers(p.hw,q,source):ranges::any_of(linked,[&](Point a){
                 return hubLink(p.hw,q,a);
             }),"disconnected startup roboport");
@@ -89,15 +89,15 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
     for(auto& c:s.fills){
         require(fluids.erase(c.key)==1,"unknown or duplicate priming inlet");
         auto& port=use(c.port,p.hw.pipe,c.key);
-        auto& pump=use(c.pump,"pump",c.key);
+        auto& pump=use(c.pump,p.hw.pump,c.key);
         bool metered=ranges::find(s.tanks,c.tank)!=s.tanks.end();
         auto& tank=metered?s.assets.at(c.tank):use(c.tank,p.hw.tank.name,c.key);
         require(!metered||(used.contains(c.tank)&&tank.net==c.key&&tank.name==p.hw.tank.name),
                 "invalid shared startup tank");
         if(p.retention.contains(c.key))
             require(metered&&c.threshold<=p.retention.at(c.key).minimum,"priming threshold above protected stock");
-        use(c.marker,"constant-combinator",c.key);
-        auto& latch=use(c.indicator,"decider-combinator",c.key);
+        use(c.marker,p.hw.marker,c.key);
+        auto& latch=use(c.indicator,p.hw.decider,c.key);
         auto& vessel=p.hw.tank;
         double wire=hypot(tank.p.x+vessel.size*.5-latch.p.x-.5,tank.p.y+vessel.size*.5-latch.p.y-1.);
         require(wire<=min(vessel.wire,p.hw.controlWire)+eps&&p.hw.pumpWire>=1,"priming circuit wire reach");
@@ -110,7 +110,7 @@ void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,Supply 
     require(fluids.empty(),"missing priming valve");
 }
 
-J emitNetwork(const Problem& p,const FactoryState& s,J& entities,int first){
+inline J emitNetwork(const Problem& p,const FactoryState& s,J& entities,int first){
     if(s.roboports.empty())return nullptr;
     J ports=J::array(),filters=J::array();
     for(int id:s.roboports)ports.push_back(first+id);
@@ -121,10 +121,10 @@ J emitNetwork(const Problem& p,const FactoryState& s,J& entities,int first){
     auto& tag=entities.at(first+s.providerMark-1);
     tag["control_behavior"]["sections"]["sections"]=J::array({J{{"index",1},{"filters",move(filters)}}});
     return {{"provider",s.provider+first},{"marker",s.providerMark+first},
-            {"roboports",move(ports)},{"robots",1}};
+            {"roboports",move(ports)},{"robots",1},{"robot",p.hw.robot}};
 }
 
-J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wires){
+inline J emitStartup(const Problem& p,const FactoryState& s,J& entities,int first,J& wires){
     J startup=J::array();
     auto mark=[&](int id,J item,int count){
         item.update(J{{"index",1},{"count",count},{"comparator","="}});

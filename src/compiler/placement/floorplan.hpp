@@ -1,4 +1,5 @@
 #pragma once
+#include "search/permutation.hpp"
 #include "placement/mapping.hpp"
 
 namespace physical {
@@ -8,6 +9,61 @@ struct Floorplan {
     vector<Pose> poses;
     int area()const{return width*height;}
 };
+
+// Open a continuous service aisle along a group of independent supply
+// belts. The two sides move as rigid sets, preserving their clearances.
+// A proposal has to pay for any additional land in the ordinary ranking.
+inline bool openAisle(Floorplan& floor,const Mapping& map,const FactoryState& s,int limit){
+    struct Demand {int lanes=0;vector<int> receivers;};
+    std::map<pair<string,int>,Demand> demand;
+    for(auto& c:s.circuits){
+        if(c.fluid||c.output||c.laneSupply||map.p.hw.belts[c.tier].splitter.empty())continue;
+        vector<int> banks;
+        for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            if(t.group>=0&&t.rate()<0&&t.mate<0&&!t.ordered&&!t.intakeOrder)banks.push_back(t.group);
+        }
+        if(banks.size()<2)continue;
+        bool horizontal=c.input?bool(c.inward%2):floor.width>=floor.height;
+        auto& group=demand[{c.key,horizontal}];
+        ++group.lanes;
+        group.receivers.insert(group.receivers.end(),banks.begin(),banks.end());
+    }
+    if(demand.empty())return false;
+    auto best=ranges::max_element(demand,{},[](auto& q){return q.second.receivers.size();});
+    auto& group=best->second;
+    bool horizontal=best->first.second;
+    auto axis=[&](Point v){return horizontal?v.y:v.x;};
+    vector<int> lo,hi,mid;
+    for(int i=0;i<int(floor.poses.size());++i){
+        auto& a=floor.poses[i];
+        lo.push_back(axis(a.pos));
+        hi.push_back(lo.back()+axis(map.banks[i].box(a.turn)));
+        mid.push_back((hi.back()+lo.back())/2);
+    }
+    int shift=0,cut=0;
+    long long bestCost=LLONG_MAX;
+    for(int line:mid){
+        int before=0,after=axis({floor.width,floor.height});
+        for(int i=0;i<int(mid.size());++i){
+            if(mid[i]<line)before=max(before,hi[i]);
+            else after=min(after,lo[i]);
+        }
+        if(!before)continue;
+        int extra=max(0,before+group.lanes+1-after);
+        if(int64_t(floor.area())+int64_t(extra)*(horizontal?floor.width:floor.height)>limit)continue;
+        long long cost=int64_t(extra)*(horizontal?floor.width:floor.height);
+        for(int id:group.receivers)cost+=abs(mid.at(id)+(mid[id]>=line?extra:0)-before);
+        if(cost<bestCost){bestCost=cost;shift=extra;cut=line;}
+    }
+    if(!shift)return false;
+    (horizontal?floor.height:floor.width)+=shift;
+    for(int i=0;i<int(mid.size());++i)if(mid[i]>=cut){
+        auto& pos=floor.poses[i].pos;
+        (horizontal?pos.y:pos.x)+=shift;
+    }
+    return true;
+}
 
 // A pair of orders gives one separation axis for every pair of banks. Longest
 // paths place them without overlap. Positions are derived, not a starting map.
@@ -147,7 +203,24 @@ class Floorplanner {
         return result;
     }
 public:
-    explicit Floorplanner(const Mapping& mapping):m(mapping),count(int(mapping.banks.size())),
+    // Estimate simultaneous crossings per row of banks. A fast track
+    // cannot borrow the underground layer of a slower belt. This is a
+    // spacing proposal only. Detailed routing still checks every crossing.
+    static int routingGap(const Mapping& m){
+        if(m.banks.size()<2)return 0;
+        auto& hw=m.p.hw;
+        auto& rules=hw.channels;
+        double demand=0;
+        for(auto& b:m.banks)for(auto& t:b.tracks)if(t.dir>=0&&t.mate<0){
+            bool input=m.p.boundary.at(t.key)>0;
+            int grade=hw.tier(t.key,abs(t.rate()),input);
+            int span=0;
+            for(int j=grade;j<=rules.layers;++j)span+=rules.span[j];
+            demand+=1./max(1,span);
+        }
+        return clamp(int(ceil(demand/sqrt(double(m.banks.size()))))-1,0,rules.reach);
+    }
+    explicit Floorplanner(const Mapping& mapping,int gap=0):m(mapping),count(int(mapping.banks.size())),
         xy(count),wh(count),latest(count),front(count),target(0),ratio(1.){
         vector<int> coefficient(count);
         centers.resize(count);
@@ -167,11 +240,17 @@ public:
                     pad[r].y=max(pad[r].y,spec.radius-q.y);
                 }
             }
+            for(int r=0;r<4;++r){
+                int half=(gap+r/2)/2;
+                pad[r].x=max(pad[r].x,half);
+                pad[r].y=max(pad[r].y,half);
+            }
             // Opposite rotations exchange leading and trailing margins.
             boxes.push_back({bank.box(0)+pad[0]+pad[2],bank.box(1)+pad[1]+pad[3]});
             clearance.push_back(pad);
         }
         map<string,set<int>> adj;
+        map<pair<string,int>,set<int>> withdrawals;
         map<string,int> inlets,outlets;
         set<string> fluids;
         set<string> otherTerminals;
@@ -188,10 +267,16 @@ public:
         }
         for(int i=0;i<count;i++)for(auto& t:m.banks[i].tracks){
             adj[t.key].insert(i);
+            if(t.inletGroup>=0&&m.feeds.stations.contains(t.key))
+                withdrawals[{t.key,t.inletGroup}].insert(i);
             if(t.dir<0)fluids.insert(t.key);
             else if(t.separateInlet&&t.rate()<0)++inlets[t.key];
             else if(t.separateOutlet)++outlets[t.key];
         }
+        // Keep the material together at the edge and group the consumers
+        // of each individual inlet, including machines fed from two belts.
+        for(auto& [port,groups]:withdrawals)
+            nets.push_back({{groups.begin(),groups.end()},1<<m.p.entry(port.first).dir});
         // Reserve access on the physical edges, and include *both* fixed
         // borders of every pass-through in the wire-length estimate.
         array<int,4> space{1,1,1,1},mouths{};
@@ -211,7 +296,8 @@ public:
                 // are allowed. Charge the gap once per material boundary.
                 if(m.p.centralized){
                     if(mouths[d])mouths[d]+=inletGap;
-                    mouths[d]+=max(1,int(ceil((flow-eps)/(fluids.contains(key)?fluidPortRate:capacity))));
+                    mouths[d]+=m.feeds.counts.contains(key)?m.feeds.counts.at(key):
+                        max(1,int(ceil((flow-eps)/(fluids.contains(key)?m.p.hw.boundaryRate():capacity))));
                 }else if(!fluids.contains(key)){
                     // Dedicated taps still consume a boundary lane when
                     // their aggregate rate fits on fewer belts.
@@ -231,7 +317,7 @@ public:
                 if(m.p.surplus.contains(key)||outlets.contains(key)){
                     if(m.p.surplus.contains(key))side|=8|(m.p.topSurplus?4:1);
                     bool pipe=fluids.contains(key);
-                    int n=max(1,int(ceil((m.p.outgoing(key)-eps)/(pipe?fluidPortRate:m.p.hw.lane(key)))));
+                    int n=max(1,int(ceil((m.p.outgoing(key)-eps)/(pipe?m.p.hw.boundaryRate():m.p.hw.lane(key)))));
                     mouths[d]+=pipe?2*n:max(n,outlets[key]);
                 }
             }
@@ -267,7 +353,8 @@ public:
     }
 
     Floorplan generate(mt19937& rng,int area,double aspect,bool preferred,
-                       vector<Floorplan>* alternatives=nullptr,bool compact=false){
+                       vector<Floorplan>* alternatives=nullptr,bool compact=false,
+                       const Dependencies* dependencies=nullptr){
         constexpr int steps=26000;
         static const auto temperatures=[](){
             vector<double> values(steps);
@@ -278,8 +365,9 @@ public:
         target=area;ratio=aspect;
         Sequence current{vector<int>(count),vector<int>(count),vector<int>(count)};
         iota(current.order.begin(),current.order.end(),0);current.rank=current.order;
-        shuffle(current.order.begin(),current.order.end(),rng);
-        shuffle(current.rank.begin(),current.rank.end(),rng);
+        permute(current.order,rng);
+        permute(current.rank,rng);
+        if(dependencies)current.order=dependencies->order(current.order);
         for(auto& v:current.turn)v=int(rng()%4);
         double best=1e30;
         Sequence winner;

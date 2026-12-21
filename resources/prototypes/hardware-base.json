@@ -10,11 +10,13 @@
     "electric-furnace": 9,
     "medium-electric-pole": 9,
     "oil-refinery": 9,
+    "rocket-silo": 9,
     "small-electric-pole": 7.5,
     "steel-furnace": 9,
     "stone-furnace": 9,
     "substation": 18
   },
+  "home": "nauvis",
   "item_stack_sizes": {
     "accumulator": 50,
     "active-provider-chest": 50,
@@ -270,6 +272,15 @@
     "wooden-chest": 50
   },
   "items": {
+    "arithmetic-combinator": {
+      "kind": "arithmetic-combinator",
+      "size": [
+        1,
+        2
+      ],
+      "watts": 1000.0000000000001,
+      "wire": 9
+    },
     "big-electric-pole": {
       "circuit": 32,
       "connections": 5,
@@ -307,12 +318,22 @@
       "watts": 169000,
       "wire": 9
     },
+    "constant-combinator": {
+      "kind": "constant-combinator",
+      "size": [
+        1,
+        1
+      ],
+      "watts": 0,
+      "wire": 9
+    },
     "decider-combinator": {
-      "kind": "startup-control",
+      "kind": "decider-combinator",
       "size": [
         1,
         2
       ],
+      "watts": 1000.0000000000001,
       "wire": 9
     },
     "express-loader": {
@@ -411,6 +432,17 @@
       "span": 7,
       "speed": 30
     },
+    "heat-pipe": {
+      "capacity": 1000000000,
+      "gradient": 1,
+      "kind": "heat-pipe",
+      "maximum": 1000,
+      "radius": 1,
+      "size": [
+        1,
+        1
+      ]
+    },
     "inserter": {
       "belt_stack": 1,
       "bulk": false,
@@ -453,6 +485,13 @@
         2
       ],
       "speed": 15
+    },
+    "logistic-robot": {
+      "kind": "logistic-robot",
+      "size": [
+        0,
+        0
+      ]
     },
     "long-handed-inserter": {
       "belt_stack": 1,
@@ -511,6 +550,15 @@
         "4": "normal",
         "8": "normal"
       },
+      "pipeline": {
+        "bounds": [
+          -0.2890625,
+          -0.2890625,
+          0.2890625,
+          0.2890625
+        ],
+        "limit": 320
+      },
       "size": [
         1,
         1
@@ -524,6 +572,15 @@
       "links": {
         "0": "normal",
         "8": "underground"
+      },
+      "pipeline": {
+        "bounds": [
+          -0.2890625,
+          -0.2890625,
+          0.2890625,
+          0.19921875
+        ],
+        "limit": 320
       },
       "size": [
         1,
@@ -548,7 +605,7 @@
       "wire": 9
     },
     "requester-chest": {
-      "kind": "startup-box",
+      "kind": "requester",
       "size": [
         1,
         1
@@ -599,6 +656,15 @@
         "default"
       ],
       "kind": "tank",
+      "pipeline": {
+        "bounds": [
+          -1.296875,
+          -1.296875,
+          1.296875,
+          1.296875
+        ],
+        "limit": 320
+      },
       "ports": [
         [
           -1,
@@ -671,5 +737,10 @@
   "mods": {
     "base": "2.1.25"
   },
-  "schema": "factorycc.hardware.v1"
+  "schema": "factorycc.hardware.v1",
+  "worlds": {
+    "nauvis": {
+      "heating": false
+    }
+  }
 }

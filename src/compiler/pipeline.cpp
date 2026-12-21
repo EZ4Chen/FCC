@@ -1,4 +1,5 @@
 #include <fcc/language.hpp>
+#include <fcc/cancellation.hpp>
 #include <fcc/compiler.hpp>
 #include <fcc/bench.hpp>
 #include <fcc/economy.hpp>
@@ -7,22 +8,7 @@
 #include "physical.hpp"
 #include <format>
 
-extern "C" __declspec(dllimport) int fcc_compile_v3(const char*,size_t,char**,size_t*,
-    int (*)(const void*,int,int) noexcept,const void*) noexcept;
-extern "C" __declspec(dllimport) void fcc_free_v1(char*) noexcept;
-
-#ifdef FCC_CUDA
-extern "C" __declspec(dllimport) int fcc_cuda_available_v1() noexcept;
-#endif
-
 namespace fcc {
-bool cudaAvailable() noexcept {
-#ifdef FCC_CUDA
-    return fcc_cuda_available_v1()!=0;
-#else
-    return false;
-#endif
-}
 namespace {
 void screen(Result& r,const Progress& progress){
     auto& ir=r.layout.at("ir");
@@ -30,49 +16,22 @@ void screen(Result& r,const Progress& progress){
     auto routes=assessment::measuredRoutes(ir,r.layout);
     r.summary["simulation"]=assessment::simulate(ir,r.layout,routes,progress.stop);
 }
-// Use the same sample streams and horizon. A shorter or incomplete
-// simulation cannot displace a candidate. If risks trade off, retain
-// the existing area / construction choice rather than inventing weights.
-bool safer(const J& a,const J& b){
-    if(a.at("truncated")==true||b.at("truncated")==true||a.at("trials")!=b.at("trials"))return false;
-    if(a.at("steady")!=b.at("steady"))return a.at("steady")>b.at("steady");
-    bool better=false;
-    if(a.contains("restart")&&b.contains("restart")){
-        auto& x=a.at("restart");auto& y=b.at("restart");
-        if(x.at("truncated")==true||y.at("truncated")==true)return false;
-        if(x.at("restarted")!=y.at("restarted"))return x.at("restarted")==true;
-    }
-    for(auto key:{"blocked","shortage","spoiled","pending"}){
-        if(a.at(key)>b.at(key))return false;
-        better|=a.at(key)<b.at(key);
-    }
-    return better;
-}
-int notify(const void* context,int finishedBatch,int batches) noexcept {
-    auto& p=*static_cast<const Progress*>(context);
-    if(p.stop.stop_requested())return 0;
-    p.search(finishedBatch!=0,batches);
-    return 1;
-}
 }
 J invokePhysical(const J& ir,const J& devices,const J& opt,bool placement,const Progress* progress){
+    if(progress)checkStop(progress->stop);
     J request={{"production",ir},{"hardware",devices},{"locale",tr("zh","en")}};
     if(placement)request["placement"]=opt;
     else{request["config"]=opt;request["profile"]=true;}
-    string text=request.dump();
-    char* out=nullptr;size_t size=0;
-    int rc=fcc_compile_v3(text.data(),text.size(),&out,&size,progress?notify:nullptr,progress);
-    unique_ptr<char,decltype(&fcc_free_v1)> guard(out,fcc_free_v1);
-    ensure(out!=nullptr,fcc::tr("物理编译器未返回结果","Physical compiler returned no result"));
-    if(rc)throw invalid_argument(string(out,size));
-    return J::parse(out,out+size);
+    auto result=J::parse(runPhysical(request.dump(),progress));
+    if(progress)checkStop(progress->stop);
+    return result;
 }
 namespace {
 void measuredInputs(J& summary,const J& windows){
     if(windows.empty())return;
     map<pair<string,string>,vector<double>> groups;
     for(auto& port:summary.at("ports")){
-        if(port.at("role")!="input"||!port.contains("loader")||port.contains("continuation"))continue;
+        if(port.at("role")!="input"||port.value("material_type","item")!="item"||port.contains("continuation"))continue;
         const auto id=str(port.at("entity_id"));
         double items=0,seconds=0;
         for(auto& w:windows){
@@ -94,6 +53,12 @@ void measuredInputs(J& summary,const J& windows){
     }
 }
 void measure(Result& r,const Evaluation& fb,const Progress& progress,Clock::time_point deadline){
+    for(auto& port:r.layout.at("ports"))if(port.value("unrated",false))
+        throw Issue(Outcome::Unsupported,"BENCH_PUMP",fcc::tr("运行验收缺少供液泵的实测流量","Missing measured pump speed for runtime verification"));
+    for(auto& port:r.layout.at("ports"))if(port.value("material_type","item")=="item"&&!port.contains("loader"))
+        throw Issue(Outcome::Unsupported,"BENCH_LOADER",
+            fcc::tr("当前评测环境没有满足该带速的装卸机，无法进行运行验收。物料 ",
+                    "The test environment lacks a matching loader for runtime verification of ")+str(port.at("item")));
     auto observation=fb.run(r,progress,deadline);
     auto& attempt=r.report.at("attempts").back();
     const string mode=r.layout.at("startup").empty()?"warm":"cold";
@@ -135,6 +100,7 @@ Plan Compiler::prepare(const J& snapshot)const{
     return {move(ir),move(form)};
 }
 Result Compiler::verify(const J& design,const string& mode,const Progress& progress)const{
+    checkStop(progress.stop);
     const auto& ir=design.at("production");
     const auto& decision=design.at("placement");
     ensure(design.at("schema")=="factorycc.synthesis.v1"&&design.at("verification").at("design")==digest(J::array({ir,decision})),
@@ -144,7 +110,7 @@ Result Compiler::verify(const J& design,const string& mode,const Progress& progr
     progress.stage(fcc::tr("重放物理决策","Replaying physical decisions"));
     auto hw=catalog.resolve(ir,catalog.describe(ir).at("options"));
     const J& placement=decision.at("physical");
-    auto result=materialize(ir,hw,placement,invokePhysical(ir,hw,placement,true));
+    auto result=materialize(ir,hw,placement,invokePhysical(ir,hw,placement,true,&progress));
     screen(result,progress);
     // The author belongs to the document. The assessment always identifies
     // the running verifier. Neither is part of the physical signature.
@@ -162,10 +128,12 @@ Result Compiler::verify(const J& design,const string& mode,const Progress& progr
     return result;
 }
 Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,const Progress& progress)const{
+    checkStop(progress.stop);
     J ir=fcc::apply(plan.source,settings);
     validateMode(ir,mode,external);
     auto profile=catalog.resolve(ir,plan.form.at("options"));
     auto config=searchSettings(ir);
+    if(mode!="static")config["external_review"]=true;
     progress.stage(fcc::tr("联合布局、布线与供电","Optimizing layout, routing and power"));
     auto start=Clock::now();
     auto search=invokePhysical(ir,profile,config,false,&progress);
@@ -185,6 +153,19 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                     fcc::localizedFormat("工序 {} 的流体 {} 缺少可映射的接口。","No supported port for fluid {1} in step {0}.",id,str(e.at("net"))),e);
                 throw Issue(Outcome::Unsupported,"SOLID_PORTS",
                     fcc::tr("当前无法布置这组物料进出口，工序 ","Unsupported combination of item ports in step ")+id,e);
+            }
+            if(e.at("phase")=="infeasible"&&e.value("reason","")=="quota control"){
+                auto d=e.at("capacity");
+                d["attempts"]=search.at("attempts");
+                auto reason=!d.at("completion").get<bool>()?
+                    fcc::tr("未采集到完工信号","No measured completion signal"):
+                    d.at("marker_wire")==0||d.at("wire")==0?
+                    fcc::tr("缺少可接线的机器或运算器","No circuit connection on the machine or required combinator"):
+                    fcc::localizedFormat("接线距离 {:.5g} 格，至少需要 {:.5g} 格","Wire reach {:.5g} tiles, at least {:.5g} required",
+                        d.at("wire").get<double>(),d.at("minimum_wire").get<double>());
+                throw Issue(Outcome::Infeasible,"QUOTA_CONTROL",fcc::localizedFormat(
+                    "工序 {} 的 {} 无法按配额限产。{}","Step {} cannot regulate {} by quota. {}",
+                    str(d.at("module")),str(d.at("machine")),reason),d);
             }
             if(e.at("phase")=="infeasible"&&e.value("reason","")=="transfer capacity"){
                 auto d=e.at("capacity");
@@ -260,7 +241,8 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         J details={{"failures",failures},{"affected",affected},{"by_reason",byReason},{"search",config}};
         for(auto& [id,choices]:mappings.items())for(auto& row:choices)
             details["mapping_failures"][id].push_back(move(row));
-        for(auto key:{"rejected_mappings","skipped_mappings"})
+        for(auto key:{"rejected_mappings","skipped_mappings","diagnostics","routes","route_expansions","route_splits",
+                      "route_hits","route_lookups","route_cut_checks","route_cut_expansions","detail_us","allocation"})
             if(search.at("profile").contains(key))details[key]=search.at("profile").at(key);
         for(auto k:{"attempts","feasible_seen","unique_layouts","equipment_limited"})details[k]=search.at(k);
         string remaining=search.at("equipment_limited").get<bool>()?fcc::tr("搜索预算内还有未试排的设备或机数组合。","Some equipment or machine counts were not tried within the search budget."):"";
@@ -279,7 +261,8 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         }
         if(cause=="storage bank capacity")cause=fcc::tr("按当前箱容量和堆叠上限，缓冲区无法容纳所需库存","The chosen chests and stack limits cannot hold the required inventory");
         if(cause=="occupied exit")cause=fcc::tr("预留的传送带出口被占用","A reserved belt outlet is occupied");
-        if(cause=="routing access")cause=fcc::tr("没有可接入物流端点的通道","A transport endpoint has no accessible path");
+        if(cause=="routing work limit")cause=fcc::tr("寻路工作量已达到预算，仍有候选未搜完","The routing work budget was reached with candidates still unexplored");
+        if(cause=="routing access")cause=fcc::tr("试排时未找到接入物流端点的通道","Routing did not reach a transport endpoint in the layouts tried");
         if(cause=="routing congestion")cause=fcc::tr("物流通道相互阻挡","Transport routes block each other");
         if(cause=="insufficient boundary space")cause=fcc::tr("指定厂界放不下所有独立进出口","The selected edge has too little space for the separate inlets and outlets");
         if(cause=="machine spoil outlet"||cause=="transport spoil outlet")cause=fcc::tr("缺少可达厂区边界的过期产物清理路径","No route to the factory boundary for expired products");
@@ -291,7 +274,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         if(cause=="shared feed requires signals")cause=fcc::tr("无信号模式下未找到可以消除抢料的物理分配","No physical split could resolve competing demand with circuits disabled");
         if(cause=="input limit")cause=fcc::tr("所试设备组合的原料用量超过指定上限","Tested equipment combinations exceeded the specified input limit");
         if(cause=="no feasible terminal pair")cause=fcc::tr("同一条混合带无法在这排机器上同时供应两种原料","One mixed belt cannot supply both ingredients to this row");
-        if(cause=="no capacity-feasible supply order")cause=fcc::tr("未找到同时满足供料顺序与各段运力的排布","No layout met both the supply order and segment capacities");
+        if(cause=="no capacity-feasible supply order")cause=fcc::tr("当前站点及取放方向下，没有满足各段运力的供料顺序","No order meets segment capacities for these stations and tap directions");
+        if(cause=="supply order search limit")cause=fcc::tr("供料顺序尚未穷尽，已试顺序未满足各段运力","The tested supply orders exceeded segment capacity. Other orders remain unexplored.");
+        if(cause=="supply boundary search limit")cause=fcc::tr("外送分组尚未穷尽，已试分组未满足流量平衡","The tested outlet groups did not balance the flow. Other groups remain unexplored.");
         if(cause=="shared inlet capacity")cause=fcc::tr("当前进料带无法同时承载厂外供给与厂内补料","The input belt cannot carry both external supply and internal replenishment");
         if(cause=="through belt capacity")cause=fcc::tr("本厂补料后没有留下足够的贯通运力","Insufficient through capacity after replenishing this factory");
         if(cause=="inventory belt capacity")cause=fcc::tr("库存回路的总流量超过所选带组的可用容量","Total loop flow exceeds the selected belt group's capacity");
@@ -305,6 +290,14 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         if(cause=="heat balance")cause=fcc::tr("换热器热功率与规划不符","Heat exchanger duty differs from the plan");
         if(cause=="reserve signal reach")cause=fcc::tr("库存控制信号超出了电路线的连接距离","Inventory control exceeds circuit wire reach");
         if(cause=="missing pickup control")cause=fcc::tr("分料需要判断运算器，请重新导出含该设备和电路距离的快照","Splitting requires a decider combinator. Export a new snapshot with this device and its wire reach");
+        if(cause=="missing completion signal or circuit device")cause=fcc::tr("信号控制需要实测的完工信号、接线距离和匹配的运算器","Control requires a measured completion signal, wire reach and matching combinators");
+        if(cause=="no powered clock site")cause=fcc::tr("接线范围内没有可供电的时钟控制器位置","No powered clock site is within circuit wire reach");
+        if(cause=="no powered reserve gate site")cause=fcc::tr("接线范围内没有可供电的库存判断器位置","No powered reserve decider site is within circuit wire reach");
+        if(cause=="missing reserve gate")cause=fcc::tr("合并库存条件需要可接线的判断运算器","Combining stock conditions requires a decider with measured circuit wire reach");
+        if(cause=="ambiguous reserve signal")cause=fcc::tr("当前接线无法独立读取同名流体的库存","This wiring cannot distinguish separate tank readings for the same fluid");
+        if(cause=="shared clock credit")cause=fcc::tr("当前接线无法隔离各台机器的完工额度","This wiring cannot isolate each machine's completion credit");
+        if(cause=="unsupported delivery pulse rate")cause=fcc::tr("单台机器的目标完工脉冲频率超出时钟范围","The target completion pulse rate exceeds the machine clock range");
+        if(cause=="delivery clock resolution")cause=fcc::tr("当前时钟精度无法表示目标完工频率","The target completion rate cannot be represented at the available clock resolution");
         if(cause=="missing circuit reach")cause=fcc::tr("设备快照缺少电路连接距离","Equipment snapshot lacks circuit wire reach");
         if(cause=="pickup signal out of reach")cause=fcc::tr("共用传送带的分料信号超出接线距离","Shared belt control exceeds wire reach");
         if(cause=="no powered pickup counter site")cause=fcc::tr("没有足够的供电空位放置分料运算器","Insufficient powered space for the distribution combinator");
@@ -350,33 +343,38 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     progress.stage(fcc::tr("整厂静态复核","Verifying the whole factory"));
     auto rebuild=[&](const J& row){
         const auto& placement=row.at("placement");
-        auto replay=invokePhysical(ir,profile,placement,true);
-        for(auto k:{"area","bill","variable_us","unpriced_key","width","height","body_area","body_span","body_origin","occupied","material_span"})
+        auto replay=invokePhysical(ir,profile,placement,true,&progress);
+        for(auto k:{"area","bill","variable_us","unpriced_key","purchases","sizing","width","height","body_area","body_span","body_origin","occupied","material_span","topology"})
             ensure(replay.at("metrics").at(k)==row.at(k),fcc::tr("重放与入选方案不一致","Replay differs from the selected candidate"));
         if(row.contains("layout"))ensure(row.at("layout")==replay.at("layout"),fcc::tr("重放实体或物流分配不符","Replayed entities or material allocations differ"));
-        auto candidate=materialize(ir,profile,placement,replay);
-        screen(candidate,progress);
-        return candidate;
+        return materialize(ir,profile,placement,replay);
     };
     // Rejected layouts must not define an unattainable ideal for the next
     // FB attempt. The physical search selects the admissible class once.
     vector<const J*> candidates;
     for(auto& row:search.at("archive"))if(row.value("eligible",false))candidates.push_back(&row);
-    auto effort=[](const J& row)->economy::Effort{return {row.at("variable_us"),str(row.at("unpriced_key"))};};
+    auto effort=[](const J& row)->economy::Effort{return {row.at("variable_us"),str(row.at("unpriced_key")),row.at("purchases")};};
     Result result;
     auto deadline=Clock::time_point::max();
     set<string> seen;
     ensure(!candidates.empty(),fcc::tr("候选集与前沿不一致","Candidate set does not match the Pareto frontier"));
     while(!candidates.empty()){
+        checkStop(progress.stop);
         vector<economy::Candidate> options;
         for(auto row:candidates)options.push_back({row->at("body_area"),effort(*row),
-                                                   row->at("area"),row->value("tower_count",0),row->value("machine_count",0),row->at("shape_loss")});
+            row->at("area"),row->value("tower_count",0),row->value("machine_count",0),row->at("shape_loss"),
+            economy::routeOrder(*row),row->at("topology").at("infrastructure")});
         auto choice=economy::select(options);
         size_t chosen=choice.winner;
         const auto& winner=*candidates[chosen];
         auto match=ranges::find_if(frontier,[&](auto& row){return row.at("placement")==winner.at("placement");});
         ensure(!seen.empty()||match!=frontier.end(),fcc::tr("综合推荐未进入可行前沿","The recommended layout is missing from the feasible frontier"));
         auto next=rebuild(match==frontier.end()?winner:*match);
+        if(seen.contains(str(next.summary.at("sig")))){
+            candidates.erase(candidates.begin()+chosen);
+            continue;
+        }
+        screen(next,progress);
         if(seen.empty()&&next.summary.contains("simulation")&&config.at("feedback")==true){
             progress.stage(fcc::tr("比较候选布局的启动和库存风险","Comparing startup and inventory risks across layouts"));
             J screened=J::array();
@@ -401,10 +399,13 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                 bool restarted=!current.contains("restart")||current.at("restart").value("restarted",false);
                 if(current.at("truncated")==true||
                    (restarted&&current.at("steady")==current.at("trials")&&current.at("shortage")==0&&
-                    current.at("blocked")==0&&current.at("spoiled")==0))break;
+                    current.at("blocked")==0&&current.at("spoiled")==0&&current.at("pending")==0))break;
                 auto test=rebuild(*candidates[i]);
+                if(ranges::any_of(screened,[&](const auto& q){return q.at("sig")==test.summary.at("sig");}))continue;
+                screen(test,progress);
+                if(!test.summary.contains("simulation"))continue;
                 record(test);
-                if(safer(test.summary.at("simulation"),current)){
+                if(assessment::safer(test.summary.at("simulation"),current)){
                     next=move(test);chosen=i;
                 }
             }
@@ -417,7 +418,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         }
         auto& selected=*candidates[chosen];
         candidates.erase(candidates.begin()+chosen);
-        if(!seen.insert(str(next.summary.at("sig"))).second)continue;
+        seen.insert(str(next.summary.at("sig")));
         result=move(next);
         if(selected.contains("shape_band"))search["shape"]["band"]=selected.at("shape_band");
         result.summary["selection"]=choice.balance.report(selected.at("body_area"),effort(selected),selected.at("shape_loss"));
@@ -438,7 +439,10 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     result.summary["shape"]=search.at("shape");
     result.summary["frontier"]=result.frontier;
     for(auto key:{"total_ms","valid","partitions","structures","attempts","feasible_seen","unique_layouts",
-                  "paired_attempts","paired_valid","local_variants","branches","equipment_limited","allocation","config"})
+                   "paired_attempts","paired_valid","local_variants","branches","equipment_limited","allocation","config",
+                   "equivalent_buffers_skipped","placement_us","detail_us","review_us","route_hits","routes",
+                   "route_expansions","route_splits","route_cut_checks","route_cut_expansions","route_lookups",
+                   "diagnostics","pipes_us","guide_us","equipment_us","power_us"})
         result.summary["profile"][key]=result.profile.at(key);
     result.summary["profile"]["limit"]=ir.at("limit");
     return result;

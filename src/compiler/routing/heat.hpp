@@ -15,7 +15,7 @@ struct Load {
         for(int x=max(0,lo.x);x<=min(s.width-1,hi.x);++x)f(Point{x,y});
     }
 };
-vector<Load> loads(const Problem& p,const FactoryState& s){
+inline vector<Load> loads(const Problem& p,const FactoryState& s){
     const auto& h=*p.heat;
     vector<Load> out;
     Point margin{h.radius,h.radius},unit{1,1};
@@ -44,7 +44,7 @@ vector<Load> loads(const Problem& p,const FactoryState& s){
 
 // Grow from accessible edges. Each new run becomes a zero-distance
 // source. Use another edge only if the existing pipes cannot reach a load.
-void route(const Problem& p,FactoryState& s,Board& b,bool planning=false){
+inline void route(const Problem& p,FactoryState& s,Board& b,bool planning=false){
     if(!p.heat)return;
     auto demand=loads(p,s);
     if(planning){
@@ -56,7 +56,7 @@ void route(const Problem& p,FactoryState& s,Board& b,bool planning=false){
     }
     vector<int> cost(b.n,INT_MAX),previous(b.n,-1);
     vector<bool> pipe(b.n);
-    for(auto& a:s.assets)if(a.name=="heat-pipe")pipe[b.index(a.p)]=true;
+    for(auto& a:s.assets)if(a.name==p.hw.heatPipe)pipe[b.index(a.p)]=true;
     deque<int> queue;
     auto push=[&](int i,int parent,int distance){
         if((pipe[i]||!b.wall[i])&&cost[i]>distance){
@@ -94,7 +94,7 @@ void route(const Problem& p,FactoryState& s,Board& b,bool planning=false){
         for(int at=best;at>=0&&cost[at]>0;at=previous[at]){
             if(!pipe[at]){
                 auto q=b.point(at);
-                b.claim(q,s.add(q,"heat-pipe"));pipe[at]=true;
+                b.claim(q,s.add(q,p.hw.heatPipe));pipe[at]=true;
             }
             cost[at]=0;queue.push_back(at);
         }
@@ -104,12 +104,12 @@ void route(const Problem& p,FactoryState& s,Board& b,bool planning=false){
 
 // Reconstruct components from installed tiles. Diagonal contact warms a
 // machine, but only cardinal neighbours conduct between heat pipes.
-J review(const Problem& p,const FactoryState& s,set<int>* used=nullptr){
+inline J review(const Problem& p,const FactoryState& s,set<int>* used=nullptr){
     if(!p.heat)return nullptr;
     const auto& h=*p.heat;
     map<Point,int> ids;
     int first=int(s.machines.size())+1;
-    for(int i=0;i<int(s.assets.size());++i)if(auto& a=s.assets[i];a.name=="heat-pipe"){
+    for(int i=0;i<int(s.assets.size());++i)if(auto& a=s.assets[i];a.name==p.hw.heatPipe){
         require(ids.emplace(a.p,i).second&&(!used||used->insert(i).second),"duplicate heat pipe");
     }
     struct Supply {

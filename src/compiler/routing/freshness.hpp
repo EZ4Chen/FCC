@@ -14,7 +14,7 @@ struct FreshRoute {
 };
 // A recipe can inherit age from a different material. Only speed up
 // routes which contribute to the failing product's remaining lifetime.
-set<string> ageSources(const Problem& p,const string& key){
+inline set<string> ageSources(const Problem& p,const string& key){
     set<string> keys{key};
     vector<string> pending{key};
     while(!pending.empty()){
@@ -29,7 +29,7 @@ set<string> ageSources(const Problem& p,const string& key){
     }
     return keys;
 }
-void evaluateFreshness(const Problem& p,FactoryState& s){
+inline void evaluateFreshness(const Problem& p,FactoryState& s){
     if(p.perish.empty())return;
     map<string,FreshRoute> routes;
     for(auto& [key,_]:p.perish)routes[key]={};
@@ -39,7 +39,7 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
         r.seconds=max(r.seconds,armSeconds(link.arm));
         if(p.module(link.flow.to).laboratory){
             r.labRate+=link.flow.rate;
-            r.margin=min(r.margin,s.assets.at(link.arm).armRate(p.hw,true)/link.flow.rate);
+            r.margin=min(r.margin,s.assets.at(link.arm).armRate(p.hw)/link.flow.rate);
         }
     }
     for(auto& drop:s.deposits){
@@ -70,8 +70,7 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
                 // actual peak. Never reduce an existing minimum batch.
                 double need=peakRate(p,s,u);
                 for(int hand=max(1,int(ceil(need/a.stroke.swings(type))));hand<p.hw.hand(type,c.key);++hand){
-                    if(a.stroke.rate(type,hand)+eps<need)continue;
-                    if(!a.stroke.active()&&p.hw.movingRate(type,c.key,point.tier,c.input>0,hand)+eps<need)continue;
+                    if(p.hw.movingRate(type,c.key,point.tier,c.input>0&&u.amount<0,hand,0.,a.stroke.swings(type))+eps<need)continue;
                     a.stack=hand;break;
                 }
             }
@@ -84,7 +83,7 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
             r.slots=max(r.slots,point.slots);
             if(research){
                 lab-=u.amount;
-                r.margin=min(r.margin,a.armRate(p.hw,false,c.key)/(-u.amount));
+                r.margin=min(r.margin,a.armRate(p.hw,c.key)/(-u.amount));
             }
         }
         if(lab>0){
@@ -212,7 +211,7 @@ void evaluateFreshness(const Problem& p,FactoryState& s){
 // A stopped consumer should not fill the whole line. Read the complete
 // dedicated output belt, and cap work in transit at lead-time demand plus
 // a replenishment batch. Direct insertion already follows downstream demand.
-void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layout){
+inline void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layout){
     if(s.freshness.empty()||p.signalMode=="minimal"||p.signalMode=="none")return;
     auto& entities=layout.at("entities");
     // A hatching item has no waste to extract. Request the next lot only
@@ -224,12 +223,12 @@ void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layou
             auto& m=p.module(u.machine);
             auto& box=entities.at(u.machine);
             auto& inlet=entities.at(first+u.arm-1);
-            if(m.draw.contains(c.key)||m.laboratory||m.maturation||!p.hw.circuitReach.contains(m.name)||
+            if(m.draw.contains(c.key)||m.laboratory||m.maturation||m.wire<=0||
                box.contains("control_behavior")||inlet.contains("control_behavior"))continue;
             auto& at=s.machines[u.machine];
             auto& arm=s.assets[u.arm];
             auto d=at.origin*2+m.extent(at.turn)-arm.p*2-Point{1,1};
-            if(.5*hypot(double(d.x),double(d.y))>min(p.hw.circuitReach.at(m.name),p.hw.at(arm.name).wire)+eps)continue;
+            if(.5*hypot(double(d.x),double(d.y))>min(m.wire,p.hw.at(arm.name).wire)+eps)continue;
             int target=max(1,int(ceil(-u.amount/at.load-eps)));
             box["control_behavior"]={{"read_contents",true},{"include_in_crafting",false}};
             inlet["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{
@@ -255,7 +254,7 @@ void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layou
                 // The belt sees a completion pulse, not a fractional average
                 // productivity bonus. Count each machine once across its arms.
                 if(producers.insert(u.machine).second)batch+=m.peakBatch.at(c.key);
-                if(m.maturation||m.freshness.empty()||!p.hw.circuitReach.contains(m.name)||
+                if(m.maturation||m.freshness.empty()||m.wire<=0||
                    entities.at(u.machine).contains("control_behavior")||
                    ranges::count_if(m.pins,[](auto& pin){return pin.amount>0;})!=1)continue;
                 auto it=ranges::find_if(c.path,[&](int i){return s.assets[i].p==u.p;});
@@ -266,7 +265,7 @@ void regulateFreshness(const Problem& p,const FactoryState& s,int first,J& layou
                 auto& machine=s.machines[u.machine];
                 auto dim=m.extent(machine.turn);
                 auto diff=reader.p-machine.origin;
-                double reach=min(p.hw.circuitReach.at(reader.name),p.hw.circuitReach.at(m.name));
+                double reach=min(p.hw.circuitReach.at(reader.name),m.wire);
                 if(hypot(diff.x-(dim.x-1)*.5,diff.y-(dim.y-1)*.5)<=reach+eps)readers[u.machine]=*it;
             }
         }

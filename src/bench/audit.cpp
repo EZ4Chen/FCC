@@ -219,7 +219,8 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         actual[{from,k,true}]+=q;actual[{to,k,false}]+=q;
     }
     map<string,int> sizes;
-    map<string,int> prices{{"constant-combinator",1},{"arithmetic-combinator",2},{"lightning-rod",0},{"heat-pipe",1}};
+    map<string,int> prices;
+    set<string> elongated,markers;
     set<string> splitters;
     map<string,set<string>> logisticGrades;
     for(auto& m:ir.at("modules"))sizes[str(m.at("machine"))]=m.at("size").at(0);
@@ -229,6 +230,8 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         logisticGrades[name].insert(v.value("quality","normal"));
         prices[name]=cost;
         sizes[name]=v.at("size").at(0);
+        if(v.at("size")==J{1,2})elongated.insert(name);
+        if(v.at("kind")=="constant-combinator")markers.insert(name);
         if(v.contains("splitter"))splitters.insert(str(v.at("splitter")));
         if(v.contains("tunnel"))prices[str(v.at("tunnel"))]=5*cost;
         if(v.contains("splitter"))prices[str(v.at("splitter"))]=8*cost;
@@ -306,12 +309,12 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         }
     }
     set<int> fixtures;
-    for(auto& port:layout.at("ports"))if(port.at("role")=="input"&&port.contains("loader")){
+    for(auto& port:layout.at("ports"))if(port.at("role")=="input"&&port.value("material_type","item")=="item"){
         int id=stoi(str(port.at("entity_id"))),end=mouths.at(id);
         auto& a=entities.at(id-1);auto& b=entities.at(end-1);
         int layersIn=layers.value(port.value("net",str(port.at("item"))),1);
         ensure(port.value("stack_height",1)==layersIn&&ranges::any_of(profile.at("belts"),[&](const J& belt){
-            return (belt.at("name")==a.at("name")||belt.at("tunnel")==a.at("name"))&&
+            return (belt.at("name")==a.at("name")||belt.value("tunnel","")==str(a.at("name")))&&
                    nearly(belt.at("speed").get<double>()*layersIn,port.at("capacity"));
         }),fcc::tr("入口层数与实装带速不符 ","Inlet layers and installed belt speed do not match for ")+str(port.at("item")));
         ensure(nearly(inletDemand.at(id),port.at("required_rate")),fcc::tr("入口与实际取料点的供需不符 ","Inlet supply differs from demand at pickup points: ")+str(port.at("item")));
@@ -324,7 +327,7 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         }
         int label=port.at("marker_id");
         ensure(a.at("type")=="input"&&b.at("type")=="output"&&a.at("name")==b.at("name")&&
-               entities.at(label-1).at("name")=="constant-combinator"&&
+               markers.contains(str(entities.at(label-1).at("name")))&&
                fixtures.insert(id).second&&fixtures.insert(end).second&&fixtures.insert(label).second,
                fcc::tr("物品入口组件与路径不一致","Item inlet components do not match the routes"));
     }
@@ -342,7 +345,7 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
             dx=dims.at(int(horizontal));dy=dims.at(int(!horizontal));
         }
         if(splitters.contains(name))(horizontal?dy:dx)=2;
-        if(one(name,{"arithmetic-combinator","decider-combinator","pump"}))(horizontal?dx:dy)=2;
+        if(elongated.contains(name))(horizontal?dx:dy)=2;
         x-=dx*.5;y-=dy*.5;
         ensure(e.at("entity_number")==i+1&&x>=0&&y>=0&&x+dx<=w&&y+dy<=h&&
                floor(x)==x&&floor(y)==y,fcc::tr("实体编号、占格或坐标越界","Entity ID, footprint or coordinates out of bounds"));

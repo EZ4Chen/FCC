@@ -27,7 +27,7 @@ struct Inventory {
     }
 };
 
-map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
+inline map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
     using Port=retention::Port;
     map<string,Inventory> result;
     if(!retention::uses(p.retention,false))return result;
@@ -108,7 +108,10 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
         int64_t capacity=int64_t(v.boxes.size())*p.buffer.slots*p.hw.slotSizes.at(key);
         int protectedStock=r.grower.empty()?r.protectedCycle():r.margin;
         if(!r.grower.empty()){
-            for(int i=0;i<int(s.machines.size());++i)if(p.module(i).key==r.grower)v.finish.insert(i+1);
+            for(int i=0;i<int(s.machines.size());++i)if(p.module(i).key==r.grower){
+                if(!p.module(i).finished)throw Blocked(Conflict::Controls,"missing completion signal or circuit device",-1,r.grower);
+                v.finish.insert(i+1);
+            }
             // The first deposit receives the initial trickle even when all
             // other boxes are empty. Debit a full hand, even for partial picks.
             for(auto& c:s.circuits)if(c.key==key)for(int id:c.tracks){
@@ -149,33 +152,35 @@ map<string,Inventory> inventories(const Problem& p,const FactoryState& s){
 
 // The pulse counter and release gate sit next to the first deposit box.
 // Reserve their footprints before placing the grid, not after checking power.
-void placeGrowth(const Problem& p,FactoryState& s,Board& board,const set<Point>& powered){
+inline void placeGrowth(const Problem& p,FactoryState& s,Board& board,const set<Point>& powered){
     int first=int(s.machines.size())+1;
     for(auto& [key,v]:inventories(p,s))if(v.pilot){
         Point origin=s.assets[v.source-first].p;
         Point hand=s.assets[v.pilot-first].p;
-        double reach=min({p.buffer.wire,p.hw.controlWire,p.hw.at(s.assets[v.pilot-first].name).wire,6.});
+        double armWire=p.hw.at(s.assets[v.pilot-first].name).wire;
+        int radius=1+int(ceil(min({double(max(s.width,s.height)),p.buffer.wire,p.hw.controlWire})));
         auto free=[&](Point x){return x.x>=0&&x.y>=0&&x.x<s.width&&x.y<s.height&&
             !board.wall.at(board.index(x))&&distance(x,s.anchor)>1;};
         for(int& id:s.growth[key]){
             int score=INT_MAX,direction=0;
             Point chosen{};
-            for(int dy=-6;dy<=6;++dy)for(int dx=-6;dx<=6;++dx)for(int dir:{0,1}){
+            for(int dy=-radius;dy<=radius;++dy)for(int dx=-radius;dx<=radius;++dx)for(int dir:{0,1}){
                 Point q=origin+Point{dx,dy},end=secondCell(q,dir);
                 if(!free(q)||!free(end))continue;
                 if(!powered.empty()&&!powered.contains(q)&&!powered.contains(end))continue;
                 Point a=q+end-origin*2,b=q+end-hand*2;
                 int cost=max(a.x*a.x+a.y*a.y,b.x*b.x+b.y*b.y);
-                if(cost<score&&cost<=4*reach*reach){score=cost;direction=dir;chosen=q;}
+                if(cost<score&&circuitFits(a.x*a.x+a.y*a.y,p.buffer.wire,p.hw.controlWire)&&
+                   circuitFits(b.x*b.x+b.y*b.y,armWire,p.hw.controlWire)){score=cost;direction=dir;chosen=q;}
             }
-            if(score==INT_MAX)throw Blocked(Conflict::Controls,"growth control reach",-1,key);
-            id=s.add(chosen,"decider-combinator",direction);
+            if(score==INT_MAX)throw controlObstruction("growth control reach",key,{origin,hand});
+            id=s.add(chosen,p.hw.decider,direction);
             board.claim(chosen,id);board.claim(secondCell(chosen,direction),id);
         }
     }
 }
 
-void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& controls,J& wires){
+inline void emitInventories(const Problem& p,const FactoryState& s,J& entities,J& controls,J& wires){
     int first=int(s.machines.size())+1;
     map<set<int>,J> events;
     for(auto& [key,v]:inventories(p,s)){

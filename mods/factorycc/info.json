@@ -5,6 +5,6 @@
   "author": "EZ4Chen",
   "homepage": "https://github.com/EZ4Chen/FCC",
   "factorio_version": "2.1",
-  "description": "Import the current Factory Planner factory and compile blueprints with the Windows x64 backend. English and Chinese. 导入 Factory Planner 当前工厂，使用 Windows x64 后端编译蓝图。支持中文和英文。",
+  "description": "Import the current Factory Planner factory and compile blueprints with the matching local FactoryCC backend. English and Chinese. 导入 Factory Planner 当前工厂，使用配套的本机后端编译蓝图。支持中文和英文。",
   "dependencies": ["base >= 2.1.22", "factoryplanner >= 2.1.19", "? bobinserters"]
 }

@@ -6,40 +6,98 @@ int trials(const Batch& b){
     return int(ranges::count_if(b.events,[](auto& e){return e.contains("request")&&e.at("phase")!="validated";}));
 }
 
+// Preserve the parent, a complete sample set and one new move. Share only
+// discretionary trials between starts that made measurable progress.
+// Fast mapping failures must not win by doing no pathfinding.
+void balanceRoutes(vector<int>& limits,const vector<long long>& expanded,
+                   const vector<int>& progress,const vector<int>& minimum){
+    vector<double> weight(limits.size());
+    vector<int> extra(limits.size());
+    int pool=0;
+    for(size_t i=0;i<limits.size();++i){
+        if(!expanded[i]||!progress[i]||limits[i]<=minimum[i])continue;
+        int spare=limits[i]-minimum[i];
+        weight[i]=double(spare)*progress[i]/expanded[i];
+        limits[i]-=spare;pool+=spare;
+    }
+    // Highest averages in stable island order. Equal observed efficiencies
+    // recover the input allocation exactly, with no extra trials.
+    while(pool-->0){
+        size_t pick=0;
+        for(size_t i=1;i<limits.size();++i)
+            if(weight[i]*(extra[pick]+1)>weight[pick]*(extra[i]+1))pick=i;
+        ++extra[pick];
+    }
+    for(size_t i=0;i<limits.size();++i)limits[i]+=extra[i];
+}
+
 // Account once for every attempt, even if it was screened out. Time is a
 // measurement only. Branch choices depend on deterministic physical evidence.
 struct Allocation {
     const Settings& cfg;
     vector<int> limits;
+    vector<string> modes;
+    set<size_t> observed;
     int spent=0,paired=0;
     const Solution* previous=nullptr;
     J rounds=J::array();
     string reason;
-    explicit Allocation(const Settings& c):cfg(c),limits(c.islands,c.passes),
+    explicit Allocation(const Settings& c):cfg(c),limits(c.islands,c.passes),modes(c.islands,c.budget?"start":"manual"),
         reason(c.budget?fcc::tr("按规模、分组自由度和约束分配首轮","Allocated the first round by scale, grouping options and constraints"):fcc::tr("按指定参数分配","Using the specified search parameters")){}
     void observe(int gen,const vector<Batch>& history,const vector<Batch>& pairedRows,
                  vector<FitWorkspace>& cache,Duration elapsed){
         int quota=accumulate(limits.begin(),limits.end(),0);
         if(!quota)return;
-        int jobs=int(cache.size()),valid=0,attempts=0,closed=0;
-        vector<int> near(cfg.islands),routed(cfg.islands);
-        using Loss=decltype(fcc::economy::Balance{}.rank(1,{}));
-        const Loss worst{numeric_limits<double>::infinity(),numeric_limits<double>::infinity(),INT_MAX};
-        vector<Loss> best(cfg.islands,worst);
+        int jobs=int(cache.size()),valid=0,attempts=0;
+        vector<int> near(cfg.islands),routed(cfg.islands),refining(cfg.islands);
+        vector<long long> expanded(cfg.islands);
+        vector<int> reviewed(cfg.islands),fresh(cfg.islands),front(cfg.islands);
+        vector<int> opening(cfg.islands);
+        vector<set<size_t>> discoveries(cfg.islands);
+        set<size_t> found;
+        using Loss=pair<decltype(fcc::economy::Balance{}.rank(1,{})),decltype(fcc::economy::Candidate{}.tieBreak())>;
+        const Loss worst{{numeric_limits<double>::infinity(),numeric_limits<double>::infinity(),INT_MAX},{}};
+        vector<Loss> best(cfg.islands,worst),prior=best,now=best;
         map<string,int> failures;
         for(int i=0;i<jobs;++i){
             auto& b=history[gen*jobs+i];
             int island=i%cfg.islands;
             attempts+=trials(b);valid+=int(b.reviewed.size());
-            if(cache[i].unfinished)++near[island];
+            expanded[island]+=b.expanded;
+            reviewed[island]+=int(b.reviewed.size());
+            // Use the preceding round as a common reference for all workers.
+            for(size_t id:b.reviewed)if(!observed.contains(id)){
+                discoveries[island].insert(id);
+                found.insert(id);
+            }
+            // Measure the work to open a second grouping. A fresh start
+            // needs room to reach that decision and sample the new layout.
+            for(auto& e:b.events)if(e.value("reason","")=="new mapping"){
+                opening[island]+=e.at("version").get<int>();
+                break;
+            }
+            if(!cache[i].unfinished.empty())++near[island];
+            if(b.refining)++refining[island];
             for(auto& e:b.events)if(e.contains("error")){
                 ++failures[e.at("error").get<string>()];
-                if(e.contains("routed")||e.contains("routing_rounds"))++routed[island];
+                int left=e.value("excess",-1);
+                if(left==0||(left>0&&left<=Congestion::repairable&&left<e.value("initial_excess",-1)))
+                    ++routed[island];
             }
         }
+        for(int i=0;i<cfg.islands;++i)fresh[i]=int(discoveries[i].size());
+        observed.insert(found.begin(),found.end());
         spent+=attempts;
         auto& row=rounds.emplace_back(J{{"round",gen+1},{"limits",limits},{"attempts",attempts},
-            {"verified",valid},{"failures",failures},{"reason",reason},{"elapsed_ms",micros(elapsed)/1000.}});
+            {"verified",valid},{"new_layouts",found.size()},{"new_by_island",fresh},{"modes",modes},
+            {"failures",failures},{"reason",reason},{"elapsed_ms",micros(elapsed)/1000.},
+            {"route_expansions",expanded},{"verified_by_island",reviewed},{"near_routes_by_island",routed},
+            {"refining_by_island",refining}});
+        if(!gen){
+            long long separate=0;
+            for(auto& b:pairedRows)separate+=b.expanded;
+            row["paired_route_expansions"]=separate;
+        }
         Finalists pool;
         vector<pair<int,const Solution*>> points;
         auto include=[&](const Batch& batch,int island){
@@ -48,14 +106,19 @@ struct Allocation {
                 points.emplace_back(island,&s);
             }
         };
-        for(int g=0;g<=gen;++g)for(int i=0;i<jobs;++i)include(history[g*jobs+i],i%cfg.islands);
+        for(int g=0;g<gen;++g)for(int i=0;i<jobs;++i)include(history[g*jobs+i],i%cfg.islands);
+        auto first=points.size();
+        for(int i=0;i<jobs;++i)include(history[gen*jobs+i],i%cfg.islands);
         for(auto& b:pairedRows)include(b,-1);
         int winner=-1;
         bool improved=false,same=false;
         if(!pool.options.empty()){
             auto selection=fcc::economy::select(pool.options);
             auto [island,chosen]=points[pool.ids[selection.winner]];
-            auto loss=[&](const Solution& s){return selection.balance.rank(s.value.bodyArea,s.value.effort,cfg.shapeLoss(s.metrics));};
+            auto loss=[&](const Solution& s){
+                return Loss{selection.balance.rank(s.value.bodyArea,s.value.effort,cfg.shapeLoss(s.metrics)),
+                            cfg.candidate(s.value,s.metrics).tieBreak()};
+            };
             // A new ideal can move every relative score. Reprice the
             // preceding winner against this round's identical reference.
             improved=!previous||pool.preference<cfg.preference(previous->metrics)||loss(*chosen)<loss(*previous);
@@ -63,52 +126,90 @@ struct Allocation {
             winner=island;
             for(auto id:pool.ids){
                 auto [owner,s]=points[id];
-                if(owner>=0)best[owner]=min(best[owner],loss(*s));
+                if(owner<0)continue;
+                auto& current=(id<first?prior:now)[owner];
+                current=min(current,loss(*s));
+                best[owner]=min(best[owner],current);
             }
-            closed=int(ranges::count_if(best,[&](auto& v){return v!=worst;}));
+            for(auto rank:selection.frontier){
+                auto id=pool.ids[rank];
+                int owner=points[id].first;
+                if(id>=first&&owner>=0)++front[owner];
+            }
+            row["frontier_by_island"]=front;
             same=ranges::all_of(best,[&](auto& v){return v==loss(*chosen);});
             row["best_area"]=chosen->value.bodyArea;
             row["best_bill"]=chosen->value.bill;
             row["best_variable_us"]=selection.balance.priced()?J(chosen->value.effort.us):J(nullptr);
         }
-        if(!cfg.budget||gen==cfg.rounds)return;
+        if(gen==cfg.rounds)return;
+        if(!cfg.budget){fill(limits.begin(),limits.end(),cfg.passes);return;}
         int available=cfg.budget-spent-paired;
         int cap=available/(cfg.rounds-gen);
         fill(limits.begin(),limits.end(),0);
-        bool easy=valid*2>=attempts&&!ranges::any_of(near,[](int n){return n>0;});
+        bool easy=attempts>0&&valid*2>=attempts&&ranges::max(near)==0&&ranges::max(refining)==0;
         if(!available||(cfg.feedback&&same&&easy&&gen>0&&!improved)){
             row["stop"]=available?fcc::tr("多个起点收敛且本轮无改善","Several starts converged with no improvement this round"):fcc::tr("预算用尽","Budget exhausted");
             return;
         }
         for(int i=0;i<cfg.islands;++i)limits[i]=cap/cfg.islands+int(i<cap%cfg.islands);
         reason=fcc::tr("继续检验分组与布线","Continue testing groups and routes");
-        if(!cfg.feedback)return;
-        int priority=-1;
-        if(ranges::max(near)>0){
-            priority=int(ranges::max_element(near)-near.begin());
-            reason=fcc::tr("优先补足已通过部分复核的分支样本","Prioritize samples for branches that passed some checks");
-        }else if(!closed&&ranges::max(routed)>0){
-            priority=int(ranges::max_element(routed)-routed.begin());
-            reason=fcc::tr("加深已接近布通的起点","Deepen the search around nearly routed layouts");
-        }else if(closed>1&&!same){
-            int other=int(ranges::max_element(best)-best.begin());
-            for(int i=other;i<jobs;i+=cfg.islands)cache[i].restart=true;
-            reason=fcc::tr("起点结果有差异，保留优胜布局并从新分组探索","Starts produced different results. Keep the best layout and explore new groups");
-        }else if(!closed&&!failures.empty()){
-            reason=fcc::tr("本轮没有通过的布局，重新选择分组和朝向","No layout passed this round. Try new groups and orientations");
-        }else if(improved&&winner>=0){
-            priority=winner;
-            reason=fcc::tr("优先细化本轮有改善的布局","Refine layouts that improved this round");
+        if(!cfg.feedback){fill(modes.begin(),modes.end(),"balance");return;}
+        // Give every island enough budget for a parent, independent
+        // samples and a new move. Only the remainder may change hands.
+        // A repeat can close a sample set, but buys no extra depth.
+        vector<int> progress(cfg.islands);
+        int deepen=0,broaden=0;
+        for(int i=0;i<cfg.islands;++i){
+            bool promising=winner==i||front[i]||(prior[i]!=worst&&now[i]<prior[i]);
+            bool resume=near[i]&&fresh[i];
+            bool repair=!reviewed[i]&&routed[i];
+            bool follow=resume||repair||(promising&&fresh[i]&&(refining[i]||improved));
+            bool restart=!follow&&winner!=i&&(!fresh[i]||!front[i]||same);
+            modes[i]=resume?"resume":repair?"repair":follow?"refine":restart?"explore":"balance";
+            deepen+=int(follow);broaden+=int(restart);
+            // The first round's new results, and subsequent *new* results,
+            // are compared at the same deterministic routing cost.
+            progress[i]=repair?routed[i]:fresh[i];
+            for(int j=i;j<jobs;j+=cfg.islands){
+                auto& w=cache[j];
+                w.deepen=follow;
+                if(restart&&w.unfinished.empty())w.restart=true;
+                if(resume&&!w.unfinished.empty())w.restart=true;
+            }
         }
-        // Keep a complete independent sample set on every other island.
-        if(priority>=0)for(int i=0;i<cfg.islands;++i)if(i!=priority){
-            int extra=max(0,limits[i]/2-cfg.samples);
-            limits[i]-=extra;limits[priority]+=extra;
+        if(deepen&&broaden)
+            reason=fcc::tr("延续有进展的起点，其余起点探索新分组","Refine productive starts and explore new groups elsewhere");
+        else if(deepen)
+            reason=fcc::tr("优先完成有新结果的分支与接近布通的布局","Continue branches with new layouts or nearly connected routes");
+        else if(broaden)
+            reason=fcc::tr("保留已验证结果，重新探索分组和朝向","Preserve verified layouts and explore new groups and orientations");
+        // Share surplus from exploration with promising starts. For jobs
+        // unrelated to measured progress, keep their independent samples.
+        int surplus=0;
+        vector<int> minimum(cfg.islands,cfg.samples+2);
+        for(int i=0;i<cfg.islands;++i)if(modes[i]=="explore")
+            minimum[i]=max(minimum[i],opening[i]+cfg.samples);
+        if(deepen)for(int i=0;i<cfg.islands;++i)if(modes[i]=="explore"){
+            int spare=max(0,limits[i]-minimum[i]);
+            limits[i]-=spare;surplus+=spare;
+        }
+        if(deepen)for(int i=0,ordinal=0;i<cfg.islands;++i)
+            if(modes[i]=="resume"||modes[i]=="repair"||modes[i]=="refine"){
+                limits[i]+=surplus/deepen+int(ordinal<surplus%deepen);
+                ++ordinal;
+            }
+        auto proposed=limits;
+        balanceRoutes(limits,expanded,progress,minimum);
+        if(limits!=proposed){
+            row["before_work_allocation"]=move(proposed);
+            reason+=fcc::tr(" · 按新布局和布线进展的寻路工作量调整",
+                            " · Adjusted for routing work per new layout or nearly connected route");
         }
     }
+    int budget()const{return cfg.budget?cfg.budget:cfg.passes*cfg.islands*(cfg.rounds+1);}
     J report()const{
-        return {{"budget",cfg.budget?cfg.budget:cfg.passes*cfg.islands*(cfg.rounds+1)},
-                {"paired_in_budget",bool(cfg.budget)},{"rounds",rounds}};
+        return {{"budget",budget()},{"paired_in_budget",true},{"rounds",rounds}};
     }
 };
 }

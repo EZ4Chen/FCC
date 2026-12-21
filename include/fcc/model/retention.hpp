@@ -30,7 +30,12 @@ struct Rule {
     // completed crafts. A multi-step cycle still needs its whole pipeline.
     std::string grower;
     int requested=0;
-    int automatic()const{return grower.empty()?std::max(first,working)+margin:margin;}
+    int automatic()const{
+        // A downstream batch is a flow requirement. Only a withdrawal
+        // inside the same circulation component can consume a return.
+        if(!returned)return 0;
+        return grower.empty()?std::max(first,working)+margin:margin;
+    }
     int protectedCycle()const{return std::max(cycle,working)+margin;}
     double fresh=0,back=0,feed=0,local=0,delivery=0;
     // Positive ports leave the shared inventory. Fresh supply must not
@@ -51,7 +56,7 @@ using Rules=std::map<std::string,Rule>;
 // Gross, per-craft withdrawal sizes determine the first batch. In contrast,
 // expected production and planned crafts determine transport demand. Never
 // subtract a return before sizing the two physical arms of a recycling step.
-inline Rules derive(const nlohmann::json& ir,const Loops& loops){
+inline Rules assess(const nlohmann::json& ir,const Loops& loops){
     Rules rules;
     std::map<std::string,double> first;
     for(auto& m:ir.at("modules")){
@@ -127,6 +132,16 @@ inline Rules derive(const nlohmann::json& ir,const Loops& loops){
             r.minimum=r.requested=ir.at("outlet_reserves").at(k).get<int>();
         ++it;
     }
+    return rules;
+}
+// The settings form also lists ordinary shared outlets so players can set
+// a reserve. Only active rules may allocate storage, ports and controls.
+inline Rules derive(const nlohmann::json& ir,const Loops& loops){
+    auto rules=assess(ir,loops);
+    std::erase_if(rules,[](const auto& entry){
+        const auto& r=entry.second;
+        return !r.returned&&!r.requested;
+    });
     return rules;
 }
 inline Rules derive(const nlohmann::json& ir){return derive(ir,circulation(ir));}

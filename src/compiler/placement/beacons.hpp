@@ -4,9 +4,9 @@
 namespace physical {
 // Origins are the top-left occupied tile, not blueprint centres. Two
 // rectangles must overlap strictly after expanding the tower by its radius.
-bool illuminates(Point q,const Beacon& b,Point origin,int size){
-    return q.x<origin.x+size+b.radius&&q.x+b.side+b.radius>origin.x&&
-           q.y<origin.y+size+b.radius&&q.y+b.side+b.radius>origin.y;
+inline bool illuminates(Point q,const Beacon& b,Point origin,Point extent){
+    return q.x<origin.x+extent.x+b.radius&&q.x+b.side+b.radius>origin.x&&
+           q.y<origin.y+extent.y+b.radius&&q.y+b.side+b.radius>origin.y;
 }
 
 // A forbidden footprint is local to a receiver, before floor rotation.
@@ -16,7 +16,7 @@ using BeaconExclusions=map<int,set<pair<int,int>>>;
 // A bank poses and rotates machines, inserters and their effect sources as
 // one unit. Its local solution is not a certificate for a placed factory.
 template<class Bank>
-bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed,const BeaconExclusions& avoid){
+inline bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed,const BeaconExclusions& avoid){
     if(p.beacons.empty())return true;
     const int n=int(bank.devices.size());
     vector<int> need;
@@ -34,7 +34,10 @@ bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed,cons
     auto mark=[&](Point q,int side){
         for(int y=0;y<side;++y)for(int x=0;x<side;++x)fixed.insert(q+Point{x,y});
     };
-    for(auto& [id,m]:bank.devices)mark(m.origin,p.module(id).size);
+    for(auto& [id,m]:bank.devices){
+        auto d=p.module(id).extent(m.turn);
+        for(int y=0;y<d.y;++y)for(int x=0;x<d.x;++x)fixed.insert(m.origin+Point{x,y});
+    }
     for(auto& a:bank.assets)mark(a.p,p.hw.side(a.name));
     for(auto& c:bank.charges)for(auto& a:c.equipment){
         mark(a.p,p.hw.side(a.name));
@@ -78,7 +81,7 @@ bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed,cons
             uint64_t hit=0;
             for(int i=0;i<n;++i){
                 auto& [id,m]=bank.devices[i];
-                if(!illuminates(q,b,m.origin,p.module(id).size))continue;
+                if(!illuminates(q,b,m.origin,p.module(id).extent(m.turn)))continue;
                 if(!avoid.empty()){
                     auto it=avoid.find(id);
                     auto d=q-m.origin;
@@ -176,7 +179,7 @@ bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed,cons
 // two pickups along their own machines, keeping the reach, flow, order
 // and lane unchanged. Global terminals and special-purpose arms stay put.
 template<class Bank>
-bool openFace(const Problem& p,Bank& b,int track,int side){
+inline bool openFace(const Problem& p,Bank& b,int track,int side){
     auto& t=b.tracks[track];
     if(t.dir<0||t.ordered||t.mate>=0||t.inletGroup>=0||t.underArms||t.taps.size()<4)return false;
     Point axis=delta[t.dir];
@@ -190,7 +193,8 @@ bool openFace(const Problem& p,Bank& b,int track,int side){
         Point at=(u.amount<0?arm.drop(p.hw):arm.pickup(p.hw))-it->second.origin;
         for(int k=0;;++k){
             Point step=axis*(k*sign),q=at+step;
-            if(min(q.x,q.y)<0||max(q.x,q.y)>=p.module(u.machine).size)break;
+            auto d=p.module(u.machine).extent(it->second.turn);
+            if(min(q.x,q.y)<0||q.x>=d.x||q.y>=d.y)break;
             if(k&&ranges::any_of(b.assets,[&](const Asset& a){return a.p==arm.p+step;}))continue;
             out.push_back(k*sign);
         }
@@ -223,7 +227,7 @@ bool openFace(const Problem& p,Bank& b,int track,int side){
 }
 
 template<class Bank>
-bool placeBeacons(const Problem& p,Bank& bank,const BeaconExclusions& avoid,bool align,int stripX=-1,bool mixed=false){
+inline bool placeBeacons(const Problem& p,Bank& bank,const BeaconExclusions& avoid,bool align,int stripX=-1,bool mixed=false){
     if(!mixed||!p.optimizeBeacons||stripX>=0||bank.devices.size()<4||!bank.direct.empty()||
        !bank.charges.empty()||!bank.deposits.empty())
         return coverBank(p,bank,align,stripX,mixed,avoid);
@@ -249,7 +253,7 @@ struct Field {
     int asset;
     vector<int> receivers;
 };
-vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,vector<Field>* fields=nullptr){
+inline vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,vector<Field>* fields=nullptr){
     vector<Module::Field> count(s.machines.size());
     // Prune by the actual placed X interval before testing rectangles.
     // This is also used on unsuccessful trials, before detailed routing.
@@ -277,7 +281,7 @@ vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,vector<F
             for(auto it=first;it!=byX.end()&&it->first<q.x+b.side+b.radius;++it){
                 int i=it->second;
                 auto& m=p.module(i);
-                if(!illuminates(q,b,s.machines[i].origin,m.size))continue;
+                if(!illuminates(q,b,s.machines[i].origin,m.extent(s.machines[i].turn)))continue;
                 // Import and measurement account for towers within one
                 // blueprint. A neighbour copy must not change its effects.
                 if(k||(!p.optimizeBeacons&&m.beacon!=a.beacon))throw Blocked(Conflict::Beacon,"beacon interference",-1,m.key);
@@ -292,7 +296,7 @@ vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,vector<F
     return count;
 }
 
-void checkBeacons(const Problem& p,const FactoryState& s){
+inline void checkBeacons(const Problem& p,const FactoryState& s){
     if(p.beacons.empty())return;
     auto count=beaconHits(p,s);
     for(int i=0;i<int(count.size());++i){
@@ -302,26 +306,167 @@ void checkBeacons(const Problem& p,const FactoryState& s){
     }
 }
 
-// Only row equipment exists here. Rebase its indices before any circuit,
-// port, startup chest or wire is assigned.
-void removeTowers(FactoryState& s,vector<int>& index){
+// Before routing, only row equipment and startup sites have asset IDs.
+// Track and machine IDs stay unchanged when the equipment is compacted.
+inline void removeTowers(FactoryState& s,vector<int>& index){
     int kept=0;
     for(int i=0;i<int(index.size());++i)if(index[i]>=0){
         if(i!=kept)s.assets[kept]=move(s.assets[i]);
         index[i]=kept++;
     }
     s.assets.resize(kept);
-    auto remap=[&](Tap& t){
-        for(int* id:{&t.arm,&t.chest,&t.buffer})if(*id>=0)*id=index.at(*id);
-    };
+    auto rebase=[&](int& id){if(id>=0)id=index.at(id);};
+    auto remap=[&](Tap& t){for(int* id:{&t.arm,&t.chest,&t.buffer,&t.relay,&t.sorted})rebase(*id);};
     for(auto& t:s.tracks)for(auto& u:t.taps)remap(u);
     for(auto& u:s.deposits)remap(u);
-    for(auto& d:s.direct)d.arm=index.at(d.arm);
+    for(auto& d:s.direct)rebase(d.arm);
+    for(auto& x:s.charges){rebase(x.arm);rebase(x.box);rebase(x.indicator);}
+    for(auto& x:s.sorters){rebase(x.box);rebase(x.relay);}
+    auto& c=s.collection;
+    for(auto& x:c.sources){rebase(x.belt);rebase(x.arm);}
+    for(auto& x:c.links){rebase(x.from);rebase(x.to);}
+    for(int& id:c.belts)rebase(id);
+    for(int& id:c.stages)rebase(id);
+    auto remapKeys=[&](auto& tab){
+        auto old=move(tab);tab.clear();
+        for(auto& [id,value]:old)tab.emplace(index.at(id),move(value));
+    };
+    remapKeys(c.filters);remapKeys(c.outlets);
+}
+
+// The installed rows know the machine poses and fixed transport cells.
+// Replace two disjoint, identical fields only if one footprint reproduces
+// their complete receiver set. The new layout still has to route and win.
+using SharedTower=array<int,4>; // two source assets and the offset from the first
+template<class Grid>
+inline optional<SharedTower> proposeSharedTower(const Problem& p,const FactoryState& s,Grid& fixed,
+                                        const FactoryState& installed,const BeaconExclusions& avoid){
+    vector<Field> fields;
+    beaconHits(p,s,&fields);
+    int widest=0;
+    for(auto& m:p.modules)widest=max(widest,m.size);
+    ranges::sort(fields,{},[&](auto& f){return s.assets[f.asset].p;});
+    for(auto q:s.serviceStrip)fixed.wall.at(fixed.index(q))=1;
+    vector<bool> used(fixed.n);
+    for(auto& a:installed.assets){
+        int side=p.hw.side(a.name);
+        for(int x=0;x<side;++x)for(int y=0;y<side;++y)used[fixed.index(a.p+Point{x,y})]=true;
+        if(a.branchSide)used[fixed.index(a.other())]=true;
+        if(p.hw.twoTiles(a.name))used[fixed.index(secondCell(a.p,a.dir))]=true;
+    }
+    // A single local move lets the router diagnose its effect in isolation.
+    // Minimise disruption of the actual routed plant before using free space.
+    pair<int,int> least{INT_MAX,INT_MAX};
+    optional<SharedTower> best;
+    for(size_t i=0;i<fields.size();++i){
+        auto& left=fields[i];
+        auto& a=s.assets[left.asset];
+        auto& b=p.beacons.at(a.beacon);
+        int reach=b.side+b.radius-1,span=2*(reach+widest+b.radius-1);
+        for(size_t j=i+1;j<fields.size();++j){
+            auto& right=fields[j];
+            auto& z=s.assets[right.asset];
+            if(z.p.x-a.p.x>span)break;
+            if(a.beacon!=z.beacon||abs(a.p.y-z.p.y)>span)continue;
+            Point lo{},hi{s.width-b.side,s.height-b.side};
+            set<int> receivers;
+            auto intersect=[&](int id){
+                if(avoid.contains(id)||!receivers.insert(id).second)return false;
+                Point q=s.machines[id].origin;
+                int d=p.module(id).size+b.radius-1;
+                lo={max(lo.x,q.x-reach),max(lo.y,q.y-reach)};
+                hi={min(hi.x,q.x+d),min(hi.y,q.y+d)};
+                return lo.x<=hi.x&&lo.y<=hi.y;
+            };
+            if(!ranges::all_of(left.receivers,intersect)||!ranges::all_of(right.receivers,intersect))continue;
+            auto inside=[&](Point d){return min(d.x,d.y)>=0&&max(d.x,d.y)<b.side;};
+            for(int x=lo.x;x<=hi.x;++x)for(int y=lo.y;y<=hi.y;++y){
+                Point q{x,y};
+                int added=0,displaced=0;
+                bool clear=true;
+                for(int u=0;u<b.side&&clear;++u)for(int v=0;v<b.side;++v){
+                    auto cell=q+Point{u,v};
+                    if(inside(cell-a.p)||inside(cell-z.p))continue;
+                    if(fixed.wall[fixed.index(cell)])clear=false;
+                    displaced+=used[fixed.index(cell)];
+                    ++added;
+                }
+                if(!clear||pair{displaced,added}>=least)continue;
+                for(int id=0;id<int(s.machines.size());++id){
+                    auto& m=p.module(id);
+                    if(!m.thermal&&!m.maturation&&illuminates(q,b,s.machines[id].origin,m.extent(s.machines[id].turn))&&
+                       !receivers.contains(id)){clear=false;break;}
+                }
+                if(clear){
+                    least={displaced,added};
+                    best=SharedTower{left.asset,right.asset,x-a.p.x,y-a.p.y};
+                }
+            }
+        }
+    }
+    return best;
+}
+
+inline void shareTowerSite(const Problem& p,FactoryState& s,SharedTower move){
+    auto [a,z,dx,dy]=move;
+    if(a==z||min(a,z)<0||max(a,z)>=int(s.assets.size())||s.assets[a].beacon<0||
+       s.assets[a].beacon!=s.assets[z].beacon||dx< -s.width||dx>s.width||dy< -s.height||dy>s.height)
+        throw Blocked(Conflict::Beacon,"beacon pair unavailable");
+    int side=p.beacons.at(s.assets[a].beacon).side;
+    auto q=s.assets[a].p+Point{dx,dy};
+    if(min(q.x,q.y)<0||q.x>s.width-side||q.y>s.height-side)
+        throw Blocked(Conflict::Beacon,"beacon outside site");
+    auto original=beaconHits(p,s);
+    s.assets[a].p=q;
+    vector<int> index(s.assets.size());
+    index[z]=-1;
+    removeTowers(s,index);
+    if(beaconHits(p,s)!=original)throw Blocked(Conflict::Beacon,"beacon coverage");
+}
+
+// The field is known only after packing. A faster receiver may need a
+// second hand on the very same track. Keep the inlet, work and total
+// withdrawal fixed. Never turn a shared or metered tap into two jobs.
+inline bool sharePickup(const Problem& p,FactoryState& s,Track& t,int index,const Asset& hand){
+    auto tap=t.taps[index];
+    if(t.ordered||t.mate>=0||t.intakeOrder||t.underArms||t.separateInlet||t.separateOutlet||
+       tap.across>=0||tap.relay>=0||tap.buffer>=0||tap.chest>=0||hand.stack||hand.stroke.active()||
+       (hand.dir%2==t.dir%2)||p.hw.at(hand.name).full)return false;
+    auto& device=s.machines[tap.machine];
+    Point extent=p.module(tap.machine).extent(device.turn);
+    Point end=tap.amount<0?hand.drop(p.hw):hand.pickup(p.hw);
+    for(int sign:{1,-1}){
+        Point shift=delta[t.dir]*sign;
+        Point inside=end+shift-device.origin;
+        if(inside.x<0||inside.y<0||inside.x>=extent.x||inside.y>=extent.y)continue;
+        auto extra=hand;
+        extra.p=extra.p+shift;
+        auto occupied=[&](Point q){
+            for(auto& a:s.assets){
+                auto d=q-a.p;
+                if(min(d.x,d.y)>=0&&max(d.x,d.y)<p.hw.side(a.name))return true;
+            }
+            for(auto& other:s.tracks)
+                if(ranges::find(other.taps,q,&Tap::p)!=other.taps.end()||
+                   ranges::find(other.manifold,q)!=other.manifold.end())return true;
+            return false;
+        };
+        if(occupied(extra.p)||occupied(tap.p+shift))continue;
+        s.assets[tap.arm]=hand;
+        tap.amount*=.5;
+        t.taps[index].amount=tap.amount;
+        tap.arm=int(s.assets.size());
+        tap.p=tap.p+shift;
+        s.assets.push_back(move(extra));
+        t.taps.insert(t.taps.begin()+index+(sign>0),tap);
+        return true;
+    }
+    return false;
 }
 
 // Resolve cross-row contacts before scheduling. Extra speed is capacity,
 // never additional material demand. Each tap retains its assigned workload.
-void bindBeacons(const Problem& p,FactoryState& s){
+inline void bindBeacons(const Problem& p,FactoryState& s){
     if(!p.optimizeBeacons)return checkBeacons(p,s);
     vector<Field> fields;
     auto count=beaconHits(p,s,&fields);
@@ -359,15 +504,23 @@ void bindBeacons(const Problem& p,FactoryState& s){
         machine.actual=m.effect(count[i]);
         changed[i]=true;
     }
-    for(auto& t:s.tracks)if(t.dir>=0)for(auto& tap:t.taps){
+    for(auto& t:s.tracks)if(t.dir>=0)for(int j=0;j<int(t.taps.size());++j){
+        auto& tap=t.taps[j];
         if(tap.machine<0||tap.arm<0||!changed[tap.machine])continue;
         auto& arm=s.assets.at(tap.arm);
         double peak=peakRate(p,s,tap);
-        if(arm.armRate(p.hw,false,t.key)+eps>=peak)continue;
+        bool intake=t.mate<0&&tap.amount<0&&p.boundary.at(t.key)>0;
+        if(arm.movingRate(p.hw,t.key,intake?p.maxTier:p.hw.count(),intake)+eps>=peak)continue;
         if(t.mate>=0||p.hw.at(arm.name).full)throw Blocked(Conflict::Capacity,"shared arm capacity",t.group,t.key);
-        auto choices=receiverArms(p,p.module(tap.machine),arm,t.key);
+        auto choices=receiverArms(p,p.module(tap.machine),arm,t.key,intake);
         auto it=ranges::find_if(choices,[&](auto& v){return v.first+eps>=peak;});
-        if(it==choices.end())throw Blocked(Conflict::Capacity,"mixed coverage arm capacity",t.group,t.key);
+        if(it==choices.end()){
+            auto best=ranges::max_element(choices,{},&pair<double,Asset>::first);
+            if(best->first*2+eps>=peak&&sharePickup(p,s,t,j,best->second)){++j;continue;}
+            Blocked failure(Conflict::Capacity,"mixed coverage arm capacity",t.group,t.key);
+            failure.requiredRate=peak;failure.availableRate=best->first;
+            throw failure;
+        }
         arm=move(it->second);
     }
 }

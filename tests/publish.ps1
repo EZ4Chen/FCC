@@ -56,7 +56,7 @@ foreach ($mode in 'denied','insecure','unconfirmed','timeout') {
         throw "Unexpected failure handling for $mode."
     }
 }
-if ((Test-FccRelease ([pscustomobject]@{version='1.2.3-test';release='1.2.3'}) 'win-x64') -or
-    (Test-FccRelease ([pscustomobject]@{version='1.2.3';release='1.2.3'}) 'cpu-dev')) {
-    throw 'A development build was eligible for publication.'
+if ((Test-FccRelease ([pscustomobject]@{version='1.2.3-test';release='1.2.3';commit='test'})) -or
+    (Test-FccRelease ([pscustomobject]@{version='1.2.3';release='1.2.3';commit=''}))) {
+    throw 'A development or unversioned build was eligible for publication.'
 }
