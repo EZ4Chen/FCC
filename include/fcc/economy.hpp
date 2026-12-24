@@ -58,6 +58,7 @@ inline Rank withDelivery(Rank score,double lag,double fulfillment){
 }
 // Compare closed layouts with the same hard logistics obligations.
 // Shape loss is a dimensionless fraction of the preferred outline.
+struct Candidate;
 struct Balance {
     int area=0;
     Micros cost=0;
@@ -76,16 +77,9 @@ struct Balance {
     // One item is the smallest meaningful reference when direct
     // transfer reduces the in-flight ideal below a single unit.
     double delayLoss(double items)const{return (items-holding)/std::max(1.,holding);}
-    Rank rank(int a,const Effort& work,double shape=0,double items=0,double lost=0)const{
-        double space=double(a-area)/area;
-        double labor=priced()?double(work.us-cost)/cost:0.;
-        double delay=delayLoss(items);
-        // The lost rate has already been divided by nominal demand.
-        // Zero exposure is meaningful and needs no artificial denominator.
-        double risk=lost-exposure;
-        return {std::max({space,labor,shape,risk}),space+labor+shape+risk,a,delay};
-    }
-    Json report(int a,const Effort& work,double shape=0,double items=0,double lost=0)const;
+    Rank rank(const Candidate&)const;
+    Rank deliveryBase(const Candidate&,const Candidate& initial)const;
+    Json report(const Candidate&)const;
 };
 // Only used between equal economic, operating and shape scores. Measure the routes
 // on the installed grid, independent of how the search constructed them.
@@ -110,9 +104,34 @@ struct Candidate {
     RouteOrder routes{};
     int infrastructure=0;
     double holding=0,exposure=0;
+    // Fixed production machines are common to all layouts. Include them
+    // when their count is itself a decision.
+    int installations()const{return infrastructure+towers+machines;}
     bool serviceAtMost(const Candidate& v)const{return shape<=v.shape&&holding<=v.holding&&exposure<=v.exposure;}
+    bool atMost(const Candidate& v,bool priced)const{
+        return body<=v.body&&serviceAtMost(v)&&(!priced||effort.us<=v.effort.us);
+    }
     auto tieBreak()const{return std::tuple{routes,towers,machines,occupied};}
 };
+inline Rank Balance::rank(const Candidate& v)const{
+    const double space=double(v.body-area)/area;
+    const double build=priced()?double(v.effort.us-cost)/cost:0.;
+    const double risk=v.exposure-exposure;
+    return {std::max({space,build,v.shape,risk}),space+build+v.shape+risk,v.body,delayLoss(v.holding)};
+}
+// Delivery compares the extra work of improving on an already selected
+// installation. Unpriced devices have no exchange rate against land.
+// Measure the incremental placements here, never in layout generation.
+inline Rank Balance::deliveryBase(const Candidate& v,const Candidate& initial)const{
+    auto score=rank(v);
+    if(!priced()){
+        const int ref=initial.installations();
+        const double extra=double(std::max(0,v.installations()-ref))/std::max(1,ref);
+        std::get<0>(score)=std::max(std::get<0>(score),extra);
+        std::get<1>(score)+=extra;
+    }
+    return score;
+}
 struct Selection {
     Balance balance;
     size_t winner=0;

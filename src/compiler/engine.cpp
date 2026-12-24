@@ -709,7 +709,7 @@ J dispatch(J request,SearchObserver observer,fcc::assessment::timing::Observatio
     Problem p(production,hardware,placement.value("buffer",""));
     placement.erase("buffer");
     p.guidance=guide;
-    fcc::assessment::timing::Observations single{observer.progress?observer.progress->stop:stop_token{},{0,1}};
+    fcc::assessment::timing::Observations single{observer.progress?observer.progress->stop:stop_token{},{}};
     auto response=replay(p,placement,observations?observations:&single);
     if(resize){
         response["machines"]=move(production.at("modules"));

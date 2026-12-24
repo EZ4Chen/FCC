@@ -55,7 +55,7 @@ struct Allocation {
         vector<int> opening(cfg.islands);
         vector<set<size_t>> discoveries(cfg.islands);
         set<size_t> found;
-        using Loss=pair<decltype(fcc::economy::Balance{}.rank(1,{})),decltype(fcc::economy::Candidate{}.tieBreak())>;
+        using Loss=pair<fcc::economy::Rank,decltype(fcc::economy::Candidate{}.tieBreak())>;
         const Loss worst{{numeric_limits<double>::infinity(),numeric_limits<double>::infinity(),INT_MAX,0.},{}};
         vector<Loss> best(cfg.islands,worst),prior=best,now=best;
         map<string,int> failures;
@@ -116,9 +116,8 @@ struct Allocation {
             auto selection=fcc::economy::select(pool.options);
             auto [island,chosen]=points[pool.ids[selection.winner]];
             auto loss=[&](const Solution& s){
-                return Loss{selection.balance.rank(s.value.bodyArea,s.value.effort,cfg.shapeLoss(s.metrics),
-                                                   fcc::economy::holding(s.metrics),fcc::economy::exposure(s.metrics)),
-                            cfg.candidate(s.value,s.metrics).tieBreak()};
+                auto candidate=cfg.candidate(s.value,s.metrics);
+                return Loss{selection.balance.rank(candidate),candidate.tieBreak()};
             };
             // A new ideal can move every relative score. Reprice the
             // preceding winner against this round's identical reference.

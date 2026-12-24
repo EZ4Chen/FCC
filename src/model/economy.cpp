@@ -368,8 +368,11 @@ Json Book::describe(const Json& entities,size_t fixed,const Json& changes)const{
             {"raw",total.usage.raw},{"sources",move(sources)},{"processes",total.usage.steps},
             {"total_us",total.effort.us},{"variable_us",layout.effort.us},{"sizing_saved_us",saving}};
 }
-Json Balance::report(int a,const Effort& work,double shape,double items,double lost)const{
-    auto loss=get<0>(rank(a,work,shape,items,lost));
+Json Balance::report(const Candidate& v)const{
+    auto a=v.body;
+    auto& work=v.effort;
+    auto shape=v.shape,items=v.holding,lost=v.exposure;
+    auto loss=get<0>(rank(v));
     Json result={{"min_body_area",area},{"min_variable_us",priced()?Json(cost):Json(nullptr)},
             {"comparable",comparable},{"area_loss",double(a-area)/area},
             {"cost_loss",priced()?Json(double(work.us-cost)/cost):Json(nullptr)},{"shape_loss",shape},{"max_loss",loss}};
@@ -435,15 +438,13 @@ Selection select(const vector<Candidate>& options,vector<size_t>* admissible){
     if(admissible)*admissible=order;
     auto& balance=result.balance;
     // A missing price removes the cost axis, not the other trade-offs.
-    // In particular a compact installation can remain a useful parent
-    // even if a different layout wins on in-flight stock.
     if(!balance.priced())stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
         auto key=[](const auto& v){return tuple{v.body,v.shape,v.holding,v.exposure,!v.effort.unknown.empty(),v.tieBreak()};};
         return key(options[a])<key(options[b]);
     });
     auto rank=[&](size_t id){
         auto& v=options[id];
-        return tuple{balance.rank(v.body,v.effort,v.shape,v.holding,v.exposure),
+        return tuple{balance.rank(v),
                      !balance.priced()&&!v.effort.unknown.empty(),v.tieBreak()};
     };
     for(auto id:order){
@@ -451,7 +452,7 @@ Selection select(const vector<Candidate>& options,vector<size_t>* admissible){
         // Area order is monotone. A smaller plant dominates this one
         // only if its bill and its shape deviation are also no worse.
         if(ranges::any_of(result.frontier,[&](auto i){
-            return (!balance.priced()||options[i].effort.us<=v.effort.us)&&options[i].serviceAtMost(v);
+            return options[i].atMost(v,balance.priced());
         }))continue;
         if(result.frontier.empty()||rank(id)<rank(result.winner))result.winner=id;
         result.frontier.push_back(id);

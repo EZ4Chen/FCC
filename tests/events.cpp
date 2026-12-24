@@ -103,6 +103,9 @@ void directBatch(){
           "repeated the same contact evaluation");
     p.stops[hand].take[0].hand=3;
     check(observations.inspect(p)!=baseline&&observations.runs==2,"a different hand reused stale timing");
+    p.tasks[0].rate=.5;
+    observations.inspect(p);
+    check(observations.runs==3,"identical entities with a different load reused stale timing");
 }
 void compareRisks(){
     J a={{"seed",1},{"seconds",60},{"trials",3},{"steady",2},{"truncated",false},{"blocked",0},

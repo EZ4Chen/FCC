@@ -55,7 +55,8 @@ struct Window {
 // windows are shared at standard intensity, scaled down with the trial
 // allowance. A cheap observation leaves more work for other contenders.
 struct EventBudget {
-    size_t limit,used=0,estimate=0;
+    size_t limit=Window{}.events,used=0,estimate=0;
+    EventBudget()=default;
     EventBudget(size_t trials,size_t standard):
         limit(Window{}.events+2*Window{}.events*min(trials,standard)/standard){}
     size_t next()const{

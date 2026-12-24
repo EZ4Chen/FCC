@@ -73,6 +73,28 @@ void balance(){
         }
         expect(withDelivery(a,0.,1.2)==a,"excess supply subsidized an unrelated loss");
     }
+    {
+        // No price book: extra physical work cannot be free. A small
+        // increase can still win when it prevents a larger shortage.
+        Candidate compact{80,{},80,0},longer=compact;
+        compact.infrastructure=20;
+        longer.infrastructure=30;
+        auto fit=select({compact,longer}).balance;
+        expect(!fit.priced()&&fit.report(longer).at("cost_loss").is_null()&&
+               fit.rank(compact)==fit.rank(longer),"fabricated extraction price");
+        auto base=withDelivery(fit.deliveryBase(compact,compact),0.,.75);
+        expect(base<withDelivery(fit.deliveryBase(longer,compact),0.,1.),"discarded unpriced construction burden");
+        longer.infrastructure=21;
+        expect(base>withDelivery(fit.deliveryBase(longer,compact),0.,1.),"froze a more reliable alternative");
+        Candidate wider=compact;
+        wider.body=88;wider.infrastructure=10;
+        expect(select({wider,compact}).winner==1&&fit.deliveryBase(wider,compact)==fit.rank(wider),
+               "extra land was treated as a free way to save devices");
+        compact.effort.us=200;longer.effort.us=100;
+        auto priced=select({compact,longer});
+        expect(priced.winner==1&&priced.balance.deliveryBase(longer,compact)==priced.balance.rank(longer),
+               "counted placements twice with comparable prices");
+    }
     std::vector<Candidate> points;
     for(auto [area,bill]:std::vector<std::pair<int,int>>{
         {6314,14013},{6474,13838},{6636,13429},{6720,13092},{7098,12376},{7100,12221},{7200,12051}})
