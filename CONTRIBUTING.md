@@ -15,7 +15,13 @@
 3. 修改游戏协议或设置时，在两端确认相同的计划和设置产生一致的结果。版本检查要覆盖配套构建和发布号相同的另一构建。
 4. 检查 `git diff --check` 和 `git status --short`。构建输出留在 `build/`，不提交依赖缓存、二进制包或本机路径。
 
-发现问题可以直接开 [Issue](https://github.com/EZ4Chen/FCC/issues)。提供版本、操作步骤、预期结果和实际结果。报告建议先在本机查看并去掉无关内容。
+## 分支与验收
+
+以 [EZ4Chen/FCC 的 main](https://github.com/EZ4Chen/FCC/tree/main) 为已验收基线。仓库同时连接多个远端时，先核对仓库地址和跟踪分支。新任务从这一基线建立短期分支。已有任务在自己的工作树继续，开始前用 `git worktree list` 和 `git status -sb` 核对位置与改动。
+
+玩家反馈、需要协调或留待以后处理的问题可开 [Issue](https://github.com/EZ4Chen/FCC/issues)，附上版本、复现步骤、预期和实际结果。小改动可以直接做。每个独立任务用一个 [PR](.github/pull_request_template.md) 汇总改动、验证结果和未测范围。提交前移除私有快照、路径与密钥。
+
+[PR 检查](.github/workflows/check.yml) 在 Linux 上构建 CPU 后端，运行 Mod 和通信测试、算法单测与固定规划回归。验收后再合入主分支，发布另行决定。结束分支前先核实改动已进入目标历史，工作树无未提交和未跟踪的成果。FactoryBench 独立开发，FCC 只维护采集、请求、进程与报告复核。
 
 ## 固定历史回归
 
@@ -41,7 +47,7 @@
 
 ## 三平台构建与复核
 
-[本地工作流定义](.github/workflows/build.yml)仅允许手动触发，权限为仓库只读。它只生成构建产物。正式发布仍需单独执行。Windows 的 `win-x64` 包含 CUDA，Linux 在 Ubuntu 22.04 上用 GCC 14 构建，macOS 使用 [Xcode](https://developer.apple.com/xcode/cpp/) 和 Ninja 同时构建两种架构。两种 Mac 分别运行同一份解压后的应用。每个平台的测试只读取仓库内的固定规划，使用临时用户目录与回环端口。
+[三平台完整工作流](.github/workflows/build.yml)仅允许手动触发，权限为仓库只读。它只生成构建产物。正式发布仍需单独执行。Windows 的 `win-x64` 包含 CUDA，Linux 在 Ubuntu 22.04 上用 GCC 14 构建，macOS 使用 [Xcode](https://developer.apple.com/xcode/cpp/) 和 Ninja 同时构建两种架构。两种 Mac 分别运行同一份解压后的应用。每个平台的测试只读取仓库内的固定规划，使用临时用户目录与回环端口。
 
 1. 用同一提交生成一次 Mod。正式构建需要对应标签，内部联测使用未标记的提交。将输出目录的三个文件复制到各机的 `build/artifacts/mod/`，用 `-DFCC_MOD_BUNDLE:PATH=<本机 build/artifacts/mod 的绝对路径>` 配置对应预设。执行 README 的构建、CTest 和 CPack 命令。打包目录为 `build/artifacts/<预设>/`。
 2. 在各自系统运行 `python -B tests/packages.py --stage <预设>`，写入清单、回归记录与可重放设计。交换各预设目录下的压缩包、校验文件与 JSON，保持目录结构。macOS 使用相同的 `macos-universal` 目录。
