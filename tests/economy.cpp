@@ -62,6 +62,17 @@ void quote(){
     throw std::runtime_error("an uninstalled device appeared in equipment savings");
 }
 void balance(){
+    {
+        // The current best arrival can change when another candidate is observed.
+        Rank a{.1,.15,100},b{.12,.14,102},c{.6,.7,95};
+        const auto upper=withDelivery(a,.2,.85);
+        expect(b<upper&&c>upper,"a possible improvement was excluded or a proven loss was competitive");
+        for(double reference:{0.,.03,.1,.2}){
+            auto score=withDelivery(a,.2-reference,.85);
+            expect(a<=score&&score<=upper,"invalid bound after a faster observation");
+        }
+        expect(withDelivery(a,0.,1.2)==a,"excess supply subsidized an unrelated loss");
+    }
     std::vector<Candidate> points;
     for(auto [area,bill]:std::vector<std::pair<int,int>>{
         {6314,14013},{6474,13838},{6636,13429},{6720,13092},{7098,12376},{7100,12221},{7200,12051}})

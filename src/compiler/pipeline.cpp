@@ -22,9 +22,8 @@ double firstWave(const J& row){
     auto& t=topology.at("timing");
     return t.at("complete")==true?t.at("max_first_seconds").get<double>():0.;
 }
-// Compare the economic recommendation, earliest service of all orders,
-// and the tightest synchronization of inputs. A feedback proposal can
-// fill any slot, but its origin is not evidence of better service.
+// Forecast times order tied proposals. Neither a forecast nor static
+// Pareto dominance proves that another layout delivers at least as well.
 // Timing is a preference only; it never invalidates an admissible layout.
 template<class Rebuild>
 void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,const vector<size_t>& admissible,
@@ -35,18 +34,12 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
         auto& v=options[i];
         return balance.rank(v.body,v.effort,v.shape,v.holding,v.exposure);
     };
-    vector<size_t> shortlist{chosen};
-    auto offer=[&](auto score){
-        optional<size_t> best;
-        for(auto i:admissible){
-            if(!firstWave(*rows[i]))continue;
-            if(!best||score(i)<score(*best))best=i;
-        }
-        if(best&&ranges::find(shortlist,*best)==shortlist.end())shortlist.push_back(*best);
-    };
     auto skew=[&](size_t i){return rows[i]->at("topology").at("timing").at("max_join_wait_seconds").get<double>();};
-    offer([&](size_t i){return tuple{firstWave(*rows[i]),skew(i),cost(i)};});
-    offer([&](size_t i){return tuple{skew(i),firstWave(*rows[i]),cost(i)};});
+    vector<size_t> shortlist{chosen};
+    for(auto i:admissible)if(i!=chosen&&firstWave(*rows[i]))shortlist.push_back(i);
+    stable_sort(shortlist.begin()+1,shortlist.end(),[&](size_t a,size_t b){
+        return tuple{cost(a),firstWave(*rows[a]),skew(a)}<tuple{cost(b),firstWave(*rows[b]),skew(b)};
+    });
     struct Observation {
         size_t id;
         double first,full,limited,recovery;
@@ -56,7 +49,18 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     double fastest=numeric_limits<double>::infinity();
     const auto& observation=next.summary.at("delivery_timing");
     const double horizon=observation.at("warmup_seconds").get<double>()+observation.at("window_seconds").get<double>();
+    auto score=[&](const Observation& row,double reference){
+        return economy::withDelivery(cost(row.id),(row.first-reference)/horizon,
+                                     min({row.full,row.limited,row.recovery}));
+    };
+    optional<economy::Rank> upper;
+    size_t bounded=0,deferred=0,duplicates=0,probes=0;
+    set<string> placements;
     for(auto id:shortlist){
+        if(upper&&cost(id)>*upper){++bounded;continue;}
+        if(!placements.insert(rows[id]->at("placement").dump()).second){++duplicates;continue;}
+        if(probes>=3){++deferred;continue;}
+        ++probes;
         Result candidate;
         if(id!=chosen)candidate=rebuild(*rows[id]);
         auto& summary=id==chosen?next.summary:candidate.summary;
@@ -69,6 +73,8 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
         examined.push_back({id,first,t.at("nominal").at("minimum_fulfillment"),
                              t.at("limited").at("minimum_fulfillment"),t.at("recovery").back().at("minimum_fulfillment"),
                              move(candidate)});
+        auto limit=score(examined.back(),0.);
+        if(!upper||limit<*upper)upper=limit;
     }
     if(examined.empty())return;
     // Same minimax regret as the economic choice. A slowest delivery
@@ -77,14 +83,9 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     // A startup delay of dt with order rate q represents q*dt units
     // missed out of q*horizon. Dividing by the fastest arrival instead
     // can make a short delay cost more than losing the entire order.
-    auto rank=[&](const Observation& row){
-        auto [peak,sum,area]=cost(row.id);
-        double lag=(row.first-fastest)/horizon;
-        double loss=1.-min({row.full,row.limited,row.recovery});
-        return tuple{max({peak,lag,loss}),sum+lag+loss,area};
-    };
+    auto rank=[&](const Observation& row){return score(row,fastest);};
     auto best=ranges::min_element(examined,{},rank);
-    J report={{"changed",best->id!=chosen}};
+    J report={{"changed",best->id!=chosen},{"bounded",bounded},{"deferred",deferred},{"duplicates",duplicates}};
     for(auto& row:examined){
         auto& summary=row.id==chosen?next.summary:row.sample.summary;
         report["compared"].push_back({{"sig",summary.at("sig")},{"area",options[row.id].body},

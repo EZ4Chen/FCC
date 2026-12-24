@@ -44,6 +44,16 @@ public:
     Json describe(const Json& entities,size_t fixed,const Json& changes=Json::array())const;
 };
 
+using Rank=std::tuple<double,double,int>;
+// Both penalties are nonnegative. For any common first-delivery reference
+// in [0, first], the static score bounds the result from below and the
+// score with a zero reference bounds it from above, including tie breaks.
+inline Rank withDelivery(Rank score,double lag,double fulfillment){
+    const double loss=std::max(0.,1.-fulfillment);
+    std::get<0>(score)=std::max({std::get<0>(score),lag,loss});
+    std::get<1>(score)+=lag+loss;
+    return score;
+}
 // Compare closed layouts with the same hard logistics obligations.
 // Shape loss is a dimensionless fraction of the preferred outline.
 struct Balance {
@@ -64,7 +74,7 @@ struct Balance {
     // One item is the smallest meaningful reference when direct
     // transfer reduces the in-flight ideal below a single unit.
     double delayLoss(double items)const{return (items-holding)/std::max(1.,holding);}
-    auto rank(int a,const Effort& work,double shape=0,double items=0,double lost=0)const{
+    Rank rank(int a,const Effort& work,double shape=0,double items=0,double lost=0)const{
         double space=double(a-area)/area;
         double labor=priced()?double(work.us-cost)/cost:0.;
         double delay=delayLoss(items);
