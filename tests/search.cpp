@@ -13,6 +13,16 @@ Result run(const J& ir){
     auto plan=compiler.prepare(ir);
     Progress progress{[](auto){},[](bool,int){},{}};
     auto result=compiler.compile(plan,plan.form.at("settings"),"static",progress);
+    if(result.summary.contains("delivery_selection")){
+        auto& comparison=result.summary.at("delivery_selection");
+        auto& baseline=comparison.at("compared").front().at("nominal");
+        auto& full=result.summary.at("delivery_timing").at("nominal").at("minimum_fulfillment");
+        ensure(baseline==comparison.at("baseline_nominal")&&full>=baseline,
+               "a supply perturbation displaced a better nominal delivery");
+        for(auto& row:comparison.at("compared"))
+            ensure(row.at("preserves_nominal")==bool(row.at("nominal")>=baseline),
+                   "reported nominal qualification disagrees with the observation");
+    }
     for(auto key:{"attempts","feasible_seen","unique_layouts","valid","paired_attempts","paired_valid","local_variants",
                   "branches","equipment_limited","route_splits","route_cut_checks","route_cut_expansions","diagnostics"})
         ensure(result.summary.at("profile").at(key)==result.profile.at(key),"service lost search evidence");

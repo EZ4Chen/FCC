@@ -6,6 +6,7 @@
 #include "emit/blueprint.hpp"
 #include "assessment/events.hpp"
 #include "assessment/timing.hpp"
+#include "assessment/delivery_order.hpp"
 #include "physical.hpp"
 #include <format>
 
@@ -17,14 +18,7 @@ void screen(Result& r,const Progress& progress){
     auto routes=assessment::measuredRoutes(ir,r.layout);
     r.summary["simulation"]=assessment::simulate(ir,r.layout,routes,progress.stop);
 }
-auto forecastOrder(const J& row){
-    const auto& topology=row.at("topology");
-    if(!topology.contains("timing"))return tuple{true,0.,0.};
-    auto& t=topology.at("timing");
-    return tuple{t.at("complete")!=true,t.at("max_first_seconds").get<double>(),
-                 t.at("max_join_wait_seconds").get<double>()};
-}
-// Forecast times order tied proposals. Neither a forecast nor static
+// Forecasts only schedule comparisons. Neither a forecast nor static
 // Pareto dominance proves that another layout delivers at least as well.
 // Timing is a preference only; it never invalidates an admissible layout.
 template<class Rebuild>
@@ -33,6 +27,7 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
                      const assessment::timing::EventBudget& budget,Rebuild rebuild){
     if(!next.summary.contains("delivery_timing")||next.summary.at("delivery_timing").at("truncated")==true)return;
     const auto& initial=options[chosen];
+    using assessment::timing::forecastOrder;
     auto cost=[&](size_t i){return balance.deliveryBase(options[i],initial);};
     vector<size_t> shortlist{chosen};
     for(auto i:admissible)if(i!=chosen)shortlist.push_back(i);
@@ -47,6 +42,9 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     vector<Observation> examined;
     double fastest=numeric_limits<double>::infinity();
     const auto& observation=next.summary.at("delivery_timing");
+    // Stress and recovery are hypothetical. A change to the economic
+    // recommendation must preserve its worst output under actual demand.
+    const double nominal=observation.at("nominal").at("minimum_fulfillment");
     const double horizon=observation.at("warmup_seconds").get<double>()+observation.at("window_seconds").get<double>();
     auto score=[&](const Observation& row,double reference){
         return economy::withDelivery(cost(row.id),(row.first-reference)/horizon,
@@ -58,7 +56,9 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     // Entity/wire signatures do not include assigned loads. Only identical
     // decisions can skip replay. Observations checks the full timing model.
     set<string> placements;
-    for(auto id:shortlist){
+    assessment::timing::DeliveryOrder order(rows,shortlist);
+    while(auto scheduled=order.next(budget.next()!=0)){
+        auto id=*scheduled;
         if(upper&&cost(id)>*upper){++bounded;continue;}
         if(!placements.insert(rows[id]->at("placement").dump()).second){++duplicates;continue;}
         if(id!=chosen&&!budget.next()){++deferred;continue;}
@@ -76,9 +76,12 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
         double first=0,end=t.at("warmup_seconds").get<double>()+t.at("window_seconds").get<double>();
         for(auto& [_,d]:t.at("nominal").at("deliveries").items())first=max(first,d.value("first_seconds",end));
         fastest=min(fastest,first);
+        order.record(id);
         examined.push_back({id,first,t.at("nominal").at("minimum_fulfillment"),
                              t.at("limited").at("minimum_fulfillment"),t.at("recovery").back().at("minimum_fulfillment"),
                              move(candidate)});
+        // An ineligible challenger cannot establish a bound for later ones.
+        if(examined.back().full<nominal)continue;
         auto limit=score(examined.back(),0.);
         if(!upper||limit<*upper)upper=limit;
     }
@@ -90,18 +93,22 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     // missed out of q*horizon. Dividing by the fastest arrival instead
     // can make a short delay cost more than losing the entire order.
     auto rank=[&](const Observation& row){return score(row,fastest);};
-    auto best=ranges::min_element(examined,{},rank);
+    auto best=ranges::min_element(examined,{},[&](const Observation& row){
+        return pair{row.full<nominal,rank(row)};
+    });
     J report={{"changed",best->id!=chosen},{"bounded",bounded},{"deferred",deferred},{"duplicates",duplicates},
-              {"fastest_observed_seconds",fastest},
+              {"fastest_observed_seconds",fastest},{"baseline_nominal",nominal},
               {"nominal_cuts",move(nominalCuts)},{"truncated",truncated},{"event_budget",budget.limit},{"events",budget.used}};
     if(!balance.priced())report["baseline_placements"]=initial.installations();
     for(auto& row:examined){
         auto& summary=row.id==chosen?next.summary:row.sample.summary;
         auto& topo=rows[row.id]->at("topology");
         report["compared"].push_back({{"sig",summary.at("sig")},{"area",options[row.id].body},
+            {"takeoffs",topo.at("takeoffs")},{"internal_belts",topo.at("internal_belts")},
             {"max_join_wait_seconds",topo.contains("timing")?topo.at("timing").at("max_join_wait_seconds"):J(nullptr)},
             {"from_feedback",rows[row.id]->contains("runtime_of")},
-            {"last_first_seconds",row.first},{"nominal",row.full},{"limited",row.limited},
+            {"last_first_seconds",row.first},{"nominal",row.full},{"preserves_nominal",row.full>=nominal},
+            {"limited",row.limited},
             {"recovered",row.recovery},{"max_loss",get<0>(rank(row))}});
         if(!balance.priced())report["compared"].back()["placements"]=options[row.id].installations();
     }

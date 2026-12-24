@@ -1,11 +1,35 @@
 #include "assessment/events.hpp"
 #include "assessment/timing.hpp"
+#include "assessment/delivery_order.hpp"
 #include <iostream>
 
 namespace {
 using namespace fcc;
 using namespace fcc::assessment;
 void check(bool ok,const char* message){if(!ok)throw runtime_error(message);}
+void deliveryOrder(){
+    auto row=[](double start,double join,int forks){
+        return J{{"placement",J::object()},{"topology",{{"direct",0},{"internal_belts",1},
+            {"trunks",forks>0?1:0},{"takeoffs",forks},{"timing",{{"complete",true},
+            {"max_first_seconds",start},{"max_join_wait_seconds",join}}}}}};
+    };
+    auto a=row(12,7,0),b=row(10,6,0),c=row(9,5,0),d=row(12,6,1),e=row(11,4,1),f=row(6,8,0);
+    f["placement"]["internal_stations"]={{"material",{{1,2},{3,4}}}};
+    const vector<const J*> rows{&a,&b,&c,&d,&e,&f};
+    const vector<size_t> ids{0,1,2,3,4,5};
+    timing::DeliveryOrder order(rows,ids);
+    for(size_t id:{0,1,4,2,5,3}){
+        check(order.next(true)==id,"lost a competitive cost or a distinct supply structure");
+        order.record(id);
+    }
+    check(!order.next(true),"evaluated a scheduled candidate twice");
+    e["topology"]["timing"]["complete"]=false;
+    timing::DeliveryOrder incomplete(rows,ids);
+    for(size_t id:{0,1,5,2,3,4}){
+        check(incomplete.next(true)==id,"an unknown forecast was treated as a gain or an exclusion");
+        incomplete.record(id);
+    }
+}
 void firstWave(){
     {
         timing::EventBudget small(40,128),standard(128,128);
@@ -211,6 +235,6 @@ void unloadDuringIdle(){
 }
 }
 int main(){
-    try{firstWave();simultaneousFlow();directBatch();compareRisks();exercise();protectedSeed();unloadDuringIdle();return 0;}
+    try{deliveryOrder();firstWave();simultaneousFlow();directBatch();compareRisks();exercise();protectedSeed();unloadDuringIdle();return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
