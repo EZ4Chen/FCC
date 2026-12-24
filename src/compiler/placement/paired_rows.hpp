@@ -281,7 +281,7 @@ struct PairedRows {
     }
 };
 
-J replayPaired(const Problem& p,const J& placement,optional<fcc::assessment::timing::Observation> observe={}){
+J replayPaired(const Problem& p,const J& placement,fcc::assessment::timing::Observations* observe=nullptr){
     PairedRows rows(p);
     int tier=placement.at("tier"),phase=placement.at("phase");
     bool spaced=placement.value("service_strips",false);

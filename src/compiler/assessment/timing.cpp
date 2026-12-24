@@ -201,4 +201,22 @@ J Plant::evaluate(Window w,stop_token cancel,double upper)const{
     }
     return result;
 }
+J Observations::inspect(Plant plant){
+    for(auto& [prior,evidence]:completed)if(plant==prior){
+        ++hits;
+        return evidence;
+    }
+    Window window;
+    window.events=work.next();
+    if(!window.events)return {};
+    auto start=Clock::now();
+    auto result=plant.evaluate(window,cancel,upper);
+    milliseconds+=elapsed(start);
+    if(result.is_null())return {};
+    ++runs;
+    bool full=result.at("truncated")==false&&!result.contains("nominal_loss_bound");
+    work.account(result.at("events").get<size_t>(),full);
+    if(full)completed.emplace_back(move(plant),result);
+    return result;
+}
 }

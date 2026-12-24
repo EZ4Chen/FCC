@@ -58,7 +58,7 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     optional<economy::Rank> upper;
     size_t bounded=0,deferred=0,duplicates=0,truncated=0;
     J nominalCuts=J::array();
-    set<string> placements;
+    set<string> placements,signatures;
     for(auto id:shortlist){
         if(upper&&cost(id)>*upper){++bounded;continue;}
         if(!placements.insert(rows[id]->at("placement").dump()).second){++duplicates;continue;}
@@ -66,6 +66,7 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
         Result candidate;
         if(id!=chosen)candidate=rebuild(*rows[id],get<0>(*upper));
         auto& summary=id==chosen?next.summary:candidate.summary;
+        if(!signatures.insert(str(summary.at("sig"))).second){++duplicates;continue;}
         if(!summary.contains("delivery_timing"))continue;
         auto& t=summary.at("delivery_timing");
         if(t.at("truncated")==true){++truncated;continue;}
@@ -106,14 +107,12 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
 }
 }
 J invokePhysical(const J& ir,const J& devices,const J& opt,bool placement,const Progress* progress,
-                 optional<size_t> contactLimit,double contactUpper){
+                 assessment::timing::Observations* observations){
     if(progress)checkStop(progress->stop);
     J request={{"production",ir},{"hardware",devices},{"locale",tr("zh","en")}};
-    if(contactLimit)request["contact_limit"]=*contactLimit;
-    if(contactUpper<1.)request["contact_upper"]=contactUpper;
     if(placement)request["placement"]=opt;
     else{request["config"]=opt;request["profile"]=true;}
-    auto result=J::parse(runPhysical(request.dump(),progress));
+    auto result=J::parse(runPhysical(request.dump(),progress,observations));
     if(progress)checkStop(progress->stop);
     return result;
 }
@@ -440,19 +439,11 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     }
     if(progress.reviewing)progress.reviewing();
     progress.stage(fcc::tr("整厂静态复核","Verifying the whole factory"));
-    assessment::timing::EventBudget contacts(search.at("allocation").at("budget").get<size_t>(),standardSearchTrials);
-    double contactMs=0;
-    size_t contactRuns=0;
+    assessment::timing::Observations contacts{progress.stop,{search.at("allocation").at("budget").get<size_t>(),standardSearchTrials}};
     auto rebuild=[&](const J& row,double upper=1.){
         const auto& placement=row.at("placement");
-        auto replay=invokePhysical(ir,profile,placement,true,&progress,contacts.next(),upper);
-        auto& metrics=replay.at("metrics");
-        if(metrics.contains("delivery_timing")){
-            auto& t=metrics.at("delivery_timing");
-            contacts.account(t.at("events").get<size_t>(),t.at("truncated")==false&&!t.contains("nominal_loss_bound"));
-            contactMs+=replay.at("contact_ms").get<double>();
-            ++contactRuns;
-        }
+        contacts.upper=upper;
+        auto replay=invokePhysical(ir,profile,placement,true,&progress,&contacts);
         for(auto k:{"area","bill","variable_us","unpriced_key","purchases","sizing","width","height","body_area","body_span","body_origin","occupied","material_span","topology"})
             ensure(replay.at("metrics").at(k)==row.at(k),fcc::tr("重放与入选方案不一致","Replay differs from the selected candidate"));
         if(row.contains("layout"))ensure(row.at("layout")==replay.at("layout"),fcc::tr("重放实体或物流分配不符","Replayed entities or material allocations differ"));
@@ -486,7 +477,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         }
         screen(next,progress);
         if(seen.empty()&&!next.summary.contains("simulation")&&config.at("feedback")==true){
-            compareDelivery(next,chosen,candidates,admissible,options,choice.balance,contacts,rebuild);
+            compareDelivery(next,chosen,candidates,admissible,options,choice.balance,contacts.work,rebuild);
             if(next.summary.contains("delivery_selection"))for(auto& e:search.at("trace")){
                 auto& selection=next.summary["delivery_selection"];
                 if(e.contains("runtime_feedback"))selection["feedback"]=e.at("runtime_feedback");
@@ -552,8 +543,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     result.report["elapsed_ms"]=elapsed(phase);
     result.frontier=move(points);
     result.profile=search.at("profile");
-    if(contactRuns){
-        result.profile["contact_work"]={{"events",contacts.used},{"budget",contacts.limit},{"runs",contactRuns},{"ms",contactMs}};
+    if(contacts.runs){
+        result.profile["contact_work"]={{"events",contacts.work.used},{"budget",contacts.work.limit},
+            {"runs",contacts.runs},{"hits",contacts.hits},{"ms",contacts.milliseconds}};
         result.summary["profile"]["contact_work"]=result.profile.at("contact_work");
     }
     result.profile.update(J{{"native_ms",nativeMs},{"total_ms",elapsed(start)},{"valid",search.at("valid")},

@@ -96,6 +96,13 @@ void directBatch(){
     auto cut=p.evaluate(window,{},gap/2.);
     check(gap>0&&cut.at("nominal_loss_bound")==gap&&cut.at("events")<complete.at("events")&&
           !cut.contains("recovery")&&p.evaluate(window,{},gap)==complete,"nominal cut lost a tie or invented recovery");
+    timing::Observations observations{{},{128,128}};
+    auto baseline=observations.inspect(p);
+    auto work=observations.work.used;
+    check(observations.inspect(p)==baseline&&observations.work.used==work&&observations.hits==1,
+          "repeated the same contact evaluation");
+    p.stops[hand].take[0].hand=3;
+    check(observations.inspect(p)!=baseline&&observations.runs==2,"a different hand reused stale timing");
 }
 void compareRisks(){
     J a={{"seed",1},{"seconds",60},{"trials",3},{"steady",2},{"truncated",false},{"blocked",0},

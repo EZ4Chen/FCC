@@ -36,7 +36,7 @@ Trial evaluate(const Problem& p,Draft& d,int variant,int version,SearchWork* wor
     trial.value=score(p,s);
     return trial;
 }
-J replay(const Problem& p,const J& placement,optional<fcc::assessment::timing::Observation> observe={}){
+J replay(const Problem& p,const J& placement,fcc::assessment::timing::Observations* observe=nullptr){
     if(placement.contains("paired_rows"))return replayPaired(p,placement,observe);
     if(placement.contains("chains"))return replayFit(p,placement,observe);
     require(!p.inventory,"stock delivery needs a bounded site");
@@ -666,7 +666,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     return report;
 }
 // Each message owns its IR, search state, CUDA workspaces and verification.
-J dispatch(J request,SearchObserver observer){
+J dispatch(J request,SearchObserver observer,fcc::assessment::timing::Observations* observations){
     fcc::LanguageScope locale(fcc::clientLanguage(request.value("locale","")));
     auto& production=request.at("production");
     bool resize=!production.value("fixed_machines",true);
@@ -709,13 +709,8 @@ J dispatch(J request,SearchObserver observer){
     Problem p(production,hardware,placement.value("buffer",""));
     placement.erase("buffer");
     p.guidance=guide;
-    fcc::assessment::timing::Observation probe{observer.progress?observer.progress->stop:stop_token{}};
-    probe.limit=request.value("contact_limit",probe.limit);
-    probe.upper=request.value("contact_upper",probe.upper);
-    double contactMs=0.;
-    if(request.contains("contact_limit"))probe.milliseconds=&contactMs;
-    auto response=replay(p,placement,probe);
-    if(probe.milliseconds)response["contact_ms"]=contactMs;
+    fcc::assessment::timing::Observations single{observer.progress?observer.progress->stop:stop_token{},{0,1}};
+    auto response=replay(p,placement,observations?observations:&single);
     if(resize){
         response["machines"]=move(production.at("modules"));
         response["nets"]=move(production.at("nets"));
@@ -732,9 +727,9 @@ bool cudaAvailable() noexcept {
 #endif
 }
 
-string runPhysical(string_view request,const Progress* progress){
+string runPhysical(string_view request,const Progress* progress,assessment::timing::Observations* observations){
     try{
-        return physical::dispatch(J::parse(request),{progress}).dump();
+        return physical::dispatch(J::parse(request),{progress},observations).dump();
     }catch(const Cancelled&){throw;}
     catch(const exception& e){
         throw invalid_argument(e.what());

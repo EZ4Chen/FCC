@@ -11,6 +11,7 @@ struct Port {
     int hand=1,arm=-1;
     int debit=-1;
     vector<int> pulse;
+    bool operator==(const Port&)const=default;
 };
 struct Stop {
     string key;
@@ -21,13 +22,18 @@ struct Stop {
     bool overflow=false;
     vector<int> readers,stock;
     bool direct=false;
+    bool operator==(const Stop&)const=default;
 };
 struct Task {
     double cycle,rate;
     map<string,double> inputs,outputs;
     bool clocked=false;
+    bool operator==(const Task&)const=default;
 };
-struct Meter {int part,total,ceiling,watermark;};
+struct Meter {
+    int part,total,ceiling,watermark;
+    bool operator==(const Meter&)const=default;
+};
 struct Frame {
     double at=0;
     map<string,double> supplied,delivered,first;
@@ -44,12 +50,6 @@ struct Trace {
 struct Window {
     double warmup=300,seconds=120,fraction=2./3.;
     size_t events=1000000;
-};
-struct Observation {
-    stop_token cancel;
-    size_t limit=Window{}.events;
-    double upper=1.;
-    double* milliseconds=nullptr;
 };
 // A full first observation is always reserved. The old two alternative
 // windows are shared at standard intensity, scaled down with the trial
@@ -71,6 +71,7 @@ struct Plant {
     vector<Task> tasks;
     vector<Stop> stops;
     vector<Meter> meters;
+    bool operator==(const Plant&)const=default;
     int add(string key,int parent,double transit,double capacity){
         int id=int(stops.size());
         if(parent>=0)stops.at(parent).next.push_back(id);
@@ -81,5 +82,15 @@ struct Plant {
     // Cumulative sample times, with one input multiplier per interval.
     Trace run(const vector<pair<double,double>>& phases,size_t budget,stop_token cancel={})const;
     J evaluate(Window window={},stop_token cancel={},double upper=1.)const;
+};
+// One synchronous comparison. Equality includes every contact, direction,
+// machine load and control reader. A verification starts a fresh run.
+struct Observations {
+    stop_token cancel;
+    EventBudget work;
+    double upper=1.,milliseconds=0.;
+    size_t runs=0,hits=0;
+    vector<pair<Plant,J>> completed;
+    J inspect(Plant plant);
 };
 }

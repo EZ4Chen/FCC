@@ -181,12 +181,6 @@ struct ProductionTiming {
         stop.put.push_back({flow.from,flow.rate});
         stop.take.push_back({flow.to,flow.rate,swing,p.hw.hand(p.hw.at(a.name),flow.key),arm});
     }
-    J observe(fcc::assessment::timing::Observation probe)const{
-        if(!covered||!probe.limit)return {};
-        fcc::assessment::timing::Window window;
-        window.events=min(probe.limit,window.events);
-        return plant.evaluate(window,probe.cancel,probe.upper);
-    }
 };
 
 // Little's law for the installed solid flows. For a mixed stream the

@@ -257,7 +257,7 @@ inline J transportMetrics(const Problem& p,const FactoryState& s){
             {"infrastructure",int(s.assets.size())-towerCount(p,s)}};
 }
 inline J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,TransportDemand* demand=nullptr,
-               vector<double>* traffic=nullptr,optional<fcc::assessment::timing::Observation> observe={}){
+               vector<double>* traffic=nullptr,fcc::assessment::timing::Observations* observe=nullptr){
     Timer elapsed(work?&work->review:nullptr);
     TransportDemand local;
     if(!demand)demand=&local;
@@ -299,13 +299,9 @@ inline J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,Transpor
         for(auto& c:t.s.circuits)if(!c.fluid)cost.measure(p,t.s,c);
         for(auto& d:t.s.direct)cost.direct(p,t.s,d.flow,d.arm);
         cost.report(topology);
-        if(observe){
-            auto start=fcc::Clock::now();
-            auto evidence=cost.timing.observe(*observe);
-            if(!evidence.is_null()){
-                if(observe->milliseconds)*observe->milliseconds=fcc::elapsed(start);
-                result["delivery_timing"]=move(evidence);
-            }
+        if(observe&&cost.timing.covered){
+            auto evidence=observe->inspect(move(cost.timing.plant));
+            if(!evidence.is_null())result["delivery_timing"]=move(evidence);
         }
     }
     for(auto& [key,failure]:audit.hydraulic){
@@ -903,7 +899,7 @@ struct Arrangement {
     }
 };
 
-inline J replayFit(const Problem& p,const J& placement,optional<fcc::assessment::timing::Observation> observe={}){
+inline J replayFit(const Problem& p,const J& placement,fcc::assessment::timing::Observations* observe=nullptr){
     Arrangement d;
     d.depth=placement.at("depth");d.variant=placement.at("variant");d.effort=placement.at("effort");
     d.gap=placement.at("gap");d.opposed=placement.at("opposed");
