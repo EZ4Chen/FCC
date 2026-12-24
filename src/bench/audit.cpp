@@ -309,6 +309,20 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         }
     }
     set<int> fixtures;
+    // Verify the exported label itself, including fluid ports. Membership in
+    // an entity family cannot certify that the correct signal was written.
+    for(const auto& port:layout.at("ports"))if(port.contains("marker_id")){
+        int id=number(port.at("marker_id"),1,int(entities.size()),"marker_id");
+        const auto& label=entities.at(id-1);
+        const auto& sections=label.at("control_behavior").at("sections").at("sections");
+        const auto& filters=sections.at(0).at("filters");
+        const auto& signal=filters.at(0);
+        ensure(port.at("role")=="input"&&markers.contains(str(label.at("name")))&&
+               sections.size()==1&&filters.size()==1&&signal.at("name")==port.at("item")&&
+               signal.value("type","item")==port.value("material_type","item")&&
+               signal.value("quality","normal")==port.value("quality","normal")&&signal.at("count")==1,
+               fcc::tr("入口标识与实际物料不符 ","Input marker does not match its material: ")+str(port.at("item")));
+    }
     for(auto& port:layout.at("ports"))if(port.at("role")=="input"&&port.value("material_type","item")=="item"){
         int id=stoi(str(port.at("entity_id"))),end=mouths.at(id);
         auto& a=entities.at(id-1);auto& b=entities.at(end-1);
@@ -327,7 +341,6 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         }
         int label=port.at("marker_id");
         ensure(a.at("type")=="input"&&b.at("type")=="output"&&a.at("name")==b.at("name")&&
-               markers.contains(str(entities.at(label-1).at("name")))&&
                fixtures.insert(id).second&&fixtures.insert(end).second&&fixtures.insert(label).second,
                fcc::tr("物品入口组件与路径不一致","Item inlet components do not match the routes"));
     }

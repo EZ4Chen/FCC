@@ -1,7 +1,7 @@
 local Locale=require("scripts.locale")
 -- A single outstanding page per request. All session and transfer data is
 -- runtime-local, so loading a save cannot resume an obsolete server session.
-local T={version=1,port=18433,page_size=3584}
+local T={version=1,setting="factorycc-backend-port",defaultPort=18433,page_size=3584}
 local MAX_BYTES=16*1024*1024
 local RETRY_TICKS=20
 local ATTEMPTS=6  -- Initial send plus five retries
@@ -21,7 +21,7 @@ local function checksum(data)
 end
 
 local function transmit(r)
-  helpers.send_udp(T.port,r.wire,r.player)
+  helpers.send_udp(r.port,r.wire,r.player)
   r.deadline=game.ticks_played+RETRY_TICKS
   r.attempts=r.attempts+1
 end
@@ -46,7 +46,7 @@ local function send(r)
   r.attempts=0
   transmit(r)
 end
-function T.stage(index,body,page_size)
+function T.stage(index,body,page_size,port)
   page_size=page_size or T.page_size
   local tr=Locale.text(index)
   storage.cc_request=(storage.cc_request or 0)+1
@@ -55,7 +55,7 @@ function T.stage(index,body,page_size)
   if #raw>64*1024*1024 then error(tr("请求超出本机编译服务的传输上限。","Request exceeds the local compiler's transfer limit."),0) end
   local payload=helpers.encode_string(raw)
   if not payload or #payload>MAX_BYTES then error(tr("请求超出本机编译服务的传输上限。","Request exceeds the local compiler's transfer limit."),0) end
-  return {id=id,player=index,locale=Locale.code(index),
+  return {id=id,player=index,locale=Locale.code(index),port=port,
     operation=body.op,payload=payload,checksum=checksum(payload),page=1,page_size=page_size,pages=math.ceil(#payload/page_size)}
 end
 function T.begin(session,r)
@@ -72,7 +72,7 @@ end
 -- wait. The UDP server learned this socket from recvfrom during hello.
 function T.bind(c,port,id)
   local tr=Locale.text(c.index)
-  if type(port)~="number" or port%1~=0 or port<1 or port>65535 or port==T.port then
+  if type(port)~="number" or port%1~=0 or port<1 or port>65535 or port==c.port then
     error(tr("无法确认游戏接收端口，请检查本机后端版本。","Cannot confirm the game's listening port. Check the backend version."),0)
   end
   c.game_port=port
@@ -91,7 +91,8 @@ function T.poll(r)
   local tr=Locale.text(r.player)
   if game.ticks_played>=r.deadline then
     if r.attempts>=ATTEMPTS then
-      return {ok=false,kind="timeout",error=tr("后端未响应。请启动本机 FactoryCC 后端，再重试连接。游戏启动选项需包含 --enable-lua-udp 18434。","No response. Start the local FactoryCC backend and retry. Include --enable-lua-udp 18434 in the game launch options.")}
+      return {ok=false,kind="timeout",error=tr("本机 UDP ","Local UDP ")..r.port..
+        tr(" 未响应。请单独启动 FactoryCC 并核对后端端口。游戏启动参数只开启游戏端口。"," did not reply. Start FactoryCC separately and check its port. The launch option only opens Factorio's port.")}
     end
     transmit(r)
   end
@@ -102,7 +103,7 @@ local function invalid(r)
   return {ok=false,kind="protocol",error=tr("本机编译服务的响应不完整或校验失败。","The local compiler response is incomplete or failed its checksum.")}
 end
 function T.receive(r,event)
-  if event.source_port~=T.port or event.player_index~=r.player or #event.payload>4096 then return end
+  if event.source_port~=r.port or event.player_index~=r.player or #event.payload>4096 then return end
   local p=helpers.json_to_table(event.payload)
   if type(p)~="table" or p.request~=r.id or p.player~=r.player or p.session~=r.session then return end
   if p.error then return {ok=false,kind=p.kind,error=p.error} end

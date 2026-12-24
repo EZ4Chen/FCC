@@ -522,6 +522,7 @@ struct Board {
             // This makes a collision with an arm or another row independent
             // of which track happened to be visited first.
             Point last=conflicts&&t.mate<0&&!t.ordered?t.taps.back().p:t.end();
+            if(t.mate>=0)last=t.lastPickup(s.tracks)+delta[t.dir];
             set<Point> below;
             for(int j=1;j<int(t.taps.size());++j){
                 Point a=t.taps[j-1].p,z=t.taps[j].p;

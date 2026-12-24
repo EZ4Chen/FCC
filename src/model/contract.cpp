@@ -250,13 +250,11 @@ void validate(const J& ir){
         bool heating=positive(loads.at("heating"),"heating",true)>0;
         ensure(heating==cold&&(heating||heat>0)&&ir.contains("hardware")&&ir.at("hardware").contains("heat"),
                fcc::tr("热量与场地不符或缺少热管原型，请重新采集","Heat demand and surface disagree or pipe data is missing. Capture the plan again."));
-        auto& pipe=ir.at("hardware").at("heat");
-        ensure(!str(pipe.at("pipe")).empty()&&pipe.at("loads").is_object()&&
-               (!cold||(!pipe.at("loads").empty()&&number(pipe.at("radius"),1,16,"heat-pipe")>0))&&
-               positive(pipe.at("capacity"),"heat-pipe")>0&&positive(pipe.at("maximum"),"heat-pipe")>0,
-               fcc::tr("无效的热管原型","Invalid heat pipe prototype"));
-        positive(pipe.at("gradient"),"heat-pipe",true);
-        for(auto& [key,q]:pipe.at("loads").items())positive(q,key);
+        auto& heatingLoads=ir.at("hardware").at("heat").at("loads");
+        ensure((heatingLoads.is_object()&&(!cold||!heatingLoads.empty()))||
+               (!cold&&heatingLoads.is_array()&&heatingLoads.empty()),
+               fcc::tr("无效的防冻热负荷","Invalid entity heating loads"));
+        for(auto& [key,q]:heatingLoads.items())positive(q,key);
     }else ensure(!cold,fcc::tr("该地面需要防冻热量数据，请重新采集","This surface needs heating data. Capture the plan again."));
     if(ir.contains("eligible_planets")){
         const auto& eligible=ir.at("eligible_planets");
@@ -661,11 +659,7 @@ static J graphSize(const J& ir){
             {"machines",machines},{"machine_limit",machineLimit},{"machine_ports",ports},{"machine_area",area}};
 }
 void resolveQualities(J& ir){MaterialGrades(ir).assign(ir);}
-J prepareForm(const J& ir,const Catalog& catalog){
-    J form=catalog.describe(ir),settings=J::object();
-    MaterialGrades(ir).describe(form,ir);
-    for(auto& m:ir.at("modules"))for(auto& pin:m.at("ports"))
-        if(pin.contains("qualities"))form["quality_sorting"]=true;
+static void describeArms(J& form){
     // Describe the actual set, including research configurations with
     // non-contiguous rings. "reach" is still the prototype default.
     for(auto& arm:form.at("options").at("arms"))if(arm.contains("vectors")){
@@ -684,6 +678,32 @@ J prepareForm(const J& ir,const Catalog& catalog){
         }
         arm["adjustment"]=range+fcc::tr(" 格 · "," tiles · ")+to_string(points)+fcc::tr(" 个格点"," grid points");
     }
+}
+J prepareForm(const J& ir,const Catalog& catalog){
+    J form=catalog.describe(ir),settings=J::object();
+    describeArms(form);
+    // Share a catalogue across planets with the same placement constraints.
+    // The compiler rebuilds it from the snapshot when the target changes.
+    if(ir.contains("eligible_planets")&&ir.at("eligible_planets").size()>1){
+        map<vector<string>,vector<string>> locations;
+        for(auto& w:ir.at("eligible_planets")){
+            auto world=str(w);
+            vector<string> restricted;
+            for(auto& [name,v]:ir.at("hardware").at("items").items())
+                if(v.contains("worlds")&&(!v.at("worlds").contains(world)||v.at("worlds").at(world)!=true))
+                    restricted.push_back(name);
+            locations[restricted].push_back(world);
+        }
+        for(auto& [_,worlds]:locations)if(ranges::find(worlds,str(ir.at("planet")))==worlds.end()){
+            auto profile=catalog.describe(ir,worlds.front());
+            describeArms(profile);
+            profile["worlds"]=worlds;
+            form["device_profiles"].push_back(move(profile));
+        }
+    }
+    MaterialGrades(ir).describe(form,ir);
+    for(auto& m:ir.at("modules"))for(auto& pin:m.at("ports"))
+        if(pin.contains("qualities"))form["quality_sorting"]=true;
     form["graph"]=graphSize(ir);
     if(ir.contains("eligible_planets"))form["eligible_planets"]=ir.at("eligible_planets");
     if(ir.contains("objectives"))form["objectives"]=ir.at("objectives");

@@ -368,13 +368,22 @@ Json Book::describe(const Json& entities,size_t fixed,const Json& changes)const{
             {"raw",total.usage.raw},{"sources",move(sources)},{"processes",total.usage.steps},
             {"total_us",total.effort.us},{"variable_us",layout.effort.us},{"sizing_saved_us",saving}};
 }
-Json Balance::report(int a,const Effort& work,double shape)const{
-    auto [loss,total,_]=rank(a,work,shape);
-    return {{"min_body_area",area},{"min_variable_us",priced()?Json(cost):Json(nullptr)},
+Json Balance::report(int a,const Effort& work,double shape,double items,double lost)const{
+    auto [loss,total,_]=rank(a,work,shape,items,lost);
+    Json result={{"min_body_area",area},{"min_variable_us",priced()?Json(cost):Json(nullptr)},
             {"comparable",comparable},{"area_loss",double(a-area)/area},
             {"cost_loss",priced()?Json(double(work.us-cost)/cost):Json(nullptr)},{"shape_loss",shape},{"max_loss",loss}};
+    if(exposure||lost){
+        result["min_exposure_fraction"]=exposure;
+        result["exposure_loss"]=lost-exposure;
+    }
+    if(holding||items){
+        result["min_holding_items"]=holding;
+        result["holding_loss"]=delayLoss(items);
+    }
+    return result;
 }
-Selection select(const vector<Candidate>& options){
+Selection select(const vector<Candidate>& options,vector<size_t>* admissible){
     check(!options.empty(),fcc::tr("没有可供比较的完整布局","No complete layouts to compare"));
     Selection result;
     vector<size_t> order(options.size());
@@ -391,7 +400,7 @@ Selection select(const vector<Candidate>& options){
             auto& v=options[id];
             return ranges::any_of(options,[&](auto& other){
                 return other.machines<=v.machines&&other.towers<=v.towers&&
-                       other.infrastructure<=v.infrastructure&&
+                       other.infrastructure<=v.infrastructure&&other.serviceAtMost(v)&&
                        (other.machines<v.machines||other.towers<v.towers);
             });
         });
@@ -402,11 +411,11 @@ Selection select(const vector<Candidate>& options){
         if(v.effort.purchases.empty()||(v.effort.unknown.empty()&&v.effort.us))return false;
         return ranges::any_of(eligible,[&](size_t other){
             auto& w=options[other];
-            return w.body<=v.body&&w.shape<=v.shape&&w.effort.fewerPremium(v.effort);
+            return w.body<=v.body&&w.serviceAtMost(v)&&w.effort.fewerPremium(v.effort);
         });
     });
     stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
-        auto key=[](auto& v){return tuple{v.body,v.effort.us,v.shape,!v.effort.unknown.empty(),v.tieBreak()};};
+        auto key=[](auto& v){return tuple{v.body,v.effort.us,v.shape,v.holding,v.exposure,!v.effort.unknown.empty(),v.tieBreak()};};
         return key(options[a])<key(options[b]);
     });
     // The known subtotal of an incomplete bill is a lower bound. When a
@@ -417,29 +426,30 @@ Selection select(const vector<Candidate>& options){
         auto& v=options[id];
         if(v.effort.unknown.empty())full.push_back(id);
         else if(ranges::any_of(full,[&](auto i){
-            return options[i].effort.us<=v.effort.us&&options[i].shape<=v.shape;
+            return options[i].effort.us<=v.effort.us&&options[i].serviceAtMost(v);
         }))return true;
-        result.balance.include(v.body,v.effort);
+        result.balance.include(v.body,v.effort,v.holding,v.exposure);
         return false;
     });
+    if(admissible)*admissible=order;
     auto& balance=result.balance;
     if(!balance.priced()){
         // Unknown purchases can never win by artificially lowering the
         // subtotal. Shape and occupied space are still measurable.
         result.winner=*ranges::min_element(order,{},[&](size_t id){
             auto& v=options[id];
-            return tuple{balance.rank(v.body,v.effort,v.shape),!v.effort.unknown.empty(),v.tieBreak()};
+            return tuple{balance.rank(v.body,v.effort,v.shape,v.holding,v.exposure),!v.effort.unknown.empty(),v.tieBreak()};
         });
         result.frontier.push_back(result.winner);
         return result;
     }
-    auto rank=[&](size_t id){auto& v=options[id];return pair{balance.rank(v.body,v.effort,v.shape),v.tieBreak()};};
+    auto rank=[&](size_t id){auto& v=options[id];return pair{balance.rank(v.body,v.effort,v.shape,v.holding,v.exposure),v.tieBreak()};};
     for(auto id:order){
         auto& v=options[id];
         // Area order is monotone. A smaller plant dominates this one
         // only if its bill and its shape deviation are also no worse.
         if(ranges::any_of(result.frontier,[&](auto i){
-            return options[i].effort.us<=v.effort.us&&options[i].shape<=v.shape;
+            return options[i].effort.us<=v.effort.us&&options[i].serviceAtMost(v);
         }))continue;
         if(result.frontier.empty()||rank(id)<rank(result.winner))result.winner=id;
         result.frontier.push_back(id);

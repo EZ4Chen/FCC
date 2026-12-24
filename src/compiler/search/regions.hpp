@@ -136,6 +136,7 @@ inline void installedSignalFactors(Dependencies& graph,const FactoryState& s){
     for(int t:s.tanks)readers.insert(first+t);
     for(auto& m:s.meters){
         readers.insert(first+m.share.arrivals);
+        for(int id:m.share.deposits)readers.insert(first+id);
         readers.insert(first+m.share.stock);
         for(int i:m.share.pickups)pickups.insert(first+i);
     }

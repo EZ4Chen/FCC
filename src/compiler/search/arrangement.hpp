@@ -59,7 +59,8 @@ struct Settings {
     }
     fcc::economy::Candidate candidate(const Score& v,const J& metrics)const{
         return {v.bodyArea,v.effort,v.area,v.beacons,metrics.value("machine_count",0),shapeLoss(metrics),
-                fcc::economy::routeOrder(metrics),metrics.at("topology").at("infrastructure")};
+                fcc::economy::routeOrder(metrics),metrics.at("topology").at("infrastructure"),
+                fcc::economy::holding(metrics),fcc::economy::exposure(metrics)};
     }
 };
 struct Solution {
@@ -253,7 +254,7 @@ inline J transportMetrics(const Problem& p,const FactoryState& s){
             {"infrastructure",int(s.assets.size())-towerCount(p,s)}};
 }
 inline J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,TransportDemand* demand=nullptr,
-               vector<double>* traffic=nullptr){
+               vector<double>* traffic=nullptr,optional<stop_token> observe={}){
     Timer elapsed(work?&work->review:nullptr);
     TransportDemand local;
     if(!demand)demand=&local;
@@ -279,6 +280,7 @@ inline J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,Transpor
     // Per-material leg lengths and item-tiles/s are diagnostic. Neither
     // the economic ranking nor a feasibility proof reads these fields.
     auto& topology=result["topology"];
+    topology["shared_belt_assets"]=audit.sharedBelts;
     int ordered=0,detour=0;
     double workSum=0;
     for(auto& [_,q]:*demand){
@@ -289,6 +291,20 @@ inline J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,Transpor
     topology["ordered_steps"]=ordered;
     topology["detour_steps"]=detour;
     topology["transport_work"]=workSum;
+    if(p.competingItems){
+        TransitCost cost(p,t.s);
+        for(auto& c:t.s.circuits)if(!c.fluid)cost.measure(p,t.s,c);
+        for(auto& d:t.s.direct)cost.direct(p,t.s,d.flow,d.arm);
+        cost.report(topology);
+        if(observe){
+            auto evidence=cost.timing.observe(*observe);
+            if(!evidence.is_null())result["delivery_timing"]=move(evidence);
+        }
+    }
+    for(auto& [key,failure]:audit.hydraulic){
+        topology["fluid_supply"][key]={{"scope","directed_capacity"},{"outage_shortfall_per_second",failure.lost}};
+        topology["outage_fraction"]=max(topology.value("outage_fraction",0.),failure.fraction);
+    }
     if(t.value.beacons)result["tower_count"]=t.value.beacons;
     if(p.optimizeBeacons)result["machine_count"]=p.owner.size();
     if(!t.s.powerPrototype.empty())result["power"]["prototype"]=t.s.powerPrototype;
@@ -336,11 +352,13 @@ struct LocalFrontier {
         if(t.value.bodyArea>limit||rank>best)return false;
         if(rank<best){points.clear();best=rank;}
         t.rating=cfg.candidate(t.value,metrics);
-        for(auto& v:points)if(v.value.bodyArea==t.value.bodyArea&&v.value.effort==t.value.effort&&v.rating.shape==t.rating.shape)
+        for(auto& v:points)if(v.value.bodyArea==t.value.bodyArea&&v.value.effort==t.value.effort&&
+                              v.rating.shape==t.rating.shape&&v.rating.holding==t.rating.holding&&v.rating.exposure==t.rating.exposure)
             reference=t.rating.tieBreak()<v.rating.tieBreak()||(reference&&t.rating.tieBreak()==v.rating.tieBreak());
         return fcc::economy::admit(points,t,[](const Trial& v){
             return tie(v.value.bodyArea,v.value.effort);
-        },reference,[](const Trial& v){return v.rating.shape;});
+        },reference,[](const Trial& v){return v.rating.shape;},[](const Trial& v){return v.rating.holding;},
+        [](const Trial& v){return v.rating.exposure;});
     }
     void offer(Trial&& t,const J& metrics){
         if(accept(t,metrics))points.push_back(move(t));
@@ -541,6 +559,7 @@ struct Arrangement {
             if(!ranges::is_permutation(chains[i],c.tracks))throw Blocked("invalid track assignment");
             c.tracks=chains[i];
         }
+        bindDestinations(map.p,s);
         // The supply order is final here, before collisions, pathfinding
         // and power. Only the head of a productive return segment is primed.
         if(auto heads=chargeHeads(map.p,s);!heads.empty()){
@@ -617,7 +636,7 @@ struct Arrangement {
             placeFeedMeters(p,s,occupied,false);
         }
         connectReserves(p,s);
-        s.meterWires=feedWires(p,s);
+        s.meterWires=feedWires({p,s,occupied,{},trial.grid},trial.wires);
         heating::route(p,s,occupied);
         PowerGrid{p,s,occupied,{},trial.grid}.sizePoles(trial.wires,trial.sizing);
         trial.value=score(p,s);
@@ -635,6 +654,7 @@ struct Arrangement {
         if(local)compactEntry(p,selected);
         auto serial=check(p,selected);
         double shape=local?local->cfg.shapeLoss(serial):0;
+        double holding=fcc::economy::holding(serial),risk=fcc::economy::exposure(serial);
         auto keep=[&](LocalFrontier& choices,Trial& t,const J& metrics,const vector<ForkSite>& sites,int retained){
             t.forks=report;t.forks.retained=retained;
             t.forks.sites.insert(t.forks.sites.end(),sites.begin(),sites.end());
@@ -643,9 +663,11 @@ struct Arrangement {
         auto improves=[&](const Trial& t,const J& metrics){
             if(t.value.bodyArea>local->limit)return false;
             auto next=local->cfg.shapeLoss(metrics);
-            return next<=shape&&(fcc::economy::dominates(t.value.bodyArea,t.value.effort,
+            double items=fcc::economy::holding(metrics);
+            double lost=fcc::economy::exposure(metrics);
+            return next<=shape&&items<=holding&&lost<=risk&&(fcc::economy::dominates(t.value.bodyArea,t.value.effort,
                     selected.value.bodyArea,selected.value.effort)||
-                    (next<shape&&t.value.bodyArea==selected.value.bodyArea&&t.value.effort==selected.value.effort));
+                    ((next<shape||items<holding||lost<risk)&&t.value.bodyArea==selected.value.bodyArea&&t.value.effort==selected.value.effort));
         };
         // Keep part of the same 32-attempt budget for a joint move. An
         // isolated takeoff may have no saving until its neighbor moves.
@@ -681,6 +703,8 @@ struct Arrangement {
                                 return;
                             }
                             if(local)shape=local->cfg.shapeLoss(metrics);
+                            holding=fcc::economy::holding(metrics);
+                            risk=fcc::economy::exposure(metrics);
                             best=site;
                             report.retained=retained;
                             next=move(routed);
@@ -844,7 +868,8 @@ struct Arrangement {
         }
         optional<Trial> raw;
         if(inherited||!trial.forks.sites.empty()||(supplyForks.empty()&&explore&&!p.hw.splitters.empty()&&
-           ranges::any_of(s.circuits,[](auto& c){return c.input&&!c.fluid&&(c.through||c.tracks.size()>1);})))
+           ranges::any_of(s.circuits,[](auto& c){return !c.fluid&&!c.output&&
+               (c.through||c.tracks.size()>(c.input?1u:2u));})))
             raw=trial;
         finish(p,trial,work);
         const auto& q=trial.routed.exchange;
@@ -870,7 +895,7 @@ struct Arrangement {
     }
 };
 
-inline J replayFit(const Problem& p,const J& placement){
+inline J replayFit(const Problem& p,const J& placement,optional<stop_token> observe={}){
     Arrangement d;
     d.depth=placement.at("depth");d.variant=placement.at("variant");d.effort=placement.at("effort");
     d.gap=placement.at("gap");d.opposed=placement.at("opposed");
@@ -901,7 +926,7 @@ inline J replayFit(const Problem& p,const J& placement){
     auto addSite=[&](const J& raw){
         auto v=raw.get<ForkSite>();
         require(!v.reverse&&v.release<0&&v.together==1&&!placement.contains("forks")&&
-                d.supplyForks.emplace(v.track,v).second,"invalid initial fork");
+                v.count>0&&d.supplyForks.emplace(v.index(),v).second,"invalid initial fork");
     };
     if(placement.contains("supply_fork"))addSite(placement.at("supply_fork"));
     if(placement.contains("supply_bus")){
@@ -994,7 +1019,7 @@ inline J replayFit(const Problem& p,const J& placement){
     require(m.siteDomain.used==d.partition.sites,"inconsistent site decisions");
     RouteFeedback feedback;
     d.prepare(m,t,0);d.realize(m.p,t,feedback);compactEntry(m.p,t,&placement);
-    return {{"metrics",check(m.p,t)},{"layout",materialize(m.p,t.s,t.wires)}};
+    return {{"metrics",check(m.p,t,nullptr,nullptr,nullptr,observe)},{"layout",materialize(m.p,t.s,t.wires)}};
 }
 
 }

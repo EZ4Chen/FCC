@@ -232,9 +232,10 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
                 }
             }
         };
-        for(auto& branch:c.branches){
+        // A parent path sees a child's entire draw at the child's splitter.
+        for(auto& branch:c.branches|views::reverse){
             double load=0;
-            for(auto& tap:s.tracks.at(branch.track).taps)load+=taps.at(tap.p);
+            for(int id:c.stations(branch))for(auto& tap:s.tracks.at(id).taps)load+=taps.at(tap.p);
             taps[s.assets.at(branch.splitter).p]=load;
             sizePath(branch.path,{load,load},false);
         }

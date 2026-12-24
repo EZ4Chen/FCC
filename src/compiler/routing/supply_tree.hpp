@@ -11,14 +11,17 @@ struct Aisle {
     int saving=0;
     vector<ForkSite> sites;
     int circuit=-1,first=-1;
+    vector<int> traversal;
+    set<int> flipped;
     SupplyBranches install(vector<vector<int>>& chains)const{
         SupplyBranches branches;
-        for(auto& v:sites)branches.emplace(v.track,v);
-        if(sites.size()>1){
+        for(auto& v:sites)branches.emplace(v.index(),v);
+        if(!traversal.empty())chains.at(circuit)=traversal;
+        else if(sites.size()>1){
             auto& chain=chains.at(circuit);
             auto cursor=ranges::find(chain,first);
             for(auto& v:sites){
-                require(cursor!=chain.end()&&branches.contains(*cursor),"non-contiguous supply bus");
+                require(cursor!=chain.end()&&!forksAt(branches,*cursor).empty(),"non-contiguous supply bus");
                 *cursor++=v.track;
             }
         }
@@ -102,10 +105,19 @@ struct BranchDomain {
     vector<Leaf> leaves;
     vector<Aisle> ranked;
     vector<Aisle> joint;
+    // Each grouped split owns a traversal and an independent site axis
+    // per takeoff. A failed first site must not close that traversal.
+    struct Split {
+        Aisle route;
+        vector<vector<ForkSite>> preferred;
+        DecisionProduct locations;
+    };
+    deque<Split> balanced;
+    bool reconsider=false;
     bool leadJoint=false;
     DecisionProduct product;
     bool alternate=false,lastDraw=false;
-    bool empty()const{return joint.empty()&&ranked.empty()&&product.done();}
+    bool empty()const{return balanced.empty()&&joint.empty()&&ranked.empty()&&product.done();}
     // For each direction the trunk needs a cell before and after it.
     // Its second lane occupies one more row or column. Rank exactly the
     // in-bounds footprints without building a table per withdrawal.
@@ -151,12 +163,31 @@ struct BranchDomain {
         for(size_t i=0;i<leaves.size();++i)if(values[i]){
             auto& leaf=leaves[i];
             size_t k=values[i]-1;
-            if(k<leaf.preferred.size())result.emplace(leaf.track,leaf.preferred[k]);
-            else result.emplace(leaf.track,site(leaf.track,k-leaf.preferred.size()));
+            auto v=k<leaf.preferred.size()?leaf.preferred[k]:site(leaf.track,k-leaf.preferred.size());
+            result.emplace(v.index(),v);
         }
         return result;
     }
-    SupplyBranches take(vector<vector<int>>& chains,mt19937& rng){
+    SupplyBranches take(vector<vector<int>>& chains,mt19937& rng,set<int>& flipped){
+        if(!balanced.empty()&&(!balanced.front().locations.distance||reconsider||
+                              (joint.empty()&&ranked.empty()&&product.done()))){
+            auto split=move(balanced.front());balanced.pop_front();
+            auto& a=split.route;
+            for(size_t i=0;i<a.sites.size();++i){
+                auto& place=a.sites[i];
+                auto& choices=split.preferred[i];
+                auto k=split.locations.value[i];
+                int count=place.count;
+                place=k<choices.size()?choices[k]:site(place.track,k-choices.size());
+                place.count=count;
+            }
+            flipped=a.flipped;
+            auto result=a.install(chains);
+            if(split.locations.next())balanced.push_back(move(split));
+            reconsider=false;
+            return result;
+        }
+        reconsider=true;
         if(!joint.empty()&&(leadJoint||alternate)){
             SupplyBranches result;
             for(auto& aisle:joint)result.merge(aisle.install(chains));
@@ -176,10 +207,119 @@ struct BranchDomain {
     }
 };
 
+// Choose a delivery partition before estimating any junction coordinates.
+// The serial witness keeps its own order. Its tap geometry and stock are
+// never mutated by a failed attempt to realize this alternative.
+inline void proposeBalanced(const Problem& p,const FactoryState& prepared,const vector<SupplyCut>& initial,
+                            BranchDomain& domain){
+    if(p.feeds.empty())return;
+    domain.width=prepared.width;domain.height=prepared.height;
+    auto footprints=2*(domain.sites(0)+domain.sites(1));
+    if(!footprints)return;
+    set<int> seen;
+    for(auto& first:initial){
+        int ci=first.circuit;
+        if(!seen.insert(ci).second)continue;
+        auto& original=prepared.circuits[ci];
+        auto model=withdrawalPlan(p,prepared,original);
+        auto legs=model.binary(original.tracks);
+        if(legs.empty()||!fcc::rates::atMost(model.total,p.hw.capacity(original.key,original.tier,original.input>0)))continue;
+        auto propose=[&](bool orient,size_t depth){
+            auto s=prepared;
+            auto& c=s.circuits[ci];
+            erase_if(c.tracks,[&](int id){return s.tracks[id].rate()<0;});
+            Point hub=c.tracks.empty()?c.inlet():s.tracks[c.tracks.back()].end();
+            set<int> ends,flips;
+            auto groups=legs;
+            // After the last takeoff the remaining load may use one side
+            // of a shared belt. The join has a physical heading of its own.
+            auto paired=[&](int id){return s.tracks[id].mate>=0;};
+            stable_partition(groups.begin(),groups.end(),[&](auto& leg){return ranges::none_of(leg.to,paired);});
+            // A leaf starts at the common source, not at the far end
+            // of its former serial predecessor. Both traversals remain
+            // available. Reversals belong to the replayable pose.
+            for(auto& leg:groups){
+                auto& ids=leg.to;
+                if(orient){
+                    auto near=[&](int id){
+                        auto& t=s.tracks[id];
+                        return min(distance(hub,t.taps.front().p),distance(hub,t.taps.back().p));
+                    };
+                    if(near(ids.back())<near(ids.front()))ranges::reverse(ids);
+                    Point at=hub;
+                    for(int id:ids){
+                        auto& t=s.tracks[id];
+                        if(t.mate<0&&distance(at,t.taps.back().p)<distance(at,t.taps.front().p)){
+                            flips.insert(id);ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
+                        }
+                        at=t.taps.back().p;
+                    }
+                }
+                stable_partition(ids.begin(),ids.end(),[&](int id){return !paired(id);});
+                c.tracks.insert(c.tracks.end(),ids.begin(),ids.end());
+            }
+            auto leaves=SupplyPlan::regions(groups,depth);
+            if(leaves.empty()||!ranges::is_permutation(c.tracks,original.tracks))return;
+            for(auto& ids:leaves)ends.insert(ids.back());
+            for(int id:c.tracks){
+                auto& t=s.tracks[id];
+                if(t.mate>=0)continue;
+                bool in=id!=c.tracks.front()||c.input>0;
+                t.enterOnTap=in;
+                t.leaveOnTap=!ends.contains(id)&&id!=c.tracks.back()&&(!in||t.taps.size()>1);
+            }
+            Board board(p,s);
+            ExitConflicts exits;
+            board.reserve(p,s,&exits,ends);
+            if(exits.pendingOutlets())return;
+            auto cuts=supplyCuts(p,s);
+            BranchDomain::Split split{{0,{},ci,-1,c.tracks,move(flips)}};
+            auto& a=split.route;
+            if(!orient&&!domain.balanced.empty()){
+                auto& last=domain.balanced.back().route;
+                if(last.circuit==ci&&last.flipped.empty()&&last.traversal==a.traversal&&last.sites.size()==leaves.size())return;
+            }
+            map<int,pair<Point,int>> origins;
+            for(size_t k=0;k<leaves.size();++k){
+                auto& ids=leaves[k];
+                auto cut=leafCut(cuts,ids.front(),int(ids.size()));
+                if(auto prior=origins.find(ids.front());prior!=origins.end())
+                    tie(cut.a,cut.heading)=prior->second;
+                auto& t=s.tracks[ids.front()];
+                auto splitAfter=[&](int id){
+                    return any_of(leaves.begin()+k+1,leaves.end(),[&](auto& region){return region.front()==id;});
+                };
+                auto sites=ForkGeometry{p,s,board,cut,t.start(),t.heading()}.proposals(
+                    splitAfter(ids.front()),splitAfter(cut.next));
+                auto& preferred=split.preferred.emplace_back();
+                for(auto& [_,site]:sites)preferred.push_back(site);
+                // The shortlist only changes search order. Even a later
+                // junction blocked by a preferred predecessor has an axis.
+                split.locations.axis(preferred.size()+footprints-1);
+                auto& first=a.sites.emplace_back(ForkSite{ids.front()});
+                first.count=int(ids.size());
+                if(preferred.empty())continue;
+                auto& site=preferred.front();
+                origins[ids.front()]={site.takeoff(),site.dir};
+                origins[cut.next]={site.onward(),site.dir};
+                for(auto q:{site.trunk,site.leaf(),site.input(),site.onward(),site.takeoff()})board.wall[board.index(q)]=1;
+            }
+            domain.balanced.push_back(move(split));
+        };
+        // A coarse regional bus and a fully divided tree can have very
+        // different physical costs. Neither displaces the serial order.
+        for(bool orient:{true,false})try{propose(orient,SIZE_MAX);}catch(const Blocked&){}
+        if(SupplyPlan::regions(legs).size()>1)
+            try{propose(true,1);}catch(const Blocked&){}
+    }
+}
+
 inline BranchDomain proposeBranches(const Problem& p,const FactoryState& prepared,int offset,bool exploreBus){
     FactoryState s=prepared;
     auto cuts=supplyCuts(p,s);
     if(cuts.empty())return {};
+    BranchDomain domain;
+    proposeBalanced(p,prepared,cuts,domain);
     set<int> leaves;
     for(auto& cut:cuts){
         leaves.insert(cut.track);
@@ -187,10 +327,13 @@ inline BranchDomain proposeBranches(const Problem& p,const FactoryState& prepare
     }
     Board board(p,s);
     ExitConflicts exits;
-    board.reserve(p,s,&exits,leaves);
+    try{board.reserve(p,s,&exits,leaves);}
+    catch(const Blocked&){
+        if(domain.balanced.empty())throw;
+        return domain;
+    }
     cuts=supplyCuts(p,s);
-    if(cuts.empty())return {};
-    BranchDomain domain;
+    if(cuts.empty())return domain;
     auto& choices=domain.ranked;
     for(size_t i=0;i<cuts.size();){
         size_t end=i+1;

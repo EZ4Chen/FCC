@@ -4,11 +4,99 @@
 #include "routing/lanes.hpp"
 #include "routing/supply_order.hpp"
 #include "routing/supply_groups.hpp"
+#include "routing/supply_plan.hpp"
 #include "routing/transfer.hpp"
 #include <deque>
 namespace physical {
-// Each serial belt is a directed path. Prefix inventory is the exact flow on
-// each cut. Interleave sources and sinks before assigning a belt grade.
+// A reserve has distinct inlet, return, seed, local and dispatch circuits.
+// Only material already released towards ordinary users can compete.
+inline bool releasedSupply(const FactoryState& s,const Circuit& c){
+    return ranges::any_of(c.tracks,[&](int i){return s.tracks[i].port==retention::Port::internal;});
+}
+inline void bindDestinations(const Problem& p,FactoryState& s){
+    if(p.destinations.split.empty())return;
+    vector<fcc::sharing::Destinations::Leg> legs;
+    for(auto& hand:s.direct){
+        auto& f=hand.flow;
+        legs.push_back({f.key,{f.from},{f.to}});
+    }
+    for(auto& c:s.circuits)if(!c.fluid&&!p.retention.contains(c.key)){
+        fcc::sharing::Destinations::Stream stream{legs,c.key};
+        for(int i:c.tracks)for(auto& t:s.tracks[i].taps){
+            if(t.sorted>=0){
+                for(auto& [id,_]:s.collection.outlets.at(t.sorted).producers)stream.put(id);
+            }else if(t.machine>=0){
+                if(t.amount>0)stream.put(t.machine);
+                else stream.take(t.machine);
+            }
+        }
+    }
+    s.destinations=p.destinations.bind(p.owner,legs);
+}
+inline SupplyPlan withdrawalPlan(const Problem& p,const FactoryState& s,const Circuit& c){
+    SupplyPlan plan;
+    auto spec=p.feeds.find(c.key);
+    if(spec==p.feeds.end()||c.fluid||(p.retention.contains(c.key)&&!releasedSupply(s,c)))return plan;
+    if(c.input>0)plan.sources.push_back({-1,-1,-1,c.input});
+    if(c.output>0)plan.add({c.key},{-1,-1,-1,-1,c.output,c.output});
+    fcc::sharing::SupplyCuts cuts;
+    for(int id:c.tracks){
+        auto& t=s.tracks[id];
+        for(auto& tap:t.taps)if(tap.amount<0){
+            Withdrawal w{tap.machine,t.group,id,tap.arm,-tap.amount,peakRate(p,s,tap)};
+            if(tap.chest>=0){
+                w.peak=s.assets.at(tap.arm).armRate(p.hw,c.key);
+                plan.add({c.key},w);
+            }else if(tap.machine>=0){
+                auto goal=spec->second.find(p.owner.at(tap.machine));
+                if(goal!=spec->second.end())plan.add(cuts.draw(s.serving(tap.machine,goal->second)),w);
+                else plan.total+=w.rate;
+            }else plan.total+=w.rate;
+        }else if(tap.amount>0){
+            if(p.signalMode=="strong"&&!p.retention.contains(c.key))cuts.inject();
+            plan.sources.push_back({tap.machine,id,tap.arm,tap.amount});
+        }
+    }
+    return plan;
+}
+inline SupplyPlan::Regions takeoffs(const Circuit& c){
+    vector<vector<int>> leaves;
+    // The onward stream is not part of the declared local demand.
+    if(!c.through)for(auto& b:c.branches)leaves.push_back(c.stations(b));
+    return leaves;
+}
+inline bool equalTakeoffs(const Problem& p,const FactoryState& s,const Circuit& c){
+    return !c.branches.empty()&&!c.through&&withdrawalPlan(p,s,c).equalCuts(c.tracks,takeoffs(c));
+}
+inline Distribution allocation(const SupplyPlan& plan,const Circuit& c,const string& mode){
+    return plan.control(c.tracks,takeoffs(c),mode);
+}
+// A dedicated direct hand is independent even on a material used by
+// several deliveries. Only a shared output inventory can bypass a strict
+// proportional withdrawal controller. Reopen that sink, not all contacts.
+inline void checkDirectSharing(const Problem& p,const FactoryState& s){
+    if(p.signalMode!="strong"||p.feeds.empty()||s.direct.empty())return;
+    map<pair<string,int>,set<SupplyPlan::Goal>> goals;
+    for(auto& c:s.circuits){
+        auto plan=withdrawalPlan(p,s,c);
+        for(auto& src:plan.sources)if(src.machine>=0)
+            for(auto& [goal,_]:plan.demands)goals[{c.key,src.machine}].insert(goal.work());
+    }
+    for(auto& hand:s.direct){
+        auto& f=hand.flow;
+        auto users=p.feeds.find(f.key);
+        if(users==p.feeds.end())continue;
+        auto use=users->second.find(p.owner.at(f.to));
+        if(use==users->second.end())continue;
+        auto& targets=goals[{f.key,f.from}];
+        targets.insert(s.serving(f.to,use->second));
+        if(targets.size()>1){
+            Blocked clash(Conflict::Controls,"shared output bypasses pickup control",-1,f.key);
+            clash.release=f.to;
+            throw clash;
+        }
+    }
+}
 struct ProductionView {
     const Problem& problem;
     const FactoryState& state;
@@ -94,6 +182,7 @@ inline map<Point,double> installedLaneLoads(const Problem& p,const FactoryState&
 }
 inline Balance solve_static(ProductionView v){
     const auto& [p,s]=v;
+    checkDirectSharing(p,s);
     Balance result{s.version,{}};
     auto boundary=p.boundary;
     // Relay stock is not external supply or delivery. Carry its producer
@@ -644,7 +733,7 @@ inline bool plainStations(const Problem& p,const FactoryState& s,const string& k
     if(p.boundary.at(key)!=0||p.retention.contains(key))return false;
     return ranges::all_of(ids,[&](int id){
         auto& t=s.tracks[id];
-        return t.dir>=0&&t.mate<0&&!t.ordered&&!t.intakeOrder&&!t.separateInlet&&!t.separateOutlet&&
+        return t.dir>=0&&!t.ordered&&!t.intakeOrder&&!t.separateInlet&&!t.separateOutlet&&
             t.port==retention::Port::none&&!t.taps.empty()&&ranges::all_of(t.taps,[&](auto& tap){
                 return tap.machine>=0&&tap.buffer<0&&tap.relay<0&&tap.chest<0&&
                        tap.amount*t.taps.front().amount>0;
@@ -729,9 +818,9 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             if(index<chains.size()&&chains[index]!=tracks&&ranges::is_permutation(tracks,chains[index]))
                 tracks=chains[index];
             int ceiling=input>0?p.maxTier:p.hw.count();
-            bool both=input>0&&ranges::none_of(tracks,[&](int id){
-                return s.tracks[id].mate>=0||s.tracks[id].rate()>0;
-            });
+            bool both=input>0&&ranges::none_of(tracks,[&](int id){return s.tracks[id].rate()>0;});
+            if(ranges::count_if(tracks,[&](int id){return s.tracks[id].mate>=0;})>1)
+                throw Blocked(Conflict::Interface,"multiple terminal joins on one leg",-1,k);
             if(chosen==internal.end()&&!input&&!output&&ranges::any_of(s.direct,[&](auto& h){return h.flow.key==k;})){
                 // A replay or a different station order can tighten a cut.
                 // Check both prefix balances and the installed tap speeds.
@@ -775,7 +864,11 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             // below, without promoting a nearly full inlet to the next tier.
             int tier=min(ceiling,p.hw.tier(k,both&&!p.entry(k).through&&!p.tightInputs.contains(k)?peak:peak*1.07,both));
             if(last>=0&&!sinks.empty())tier=max(tier,min(ceiling,p.hw.tier(k,tail)));
-            for(int i:tracks)tier=max(tier,tapGrade(i,both,ceiling));
+            for(int i:tracks){
+                auto& t=s.tracks[i];
+                if(t.mate>=0)tier=max(tier,min(ceiling,p.hw.tier(k,abs(t.rate()))));
+                tier=max(tier,tapGrade(i,both,ceiling));
+            }
             for(int i:tracks)s.tracks[i].tier=tier;
             s.circuits.push_back({k,false,tier,move(tracks),input,output,{},{}});
         };
@@ -803,6 +896,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
                 size_t next=feeds.size();
                 auto fits=[&](const Feed& feed){
                     auto& first=s.tracks[feed.tracks.front()];
+                    if(t.mate>=0&&ranges::any_of(feed.tracks,[&](int station){return s.tracks[station].mate>=0;}))return false;
                     return !first.separateInlet&&!first.separateOutlet&&feed.rate+q<=cap+eps;
                 };
                 if(!t.separateInlet&&!t.separateOutlet){
@@ -958,7 +1052,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
                 stops=move(external);
             }
         }
-        double cap=p.hw.capacity(k,maxTier,boundary>0&&!paired&&src.empty());
+        double cap=p.hw.capacity(k,maxTier,boundary>0&&src.empty());
         if(chosen!=internal.end()){
             // Independent cuts keep their original gross obligations. Do
             // not reassign a shared direct hand in one circuit in isolation.
@@ -1020,7 +1114,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
         }else if(p.centralized&&boundary>0&&inletCounts.contains(k)&&inletCounts.at(k)>1){
             // The inlet plan was cut at machine withdrawals. Reconstruct
             // its physical branches and derive port rates from their taps.
-            if(paired||!src.empty())throw Blocked("invalid balanced inlet",-1,k);
+            if(!src.empty())throw Blocked("invalid balanced inlet",-1,k);
             int n=inletCounts.at(k);
             vector<vector<int>> groups(n);
             for(int id:dst){
@@ -1044,6 +1138,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
     }
     require(applied==selected.size(),"unavailable external station assignment");
     if(assigned!=internal.size())throw Blocked("unavailable internal station assignment");
+    bindDestinations(p,s);
     boundaryTargets(p,s,false);
 }
 }

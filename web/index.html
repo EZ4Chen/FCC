@@ -18,6 +18,7 @@
   </a>
   <span data-en="Connecting to local backend…" id="backend">连接本机服务…</span>
   <div class="grow"></div>
+  <button data-en="History" id="history" class="link" disabled><svg viewBox="0 0 20 20"><path d="M2 8a8 8 0 1 1 2 8M2 3v5h5M10 5v5l3 2"/></svg>蓝图历史</button>
   <button data-en="Example" type="button" id="sample" class="link">示例计划</button>
   <button data-en="Import plan" type="button" id="open" class="outline"><svg viewBox="0 0 20 20"><path d="M2 15V5h6l2 2h8v8zM10 10v6m-3-3 3 3 3-3"/></svg>导入计划</button>
   <input type="file" accept=".json,application/json" hidden id="file">
@@ -136,6 +137,7 @@
       <div class="viewbar">
         <div id="views" class="segments">
           <button data-en="Production" id="graph" aria-pressed="true">生产关系</button><button data-en="Layout" id="physical" aria-pressed="false" disabled>实体布局</button>
+          <button data-en="Side by side" id="compare" disabled>双图对照</button>
         </div>
         <label data-en="Power grid" id="gridOption" hidden class="check"><input type="checkbox" id="power">电网覆盖</label>
         <select data-en-aria-label="Highlight material" id="highlight" hidden aria-label="高亮物料"></select>
@@ -160,5 +162,32 @@
   <div id="details"></div>
 </dialog>
 <div id="toast" role="status" hidden></div>
+<dialog id="library" aria-labelledby="libraryTitle">
+  <div class="shelfHead">
+    <h2 id="libraryTitle"></h2>
+    <div class="grow"></div>
+    <button class="outline" id="historySave" disabled data-en="Export .txt">导出 .txt</button>
+    <button class="primary" id="historyCopy" disabled data-en="Copy blueprint">复制蓝图</button>
+    <button class="circle" id="historyClose" aria-label="关闭" data-en-aria-label="Close">×</button>
+  </div>
+  <div id="libraryBody">
+    <div id="shelf">
+      <div class="shelfFilter">
+        <input id="lookup" type="search" placeholder="名称、产物、版本或日期" data-en-placeholder="Name, product, version or date" aria-label="搜索历史蓝图" data-en-aria-label="Search history">
+        <button id="refreshHistory" class="circle" aria-label="刷新历史" data-en-aria-label="Refresh history" title="刷新历史" data-en-title="Refresh history">↻</button>
+      </div>
+      <div id="shelfList"></div>
+      <div id="shelfFoot"></div>
+    </div>
+    <div id="preview">
+      <div id="pairHead" hidden>
+        <h2 id="pairTitle"></h2>
+        <span id="pairInfo"></span>
+      </div>
+      <div id="pairMessage" role="status" hidden></div>
+      <div id="pair" hidden></div>
+    </div>
+  </div>
+</dialog>
 </body>
 </html>

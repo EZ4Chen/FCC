@@ -609,8 +609,10 @@ void exercise(const J& hw){
             hot["nets"]["water"]["supply"]=1.;
             hot["nets"]["steam"].update(J{{"temperature",500},{"demand",10.}});
             hot["heat"]={{"process",1.e7},{"heating",0}};
-            hot["hardware"]["heat"]={{"pipe","heat-pipe"},{"capacity",1.e9},{"maximum",1000},{"gradient",1},{"radius",1},
-                {"loads",{{"assembling-machine-2",100000},{"transport-belt",10000},{"inserter",30000}}}};
+            hot["hardware"]["heat"]={{"loads",{{"assembling-machine-2",100000},{"transport-belt",10000},{"inserter",30000}}}};
+            auto& equipment=hot["hardware"]["items"];
+            equipment["remote-heat-pipe"]=equipment.at("heat-pipe");
+            equipment["remote-heat-pipe"].update(J{{"capacity",2.e9},{"worlds",{{"nauvis",true}}}});
             auto source=run(hot).summary.at("heat");
             check(source.at("process_watts")==1.e7&&source.at("inlets").size()==1&&
                   source.at("inlets").at(0).at("minimum_temperature")>500,"heat exchanger needs connected high-temperature heat");

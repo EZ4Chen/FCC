@@ -541,6 +541,8 @@ struct Mapping {
     unique_ptr<Problem> selectedPorts;
     const Problem& p;
     SiteDomain siteDomain;
+    struct Bundle {string a,b;bool one;};
+    map<int,vector<Bundle>> laneOffers;
     Netlist graph;
     InletPlan feeds;
     DirectSites direct;
@@ -548,7 +550,7 @@ struct Mapping {
     vector<Collection::Link> streams;
     // Build from the remaining taps, after assigning direct hands. A pair
     // already joined in one bank is indivisible in this placement problem.
-    Dependencies dependencies(const FactoryState* installed=nullptr)const{
+    Dependencies dependencies(const FactoryState* installed=nullptr,bool prospective=true)const{
         using Pin=Dependencies::Pin;
         Dependencies g(banks.size());
         map<string,vector<Pin>> nets;
@@ -601,7 +603,7 @@ struct Mapping {
                     g.add(control,p.module(id).key,{{owner.at(id),-1,0,-1,Role::Reader,id+1},
                                                    {owner.at(id),-1,0,-1,Role::Actuator,id+1}},true);
                 for(auto& line:installed->circuits)if(p.feeds.contains(line.key)&&!p.retention.contains(line.key)){
-                    set<fcc::sharing::Delivery> groups;
+                    set<fcc::sharing::Claim> groups;
                     vector<Pin> pins;
                     auto& consumers=p.feeds.at(line.key);
                     if(line.output>0)groups.insert(fcc::sharing::Delivery{line.key});
@@ -614,7 +616,7 @@ struct Mapping {
                             if(t.amount<0){
                                 auto use=consumers.find(p.owner.at(t.machine));
                                 if(use==consumers.end())continue;
-                                groups.insert(use->second);
+                                groups.insert(installed->serving(t.machine,use->second));
                             }
                             int entity=t.arm>=0?first+t.arm:t.machine+1;
                             pins.push_back({owner.at(t.machine),i,0,j,t.amount>0?Role::Source:Role::Actuator,entity});
@@ -622,7 +624,12 @@ struct Mapping {
                     }
                     if(groups.size()>1)g.add(control,line.key,move(pins),line.input>0||line.output>0);
                 }
-            }else for(auto& [key,_]:p.feeds)if(!p.retention.contains(key))terminals(key,false);
+            }else if(prospective){
+                for(int id:p.deliveryLimits)
+                    g.add(control,p.module(id).key,{{owner.at(id),-1,0,-1,Role::Reader,id+1},
+                                                   {owner.at(id),-1,0,-1,Role::Actuator,id+1}},true);
+                for(auto& [key,_]:p.feeds)if(!p.retention.contains(key))terminals(key,false);
+            }
         }
         for(auto& [key,pins]:nets)
             g.add(Dependencies::Kind::Material,key,move(pins),p.boundary.contains(key)&&abs(p.boundary.at(key))>eps);
@@ -2001,24 +2008,28 @@ struct Mapping {
     // Retain a shared arm as one physical resource. A transfer is sized
     // against the sum of its ingredients at machine nameplate speed.
     void assignTransfers(Bank& b)const{
-        struct Job {int machine=-1;Point tap{};double demand=0;};
+        struct Job {int machine=-1;Point tap{};double demand=0;bool selective=false,shared=false;};
         vector<Job> jobs(b.assets.size());
         for(auto& t:b.tracks)for(auto& u:t.taps)if(u.arm>=0&&u.machine>=0&&u.relay<0){
             Job& j=jobs.at(u.arm);
             require(j.machine<0||(j.machine==u.machine&&j.tap==u.p),"inconsistent shared arm");
             j.machine=u.machine;j.tap=u.p;
+            if(t.mate>=0){
+                j.selective=t.selective(b.tracks,u);
+                j.shared=!j.selective;
+            }
             j.demand+=u.amount*p.module(u.machine).cap/graph.load[u.machine];
         }
         for(int i=0;i<int(jobs.size());++i){
             auto& work=jobs[i];auto& a=b.assets[i];
-            if(work.machine<0||(a.stroke.active()&&a.stroke.to!=a.stroke.from*-1))continue;
+            if(work.machine<0||work.shared||(a.stroke.active()&&a.stroke.to!=a.stroke.from*-1))continue;
             auto device=ranges::find_if(b.devices,[&](auto& v){return v.first==work.machine;});
             require(device!=b.devices.end(),"machine missing from transfer assignment");
             auto outward=delta[(a.dir+(work.demand>0?2:0))%4];
             Transfer selected;
             selected.face(p,a.net,a.p,a.dir,work.tap,device->second.origin,
                           p.module(work.machine).extent(device->second.turn),outward,work.demand,
-                          p.module(work.machine).filtered.contains(a.net));
+                          work.selective||p.module(work.machine).filtered.contains(a.net));
             const auto& old=p.hw.at(a.name);
             const double capacity=a.armRate(p.hw);
             if(selected.price!=INT_MAX&&(capacity+eps<abs(work.demand)||selected.cost<old.cost()||
@@ -2185,7 +2196,7 @@ struct Mapping {
         };
         // Each face has a near belt and a second belt reached by a long arm.
         auto belt=[&](const vector<int>& devices,int left,int sign,int offset,const string& key,
-                      int shift=0,int reserve=0){
+                       int shift=0,int reserve=0,bool selective=false){
             int x=sign<0?left-1:left+z;
             const auto& portions=feeds.get(devices[first],key);
             if(count(devices)==1&&portions.size()>1){
@@ -2218,9 +2229,9 @@ struct Mapping {
                        ranges::none_of(b.tracks,[&](auto& t){
                            return t.dir<0&&ranges::find(t.taps,Point{x,yy},&Tap::p)!=t.taps.end();
                        }))slots.push_back(yy);
-                bool both=q<0&&p.boundary.at(key)>0;
+                bool both=!selective&&q<0&&p.boundary.at(key)>0;
                 int available=max(0,int(slots.size())-reserve);
-                auto pick=p.hw.beltPick(key,q,offset,p.module(id).filtered.contains(key),
+                auto pick=p.hw.beltPick(key,q,offset,selective||p.module(id).filtered.contains(key),
                                         both?p.maxTier:p.hw.count(),both,available);
                 double capacity=pick.rate;
                 int arms=faceHands(id,key,q,pick,available);
@@ -2232,7 +2243,7 @@ struct Mapping {
                     double peak=q*p.module(id).cap/graph.load[id];
                     for(int slot:slots)for(int at=base;at<base+z;++at)
                         single.face(p,key,{x,slot},q<0?d:(d+2)%4,{x+sign*offset,at},
-                                    {left,base},{z,z},{sign,0},peak,p.module(id).filtered.contains(key));
+                                    {left,base},{z,z},{sign,0},peak,selective||p.module(id).filtered.contains(key));
                     if(single.price!=INT_MAX&&(single.price<=arms*pick.arm->weight||abs(q)>arms*capacity+eps)){
                         single.arm.net=key;
                         track.taps.push_back({id,single.tap,q,int(b.assets.size())});
@@ -2320,10 +2331,40 @@ struct Mapping {
         if(n==1&&row.via.empty()&&(m.maturation||!m.squareRow()||!p.hw.limit(1)||needsSplit(ids[first],solids)))return cell(ids[first],solids);
         const auto selected=faces.find(ids.front());
         const string_view form=selected==faces.end()?string_view{}:string_view(selected->second);
-        if(n==1&&row.via.empty()&&(form=="perimeter"||
+        // Select which logical inputs occupy a pair of lanes independently
+        // of which machine face, reach and pickup will serve them. Rank zero
+        // keeps the existing set of independent tracks.
+        vector<Bundle> options;
+        if(row.via.empty()&&m.draw.empty()&&m.charge.empty()&&form!="perimeter"&&!feeds.split(ids[first])&&solids.size()<=5){
+            vector<string> eligible;
+            for(auto& k:solids){
+                if(p.entry(k).through||p.outgoing(k)>eps||p.retention.contains(k))continue;
+                double load=0;
+                for(int j=first;j<first+n;++j){
+                    double rate=graph.rate(p,ids[j],k);
+                    if(rate>=0||feeds.get(ids[j],k).size()>1){load=0;break;}
+                    load-=rate;
+                }
+                if(load<=eps||load>p.hw.lane(k)+eps)continue;
+                for(auto& peer:eligible){
+                    if(z>=2&&ranges::any_of(p.hw.arms,[](auto& a){return !a.full&&a.filters>0;}))
+                        options.push_back({peer,k,false});
+                    if(!m.filtered.contains(k)&&!m.filtered.contains(peer))options.push_back({peer,k,true});
+                }
+                eligible.push_back(k);
+            }
+        }
+        int rank=siteDomain.choose({"lanes",ids[first],0},int(options.size())+1);
+        if(!options.empty())laneOffers[ids[first]]=options;
+        const Bundle* bundle=rank?&options[rank-1]:nullptr;
+        if(bundle){
+            erase(solids,bundle->b);
+            if(top<1){++top;++b.size.y;}
+        }
+        if(!bundle&&n==1&&row.via.empty()&&(form=="perimeter"||
            (form!="separate"&&solids.size()>size_t(liquids==1?1:2)&&p.hw.limit(2)==0&&m.draw.empty()&&m.charge.empty())))
             return cell(ids[first],solids);
-        if(form.empty()&&gathered&&liquids==0&&row.via.empty()&&m.draw.empty()&&!feeds.split(ids[first]))
+        if(!bundle&&form.empty()&&gathered&&liquids==0&&row.via.empty()&&m.draw.empty()&&!feeds.split(ids[first]))
             if(auto one=gather(ids,first,n,top,gap,solids))return move(*one);
         if(!m.draw.empty()||!m.charge.empty()){
             require(n==1,"a startup point belongs to exactly one machine");
@@ -2358,7 +2399,8 @@ struct Mapping {
                 }
             }
         }
-        if(form=="separate"){
+        if(form=="separate"||bundle){
+            if(solids.size()>4)throw Blocked(Conflict::Interface,"face capacity",-1,m.key);
             int turn=liquids?array{3,1,0,2}[m.pins.front().slot/z]:0;
             array<const Pin*,2> wet{};
             for(auto& pin:m.pins)if(pin.fluid){
@@ -2382,6 +2424,7 @@ struct Mapping {
                 for(int i=0;i<int(order.size());++i)if(order[i]<int(solids.size())){
                     lanes[i%2]=i/2+1;
                     ++hands[i%2];
+                    if(bundle&&solids[order[i]]==bundle->a&&!bundle->one)++hands[i%2];
                 }
                 if(hands[0]+int(wet[0]!=nullptr)>z||hands[1]+int(wet[1]!=nullptr)>z)continue;
                 if((wet[0]&&lanes[0]+1>p.hw.pipeReach)||(wet[1]&&lanes[1]+1>p.hw.pipeReach))continue;
@@ -2405,7 +2448,35 @@ struct Mapping {
                 try{
                     for(int i=0;i<int(order.size());++i)if(order[i]<int(solids.size())){
                         int side=i%2,reach=i/2+1;
-                        belt(ids,left,side?1:-1,reach,solids[order[i]],0,lanes[side]-reach);
+                        int sign=side?1:-1;
+                        auto& key=solids[order[i]];
+                        if(!bundle||key!=bundle->a){
+                            belt(ids,left,sign,reach,key,0,lanes[side]-reach);
+                            continue;
+                        }
+                        int start=int(b.tracks.size()),base=side?left+z:left-1,x=base+reach*sign;
+                        if(bundle->one){
+                            makeTrack(key,2);makeTrack(bundle->b,2);
+                            for(int j=0;j<n;++j){
+                                int id=ids[first+j],y=yAt(ids,j);
+                                double q=graph.rate(p,id,key),v=graph.rate(p,id,bundle->b);
+                                auto pick=Asset::sharedPickup(p.hw,reach,key,q,bundle->b,v,p.hw.count());
+                                while(y<yAt(ids,j)+z&&(ranges::find(b.assets,Point{base,y},&Asset::p)!=b.assets.end()||
+                                      (wet[side]&&y-yAt(ids,j)==fluidFace(wet[side]->slot,turn,z).y)))++y;
+                                if(!pick.arm||y==yAt(ids,j)+z)throw Blocked(Conflict::Interface,"shared pickup",-1,key);
+                                int arm=addArm({base,y},side?1:3,key,pick);
+                                b.tracks[start].taps.push_back({id,{x,y},q,arm});
+                                b.tracks[start+1].taps.push_back({id,{x,y},v,arm});
+                            }
+                        }else{
+                            belt(ids,left,sign,reach,key,0,lanes[side]-reach+1,true);
+                            belt(ids,left,sign,reach,bundle->b,0,lanes[side]-reach,true);
+                        }
+                        for(int j=0;j<2;++j){
+                            auto& track=b.tracks[start+j];
+                            track.mate=start+1-j;track.entry=j?3:1;
+                            track.feed={x+2*j-1,top-1};
+                        }
                     }
                     return b;
                 }catch(const Blocked& e){

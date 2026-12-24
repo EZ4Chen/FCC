@@ -1,5 +1,8 @@
 #include <fcc/language.hpp>
 #include "service.hpp"
+#include "history.hpp"
+#include "version.hpp"
+#include <ctime>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -15,11 +18,13 @@ bool gpuAvailable() noexcept {
 }
 struct Ticket {
     Language lang=language;
+    string owner;
     string name=id(),snapshot,request,hash,stage=fcc::tr("已接受","Accepted"),result,error;
     Clock::time_point start=Clock::now();
     double elapsedMs=0;
     int attempts=0,completed=0,batches=0;
-    bool done=false;
+    bool done=false,cancelled=false;
+    string archive,archiveError;
     // A completed ticket owns a single coherent summary and assessment.
     // A pending/interrupted verification keeps the design for retry only.
     shared_ptr<const Result> output;
@@ -27,6 +32,8 @@ struct Ticket {
 };
 struct Scope {
     string peer;
+    string gameVersion,gameBuild;
+    int64_t contactMs=0;
     int player=0;
     Clock::time_point seen=Clock::now();
     string snapshot;
@@ -50,6 +57,13 @@ J success(J payload){payload["ok"]=true;return payload;}
 bool validId(string_view key){
     return key.size()<=64&&ranges::all_of(key,[](unsigned char c){return isalnum(c)||c=='-'||c=='_';});
 }
+int gamePort(const string& peer){
+    return peer.starts_with("udp-")?atoi(peer.c_str()+4):0;
+}
+const char* acceptedHandshake(const string& build){
+    return build==FCC_BUILD?tr("握手成功","Handshake accepted"):
+        tr("接口兼容，构建不同","Compatible API, different builds");
+}
 const char* requestStage(string_view op){
     if(op=="prepare")return tr("读取计划与校验供需","Reading the plan and checking supply and demand");
     if(op=="hello")return tr("连接编译器","Connecting to the compiler");
@@ -58,6 +72,8 @@ const char* requestStage(string_view op){
     if(op=="status")return tr("读取编译进度","Reading compilation progress");
     if(op=="blueprint")return tr("交付蓝图","Retrieving the blueprint");
     if(op=="view")return tr("读取布局","Reading the layout");
+    if(op=="history")return tr("读取蓝图历史","Reading blueprint history");
+    if(op=="history_view")return tr("读取蓝图与生产图","Opening the blueprint and production graph");
     return nullptr;
 }
 }
@@ -68,7 +84,35 @@ struct Jobs::State {
     shared_ptr<Ticket> active;
     bool restoring=false,closing=false;
     jthread worker;
-    explicit State(Compiler b):backend(move(b)){}
+    const fs::path location;
+    const bool silent,interactive;
+    const Language desktop=language;
+    Preferences prefs;
+    fs::path folder;
+    Clock::time_point lastUse=Clock::now();
+    size_t requests=0;
+    Overview panel;
+    string lastGame;
+    State(Compiler b,const ServerOptions& opts):backend(move(b)),location(opts.historyOverride),
+        silent(opts.quiet),interactive(opts.terminal),prefs(opts.settings),folder(historyPath(prefs,location)){
+        setLogLevel(prefs.logLevel);
+    }
+    // Updated only while holding guard. Observing the panel does not create
+    // a client, poll a running job over the network or keep any session alive.
+    void note(string text){
+        auto& log=panel.messages;
+        if(log.size()==24)log.erase(log.begin());
+        log.push_back(move(text));
+        ++panel.revision;
+    }
+    // Only actual game requests establish contact. An idle Mod sends no
+    // heartbeat. Silence changes the display, never the session or the job.
+    void contact(const string& sid,Scope& s){
+        lastGame=sid;
+        s.contactMs=chrono::duration_cast<chrono::milliseconds>(
+            chrono::system_clock::now().time_since_epoch()).count();
+        ++panel.revision;
+    }
     ~State(){if(worker.joinable()){worker.request_stop();worker.join();}}
     void stop(){
         lock_guard lock(guard);
@@ -83,17 +127,44 @@ struct Jobs::State {
         return failed(tr("会话已失效，请重新连接","Session expired. Reconnect to continue"),"session");
     }
     J hello(const string& peer,int player,const J& msg){
-        // Both clients send the complete build ID, even for a public release.
-        // No session is allocated for a missing ID or the wrong transport.
+        // Identity is for tracing. The contract covers payload semantics, while
+        // the transport version only governs UDP framing / HTTP envelopes.
         const bool web=peer=="web";
-        if(web)keys(msg,{"op","web_version"},fcc::tr("网页握手","Web handshake"));
-        else keys(msg,{"op","mod_version","game_version"},fcc::tr("游戏握手","Game handshake"));
-        auto client=msg.value(web?"web_version":"mod_version","");
-        if(client!=FCC_BUILD){
-            if(client.empty()||client.size()>80||client.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz.-")!=string::npos)
-                client=fcc::tr("未提供有效构建号","missing or invalid build ID");
-            return failed(string(fcc::tr("构建不匹配。后端 " FCC_BUILD "，","Build mismatch. Backend " FCC_BUILD ", "))+(web?fcc::tr("网页 ","Web client "):"Mod ")+client+
-                (web?fcc::tr("。请刷新网页。",". Refresh the page."):fcc::tr("。请关闭旧后端，使用与 Mod 同一套构建的程序。",". Close the old backend and start the one packaged with this mod.")),"build");
+        if(web)keys(msg,{"op","web_version","api","requires"},tr("网页握手","Web handshake"));
+        else keys(msg,{"op","mod_version","game_version","api","requires"},tr("游戏握手","Game handshake"));
+        const auto client=msg.value(web?"web_version":"mod_version","");
+        const int api=msg.contains("api")?number(msg.at("api"),1,INT_MAX,"API"):0;
+        auto reject=[&](string reason,string kind){
+            if(!web){
+                LanguageScope ui(desktop);
+                lock_guard lock(guard);
+                panel.connection=kind=="api"?tr("接口版本不匹配","API mismatch"):
+                    kind=="identity"?tr("构建号无效","Invalid build ID"):tr("缺少必要能力","Missing capability");
+                panel.gameBuild=client.size()<=64?client:"";panel.gameApi=api;
+                panel.gamePort=gamePort(peer);
+                note(panel.connection+" · "+panel.gameBuild+" · API "+(api?to_string(api):"—"));
+            }
+            return failed(move(reason),move(kind));
+        };
+        if(api!=FCC_API){
+            auto who=web?tr("网页","Web client"):"Mod";
+            auto reason=localizedFormat("接口版本不匹配。后端 API {}，{} API {}。","API mismatch. Backend API {}, {} API {}.",
+                FCC_API,who,api?to_string(api):tr("未声明","not specified"));
+            return reject(reason+(web?tr("请刷新本机网页。"," Refresh the local page."):
+                tr("请将 Mod 和后端更新到同一接口版本。"," Update the mod and backend to the same API version.")),"api");
+        }
+        if(!validBuild(client))
+            return reject(tr("缺少有效的客户端构建号。","A full client build ID is required."),"identity");
+        J operations=gameOperations;
+        if(web)for(auto op:{"view","history","history_view"})operations.push_back(op);
+        if(msg.contains("requires")){
+            const auto& required=msg.at("requires");
+            ensure(required.is_array()&&required.size()<=64,tr("必要操作列表无效","Invalid required operations"));
+            for(const auto& op:required){
+                ensure(op.is_string()&&!str(op).empty()&&validId(str(op)),tr("操作名无效","Invalid operation name"));
+                if(find(operations.begin(),operations.end(),op)==operations.end())
+                    return reject(string(tr("后端不支持所需操作 ","Backend lacks required operation "))+str(op),"capability");
+            }
         }
         // Driver discovery and the optional bench probe must not hold up a
         // disconnect, or progress callbacks on a job that is already running.
@@ -102,6 +173,7 @@ struct Jobs::State {
         if(gpuAvailable())guides.push_back("cuda");
         auto response=backendInfo();
         string session=id();
+        const string gameVersion=web?string{}:msg.value("game_version","");
         lock_guard lock(guard);
         if(closing)return expired();
         for(auto i=scopes.begin();i!=scopes.end();){
@@ -119,8 +191,15 @@ struct Jobs::State {
         }
         auto& s=scopes[session];
         s.player=player;s.peer=peer;
+        if(!web){
+            LanguageScope ui(desktop);
+            s.gameVersion=gameVersion;
+            s.gameBuild=client;
+            contact(session,s);
+            note(string(acceptedHandshake(client))+" · "+client);
+        }
         response.update(J{{"session",session},
-            {"operations",{"prepare","compile","status","verify","blueprint","disconnect"}},{"accepts",modes},{"guides",guides}});
+            {"operations",move(operations)},{"accepts",modes},{"guides",guides}});
         return success(move(response));
     }
     J submit(Scope& s,const string& sid,const string& request,const J& msg,const string& hash){
@@ -156,7 +235,8 @@ struct Jobs::State {
             ensure(gpuAvailable(),fcc::tr("当前编译器或显卡不支持 CUDA 反向距离","This compiler or GPU does not support CUDA reverse distances"));
         // Work is private to the accepted snapshot, even when the user imports
         // another factory before this job finishes. Only publication takes the lock.
-        jthread task([this,sid,job,plan,previous,mode,peer=s.peer,options=move(options)](stop_token stop){
+        jthread task([this,sid,job,plan,previous,mode,peer=s.peer,archive=prefs.archive,
+                      archiveRoot=folder,limit=prefs.historyLimit,options=move(options)](stop_token stop){
             LanguageScope locale(job->lang);
             Progress progress;progress.stop=stop;
             progress.stage=[&](string text){lock_guard lock(guard);job->stage=move(text);};
@@ -168,6 +248,34 @@ struct Jobs::State {
                 if(finishedBatch)++job->completed;
                 else ++job->attempts;
             };
+            if(interactive){
+                progress.searching=[&](SearchInfo info){
+                    lock_guard lock(guard);
+                    panel.live.phase=LiveSearch::Searching;
+                    panel.live.info=info;
+                    panel.live.searchStartMs=elapsed(job->start);
+                };
+                progress.reviewing=[&]{
+                    lock_guard lock(guard);
+                    panel.live.phase=LiveSearch::Reviewing;
+                };
+                progress.reviewed=[&](int area,const auto& snapshot){
+                    auto& live=panel.live;
+                    auto improves=[&]{return live.curve.empty()||area<live.curve.back().area;};
+                    {
+                        lock_guard lock(guard);
+                        ++live.feasible;
+                        if(!improves())return;
+                    }
+                    // Copy outside the lock. Publish the chart point and its
+                    // layout together unless another worker already beat it.
+                    auto view=snapshot();
+                    lock_guard lock(guard);
+                    if(!improves())return;
+                    live.curve.push_back({job->attempts,area,elapsed(job->start)});
+                    live.layout=move(view);
+                };
+            }
             shared_ptr<Result> result;
             J problem;
             const string operation=previous?"verify":"compile";
@@ -195,15 +303,74 @@ struct Jobs::State {
                 result.reset();
                 if(!stop.stop_requested())problem=describe(e);
             }
-            lock_guard lock(guard);
+            // Rechecks and repeated deliveries refer to the same compilation.
+            // Stage I/O outside the job mutex, then publish only if the
+            // client still owns this exact snapshot at completion.
+            const auto compileMs=elapsed(job->start);
+            if(interactive&&result&&problem.is_null()){
+                lock_guard lock(guard);
+                panel.live.phase=LiveSearch::Delivering;
+            }
+            HistoryDraft draft;
+            const bool saving=archive&&!previous&&result&&problem.is_null()&&!stop.stop_requested();
+            auto saveError=[&](const exception& e){
+                // Never forward a filesystem diagnostic containing the host path to the game.
+                job->archiveError=dynamic_cast<const fs::filesystem_error*>(&e)?
+                    tr("请检查历史目录和写入权限。","Check the history directory and write permissions."):e.what();
+            };
+            if(saving){
+                try{draft.stage(archiveRoot,*plan,*result,peer=="web",compileMs);}
+                catch(const exception& e){saveError(e);}
+            }
+            unique_lock lock(guard);
+            if(job->cancelled){
+                lock.unlock();
+                problem=describe(Issue(Outcome::Failed,"JOB_CANCELLED",tr("已从后端终端停止任务","Task stopped in the backend terminal")));
+                lock.lock();
+            }
+            if(saving&&job->archiveError.empty()&&!stop.stop_requested()&&scopes.at(sid).snapshot==job->snapshot){
+                try{job->archive=draft.publish();}
+                catch(const exception& e){saveError(e);}
+                if(!job->archive.empty()&&limit>0){
+                    // The record is now committed. Keep the worker slot, but
+                    // don't block the network while reading older previews.
+                    lock.unlock();
+                    bool trimmed=trimHistory(archiveRoot,limit,job->archive);
+                    lock.lock();
+                    if(!trimmed)note(tr("部分旧记录受保护或无法清理","Some older entries were protected or could not be removed"));
+                }
+            }
             // A disconnected client no longer owns the snapshot. Keep the
             // worker slot occupied until this thread reaches publication.
             active.reset();
-            if(stop.stop_requested())return;
+            lastUse=Clock::now();
+            panel.running=false;
+            panel.cancelling=false;
+            panel.live={};
+            panel.attempts=job->attempts;panel.completed=job->completed;panel.batches=job->batches;
+            panel.elapsedMs=stop.stop_requested()?elapsed(job->start):compileMs;
+            if(stop.stop_requested()){
+                const string stopped=tr("已停止","Stopped");
+                LanguageScope ui(desktop);
+                panel.stage=tr("已停止","Stopped");
+                note(panel.stage+" · "+panel.title);
+                if(job->cancelled){
+                    job->elapsedMs=panel.elapsedMs;
+                    job->done=true;
+                    job->stage=stopped;
+                    job->error=str(problem.at("error"));
+                    job->problem=move(problem);
+                }
+                return;
+            }
             job->elapsedMs=elapsed(job->start);job->done=true;
             auto& scope=scopes.at(sid);
             if(scope.snapshot!=job->snapshot){
                 erase(scope.tasks,job);
+                LanguageScope ui(desktop);
+                panel.stage=tr("规划已切换","Plan replaced");
+                note(panel.stage);
+                return;
             }else if(result){
                 job->stage=result->report.at("passed")==true?fcc::tr("已完成","Completed"):fcc::tr("验收未通过","Acceptance failed");
                 job->output=move(result);
@@ -212,10 +379,38 @@ struct Jobs::State {
                 if(problem.contains("title"))job->stage=str(problem.at("title"));
             }
             job->problem=move(problem);
+            LanguageScope display(desktop);
+            panel.stage=job->problem.is_null()?tr("已完成","Completed"):
+                job->output?tr("验收未通过","Acceptance failed"):
+                job->lang==desktop?job->stage:tr("编译失败，请查看报告","Compilation failed. See report");
+            if(!job->archive.empty())panel.lastArchive=job->archive;
+            panel.archiveError=job->archiveError;
+            note(panel.stage+" · "+panel.title);
+            if(!panel.archiveError.empty())note(tr("未能写入蓝图历史","Could not save blueprint history"));
             while(scope.tasks.size()>Scope::history)scope.tasks.pop_front();
+            const bool notify=prefs.notifications&&!silent&&!previous;
+            const bool passed=job->problem.is_null();
+            lock.unlock();
+            logTiming(peer,previous?"verify.finished":"compile.finished",passed,job->elapsedMs);
+            if(notify)try{
+                LanguageScope ui(desktop);
+                notifyDesktop(passed?tr("编译完成，蓝图已通过验收。","Compilation complete. The blueprint passed acceptance."):
+                    tr("编译结束，未交付蓝图。请查看报告。","Compilation finished without a blueprint. Check the report."));
+            }catch(const exception&){}
         });
         worker=move(task);
+        job->owner=sid;
         s.tasks.push_back(job);active=job;
+        panel.running=true;
+        panel.live={};
+        panel.live.verify=verify;
+        if(verify)panel.live.phase=LiveSearch::Reviewing;
+        panel.task=job->name;
+        LanguageScope ui(desktop);
+        panel.title=historyTitle(plan->form);
+        panel.source=s.peer=="web"?"HTTP":"UDP";
+        panel.archiveError.clear();
+        note(string(verify?tr("开始复核","Verifying"):tr("开始编译","Compiling"))+" · "+panel.title);
         return success({{"job_id",job->name}});
     }
     J prepare(unique_lock<mutex>& lock,const string& sid,bool web,const J& body){
@@ -291,19 +486,41 @@ struct Jobs::State {
             auto response=backendInfo();
             const bool working=active||restoring;
             lock.unlock();
+            if(peer!="web")response["operations"]=gameOperations;
             response.update(J{{"busy",working},{"cuda",gpuAvailable()},{"attached",attached}});
             return success(move(response));
         }
         if(!attached)return expired();
+        if(peer=="web"&&(op=="history"||op=="history_view")){
+            const bool list=op=="history";
+            if(list)keys(body,{"op"},tr("蓝图历史","Blueprint history"));
+            else keys(body,{"op","id"},tr("历史预览","History preview"));
+            const bool enabled=prefs.archive;
+            const auto directory=folder;
+            lock.unlock();
+            if(!list)return success(historyEntry(directory,str(body.at("id"))));
+            auto index=historyIndex(directory);
+            index["enabled"]=enabled;
+            return success(move(index));
+        }
         if(op=="disconnect"){
             keys(body,{"op"},fcc::tr("断开连接","Disconnect"));
             auto& s=it->second;
             if(s.preparing)s.preparing->request_stop();
             if(!s.tasks.empty()&&s.tasks.back()==active)worker.request_stop();
+            if(lastGame==sid){
+                LanguageScope ui(desktop);
+                panel.connection=tr("已断开","Disconnected");
+                lastGame.clear();
+                panel.gameBuild=s.gameBuild;panel.gameApi=FCC_API;
+                panel.gamePort=gamePort(peer);
+                note(panel.connection);
+            }
             scopes.erase(it);
             return success(J::object());
         }
         auto& s=it->second;s.seen=Clock::now();
+        if(peer!="web")contact(sid,s);
         if(op=="prepare")return prepare(lock,sid,peer=="web",body);
         if(submission)return submit(s,sid,rid,body,hash);
         if(op=="status"){
@@ -327,6 +544,8 @@ struct Jobs::State {
             }
             else if(job.done){
                 r.update(J{{"result_id",job.result},{"summary",job.output->summary},{"assessment",job.output->report}});
+                if(!job.archive.empty())r["history_id"]=job.archive;
+                if(!job.archiveError.empty())r["history_error"]=job.archiveError;
             }
             return success(move(r));
         }
@@ -349,13 +568,83 @@ struct Jobs::State {
         return failed(fcc::tr("未知请求 ","Unknown request ")+op);
     }
 };
-Jobs::Jobs(Compiler b):state(make_unique<State>(move(b))){}
+Jobs::Jobs(Compiler b,const ServerOptions& opts):state(make_unique<State>(move(b),opts)){}
 Jobs::~Jobs()=default;
 void Jobs::stop(){state->stop();}
+fs::path Jobs::historyFolder()const{
+    lock_guard lock(state->guard);
+    return state->folder;
+}
+void Jobs::configure(const Preferences& prefs){
+    auto path=historyPath(prefs,state->location);
+    lock_guard lock(state->guard);
+    state->prefs=prefs;
+    state->folder=move(path);
+    state->lastUse=Clock::now();
+    setLogLevel(prefs.logLevel);
+}
+void Jobs::interacted(){
+    lock_guard lock(state->guard);
+    state->lastUse=Clock::now();
+}
+bool Jobs::idleExpired(){
+    lock_guard lock(state->guard);
+    const int minutes=state->prefs.idleMinutes;
+    if(!minutes||state->active||state->requests||state->restoring||state->closing)return false;
+    if(chrono::duration_cast<chrono::minutes>(Clock::now()-state->lastUse).count()<minutes)return false;
+    state->closing=true;
+    return true;
+}
+Overview Jobs::overview()const{
+    lock_guard lock(state->guard);
+    auto info=state->panel;
+    const auto& sid=state->active&&info.source=="UDP"?state->active->owner:state->lastGame;
+    if(auto it=state->scopes.find(sid);it!=state->scopes.end()){
+        const auto& game=it->second;
+        info.game=Clock::now()-game.seen<chrono::seconds(30)?Overview::Recent:Overview::Silent;
+        info.lastContactMs=game.contactMs;
+        info.gameVersion=game.gameVersion;
+        info.gameBuild=game.gameBuild;info.gameApi=FCC_API;
+        info.gamePort=gamePort(game.peer);
+        LanguageScope ui(state->desktop);
+        info.connection=acceptedHandshake(info.gameBuild);
+    }
+    if(auto& job=state->active){
+        info.elapsedMs=elapsed(job->start);
+        info.stage=job->stage;
+        info.attempts=job->attempts;
+        info.completed=job->completed;
+        info.batches=job->batches;
+    }
+    return info;
+}
+bool Jobs::cancel(const string& task){
+    lock_guard lock(state->guard);
+    auto& job=state->active;
+    if(!job||job->name!=task||job->cancelled||!job->archive.empty())return false;
+    job->cancelled=true;
+    state->panel.cancelling=true;
+    state->worker.request_stop();
+    return true;
+}
 J Jobs::call(const string& peer,int player,const string& sid,const string& rid,const J& body){
     auto start=Clock::now();
     string op=body.contains("op")&&body.at("op").is_string()?str(body.at("op")):"";
     auto stage=requestStage(op);
+    // A health probe alone must not keep a server alive. Cover the entire
+    // request, including file reads and planning outside the jobs mutex.
+    struct Activity {
+        State* owner;
+        explicit Activity(State* s):owner(s){
+            if(owner){lock_guard lock(owner->guard);++owner->requests;}
+        }
+        ~Activity(){
+            if(!owner)return;
+            lock_guard lock(owner->guard);
+            --owner->requests;
+            owner->lastUse=Clock::now();
+        }
+    } activity(stage||op=="disconnect"?state.get():nullptr);
     auto explain=[&](const exception& e,const string& kind){
         auto detail=diagnostic(peer,op,stage,gpuAvailable(),e,elapsed(start));
         J r=failed(str(detail.at("error")),detail.at("outcome")=="failed"?kind:"rejected");
@@ -365,9 +654,10 @@ J Jobs::call(const string& peer,int player,const string& sid,const string& rid,c
     };
     try{
         auto r=state->handle(peer,player,sid,rid,body);
+        if(stage||op=="disconnect")logTiming(peer,op,r.at("ok").get<bool>(),elapsed(start));
         if(stage&&!r.at("ok").get<bool>()){
             auto kind=str(r.at("kind"));
-            return explain(Issue(Outcome::Failed,kind=="build"?"BUILD_MISMATCH":kind,str(r.at("error"))),kind);
+            return explain(Issue(Outcome::Failed,kind=="api"?"API_MISMATCH":kind=="capability"?"MISSING_CAPABILITY":kind,str(r.at("error"))),kind);
         }
         return r;
     }catch(const exception& e){

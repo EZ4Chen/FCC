@@ -1,4 +1,9 @@
 data:extend{{type="custom-input",name="fcc-open",key_sequence="CONTROL + SHIFT + F",consuming="none"}}
+-- Only devices whose output sections are controlled by the blueprint can
+-- serve as static labels or clock supplies. Scripted sensors share the type.
+data:extend{{type="mod-data",name="factorycc-constant-signals",data={["constant-combinator"]=true}}}
+data:extend{{type="sprite",name="fcc-logo",filename="__factorycc__/thumbnail.png",
+  size=144,scale=32/144,flags={"gui-icon"}}}
 local file="__factorycc__/graphics/graph.png"
 data:extend{{type="custom-input",name="fcc-pan-start",key_sequence="mouse-button-2",consuming="none"}}
 for kind=0,31 do

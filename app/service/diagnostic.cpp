@@ -4,6 +4,31 @@
 #include <mutex>
 
 namespace fcc {
+namespace {
+enum class Level {Errors,Normal,Verbose};
+atomic<Level> logLevel{Level::Normal};
+void appendLog(const string& file,const J& data){
+    static mutex files;
+    lock_guard lock(files);
+    const auto folder=appDirectory()/"logs";
+    fs::create_directories(folder);
+    ofstream log(folder/file,ios::binary|ios::app);
+    log<<data.dump(-1,' ',false,J::error_handler_t::replace)<<'\n';
+}
+}
+void setLogLevel(string_view value){
+    logLevel=value=="errors"?Level::Errors:value=="verbose"?Level::Verbose:Level::Normal;
+}
+void logTiming(string_view peer,string_view operation,bool ok,double ms) noexcept{
+    if(logLevel.load()!=Level::Verbose)return;
+    try{
+        const auto now=chrono::floor<chrono::milliseconds>(chrono::system_clock::now());
+        const chrono::year_month_day date{chrono::floor<chrono::days>(now)};
+        appendLog(format("activity-{:04}-{:02}-{:02}.jsonl",int(date.year()),unsigned(date.month()),unsigned(date.day())),
+            {{"utc_ms",now.time_since_epoch().count()},{"source",peer=="web"?"web":"mod"},
+             {"operation",operation},{"ok",ok},{"elapsed_ms",ms}});
+    }catch(const exception&){}
+}
 // Local events contain no session, document, blueprint or file name. Only
 // the user-facing export attaches a reproducible copy of the input.
 J diagnostic(const string& peer,const string& operation,const string& stage,bool cuda,
@@ -41,14 +66,10 @@ J diagnostic(const string& peer,const string& operation,const string& stage,bool
     if(problem&&!problem->details.empty())context["details"]=problem->details;
     if(!context.empty())data["context"]=move(context);
     // Reporting must not replace the original error on a read-only profile.
+    if(outcome!=Outcome::Failed&&logLevel.load()==Level::Errors)return data;
     try{
-        static mutex files;
-        lock_guard lock(files);
-        auto folder=appDirectory()/"logs";
-        fs::create_directories(folder);
         auto prefix=outcome==Outcome::Failed?"errors-":"diagnostics-";
-        ofstream log(folder/(prefix+day+".jsonl"),ios::binary|ios::app);
-        log<<data.dump(-1,' ',false,J::error_handler_t::replace)<<'\n';
+        appendLog(prefix+day+".jsonl",data);
     }catch(const exception&){}
     return data;
 }

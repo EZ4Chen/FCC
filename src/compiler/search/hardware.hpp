@@ -1,5 +1,6 @@
 #pragma once
 #include "routing/channel.hpp"
+#include "routing/lane_use.hpp"
 #include <fcc/economy.hpp>
 #include <fcc/model/geometry.hpp>
 #include <fcc/model/pipeline.hpp>
@@ -199,8 +200,10 @@ struct Hardware {
     vector<Pole> poles;
     map<string,int> splitters;
     map<string,int> grades,prices;
-    string marker,arithmetic,decider,pump,heatPipe,attractor,provider,requester,hub,robot;
-    double lightningRange=0,arithmeticWire=0,markerWire=0;
+    string marker,constant,arithmetic,decider,pump,heatPipe,attractor,provider,requester,hub,robot;
+    double lightningRange=0,arithmeticWire=0,constantWire=0;
+    double heatCapacity=0,heatMaximum=0,heatGradient=0;
+    int heatingRadius=0;
     map<string,double> controlWatts;
     string pipe,buried,chest;
     int chestSide=1,chestSlots=0;
@@ -419,10 +422,16 @@ struct Hardware {
                 require(providerSlots>0,"empty provider chest");
             }else if(kind=="lightning-attractor"){
                 attractor=name;lightningRange=v.at("radius");
-            }else if(kind=="heat-pipe")heatPipe=name;
-            else{
+            }else if(kind=="heat-pipe"){
+                heatPipe=name;heatCapacity=v.at("capacity");heatMaximum=v.at("maximum");
+                heatGradient=v.at("gradient");heatingRadius=v.value("radius",0);
+            }else{
                 auto wire=v.value("wire",0.);
-                if(kind=="constant-combinator"){marker=name;markerWire=wire;}
+                if(kind=="constant-combinator"){
+                    // An unwired item label does not imply a working clock source.
+                    marker=name;
+                    if(wire>0){constant=name;constantWire=wire;}
+                }
                 else if(kind=="arithmetic-combinator"){arithmetic=name;arithmeticWire=wire;}
                 else if(kind=="decider-combinator"){decider=name;controlWire=wire;}
                 else throw runtime_error("unknown control device "+name);
@@ -445,7 +454,7 @@ struct Hardware {
     // Speed is physical belt travel. Stacks multiply the density of
     // this material only, including on a lane shared with another item.
     double capacity(const string& key,int grade,bool both=false)const{
-        return belts.at(grade).speed*layers(key)*(both?1.:.5);
+        return LaneUse::capacity(belts.at(grade).speed,layers(key),both);
     }
     double lane(const string& key)const{return capacity(key,count());}
     int tier(const string& key,double rate,bool both=false)const{

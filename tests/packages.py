@@ -80,7 +80,7 @@ def inspect(root, target, dest):
     mod = root / 'mod' / f'factorycc_{info["release"]}.zip'
     check_digest(mod, root / 'mod/SHA256SUMS.txt')
     manifest = load(folder / 'manifest.json')
-    check(all(info[k] == manifest[k] for k in ('version', 'build', 'commit')), 'Mixed build identities')
+    check(all(info[k] == manifest[k] for k in ('version', 'build', 'commit', 'api')), 'Mixed build identities')
     check(manifest['mod'] == dict(name=mod.name, sha256=checksum(mod)), 'Different Mod bundle')
     check(manifest['platform'] == os_name and manifest['architecture'] == arch and
           manifest['cuda_compiled'] == (target == 'win-x64') and manifest['backend']['name'] == binary,
@@ -124,7 +124,7 @@ def check_runtime(app, server, info, target):
         subprocess.run([app, '--install', '--quiet'], env=server.env, capture_output=True, timeout=8, check=True)
         check(checksum(Path(server.env['LOCALAPPDATA']) / 'FactoryCC' / app.name) == checksum(app),
               'Installed another executable')
-    check(server.version == dict(FactoryCC=info['version'], Build=info['build'], Commit=info['commit'],
+    check(server.version == dict(FactoryCC=info['version'], Build=info['build'], Commit=info['commit'], API=str(info['api']),
                                  Platform=f'{os_name} {arch}', CUDA=str(target == 'win-x64').lower()),
           f'Unexpected runtime metadata {server.version}')
 
@@ -142,9 +142,9 @@ def stage(root, target):
         shutil.copyfile(report, folder / report.name)
 
 
-def collect(root, out):
+def collect(root, out, targets):
     files = []
-    for target in RELEASE:
+    for target in targets:
         with tempfile.TemporaryDirectory() as tmp:
             _, archive, _, mod = inspect(root, target, Path(tmp))
             files.append(archive)
@@ -163,11 +163,15 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--stage', choices=TARGETS, help='prepare this platform for exchange after CTest and CPack')
     mode.add_argument('--test', choices=TARGETS, help='run an unpacked backend on its native OS')
-    mode.add_argument('--collect', type=Path, help='assemble all three checked packages and the one Mod')
+    mode.add_argument('--collect', type=Path, help='assemble checked backends with the shared Mod')
+    parser.add_argument('--platforms', choices=RELEASE, nargs='+',
+                        help='platforms required for --collect (default: all three)')
     parser.add_argument('--replay', choices=TARGETS, nargs='+')
     args = parser.parse_args()
+    if args.platforms and (not args.collect or len(set(args.platforms)) != len(args.platforms)):
+        parser.error('--platforms requires --collect and distinct platforms')
     if args.collect:
-        collect(args.root, args.collect)
+        collect(args.root, args.collect, args.platforms or RELEASE)
         return
     if args.stage:
         stage(args.root, args.stage)

@@ -8,23 +8,12 @@ namespace physical {
 // leaving the larger bank there: stopping many arms at once amplifies
 // each pulse and can starve a small consumer between two full swings.
 inline map<int,int> freePickups(const Problem& p,const FactoryState& s,const Circuit& c){
-    auto it=p.feeds.find(c.key);
-    if(it==p.feeds.end()||c.fluid||c.through||c.output||p.retention.contains(c.key))return {};
-    struct Bank {int arms=0;double planned=0,peak=0;set<int> tracks;};
-    map<fcc::sharing::Delivery,Bank> groups;
-    for(int id:c.tracks)for(auto& tap:s.tracks[id].taps)if(tap.amount<0&&tap.machine>=0){
-        auto product=it->second.find(p.owner[tap.machine]);
-        if(product==it->second.end())continue;
-        auto& group=groups[product->second];
-        group.tracks.insert(id);
-        ++group.arms;
-        group.planned-=tap.amount;
-        group.peak+=peakRate(p,s,tap);
-    }
+    if(c.output||p.signalMode=="strong")return {};
+    auto plan=withdrawalPlan(p,s,c);
     map<int,int> savings;
-    if(groups.size()>1)for(auto& [_,group]:groups)
-        if(!fcc::rates::atMost(group.peak,group.planned))
-            for(int id:group.tracks)savings[id]=group.arms;
+    if(plan.demands.size()>1)for(auto& [_,group]:plan.demands)
+        if(p.signalMode=="auto"||!fcc::rates::atMost(group.peak,group.rate))
+            for(auto& w:group.withdrawals)savings[w.station]=int(group.withdrawals.size());
     return savings;
 }
 
@@ -88,9 +77,8 @@ inline void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter,
         // oriented cursors stay open under the new allocation.
         if(parent.reuse(s,c)){defer();continue;}
         auto savings=freePickups(p,s,c);
-        // A shared meter needs a cut after the last deposit and before
-        // the first pickup. Ordinary serial supply has no such preference:
-        // opening a larger belt must not demote a short legal interleaving.
+        // A common cut saves deposit readers. Strong control meters both
+        // ends, so it gets no bonus for putting the biggest bank last.
         const bool preferPrefix=p.retention.contains(c.key)||!savings.empty()||
             (p.feeds.contains(c.key)&&(c.output>0||p.signalMode=="strong"));
         auto saved=[&](int id){auto it=savings.find(id);return it==savings.end()?0:it->second;};
@@ -313,6 +301,15 @@ inline void proposeGroups(const Problem& p,const FactoryState& s,const InternalS
         size_t sources=ranges::count_if(ids,[&](int id){return rate(id)>0;});
         size_t sinks=ids.size()-sources;
         if(sources<2||sinks<2)continue;
+        if(p.feeds.contains(key)){
+            auto plan=withdrawalPlan(p,s,Circuit{key,false,0,ids,0.,0.});
+            SupplyGroups byGoal;
+            for(auto& leg:plan.independent()){
+                leg.from.insert(leg.from.end(),leg.to.begin(),leg.to.end());
+                byGoal.push_back(move(leg.from));
+            }
+            offer(move(byGoal));
+        }
         SupplyGroups nearby;
         if(sources<=page/sinks)nearby=deliveryGroups(ids,rate,reach,eps);
         offer(nearby);
@@ -335,5 +332,6 @@ inline void schedule(const Problem& p,FactoryState& s,mt19937& rng,int jitter,Su
                      const ParentOrders& parent={}){
     orderStops(p,s,rng,jitter,choices,parent);
     for(auto& c:s.circuits)if(c.laneSupply)balanceDeposits(p,s,c);
+    bindDestinations(p,s);
 }
 }

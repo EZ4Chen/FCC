@@ -1,4 +1,6 @@
 local Locale=require("scripts.locale")
+local Technology=require("scripts.technology")
+local Transport=require("scripts.transport")
 return Locale.view(function(tr,lang)
   local C=require("scripts.client")
   local F=require("scripts.form")[lang]
@@ -29,11 +31,51 @@ return Locale.view(function(tr,lang)
     local cost,b,p=m.construction,m.selection,m.rated_power
     local modes={none=tr("无信号","None"),minimal=tr("最少信号","Minimal"),auto=tr("自动","Auto"),strong=tr("强控制","Strict")}
     label(parent,tr("信号网络    ","Circuits    ")..modes[m.signals.mode]..tr("    红绿线 ","    Red/green wires ")..m.signals.links..tr(" 条",""),BLUE,w)
+    local audit=m.signals.audit
+    if audit and (audit.rated_direct_sources or 0)>0 then
+      label(parent,tr("有 %d 处直插共用出料库存，仅校验额定流量。要控制缺料分配，请选强控制。",
+        "%d shared direct outputs checked at rated flow only. Use Strict for shortage control."):format(
+        audit.rated_direct_sources),GOLD,w)
+    end
+    if audit and (audit.quota_targets or 0)>0 then
+      label(parent,tr("末端限产    %d 台由装机产能限制 · %d 台由完工脉冲限制",
+        "Output limits    %d machines capped by capacity · %d by completion pulses"):format(
+        audit.capacity_limited,audit.quota_targets-audit.capacity_limited),BLUE,w)
+    end
+    if m.topology and m.topology.holding_items then
+      local t=m.topology
+      label(parent,tr("物流估算    在途 ","Transport estimate    In transit ")..number(t.moving_items)
+        ..tr(" 件 · 分支到料时间差折合 "," items · Branch delay equivalent ")..number(t.alignment_items)..tr(" 件"," items"),DIM,w)
+    end
+    if m.topology then
+      local t=m.topology
+      if (t.shared_belt_assets or 0)>0 then
+        label(parent,tr("左右分料    两种进料共用 %d 个带实体，清单只计一次。",
+          "Separate lanes    Two ingredients share %d belt entities. Each counts once."):format(t.shared_belt_assets),DIM,w)
+      end
+      if t.outage_fraction then
+        label(parent,tr("单点停供    需求按剩余供给等比缩减后，线路造成的最大额外缺口占原需求 ",
+          "One source offline    Worst extra shortfall after scaling demand to remaining supply    ")..number(t.outage_fraction*100).."%",DIM,w)
+      end
+      if (t.unprimed_fraction or 0)>0 then
+        label(parent,tr("优先出口畅通时，需等待支路积料的需求占比最高为 ",
+          "Demand that depends on a priority branch backing up    up to ")..number(t.unprimed_fraction*100).."%",DIM,w)
+      end
+    end
     local f=m.signals.feedback
     if f and f.components and f.components>0 then
       label(parent,(tr("局部反馈检查    %d 组回路 · 最长 %d tick · 响应符合预期 %d · 未判定 %d · 异常 %d",
         "Local feedback    %d loops · up to %d ticks · expected responses %d · inconclusive %d · unexpected %d")):format(
         f.components,f.max_ticks,f.observed,f.inconclusive,f.violations),f.violations>0 and RED or (f.inconclusive>0 and GOLD or BLUE),w)
+    end
+    if f and f.shortage then
+      local x=f.shortage
+      label(parent,tr("缺料检查    %d 条供料带 · 每条 %d 次单件到料 · 超出偏差范围 %d 条",
+        "Shortage check    %d feeds · %d isolated item pulses per feed · %d outside tolerance"):format(
+        x.feeds,x.arrivals,x.outside_envelope),x.outside_envelope>0 and GOLD or DIM,w)
+      label(parent,tr("单件检查    未取走 %d 件 · 最长到达时间 %d tick",
+        "Isolated items    %d unclaimed · longest travel %d ticks"):format(
+        x.unclaimed,x.longest_transit_ticks),x.unclaimed>0 and GOLD or DIM,w)
     end
     label(parent,tr("布局用料 ","Layout materials ")..labor(cost,true)..tr("    全厂已估 ","    Factory estimate ")..labor(cost),BLUE,w)
     if b and b.cost_loss then
@@ -79,13 +121,25 @@ return Locale.view(function(tr,lang)
     local r=c.result
     local m,a=r.summary,r.assessment
     local entry=a.attempts[#a.attempts]
+    local compiled=c.last_compile and c.last_compile.settings
+    if compiled and (compiled.signals~=c.form.settings.signals or compiled.regulation~=c.form.settings.regulation) then
+      label(parent,tr("信号或限产设置已改变。此处仍是上次编译的蓝图，重新编译后新设置才会生效。",
+        "Circuit or output limit settings changed. This blueprint uses the previous settings. Recompile to apply the changes."),GOLD,w)
+    end
     if r.rechecking then
       label(parent,tr("本次复核未完成。以下为上次验收记录，复核通过后可取图。","Verification did not finish. The last acceptance is shown below. Verify again before taking the blueprint."),RED,w)
     end
     local heading=label(parent,tr("综合推荐    ","Recommended    ")..body_size(m),GOLD,w)
     heading.style.font="heading-1"
     heading.tooltip=F.area_note
-    label(parent,tr("编译构建    ","Compiler build    ")..m.compiler.build,DIM,w).tooltip=m.compiler.commit
+    label(parent,tr("编译版本    ","Compiler version    ")..m.compiler.version,DIM,w).tooltip=m.compiler.build.."\n"..m.compiler.commit
+    if r.history_error then
+      label(parent,tr("蓝图可以正常领取，但未能保存历史。请检查后端历史目录和写入权限。",
+        "The blueprint is available but could not be saved to history. Check the backend history folder and write permissions."),GOLD,w)
+    elseif r.history_id then
+      label(parent,tr("已保存到后端的「蓝图历史」，可在那里对照生产图和实体布局。",
+        "Saved to the backend's blueprint history. Open it to compare the production graph and layout."),DIM,w)
+    end
     label(parent,full_size(m)..tr("    机器 ","    Machines ")..m.machines..tr("    实体 ","    Entities ")..m.entities,DIM,w)
     label(parent,tr("主体排除物品入口专用的两个地下带端点和常量运算器，保留电杆等设施。拼接按完整布局计算。","The main area excludes two underground belt ends and one constant combinator per item inlet. Poles count. Tiling uses full dimensions."),DIM,w)
     quote(parent,m,w)
@@ -271,6 +325,26 @@ return Locale.view(function(tr,lang)
       end
       for _,t in ipairs(v.covariance) do
         label(parent,{"",title("item",t.a),tr(" 与 "," and "),title("item",t.b),tr(" 单次常规完工的协方差为 "," have covariance per normal craft of "),number(t.normal)},DIM,w)
+      end
+    end
+    if m.delivery_timing then
+      local t=m.delivery_timing
+      label(parent,tr("多级物流估算","Production and transport estimates"),GOLD,w)
+      if t.truncated then
+        label(parent,tr("达到事件上限，未使用部分结果选型。","Event limit reached. Partial results were excluded from ranking."),DIM,w)
+      else
+        label(parent,tr("从空线启动。第 %d 秒起观察 %d 秒，分别按满供和 %.1f%% 供料估算，实际产量以游戏为准。",
+          "From empty, after %d s of warm-up, observed for %d s with full and %.1f%% supply. Actual output may vary.")
+          :format(t.warmup_seconds,t.window_seconds,100*t.supply_fraction),DIM,w)
+        for key,v in pairs(t.nominal.deliveries) do
+          local partial=t.limited.deliveries[key]
+          label(parent,{"",title("item",key),tr("  首件 ","  First output "),v.first_seconds and number(v.first_seconds)..tr(" 秒"," s") or "—",
+            tr(" · 满供 "," · Full "),number(v.delivered_per_second),tr("/秒 · 缺料 ","/s · Limited "),number(partial.delivered_per_second),
+            tr("/秒 · 成品库存变化 ","/s · Finished stock change "),number(v.unshipped_change)},BLUE,w)
+        end
+        label(parent,t.recovered_by_seconds and tr("恢复满供后 %d 秒内，所有出口至少有一个共同窗口达到目标。",
+          "Within %d s of restoring supply all outlets met their targets in the same window."):format(t.recovered_by_seconds)
+          or tr("恢复供料后的观察期内，未见所有出口同时达标。","No window met all targets after supply was restored."),DIM,w)
       end
     end
     if m.simulation then
@@ -477,7 +551,8 @@ return Locale.view(function(tr,lang)
     if m.branch_flows and #m.branch_flows>0 then
       label(parent,tr("分流器负载（每秒）","Splitter load per second"),GOLD)
       for _,v in ipairs(m.branch_flows) do
-        label(parent,{"",title("item",v.key),"    #",v.splitter,tr("    流入 ","    In "),number(v.incoming),tr("    优先支路 ","    Priority "),number(v.rate),
+        label(parent,{"",title("item",v.key),"    #",v.splitter,tr("    流入 ","    In "),number(v.incoming),
+          v.balanced and tr("    均分支路 ","    Equal split ") or tr("    优先支路 ","    Priority "),number(v.rate),
           tr("    继续供给 ","    Onward "),number(v.onward)},BLUE,w)
       end
     end
@@ -554,6 +629,9 @@ return Locale.view(function(tr,lang)
     scroll.style.horizontally_stretchable=true
     scroll.style.vertically_stretchable=true
     local host=W.col(scroll)
+    if Technology.preview(player) then
+      label(host,tr("已允许规划未解锁内容。实际生产仍受当前科技限制。","Planning includes unresearched options. Production still requires the relevant research."),GOLD,w-24)
+    end
     if c and c.form then
       if c.tab=="report" then report(host,c,w-20)
       else F.draw(host,c,w-20) end
@@ -562,8 +640,10 @@ return Locale.view(function(tr,lang)
       label(host,tr("本机编译","Compile"),GOLD).style.font="heading-1"
       label(host,tr("编译使用已导入的规划和当前游戏的机器、插件与物流设备。修改 Planner 后请先点击「同步 FP 规划」。","Compilation uses the imported plan and current machines, modules and transport equipment. Click Sync FP plan after changes in Planner."),DIM,w-24)
       if not c or c.error then
-        label(host,tr("需要编译时，启动本机 FactoryCC 后端，再点击「连接后端」。连接成功后才采集并提交规划。","To compile, start the local FactoryCC backend and click Connect. FCC measures and sends the plan after a successful connection."),BLUE,w-24)
-        label(host,tr("首次使用请将 --enable-lua-udp 18434 加入游戏启动选项并重启游戏。平时可以不开后端。","Add --enable-lua-udp 18434 to the game launch options once and restart Factorio. You can leave the backend closed between uses."),DIM,w-24)
+        local port=player.mod_settings[Transport.setting].value
+        label(host,tr("1. 首次使用时，把 --enable-lua-udp 18434 加入游戏启动选项并重启游戏。游戏端口须与后端不同。","1. Add --enable-lua-udp 18434 to Factorio's launch options once and restart the game. Use separate game and backend ports."),DIM,w-24)
+        label(host,tr("2. 单独启动配套的 FactoryCC 后端并保持运行。Windows 上双击解压后的 FactoryCC.exe。","2. Start the matching FactoryCC backend separately and keep it running. On Windows, extract the ZIP and double-click FactoryCC.exe."),BLUE,w-24)
+        label(host,tr("3. 确认后端监听 UDP ","3. Check that the backend listens on UDP ")..port..tr("，再点击「连接后端」。无需开启 HTTP。"," and click Connect. HTTP is optional."),BLUE,w-24)
       end
     end
     local footer=row(body)

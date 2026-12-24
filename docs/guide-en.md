@@ -16,7 +16,7 @@ Use the same Mod ZIP for all three systems. Extract the backend for your system.
 
 Linux and macOS use CPU routing. Windows builds can include CUDA. Development Mac bundles use ad hoc signatures and have no Apple notarization. Native Mac testing is pending.
 
-Replace `--web` with `--version` to see the build ID, commit, platform and compiled CUDA support. Use `--readme` for this guide or `--licenses` for third-party notices.
+Replace `--web` with `--version` to see the build ID, API version, commit, platform and compiled CUDA support. Use `--readme` for this guide or `--licenses` for third-party notices.
 
 ## Try it offline
 
@@ -26,17 +26,51 @@ Replace `--web` with `--version` to see the build ID, commit, platform and compi
 4. Scroll to zoom and drag to pan. Press **0** to fit the layout. Select a material to highlight its route. Click a machine or beacon to inspect coverage.
 5. **Export** offers the blueprint, production plan, physical design and report. Importing a saved `.synthesis.json` replays and verifies that design with marker text in your current language. **Verify layout** checks the existing blueprint. **Compile blueprint** starts a new search.
 
+## Terminal and blueprint history
+
+Double-click FactoryCC on Windows to open a window with navigation and window controls in one bar. Drag the logo or the empty part of the bar to move the window. Double-click either area to maximize or restore it. Run `FactoryCC --tui` to stay in your terminal. Click the top menu or use 1–5 to change pages, Tab to move focus, Enter to confirm, Esc to return and Q to quit. Typing in a text field edits its value. A one-second character stream builds the title, which then contracts to FCC. As the letters move to the upper left, the current page appears line by line. The game can connect during the intro. Preview or disable it in Settings. Click a recent blueprint below the connection summary, or use the arrow keys and Enter for details. Finder opens the macOS menu bar app. Run `./FactoryCC.app/Contents/MacOS/FactoryCC --tui` for the terminal interface.
+
+- **Overview** starts the game service. Press W or select **Start web** to launch the local web interface. By default, your browser opens automatically. Stopping HTTP keeps the game connected. Use `--web` to start the web interface alone.
+- **During compilation** the bar shows the share of the trial budget used. Runtime depends on routing complexity. The chart and preview track the smallest feasible footprint seen so far. Final selection also considers construction costs and other objectives. Stopping a job requires confirmation and preserves existing history.
+- **History** lists accepted compilations from the game and web interface. Press / to search by title, product ID, date or version. **View both diagrams** opens the production graph and physical layout in your browser, starting HTTP if needed. Pan, zoom or expand each view independently. Copy the blueprint or export a `.txt` file. Viewing a record leaves the live plan untouched.
+- **Settings** lets you choose English, Chinese or the system language. Select **Save settings** to keep your changes. Restart the backend to apply UDP or language changes. Stop HTTP before changing its port.
+- **Diagnostics** shows handshake results, last contact, build IDs, API versions and ports. After 30 seconds without a game request, Overview shows **Connection unknown**. Pausing or idling can have the same effect. The next request refreshes the display. No heartbeat is sent and this indicator does not expire your session. An explicit disconnect returns to the waiting screen.
+
+| Setting | Default | How it works |
+| --- | --- | --- |
+| Idle exit | 0, off | Set a timeout in minutes. Terminal actions and backend requests reset the timer. Active jobs can finish. |
+| Open browser when HTTP starts | On | When disabled, press W once to start HTTP and again to open the browser. |
+| Notify when compilation finishes | On | Requires desktop notification permission and, on Linux, `notify-send`. Quiet mode suppresses notifications. |
+| Color theme | Classic | Preview Amber or Green before saving. |
+| Pixel font on startup | On, Windows only | Turn this off, save and restart to use the standard font. |
+| Check daily | On for releases, off for development builds | The interactive app checks GitHub on startup or when enabled, at most once per 24 hours. |
+| Log level | Normal | Choose Errors only or Verbose. Verbose logs include the operation, source, outcome and elapsed time. |
+| Folder | Blank | A new folder applies to newly submitted jobs. Existing records stay in place. |
+| Keep newest | 0, unlimited | After confirmation, each successful save removes older records beyond this limit. Folders with extra files or modified blueprints or previews stay intact. |
+
+The Windows app uses the built-in **pixel font** by default. Run `FactoryCC.exe --window` for the standard font or `FactoryCC.exe --pixel` for the pixel font. These options apply only to the current launch. The pixel window loads Fusion Pixel privately for this process. On any platform, choose **Export font** in Settings or run `FactoryCC --export-font "folder"` to save the font, license and a standalone `wezterm.lua` profile. Regular terminals use their own font preferences.
+
+**Release notifications**. Choose **Check now** in Settings to query the latest stable GitHub release via the system `curl` client. No plans or blueprints are sent. Overview lets you read release notes, download an available package for your platform or skip that version. A manual check can show a skipped release again. Automatic check failures stay silent. Installation is always manual.
+
+The first save creates `FCC-history` under your user data folder. Windows uses `%LOCALAPPDATA%\FactoryCC\FCC-history`, Linux uses `$XDG_STATE_HOME/FactoryCC/FCC-history` (normally `~/.local/state/FactoryCC/FCC-history`) and macOS uses `~/Library/Application Support/FactoryCC/FCC-history`. This path stays the same when you extract an upgrade or start the program elsewhere.
+
+Earlier development builds saved records in the working directory. To keep using an existing library, enter its full `FCC-history` path in **Settings → Folder** and save. The bottom of History shows the active path. `--history-dir "path"` overrides it for one run. FCC leaves existing folders in place.
+
+Each record contains the original `blueprint.txt`, diagram data in `preview.json` and metadata in `record.json`. Review these files before sharing. Disabling autosave keeps existing records. Verification and repeated downloads do not add copies. Export replayable designs and full reports separately.
+
 ## Connect the game
 
-Use Factorio 2.1.22 or later in the 2.1 series and Factory Planner 2.1.19 or later. Keep the mod and backend on the **same build**. Several development builds can share a release number. Check the backend's `--version` output and hover over the FCC title or connection status in the game to compare build IDs.
+Use Factorio 2.1.22 or later in the 2.1 series and Factory Planner 2.1.19 or later. **When upgrading from a build that predates the API handshake, update the backend and mod together once, restart Factorio and refresh any open web tabs.** After that, different builds can connect if their API versions match and the backend supports the required features. The six-character development suffix such as `0.2.9-a13fc8` identifies a build without indicating its age. Hover over the FCC title or run `--version` to see the build ID and API version. Check Diagnostics and the Steam launch path if a different backend is running.
 
 For a public release, install the matching [FactoryCC mod](https://mods.factorio.com/mod/factorycc) through Factorio's mod manager. For a development package, copy the included `factorycc_<release>.zip` intact to the game's mods directory. Enable FactoryCC and Factory Planner and restart the game. The backend installer leaves mods, saves and Steam settings untouched.
+
+Existing terminal settings and valid v1 history entries remain readable. If a snapshot uses an unknown format or lacks measured equipment data, import the factory again in the game and export a fresh snapshot for the web app.
 
 ### One-time setup
 
 Add `--enable-lua-udp 18434` to **Steam → Library → Factorio → Properties → General → Launch Options** and restart Factorio. If you have an old `"...\FactoryCC.exe" --launch %command%` entry, replace that part with the UDP option and keep other game arguments. Keeping `--launch` starts the backend with Factorio.
 
-For other installations, append the same option to the Factorio shortcut. If you already use a Lua UDP port, keep it as long as it differs from the backend port, UDP 18433. Game mode listens on this fixed port. Use `--web --udp <port>` for isolated tests on a custom port.
+For other installations, append the same option to the Factorio shortcut. If you already use a Lua UDP port, keep it as long as it differs from the backend port. The backend defaults to UDP 18433. Change the port in **Settings** and restart the backend, or use `--udp <port>` for one run. In Factorio, set **Settings → Mod settings → Per player → FactoryCC backend UDP port** to the same backend port, then disconnect and reconnect. The game's `--enable-lua-udp` number must remain separate.
 
 You can run the extracted program directly. On Windows, the optional `.\FactoryCC.exe --install` command installs the executable in `%LOCALAPPDATA%\FactoryCC` and offers to copy the UDP option. To update the installation, close the old backend and run the installer from the new package. Update the mod at the same time.
 
@@ -46,7 +80,7 @@ Select a solved factory in Factory Planner. Press **Ctrl + Shift + F** or enter 
 
 The graph works without a backend. Multiplayer is read-only. Single-player supports snapshot export and local compilation. **Export snapshot** writes a JSON file in `script-output\factorycc` under the Factorio user data directory. Export a fresh snapshot after a game or mod update so FCC can measure the current equipment.
 
-When you need to compile, start your local backend and select **Connect** in FCC. FCC checks the build ID before measuring equipment or submitting your plan. Configure the job and select **Compile**. If the game is paused while waiting for the first connection, select **Refresh**. Once verification passes, clear your cursor and select **Take blueprint**. Factorio shows the placement preview. FCC leaves placement to you.
+When you need to compile, start your local backend and select **Connect** in FCC. FCC checks the API version and available features before measuring equipment or submitting your plan. Configure the job and select **Compile**. If the game is paused while waiting for the first connection, select **Refresh**. Once verification passes, clear your cursor and select **Take blueprint**. Factorio shows the placement preview. FCC leaves placement to you.
 
 The status shows the last reply. FCC sends no idle probes. Closing the panel lets a submitted job finish. Take any blueprint you need before selecting **Disconnect**. Disconnect stops the job and releases the compilation data and results. Your imported FP plan and preferences remain available. Close the console to quit a manually started backend.
 
@@ -57,12 +91,20 @@ The status shows the last reply. FCC sends no idle probes. Closing the panel let
 - **Grouped inlet trials** compare inlet counts and pickup locations using allowed belts and stack heights. For example, 81 items/s on a single layer can use two express belts at 40.5 each or three fast belts at 27 each. Both the inlet hardware and the rest of the layout count toward construction cost. The report shows planned rates, the minimum belt speed for each rate, static passes and conflicts. Check the inlet table for the installed equipment.
 - **Through belts** continue into the next copy on the opposite edge. Tile at full blueprint spacing and power each copy. Collect outputs from every copy. The report shows planned local use, belt capacity and the theoretical copy count. Rows and columns start at 1 in the top left.
 - **Equipment** comes from the active game's recipes, machine footprints, module effects and transport prototypes. FCC reads the catalog and applies the current force's research and quality bonuses when capturing a snapshot for compilation or export. Export a new snapshot if its catalog is missing or belongs to another mod configuration.
+- **Planet selection** updates the equipment list. Logistics equipment needs a known crafting or gathering source, which can be on another planet. Placement rules apply even when planning ahead. If several belts share an underground belt, select one of them.
+- **Input labels** use the standard constant combinator by default. Clocks and sensors may overwrite signals, so FCC only uses devices that retain the blueprint's signal settings. Export a new snapshot after updating to capture placement restrictions and signal capabilities.
+- **Planning ahead** is off by default. In Factorio, go to **Settings → Mod settings → Per player → FactoryCC** and enable **Plan with unresearched recipes, equipment and qualities**. You can plan with recipes and logistics equipment unlocked by future research and select higher qualities. Quality modules use the full quality distribution. This setting leaves research unchanged. Productivity, inserter hand size and belt stacking still use current bonuses. Changing the setting keeps the imported FP plan, disconnects the backend and clears the previous result. Reconnect and compile again. For the web app, export and import a new snapshot.
 - **Input belt speed** limits the unstacked items per second across both lanes. Auto uses the belts you allow. Surface belts can supply an inlet without a matching underground belt. A test loader is optional for static blueprint verification.
 - **Inserters** use measured hand size, rotation, extension and pickup and drop positions. **Enable adjustable inserters** uses the distances and positions permitted by the prototype, settings and research. A reach of 1 and 3 tiles does not imply a reach of 2. Refresh older snapshots of Bob's Adjustable Inserters in the game.
-- **Equipment quality** appears in the game's Equipment tab. Each model has a row of unlocked qualities in level order. Click an icon to select it and hover to see its stats. FCC can use any highlighted inserter, power pole or buffer chest. For pumps, output chests and tanks, select one model and quality per category.
+- **Equipment quality** appears in the game's Equipment tab. Each model has a row of available qualities in level order. Click an icon to select it and hover to see its stats. FCC can use any highlighted inserter, power pole or buffer chest. For pumps, output chests and tanks, select one model and quality per category.
 - **Beacon coverage** counts actual beacon effects per machine. Factory Planner's build ratio allocates costs. The physical layout determines the installed count. With optimization on, FCC can redistribute work using measured speeds while preserving productivity, quality and the targets. With optimization off, each machine keeps its planned coverage. Both modes can share beacons.
-- **Circuits** offers None, Minimal, Auto and Strict. None requires a physical split. Minimal prioritizes fewer circuit wires. Auto balances competing consumers and Strict also checks upstream branches. Output limiting is independent of sharing. Completion clocks follow the planned workload and productivity. Raising an input ceiling leaves the output target unchanged.
-- **Local feedback** tests short responses to stock changes, pickups and completion pulses. An inconclusive result means the response did not finish in the observation window, which can happen with a slow quota. An unexpected response differs from the control target. Verify sustained throughput in the game.
+- **Circuits** offers None, Minimal, Auto and Strict. None requires physical distribution. Minimal uses only the controls needed at the planned rate. Neither guarantees proportional sharing under shortages. Auto manages competing deliveries and may leave the remaining supply for the last consumer. Strict also checks upstream competition and end-of-belt pickups.
+- **Shared feeds** can serve several rows per delivery. FCC compares separate lines, serial pickups and branching trunks with local pickups. Passive sharing requires equal planned loads at every split and a distinct delivery on each final leg. An equal split alternates between open outputs and can keep feeding one side when the other backs up. A priority branch gives one side first access.
+- **Pickup meters** count arrivals and actual pickups. Through belts and supplies released from protected stock use the sum of local pickups as their basis. Stock at the end of the belt can release the pickup restriction. If new supplies enter after pickups have begun, FCC checks stock at or before the first pickup. Strict follows each machine's actual destinations and excludes uncontrolled direct transfers that compete for the same output inventory.
+- **Shared input lanes** can carry two ingredients on opposite sides of one belt near a machine row. Each side must fit its speed, stack height and pickup capacity. Separate meters need separate filtered inserters. Shared belt entities count once in construction. The cost of the join, inserters and wiring may still favor separate belts.
+- **Completion limits** work independently of sharing. The report counts machines already limited by their installed capacity separately from machines that need completion clocks. Clocks follow the planned workload and productivity. Raising an input ceiling leaves the output target unchanged.
+- **Local feedback** checks short responses to stock changes, pickups and completion pulses. For fully metered feeds, individual test items follow directed paths with travel delays. Sources contribute in proportion to planned rates. The report counts unclaimed items and deviations from each group's share. An inconclusive response has not finished in the observation window. An unexpected response differs from the control target.
+- **Single-source outage** estimates how much demand remains unreachable due to routing after losing one source and scaling all requests for that material to the remaining supply. The report gives the largest such deficit as a fraction of original demand. For priority splitters, FCC also estimates the share of demand that must wait for a preferred output to back up. The larger fraction enters the layout comparison. The checks omit cascading shutdowns, batch pickups, belt congestion and real-time fluid dynamics. Verify sustained output in the game.
 - **Inventory feedback** fixes the equipment list. A selected consumer runs only when all its tank readings exceed their thresholds and any required completion credit is available. For shared internal and external products, use the marked outlets so the reserve controls remain effective.
 
 ### Stack sizes, chests and quality
@@ -102,7 +144,7 @@ Random output is planned at its long-term mean. The report estimates inventory v
 
 ### Ground factories, recycling and launches
 
-Solve the FP factory with the current force's research. You can select machines you already have in FP even before unlocking the technology to craft them. FCC does not check inventory, so use the blueprint's parts list to check quantities. Production recipes, machine qualities and logistics equipment still need to be unlocked. A manual productivity override that differs from the measured research bonus stops compilation. Pollution and spores appear in the report and need no output belts.
+Solve the FP factory with the current force's research bonuses. You can select machines you already have in FP even before unlocking the technology to craft them. FCC does not check inventory, so use the blueprint's parts list to check quantities. By default, production recipes, machine qualities and logistics equipment need to be unlocked. A manual productivity override that differs from the measured research bonus stops compilation. Pollution and spores appear in the report and need no output belts.
 
 FP may omit the region. Check the selected planet when several match the recipes and equipment. Fulgora needs lightning protection. Connect an external heat source to heat exchangers and to heating pipes on Aquilo. Preheat a frozen factory before relying on the steady heat budget.
 

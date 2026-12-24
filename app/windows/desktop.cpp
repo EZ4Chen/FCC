@@ -3,6 +3,7 @@
 #include <shellapi.h>
 #include <cstdio>
 #include <iostream>
+#include <thread>
 
 namespace fcc {
 namespace {
@@ -33,7 +34,42 @@ void watchForShutdown(){
 void openBrowser(const string& url){
     ShellExecuteA(nullptr,"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
 }
-int launchGame(const vector<string>& args){
+void notifyDesktop(const string& message){
+    // Only the single job worker publishes a completion. A short-lived icon
+    // owns its own window and never takes focus away from Factorio.
+    static jthread visible;
+    visible=jthread([message](stop_token stop){
+        HWND window=CreateWindowExW(0,L"STATIC",L"FactoryCC",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
+        if(!window)return;
+        NOTIFYICONDATAW icon{};
+        icon.cbSize=sizeof(icon);icon.hWnd=window;icon.uID=1;
+        icon.uFlags=NIF_ICON|NIF_TIP;
+        icon.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1));
+        wcscpy_s(icon.szTip,L"FactoryCC");
+        if(Shell_NotifyIconW(NIM_ADD,&icon)){
+            icon.uFlags=NIF_INFO;
+            icon.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND;
+            wcscpy_s(icon.szInfoTitle,L"FactoryCC");
+            MultiByteToWideChar(CP_UTF8,0,message.c_str(),-1,icon.szInfo,int(size(icon.szInfo)));
+            Shell_NotifyIconW(NIM_MODIFY,&icon);
+            const auto until=Clock::now()+chrono::seconds(12);
+            while(!stop.stop_requested()&&Clock::now()<until){
+                MsgWaitForMultipleObjects(0,nullptr,FALSE,100,QS_ALLINPUT);
+                MSG event;
+                while(PeekMessageW(&event,nullptr,0,0,PM_REMOVE))DispatchMessageW(&event);
+            }
+            Shell_NotifyIconW(NIM_DELETE,&icon);
+        }
+        DestroyWindow(window);
+    });
+}
+string systemCurl(){
+    wchar_t path[MAX_PATH];
+    auto n=GetSystemDirectoryW(path,MAX_PATH);
+    if(!n||n>=MAX_PATH)return {};
+    return utf8(wstring(path,n)+L"\\curl.exe");
+}
+int runProcess(const vector<string>& args,stop_token cancel){
     auto wide=[](const string& s){
         if(s.empty())return wstring{};
         int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),int(s.size()),nullptr,0);
@@ -50,25 +86,54 @@ int launchGame(const vector<string>& args){
     STARTUPINFOW startup{};startup.cb=sizeof(startup);
     PROCESS_INFORMATION p{};
     ensure(CreateProcessW(wide(args[0]).c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&p)!=0,
-           fcc::tr("游戏启动失败，检查程序路径","Could not start the game. Check the executable path"));
+           fcc::tr("无法启动程序，请检查路径","Could not start the program. Check the executable path"));
     CloseHandle(p.hThread);
     DWORD code=0;
-    bool complete=WaitForSingleObject(p.hProcess,INFINITE)==WAIT_OBJECT_0&&GetExitCodeProcess(p.hProcess,&code);
+    bool complete;
+    {
+        stop_callback quit(cancel,[&]{TerminateProcess(p.hProcess,1);});
+        complete=WaitForSingleObject(p.hProcess,INFINITE)==WAIT_OBJECT_0&&GetExitCodeProcess(p.hProcess,&code);
+    }
     CloseHandle(p.hProcess);
-    ensure(complete,fcc::tr("读取游戏退出状态失败","Could not read the game's exit status"));
+    ensure(complete,fcc::tr("读取退出状态失败","Could not read the exit status"));
     return int(code);
 }
-// Only the manually started server needs a console for closing it.
+// Keep a caller's terminal and pipes. A desktop launch owns its whole frame.
+bool launchedFromDesktop(){
+    return !redirected(STD_OUTPUT_HANDLE)&&!GetConsoleWindow()&&!AttachConsole(ATTACH_PARENT_PROCESS);
+}
+// Only an explicit console launch or a non-interactive service needs a console.
 // Preserve redirected pipes used by command line tools and tests.
 void desktopConsole(bool open){
     if(redirected(STD_OUTPUT_HANDLE))return;
-    if(!AttachConsole(ATTACH_PARENT_PROCESS)&&open&&!GetConsoleWindow()&&AllocConsole())
+    if(!AttachConsole(ATTACH_PARENT_PROCESS)&&open&&!GetConsoleWindow()&&AllocConsole()){
         SetConsoleTitleW(L"FactoryCC " FCC_VERSION);
+        // Respect existing shells and terminal profiles. Only resize the
+        // private classic console created for this launch.
+        if(IsWindowVisible(GetConsoleWindow())){
+            CONSOLE_FONT_INFOEX face{};
+            face.cbSize=sizeof(face);
+            auto output=GetStdHandle(STD_OUTPUT_HANDLE);
+            if(GetCurrentConsoleFontEx(output,FALSE,&face)){
+                face.dwFontSize.Y=SHORT(face.dwFontSize.Y*9/8+1);
+                face.dwFontSize.X=0;
+                SetCurrentConsoleFontEx(output,FALSE,&face);
+            }
+        }
+    }
     if(!GetConsoleWindow())return;
     SetConsoleOutputCP(CP_UTF8);
     FILE* f=nullptr;
+    if(open&&!redirected(STD_INPUT_HANDLE)){
+        freopen_s(&f,"CONIN$","r",stdin);
+        cin.clear();
+    }
     freopen_s(&f,"CONOUT$","w",stdout);
     if(!redirected(STD_ERROR_HANDLE))freopen_s(&f,"CONOUT$","w",stderr);
+}
+bool terminalAttached(){
+    DWORD mode{};
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE),&mode)&&GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE),&mode);
 }
 void failure(const char* error){
     if(redirected(STD_ERROR_HANDLE)){

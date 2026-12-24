@@ -65,29 +65,43 @@ J steelPlant(const J& example,int count,int hits,double rate){
 void checkSharedPickup(const Result& result,int part,int total){
     auto& layout=result.layout;
     auto& shares=layout.at("feed_shares");
-    ensure(shares.size()==1&&shares==result.summary.at("feed_shares"),"missing shared belt evidence");
-    auto& q=shares.front();
-    ensure(q.at("item")=="iron-plate"&&q.at("part")==part&&q.at("total")==total&&
-           q.at("watermark")==6&&!q.at("pickups").empty(),"wrong share of physical input");
+    ensure(!shares.empty()&&shares.size()<=2&&shares==result.summary.at("feed_shares"),"missing shared belt evidence");
     auto bp=J::parse(decode(result.code.substr(1))).at("blueprint");
     auto entity=[&](int id)->const J&{return bp.at("entities").at(id-1);};
-    auto control=[&](const char* key)->const J&{return entity(q.at(key)).at("control_behavior");};
-    ensure(control("arrivals").at("circuit_contents_read_mode")==0&&
-           control("stock").at("circuit_contents_read_mode")==1,"mixed up pulses and inventory");
-    ensure(control("credit").at("arithmetic_conditions").at("second_constant")==part&&
-           control("debit").at("arithmetic_conditions").at("second_constant")==-total,"wrong pickup accounting");
-    auto& reset=control("gate").at("decider_conditions").at("conditions");
-    ensure(reset.at(0).at("constant")==6&&reset.at(0).at("comparator")=="<"&&
-           reset.at(1).at("compare_type")=="and","backpressure must clear pickup debt");
-    for(int id:q.at("pickups")){
-        auto& e=entity(id);
-        auto& arm=e.at("control_behavior");
-        auto& gate=arm.at("circuit_condition");
-        ensure(!e.contains("override_stack_size")&&arm.at("circuit_read_hand_contents")==true&&
-               arm.at("circuit_hand_read_mode")==0&&arm.at("circuit_enabled")==true&&
-               gate.at("first_signal").at("name")=="signal-X"&&gate.at("constant")==-1&&
-               gate.at("comparator")==">","uncontested pickup must be fully open");
-    }
+    set<int> metered;
+    auto verify=[&](const J& q){
+        // When steel withdrawals straddle the gear bank they also compete
+        // at reduced supply. Check both physical groups, including the tail.
+        int weight=q.at("part");
+        ensure(metered.insert(weight).second&&q.at("item")=="iron-plate"&&(weight==part||weight==total-part)&&
+               q.at("total")==total&&q.at("watermark")==6&&!q.at("pickups").empty(),"wrong share of physical input");
+        set<int> expected;
+        for(auto& path:layout.at("paths"))if(path.at("key")=="iron-plate"&&ranges::count(path.at("assets"),q.at("arrivals"))){
+            ensure(ranges::count(path.at("assets"),q.at("stock"))==1,"stock sensor on a different path");
+            for(auto& t:path.at("taps"))if((layout.at("machines").at(t.at(0).get<int>()-1).at(0)=="gear")==(weight==part))
+                expected.insert(t.at(2).get<int>());
+        }
+        ensure(q.at("pickups").get<set<int>>()==expected,"wrong group of controlled hands");
+        auto control=[&](const char* key)->const J&{return entity(q.at(key)).at("control_behavior");};
+        ensure(control("arrivals").at("circuit_contents_read_mode")==0&&
+               control("stock").at("circuit_contents_read_mode")==1,"mixed up pulses and inventory");
+        ensure(control("credit").at("arithmetic_conditions").at("second_constant")==weight&&
+               control("debit").at("arithmetic_conditions").at("second_constant")==-total,"wrong pickup accounting");
+        auto& reset=control("gate").at("decider_conditions").at("conditions");
+        ensure(reset.at(0).at("constant")==6&&reset.at(0).at("comparator")=="<"&&
+               reset.at(1).at("compare_type")=="and","backpressure must clear pickup debt");
+        for(int id:q.at("pickups")){
+            auto& e=entity(id);
+            auto& arm=e.at("control_behavior");
+            auto& gate=arm.at("circuit_condition");
+            ensure(!e.contains("override_stack_size")&&arm.at("circuit_read_hand_contents")==true&&
+                   arm.at("circuit_hand_read_mode")==0&&arm.at("circuit_enabled")==true&&
+                   gate.at("first_signal").at("name")=="signal-X"&&gate.at("constant")==-1&&
+                   gate.at("comparator")==">","uncontested pickup must be fully open");
+        }
+    };
+    for(auto& q:shares)verify(q);
+    ensure(metered.contains(part),"missing gear reservation");
     auto& wires=bp.at("wires");
     for(auto& w:layout.at("feed_wires"))ensure(ranges::count(wires,w)==1,"missing or duplicate pickup wire");
 }
@@ -363,9 +377,17 @@ void boundedSites(const J& example){
         if(e.value("request","")=="release direct"&&e.at("sample")==0)beforeFirst=true;
     }
     ensure(beforeFirst,"structural exploration required a closed parent");
-    auto result=run(ir);
-    ensure(result.summary.at("body_area")<=255&&result.design.at("placement").at("physical").contains("released"),
+    // The released parent must remain a real, replayable competitor.
+    // A complete set of direct contacts may beat it on purchase cost.
+    auto& front=raw.at("frontier");
+    auto released=ranges::find_if(front,[](const J& v){return v.at("placement").contains("released");});
+    ensure(released!=front.end()&&released->at("verified")&&released->at("body_area")<=255,
            "lost the independently sampled direct release");
+    p.replay(released->at("placement"));
+    auto result=run(ir);
+    ensure(result.summary.at("body_area")<=255&&result.design.at("placement").at("physical").contains("released")&&ranges::any_of(front,[&](const J& v){
+               return v.at("placement")==result.design.at("placement").at("physical");
+           }),"selected a different or oversized layout outside the reviewed frontier");
 }
 void localAlternatives(J ir){
     ir.erase("input_limits");
@@ -663,7 +685,7 @@ void automaticSearch(const J& example){
         for(auto& v:a.at("archive"))if(v.value("eligible",false))
             eligible.push_back({v.at("body_area"),{v.at("variable_us"),str(v.at("unpriced_key"))},
                                 v.at("area"),v.value("tower_count",0),v.value("machine_count",0),v.at("shape_loss"),
-                                economy::routeOrder(v),v.at("topology").at("infrastructure")});
+                                economy::routeOrder(v),v.at("topology").at("infrastructure"),economy::holding(v)});
         if(!eligible.empty()){
             auto selected=economy::select(eligible);
             auto& best=eligible[selected.winner];
@@ -809,10 +831,16 @@ void sharedIntermediate(const J& hw){
         ensure(partial&&whole&&stats.at("joint_moves")>=regions&&stats.at("largest_region")==3&&
                stats.at("area_parents")==parents,"service lost the repair history");
     }
-    // The same rigid 100-cell move loses to a checked smaller layout at
-    // the wider limit and exceeds the tighter limit on its own.
-    for(int limit:{105,99}){
+    // The same geometry can have different delay. An area-only witness
+    // applies to a single delivery, never to the competing version.
+    for(bool competing:{false,true}){
         auto bounded=ir;
+        int limit=competing?99:105;
+        if(!competing){
+            bounded["modules"][2]["ports"][1]["net"]="A";
+            bounded["nets"].erase("B");
+            bounded["nets"]["A"]=item(0,2);
+        }
         bounded["optimization"]["max_area"]=limit;
         auto search=Physical(bounded).search();
         int byLimit=0,byWitness=0,ties=0;
@@ -839,9 +867,14 @@ void sharedIntermediate(const J& hw){
                 ++byWitness;
             }
         }
-        ensure((limit==105?byWitness:byLimit)&&ties&&search.at("profile").at("proven_skips")==byLimit+byWitness,
+        ensure((competing?!byWitness:byWitness&&ties)&&search.at("profile").at("proven_skips")==byLimit+byWitness,
                "missing area proof or equality checks");
-        if(limit!=105)continue;
+        if(competing){
+            ensure(!search.at("archive").empty()&&ranges::all_of(search.at("archive"),[](const J& v){
+                return v.at("topology").at("holding_items")>0;
+            }),"missing operating objective on a contested flow");
+            continue;
+        }
         Physical plan(bounded);
         auto config=searchSettings(plan.ir);
         config["external_review"]=true;
@@ -880,11 +913,15 @@ void sharedIntermediate(const J& hw){
     auto signals=ir;
     signals["signals"]="minimal";
     auto lean=run(signals);
+    auto balanced=[](const Result& r){
+        return !r.layout.contains("feed_shares")&&r.summary.at("signals").at("links")==0&&
+               r.summary.at("signals").at("audit").at("balanced_forks")==1;
+    };
     ensure(lean.summary.at("signals").at("links")<=internal.summary.at("signals").at("links")&&
-           lean.layout.at("feed_shares").size()==1,"minimum wiring lost essential flow control");
+           (balanced(lean)||lean.layout.at("feed_shares").size()==1),"minimum wiring lost essential flow control");
     signals["signals"]="strong";
     auto full=run(signals);
-    ensure(full.layout.at("feed_shares").size()==2&&full.layout.at("quota_wires").empty(),
+    ensure((balanced(full)||full.layout.at("feed_shares").size()==2)&&full.layout.at("quota_wires").empty(),
            "strong sharing must include both branches without imposing a quota");
     signals["signals"]="none";
     bool stopped=false;
@@ -905,7 +942,12 @@ void sharedIntermediate(const J& hw){
     catch(const invalid_argument& e){missing=string_view(e.what())=="missing pickup control";}
     ensure(missing,"accepted a competing branch without its measured decider");
     for(int i:{1,2})bare["modules"][i]["cycle"]=1.25;
-    ensure(!run(bare).layout.contains("feed_shares"),"full-load taps required unused circuit devices");
+    auto rated=run(bare);
+    ensure(!rated.layout.contains("feed_shares"),"full-load taps required unused circuit devices");
+    ensure(balanced(rated)||rated.summary.at("signals").at("audit").at("rated_direct_sources")==1,
+           "shared direct supply was misreported as independent");
+    bare["signals"]="strong";
+    ensure(balanced(run(bare)),"unwired strict distribution lost its physical proof");
     ir["modules"].erase(0);
     ir["nets"].erase("input");
     ir["nets"]["mid"]=item(3);
@@ -1036,8 +1078,13 @@ void mixedSupply(const J& hw){
     ir["allowed_devices"]["belts"]={"transport-belt"};
     Physical p(ir);
     auto check=[](const Result& r,bool fixed){
-        ensure(!r.layout.contains("feed_shares")&&!r.layout.contains("feed_wires"),
-               "fully loaded consumers cannot overdraw the intermediate");
+        if(fixed){
+            auto& shares=r.layout.at("feed_shares");
+            ensure(shares.size()==1&&shares[0].at("item")=="mid"&&shares[0].at("part")==4&&
+                   shares[0].at("total")==9&&shares[0].at("deposits").size()==2,
+                   "an interleaved supply must count both deposits even with saturated consumers");
+        }else ensure(!r.layout.contains("feed_shares")&&!r.layout.contains("feed_wires"),
+                     "independently supplied withdrawals acquired a shared meter");
         vector<double> net(4);
         bool belt=false;
         for(auto& path:r.layout.at("paths"))if(path.at("key")=="mid"){
@@ -1076,6 +1123,15 @@ void mixedSupply(const J& hw){
     auto mixed=ranges::find_if(candidates,[](const J& row){return row.at("direct")==2;});
     ensure(mixed!=candidates.end()&&check(p.replay(mixed->at("placement")),false),
            "missing mixed direct and belt supply");
+    auto strict=ir;
+    strict["signals"]="strong";
+    bool uncontrolled=false;
+    try{Physical(strict).replay(result.design.at("placement").at("physical"));}
+    catch(const invalid_argument& e){uncontrolled=string_view(e.what())=="shared output bypasses pickup control";}
+    ensure(uncontrolled,"a direct arm bypassed a strict split on the same output inventory");
+    auto controlled=run(strict);
+    ensure(controlled.layout.contains("feed_shares")&&!controlled.layout.at("feed_shares").empty(),
+           "missing shortage control on a fractional shared source");
     ensure(check(p.replay({{"batch_inputs",true},{"chains",{{3,1},{0,6,2,4},{5},{7}}},
                     {"depth",9},{"effort",2},{"gap",2},{"height",16},{"opposed",true},
                     {"poses",{{4,1,0,J::array({1})},{4,8,2,J::array({1})},{11,6,0,J::array({1})},{12,1,0,J::array()}}},

@@ -14,20 +14,35 @@ commands={add_command=noop}
 storage={}
 log=noop
 local screen={}
-local player={index=1,connected=true,locale="en",gui={screen=screen}}
+local top,buttons={},{}
+local player={index=1,connected=true,locale="en",gui={screen=screen,top=top},mod_settings={port={value=2}}}
+function buttons.add(b)
+  assert(not buttons[b.name])
+  b.valid,b.get_mod=true,function() return script.mod_name end
+  buttons[b.name]=b
+  return b
+end
+package.loaded["mod-gui"]={button_style="mod_gui_button",get_button_flow=function(p)
+  assert(p==player)
+  return buttons
+end}
 game={tick=1,ticks_played=1,players={player},get_player=function() return player end,is_multiplayer=function() return false end}
 local ui={draw=function() screen.fcc_main={} end,close=function() screen.fcc_main=nil end,status=noop}
 package.loaded["scripts.ui"]={en=ui}
-package.loaded["scripts.build"]={build="test"}
+package.loaded["scripts.build"]={version="short",build="test",api=1}
 local sent,captures,clears={},0,0
 package.loaded["scripts.plan"]={
   read=function() return {},{},"test" end,context=function() return "test" end,
   capture=function() captures=captures+1 return {} end
 }
 package.loaded["scripts.catalog"]={clear=function() clears=clears+1 end}
-local transport={page_size=1,port=2,bind=noop,pump=noop,poll=noop,
+local transport={page_size=1,setting="port",bind=noop,pump=noop,poll=noop,
   valid_page_size=function(v) return v==1 end,
-  stage=function(_,body,size) return {operation=body.op,page_size=size or 1} end,
+  stage=function(_,body,size,port)
+    assert(port==2)
+    if body.op=="hello" then assert(body.api==1 and #body.requires==6) end
+    return {operation=body.op,page_size=size or 1}
+  end,
   begin=function(_,r) sent[#sent+1]=r.operation return r end,
   receive=function(_,e) return e end}
 package.loaded["scripts.transport"]=transport
@@ -46,23 +61,52 @@ local function receive(response)
 end
 handlers.load()
 idle()
-click("toggle")
+-- A single-player save can have the old top button even before the first import.
+storage.views={}
+top.fcc_toggle={destroy=function() top.fcc_toggle=nil end}
+handlers.load()
+handlers.on_tick()
+idle()
+local button=buttons.fcc_toggle
+assert(not top.fcc_toggle and button.type=="sprite-button" and button.style=="mod_gui_button")
+assert(button.sprite=="fcc-logo" and button.tooltip[1]=="fcc.toggle")
+handlers.on_player_joined_game{player_index=1}
+assert(buttons.fcc_toggle==button)
+handlers.on_gui_click{player_index=1,button=1,element=button}
+assert(screen.fcc_main)
 click("sync")
 click("tab",4)
 idle()
 assert(#sent==0 and captures==0)
 click("cc_connect")
 assert(sent[1]=="hello" and captures==0)
-receive{ok=false,kind="build",build="wrong",error="mismatch"}
+receive{ok=false,kind="build",version="short",build="wrong",error="mismatch"}
 idle()
 assert(captures==0 and client.players[1].status=="mismatch")
+assert(client.players[1].error:find("API"))
+click("cc_connect")
+receive{ok=true,build="test",api=2,page_size=1,session="wrongapi"}
+idle()
+assert(captures==0 and client.players[1].status=="mismatch")
+click("cc_connect")
+receive{ok=true,build="other",api=1,session="old",accepts={"static"},guides={"cpu","off"},operations={"prepare"}}
+idle()
+assert(captures==0 and client.players[1].status=="unsupported")
+local function handshake(id)
+  receive{ok=true,version="short",build="other",api=1,page_size=1,session=id,
+    operations={"prepare","compile","status","verify","blueprint","disconnect","future"},
+    accepts={"static","future"},guides={"cpu","off","cuda","future"}}
+  local c=client.players[1]
+  assert(#c.accepts==1 and #c.guides==3 and c.cuda and c.backend_build=="other")
+end
 click("cc_connect")
 click("close")
 idle()
 assert(captures==0 and not client.players[1])
 click("toggle")
 click("cc_connect")
-receive{ok=true,build="test",page_size=1,session="s1",accepts={},guides={}}
+handshake("s1")
+assert(client.players[1].backend=="short")
 assert(sent[#sent]=="prepare" and captures==1 and clears==1)
 receive{ok=true,snapshot_id="p1",options={},settings={},supplies={},defaults={},graph={}}
 idle()
@@ -75,3 +119,23 @@ handlers.load()
 handlers.on_tick()
 idle()
 assert(sent[#sent]=="disconnect" and captures==1)
+
+-- Changing only the planning permission must never re-import, auto-connect,
+-- or let an old snapshot/blueprint outlive the player's setting.
+local setting=require("scripts.technology").setting
+local packed=view.packed
+click("cc_connect")
+handshake("s2")
+assert(captures==2 and client.players[1].snapshot)
+handlers.on_runtime_mod_setting_changed{setting="other",player_index=1}
+handlers.on_runtime_mod_setting_changed{setting=setting,player_index=2}
+handlers.on_runtime_mod_setting_changed{setting=setting}
+assert(client.players[1].snapshot and handlers.on_tick)
+handlers.on_runtime_mod_setting_changed{setting=setting,player_index=1}
+idle()
+assert(not client.players[1] and sent[#sent]=="disconnect" and view.packed==packed and captures==2)
+click("cc_connect")
+handshake("s3")
+assert(captures==3 and sent[#sent]=="prepare")
+click("cc_disconnect")
+idle()

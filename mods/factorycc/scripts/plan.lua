@@ -1,4 +1,5 @@
 local Locale=require("scripts.locale")
+local Technology=require("scripts.technology")
 -- Only a view of the solved Planner data. Net IDs identify materials, not routes.
 local P={}
 local function name(x) return x and x.proto and x.proto.name end
@@ -240,7 +241,7 @@ function P.context(player,g)
 end
 function P.capture(player,s)
   local tr=Locale.text(player)
-  local snap=Snapshot.capture(s.packed,player.force,tr)
+  local snap=Snapshot.capture(s.packed,player.force,tr,Technology.preview(player))
   local count=0
   for _ in pairs(snap.evaluated) do count=count+1 end
   local mismatch=tr("采集工序与当前工厂不一致，请检查 Factory Planner 的求解结果。","Captured steps differ from the factory. Check the Factory Planner solution.")

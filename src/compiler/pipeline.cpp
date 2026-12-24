@@ -16,6 +16,81 @@ void screen(Result& r,const Progress& progress){
     auto routes=assessment::measuredRoutes(ir,r.layout);
     r.summary["simulation"]=assessment::simulate(ir,r.layout,routes,progress.stop);
 }
+double firstWave(const J& row){
+    const auto& topology=row.at("topology");
+    if(!topology.contains("timing"))return 0.;
+    auto& t=topology.at("timing");
+    return t.at("complete")==true?t.at("max_first_seconds").get<double>():0.;
+}
+// Compare the economic recommendation, earliest service of all orders,
+// and the tightest synchronization of inputs. A feedback proposal can
+// fill any slot, but its origin is not evidence of better service.
+// Timing is a preference only; it never invalidates an admissible layout.
+template<class Rebuild>
+void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,const vector<size_t>& admissible,
+                     const vector<economy::Candidate>& options,const economy::Balance& balance,Rebuild rebuild){
+    if(!next.summary.contains("delivery_timing")||next.summary.at("delivery_timing").at("truncated")==true||
+       !firstWave(*rows[chosen]))return;
+    auto cost=[&](size_t i){
+        auto& v=options[i];
+        return balance.rank(v.body,v.effort,v.shape,v.holding,v.exposure);
+    };
+    vector<size_t> shortlist{chosen};
+    auto offer=[&](auto score){
+        optional<size_t> best;
+        for(auto i:admissible){
+            if(!firstWave(*rows[i])||ranges::find(shortlist,i)!=shortlist.end())continue;
+            if(!best||score(i)<score(*best))best=i;
+        }
+        if(best)shortlist.push_back(*best);
+    };
+    auto skew=[&](size_t i){return rows[i]->at("topology").at("timing").at("max_join_wait_seconds").get<double>();};
+    offer([&](size_t i){return tuple{firstWave(*rows[i]),skew(i),cost(i)};});
+    offer([&](size_t i){return tuple{skew(i),firstWave(*rows[i]),cost(i)};});
+    struct Observation {
+        size_t id;
+        double first,full,limited,recovery;
+        Result sample;
+    };
+    vector<Observation> examined;
+    double fastest=numeric_limits<double>::infinity();
+    for(auto id:shortlist){
+        Result candidate;
+        if(id!=chosen)candidate=rebuild(*rows[id]);
+        auto& summary=id==chosen?next.summary:candidate.summary;
+        if(!summary.contains("delivery_timing"))continue;
+        auto& t=summary.at("delivery_timing");
+        if(t.at("truncated")==true)continue;
+        double first=0,end=t.at("warmup_seconds").get<double>()+t.at("window_seconds").get<double>();
+        for(auto& [_,d]:t.at("nominal").at("deliveries").items())first=max(first,d.value("first_seconds",end));
+        fastest=min(fastest,first);
+        examined.push_back({id,first,t.at("nominal").at("minimum_fulfillment"),
+                             t.at("limited").at("minimum_fulfillment"),t.at("recovery").back().at("minimum_fulfillment"),
+                             move(candidate)});
+    }
+    if(examined.empty())return;
+    // Same minimax regret as the economic choice. A slowest delivery
+    // is measured against its own order, never compensated by extra output
+    // elsewhere. Recovery is measured against the original order too.
+    // Count overlap with the nominal shortfall only once in the sum.
+    auto rank=[&](const Observation& row){
+        auto [peak,sum,area]=cost(row.id);
+        double lag=(row.first-fastest)/max(fastest,1.e-8);
+        double loss=1.-min({row.full,row.limited,row.recovery});
+        return tuple{max({peak,lag,loss}),sum+lag+loss,area};
+    };
+    auto best=ranges::min_element(examined,{},rank);
+    J report={{"changed",best->id!=chosen}};
+    for(auto& row:examined){
+        auto& summary=row.id==chosen?next.summary:row.sample.summary;
+        report["compared"].push_back({{"sig",summary.at("sig")},{"area",options[row.id].body},
+            {"max_join_wait_seconds",skew(row.id)},{"from_feedback",rows[row.id]->contains("runtime_of")},
+            {"last_first_seconds",row.first},{"nominal",row.full},{"limited",row.limited},
+            {"recovered",row.recovery},{"max_loss",get<0>(rank(row))}});
+    }
+    if(best->id!=chosen){next=move(best->sample);chosen=best->id;}
+    next.summary["delivery_selection"]=move(report);
+}
 }
 J invokePhysical(const J& ir,const J& devices,const J& opt,bool placement,const Progress* progress){
     if(progress)checkStop(progress->stop);
@@ -131,7 +206,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     checkStop(progress.stop);
     J ir=fcc::apply(plan.source,settings);
     validateMode(ir,mode,external);
-    auto profile=catalog.resolve(ir,plan.form.at("options"));
+    auto profile=ir.at("planet")==plan.source.at("planet")
+        ?catalog.resolve(ir,plan.form.at("options"))
+        :catalog.resolve(ir,catalog.describe(ir).at("options"));
     auto config=searchSettings(ir);
     if(mode!="static")config["external_review"]=true;
     progress.stage(fcc::tr("联合布局、布线与供电","Optimizing layout, routing and power"));
@@ -159,7 +236,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                 d["attempts"]=search.at("attempts");
                 auto reason=!d.at("completion").get<bool>()?
                     fcc::tr("未采集到完工信号","No measured completion signal"):
-                    d.at("marker_wire")==0||d.at("wire")==0?
+                    d.at("constant_wire")==0?
+                    fcc::tr("缺少可接线的标准常量运算器","No usable standard constant combinator with a circuit connection"):
+                    d.at("wire")==0?
                     fcc::tr("缺少可接线的机器或运算器","No circuit connection on the machine or required combinator"):
                     fcc::localizedFormat("接线距离 {:.5g} 格，至少需要 {:.5g} 格","Wire reach {:.5g} tiles, at least {:.5g} required",
                         d.at("wire").get<double>(),d.at("minimum_wire").get<double>());
@@ -319,17 +398,18 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         }
         throw Issue(Outcome::SearchExhausted,"NO_LAYOUT",fcc::tr("预算内未找到完整布局","No complete layout found within budget")+(cause.empty()?string{}:fcc::tr("。最常见的阻碍是",". Most frequent obstacle: ")+cause)+fcc::tr("。",". ")+remaining,move(details));
     }
-    // Equal areas and higher bills can both be efficient when the outline
-    // fits better. Require ordered, mutually non-dominating points.
+    // Retain improvements in outline or in-flight demand as well as
+    // area and acquisition time. Use the same axes as selection.
     auto improves=[](const J& a,const J& b){
         return a.at("body_area")<b.at("body_area")||a.at("variable_us")<b.at("variable_us")||
-               a.at("shape_loss")<b.at("shape_loss");
+               a.at("shape_loss")<b.at("shape_loss")||economy::holding(a)<economy::holding(b)||
+               economy::exposure(a)<economy::exposure(b);
     };
     for(size_t i=1;i<frontier.size();++i)for(size_t j=0;j<i;++j){
         const auto& a=frontier.at(j);
         const auto& b=frontier.at(i);
         ensure(a.at("body_area")<=b.at("body_area")&&improves(a,b)&&improves(b,a),
-               fcc::tr("面积、采集工时与外形的候选前沿无效","Invalid Pareto frontier for area, acquisition time and shape"));
+               fcc::tr("候选方案的多目标前沿无效","Invalid Pareto frontier for the installed layouts"));
     }
     auto phase=Clock::now();
     J attempts=J::array(),points=J::array();
@@ -339,7 +419,10 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                           {"variable_us",row.at("variable_us")},{"towers",row.value("tower_count",0)},
                           {"body_area",row.at("body_area")},{"body_span",row.at("body_span")},{"shape_loss",row.at("shape_loss")}});
         if(row.contains("machine_count"))points.back()["machines"]=row.at("machine_count");
+        if(row.at("topology").contains("holding_items"))points.back()["holding_items"]=economy::holding(row);
+        if(row.at("topology").contains("outage_fraction"))points.back()["exposure_fraction"]=economy::exposure(row);
     }
+    if(progress.reviewing)progress.reviewing();
     progress.stage(fcc::tr("整厂静态复核","Verifying the whole factory"));
     auto rebuild=[&](const J& row){
         const auto& placement=row.at("placement");
@@ -363,8 +446,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         vector<economy::Candidate> options;
         for(auto row:candidates)options.push_back({row->at("body_area"),effort(*row),
             row->at("area"),row->value("tower_count",0),row->value("machine_count",0),row->at("shape_loss"),
-            economy::routeOrder(*row),row->at("topology").at("infrastructure")});
-        auto choice=economy::select(options);
+            economy::routeOrder(*row),row->at("topology").at("infrastructure"),economy::holding(*row),economy::exposure(*row)});
+        vector<size_t> admissible;
+        auto choice=economy::select(options,&admissible);
         size_t chosen=choice.winner;
         const auto& winner=*candidates[chosen];
         auto match=ranges::find_if(frontier,[&](auto& row){return row.at("placement")==winner.at("placement");});
@@ -375,6 +459,14 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
             continue;
         }
         screen(next,progress);
+        if(seen.empty()&&!next.summary.contains("simulation")&&config.at("feedback")==true){
+            compareDelivery(next,chosen,candidates,admissible,options,choice.balance,rebuild);
+            if(next.summary.contains("delivery_selection"))for(auto& e:search.at("trace")){
+                auto& selection=next.summary["delivery_selection"];
+                if(e.contains("runtime_feedback"))selection["feedback"]=e.at("runtime_feedback");
+                if(e.value("request","")=="reroute from simulation")selection["reroute"]=e.at("phase");
+            }
+        }
         if(seen.empty()&&next.summary.contains("simulation")&&config.at("feedback")==true){
             progress.stage(fcc::tr("比较候选布局的启动和库存风险","Comparing startup and inventory risks across layouts"));
             J screened=J::array();
@@ -391,7 +483,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
             for(size_t i=0;i<candidates.size();++i)if(i!=chosen)others.push_back(i);
             ranges::stable_sort(others,{},[&](size_t i){
                 auto& q=options[i];
-                return pair{!candidates[i]->contains("runtime_of"),choice.balance.rank(q.body,q.effort,q.shape)};
+                return pair{!candidates[i]->contains("runtime_of"),choice.balance.rank(q.body,q.effort,q.shape,q.holding,q.exposure)};
             });
             for(auto i:others){
                 if(screened.size()>=3)break;
@@ -421,7 +513,8 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
         seen.insert(str(next.summary.at("sig")));
         result=move(next);
         if(selected.contains("shape_band"))search["shape"]["band"]=selected.at("shape_band");
-        result.summary["selection"]=choice.balance.report(selected.at("body_area"),effort(selected),selected.at("shape_loss"));
+        result.summary["selection"]=choice.balance.report(selected.at("body_area"),effort(selected),selected.at("shape_loss"),
+                                                          economy::holding(selected),economy::exposure(selected));
         if(mode=="static")break;
         if(deadline==Clock::time_point::max())deadline=Clock::now()+external.timeout;
         measure(result,external,progress,deadline);

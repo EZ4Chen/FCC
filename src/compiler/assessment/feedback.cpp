@@ -7,6 +7,7 @@ namespace fcc::signals {
 namespace {
 using Graph=map<int,set<int>>;
 using IDs=vector<int>;
+constexpr int shortageArrivals=60;
 
 // Electrical edges point from a writer to the instructions reading its
 // signal. Close the loop through physical effects and installed shipments.
@@ -206,6 +207,55 @@ struct Local {
         int pulse=-1;
         int64_t credit=0;
     };
+    // Send isolated unit pulses in source-rate order. Advance the real
+    // circuit between physically reachable pickups. After a fixed point
+    // the rest of an empty transit interval has exactly the same state.
+    double shortage(const FeedProbe& feed,int& stranded,int& longest)const{
+        State x(slots.size()),next(x);
+        vector<int> counts(feed.fractions.size());
+        vector<double> owing(feed.inputs.size());
+        map<int,bool> alternate;
+        double supply=0,worst=0;
+        for(auto& input:feed.inputs)supply+=input.rate;
+        auto advance=[&](int ticks){
+            while(ticks-->0){
+                ranges::fill(next,0);
+                for(auto& step:steps)step.step(x,next);
+                if(next==x)break;
+                x.swap(next);
+            }
+        };
+        for(int n=0;n<shortageArrivals;++n){
+            for(size_t i=0;i<owing.size();++i)owing[i]+=feed.inputs[i].rate;
+            auto selected=ranges::max_element(owing);
+            auto& source=feed.inputs[selected-owing.begin()];
+            *selected-=supply;
+            if(source.reader)x[address(source.reader,feed.item)]=1;
+            int elapsed=0;
+            bool taken=false;
+            map<int,bool> chosen;
+            for(auto& pickup:source.visits){
+                bool reachable=true;
+                for(auto [id,side]:pickup.forks){
+                    auto [turn,first]=chosen.emplace(id,alternate[id]);
+                    if(first)alternate[id]=!turn->second;
+                    if(turn->second!=side){reachable=false;break;}
+                }
+                if(!reachable)continue;
+                advance(pickup.ticks-elapsed);elapsed=pickup.ticks;
+                if(pickup.arm&&!commands.at(pickup.arm).enabled(x))continue;
+                if(pickup.pulse)x[address(pickup.pulse,feed.item)]=1;
+                ++counts[pickup.group];taken=true;
+                break;
+            }
+            longest=max(longest,elapsed);
+            if(!taken)++stranded;
+            for(size_t k=0;k<counts.size();++k)
+                worst=max(worst,abs(counts[k]-(n+1)*feed.fractions[k]));
+            advance(2);
+        }
+        return worst;
+    }
     J run(){
         State x(slots.size()),next(x);
         map<int,Observation> results;
@@ -219,9 +269,9 @@ struct Local {
                 auto& obs=results[id];
                 // A single acknowledged action. Held hands stay high for
                 // two ticks, which must not buy a second startup charge.
-                if(v.pulse&&obs.pulse>=0&&(t==obs.pulse||(t==obs.pulse+1&&
+                if(v.pulse&&!v.local&&obs.pulse>=0&&(t==obs.pulse||(t==obs.pulse+1&&
                     (v.kind==Probe::Counter||v.kind==Probe::Growth))))x[address(id,*v.pulse)]=1;
-                if(v.arrival&&phase==2&&k==0)x[address(v.arrival,*v.pulse)]=1;
+                if(v.arrival&&(phase==2||(v.local&&phase==0))&&k==0)x[address(v.arrival,*v.pulse)]=1;
             }
             for(auto& [id,cmd]:commands){
                 auto& v=p.probes.at(id);
@@ -246,6 +296,13 @@ struct Local {
                 if(k!=length-1)continue;
                 switch(v.kind){
                 case Probe::Share:
+                    if(v.local){
+                        // A withdrawal emits one common credit and only
+                        // its own group's debit, even on a through belt.
+                        int expected=phase%2?0:v.increment-(v.debited?v.amount:0);
+                        obs.violation|=on!=(expected>=0)||x[address(v.memory,{"virtual","signal-X"})]!=expected;
+                        break;
+                    }
                     // No arrival before the first pick. A full tail clears
                     // debt, then exactly one new arrival credits the counter.
                     obs.violation|=on!=(phase!=0);
@@ -301,8 +358,23 @@ J feedback(const Program& p,const J& layout){
         mismatch+=sample.at("violations").get<int>();
         if(sample.contains("unresolved")||sample.contains("mismatch"))issues.push_back(move(sample));
     }
-    return {{"scope","local_response"},{"components",components.size()},{"actuators",active},
+    J result={{"scope","local_response"},{"components",components.size()},{"actuators",active},
             {"static_only",p.actuators.size()-active},{"max_ticks",maxTicks},{"observed",observed},
             {"inconclusive",unresolved},{"violations",mismatch},{"details",move(issues)}};
+    if(!p.feeds.empty()){
+        double worst=0;
+        int outside=0,stranded=0,longest=0;
+        for(auto& feed:p.feeds){
+            auto error=Local(p,feed.gates,incoming).shortage(feed,stranded,longest);
+            worst=max(worst,error);
+            // Each open meter can lead by one settled item. By flow
+            // conservation the opposing group can lag by their sum.
+            if(error>double(feed.fractions.size()-1)+1e-8)++outside;
+        }
+        result["shortage"]={{"scope","directed_unit_pulses"},{"feeds",p.feeds.size()},
+            {"unclaimed",stranded},{"longest_transit_ticks",longest},
+            {"arrivals",shortageArrivals},{"max_deviation",worst},{"outside_envelope",outside}};
+    }
+    return result;
 }
 }

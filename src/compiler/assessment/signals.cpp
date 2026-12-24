@@ -1,6 +1,8 @@
 #include "assessment/signals.hpp"
 #include "assessment/program.hpp"
+#include "routing/directed_supply.hpp"
 #include <fcc/model/rates.hpp>
+#include <fcc/model/sharing.hpp>
 #include <cstdint>
 
 namespace fcc::signals {
@@ -27,6 +29,7 @@ struct Audit {
     set<int> actualLogic,actualActuators;
     map<int,const J*> machines;
     int clocks=0,predicates=0;
+    int targets=0,passive=0,balanced=0,ratedDirect=0;
 
     Signal material(const string& key)const{
         auto& n=ir.at("nets").at(key);
@@ -109,7 +112,10 @@ struct Audit {
         }
         for(auto& r:rows(layout,"feed_shares")){
             auto signal=material(str(r.at("item")));
-            belt(r.at("arrivals"),signal,0);
+            int first=r.at("arrivals");
+            auto& producers=rows(r,r.contains("withdrawals")?"withdrawals":"deposits");
+            if(ranges::none_of(producers,[&](int id){return id==first;}))belt(first,signal,0);
+            for(int id:producers)hand(id,signal,0);
             belt(r.at("stock"),signal,1);
             for(int id:r.at("pickups"))hand(id,signal,0);
         }
@@ -233,9 +239,9 @@ struct Audit {
         for(auto& rule:rows(ir,"reserves")){
             auto& r=*rules.at(str(rule.at("fluid")));
             set<string> consumers=rule.at("consumers");
-            set<int> targets;
-            for(auto& [id,m]:machines)if(consumers.contains(str(m->at("id"))))targets.insert(id);
-            check(r.at("minimum")==rule.at("minimum")&&targets==r.at("consumers").get<set<int>>(),r.at("reader"),"reserve contract");
+            set<int> recipients;
+            for(auto& [id,m]:machines)if(consumers.contains(str(m->at("id"))))recipients.insert(id);
+            check(r.at("minimum")==rule.at("minimum")&&recipients==r.at("consumers").get<set<int>>(),r.at("reader"),"reserve contract");
         }
         set<int> paced;
         for(auto key:{"competing","protected"})for(int id:rows(inputs,key))paced.insert(id);
@@ -243,7 +249,11 @@ struct Audit {
         for(auto& [id,m]:machines){
             if(quota)for(auto& pin:m->at("ports"))if(pin.at("side")=="out"){
                 auto& net=ir.at("nets").at(str(pin.at("net")));
-                if(net.at("demand")>net.at("supply"))paced.insert(id);
+                if(net.at("demand")<=net.at("supply"))continue;
+                ++targets;
+                if(rates::atMost(inputs.at("capacity").at(id-1),layout.at("machines").at(id-1).at(2)))++passive;
+                paced.insert(id);
+                break;
             }
             if(paced.contains(id)&&rates::atMost(inputs.at("capacity").at(id-1),layout.at("machines").at(id-1).at(2)))paced.erase(id);
             if(!thresholds.contains(id)&&!paced.contains(id))continue;
@@ -281,17 +291,30 @@ struct Audit {
         auto& expected=rows(inputs,"picks");
         auto& actual=rows(layout,"feed_shares");
         check(expected.size()==actual.size(),0,"pickup coverage");
-        map<int,const J*> byArrival;
+        map<pair<int,string>,const J*> byArrival;
         if(!actual.empty())for(auto& path:layout.at("paths"))
-            for(int id:path.at("assets"))byArrival[id]=&path;
+            for(int id:path.at("assets"))byArrival[{id,str(path.at("key"))}]=&path;
         for(size_t i=0;i<actual.size();++i){
             auto& r=actual[i];
             auto& goal=expected[i];
             int incoming=r.at("arrivals"),stock=r.at("stock"),a=r.at("credit"),b=r.at("debit"),g=r.at("gate");
             for(auto key:{"arrivals","stock","item","part","total","watermark","pickups"})
                 check(goal.at(key)==r.at(key),g,"pickup contract");
-            auto& path=*byArrival.at(incoming);
-            check(byArrival.at(stock)==&path&&path.at("key")==r.at("item"),g,"belt identity");
+            auto& path=*byArrival.at({stock,str(r.at("item"))});
+            bool local=r.contains("withdrawals");
+            auto& producers=rows(r,local?"withdrawals":"deposits");
+            check(rows(goal,"deposits")==rows(r,"deposits")&&rows(goal,"withdrawals")==rows(r,"withdrawals")&&
+                  !(local&&r.contains("deposits")),g,"belt identity");
+            IDs arrivals;
+            for(int id:producers){
+                check(ranges::any_of(path.at("taps"),[&](auto& t){return t.at(2)==id&&
+                    (local?t.at(3)<0:t.at(3)>0);}),id,"measurement identity");
+                arrivals.push_back(id);
+            }
+            if(ranges::find(arrivals,incoming)==arrivals.end()){
+                check(!local&&byArrival.at({incoming,str(r.at("item"))})==&path,g,"arrival identity");
+                arrivals.push_back(incoming);
+            }
             auto item=material(str(r.at("item")));
             int part=r.at("part"),total=r.at("total"),hands=goal.at("hands");
             IDs arms=r.at("pickups");
@@ -302,15 +325,288 @@ struct Audit {
                 v.kind=Probe::Share;
                 v.pulse=item;
                 v.arrival=incoming;
+                v.local=local;
+                v.debited=local&&ranges::find(arms,incoming)!=arms.end();
                 v.memory=g;
                 v.amount=total;
                 v.increment=part;
                 v.levels.push_back({{stock},item,r.at("watermark"),false});
             }
-            check(arithmetic(a,item,"*",balance,{incoming})==part&&arithmetic(b,item,"*",balance,arms)==-total,g,"pickup balance");
+            check(arithmetic(a,item,"*",balance,arrivals)==part&&arithmetic(b,item,"*",balance,arms)==-total,g,"pickup balance");
             auto& c=gate(g,2,balance,true,{a,b,g});
             test(g,c.at(0),item,"<",r.at("watermark"),{stock});
-            test(g,c.at(1),balance,"<",2*hands*total,{a,b,g});
+            // Reconstruct the measured passage independently of the
+            // controller. A branch on the other side of a fork cannot
+            // enlarge the credit window of this group.
+            physical::DirectedSupply span;
+            map<int,int> nodes;
+            if(!local){
+                for(auto& step:path.at("passage")){
+                    int asset=step.at(0),parent=step.at(1);
+                    check(!nodes.contains(asset)&&(!parent||nodes.contains(parent)),asset,"credit passage");
+                    nodes[asset]=span.add(parent?nodes.at(parent):-1,asset,step.at(3),step.at(2));
+                }
+                for(auto& t:path.at("taps")){
+                    double rate=t.at(3);
+                    (rate>0?span.deposits:span.draws).push_back({nodes.at(t.at(1)),t.at(0),t.at(2),abs(rate)});
+                }
+            }
+            double flight=span.outstanding({arrivals.begin(),arrivals.end()},{arms.begin(),arms.end()});
+            int ceiling=physical::DirectedSupply::creditLimit(hands,total,flight);
+            check(r.at("ceiling")==ceiling,g,"pickup transit window");
+            test(g,c.at(1),balance,"<",ceiling,{a,b,g});
+        }
+    }
+    // Rebuild each claim from the installed withdrawals, independently
+    // of the proposed control list. A correct circuit for the wrong set
+    // of users, or a priority output on an equal fork, is not a proof.
+    void distribution(const J& entities){
+        if(!layout.contains("signal_inputs"))return;
+        auto mode=ir.value("signals","auto");
+        auto stock=retention::derive(ir);
+        sharing::Destinations destinations;
+        auto feeds=sharing::feeds(ir,stock,destinations);
+        if(feeds.empty())return;
+        map<int,const J*> actual,meters;
+        for(auto& e:entities)actual[e.at("entity_number")]=&e;
+        for(auto& m:rows(layout,"feed_shares"))for(int id:m.at("pickups"))meters[id]=&m;
+        map<string,int> index;
+        int i=0;
+        for(auto& m:ir.at("modules"))index[str(m.at("id"))]=i++;
+        using Goal=sharing::Claim;
+        // Reconstruct the physical consumer sets from exported contacts.
+        // A meter cannot validate itself by declaring its own customers.
+        sharing::Consumers bound;
+        if(!destinations.split.empty()){
+            vector<int> owners(machines.size()+1);
+            for(auto& [id,row]:machines)owners.at(id)=index.at(str(row->at("id")));
+            vector<sharing::Destinations::Leg> legs;
+            for(auto& path:layout.at("paths")){
+                auto key=str(path.at("key"));
+                if(stock.contains(key)||ir.at("nets").at(key).at("kind")=="fluid")continue;
+                sharing::Destinations::Stream stream{legs,key};
+                if(path.contains("direct")){
+                    stream.put(path.at("direct").at(0));
+                    stream.take(path.at("direct").at(1));
+                }else for(auto& t:path.at("taps"))if(int id=t.at(0);id>0){
+                    if(t.at(3)>0)stream.put(id);
+                    else stream.take(id);
+                }
+            }
+            bound=destinations.bind(owners,legs);
+        }
+        struct Draw {double rate=0;set<int> arms;set<int> outputs;};
+        // A material key alone does not imply contention. Only outlets
+        // drawing on the same producer inventory can bypass one another.
+        using Source=pair<string,int>;
+        map<Source,set<Goal>> served;
+        set<Source> direct;
+        for(auto& path:layout.at("paths")){
+            auto key=str(path.at("key"));
+            if(!feeds.contains(key)||(stock.contains(key)&&!path.value("released",false))||
+               ir.at("nets").at(key).at("kind")=="fluid")continue;
+            if(path.contains("direct")){
+                auto& link=path.at("direct");
+                auto& users=feeds.at(key);
+                auto it=users.find(index.at(str(machines.at(link.at(1))->at("id"))));
+                if(it!=users.end()){
+                    Source src{key,link.at(0)};
+                    direct.insert(src);
+                    served[src].emplace(it->second,bound,link.at(1).get<int>());
+                }
+                continue;
+            }
+            map<Goal,Draw> demand;
+            map<int,int> rank,leaf;
+            for(int id:path.at("assets"))rank.emplace(id,int(rank.size()));
+            bool through=false,inlet=false;
+            int outlet=0;
+            double total=0;
+            for(auto& port:layout.at("ports"))if(port.at("item")==key&&rank.contains(stoi(str(port.at("entity_id"))))){
+                through|=port.contains("continuation");
+                if(port.at("role")=="input")inlet=true;
+                else{
+                    outlet=stoi(str(port.at("entity_id")));
+                    double q=port.at("required_rate");
+                    demand[{key}].rate+=q;
+                    total+=q;
+                }
+            }
+            bool local=through||path.value("released",false);
+            for(auto& b:rows(path,"branches"))for(int id:b.at("assets"))leaf[id]=b.at("splitter");
+            vector<Goal> order;
+            set<int> deposits;
+            int lastSource=-1,firstPickup=int(rank.size());
+            sharing::SupplyCuts cuts;
+            for(auto& t:path.at("taps")){
+                int id=t.at(0),arm=t.at(2),pos=t.at(1);
+                double q=t.at(3);
+                int cut=leaf.contains(pos)?leaf.at(pos):pos;
+                if(q>0){
+                    if(mode=="strong"&&!stock.contains(key))cuts.inject();
+                    lastSource=max(lastSource,rank.at(cut));
+                    deposits.insert(arm);
+                    continue;
+                }
+                firstPickup=min(firstPickup,rank.at(cut));
+                total-=q;
+                Goal goal{key};
+                if(id>0){
+                    auto it=feeds.at(key).find(index.at(str(machines.at(id)->at("id"))));
+                    if(it==feeds.at(key).end())continue;
+                    goal=cuts.draw(Goal(it->second,bound,id));
+                }
+                auto& d=demand[goal];
+                if(d.arms.empty())order.push_back(goal);
+                d.rate-=q;
+                d.arms.insert(arm);
+                d.outputs.insert(leaf.contains(pos)?leaf.at(pos):0);
+            }
+            for(auto& tap:path.at("taps"))if(tap.at(3)>0&&tap.at(0)>0){
+                auto& goals=served[{key,tap.at(0)}];
+                for(auto& [goal,_]:demand)goals.insert(goal.work());
+            }
+            if(demand.size()<2)continue;
+            auto& branches=rows(path,"branches");
+            if(ranges::any_of(branches,[](auto& b){return b.value("balanced",false);})){
+                map<int,double> loads;
+                for(auto& [_,d]:demand){
+                    check(d.outputs.size()==1,0,"split delivery");
+                    loads[*d.outputs.begin()]+=d.rate;
+                }
+                map<int,int> first;
+                for(auto& tap:path.at("taps"))if(tap.at(3)<0){
+                    int pos=tap.at(1);
+                    first.try_emplace(leaf.contains(pos)?leaf.at(pos):0,rank.at(pos));
+                }
+                map<int,double> rest{{0,total}};
+                for(auto& b:branches){
+                    int id=b.at("splitter");
+                    auto& e=*actual.at(id);
+                    check(b.value("balanced",false)&&!e.contains("output_priority")&&!e.contains("filter")&&
+                          e.value("direction",0)==layout.at("entities").at(id-1).value("direction",0),id,"splitter policy");
+                    int owner=leaf.contains(id)?leaf.at(id):0;
+                    check(lastSource<rank.at(id)&&rest.contains(owner)&&!rest.contains(id)&&
+                          (!first.contains(owner)||rank.at(id)<first.at(owner)),id,"splitter ancestry");
+                    rest[owner]*=.5;
+                    rest[id]=rest.at(owner);
+                    ++balanced;
+                }
+                check(loads.size()==rest.size(),0,"trunk share");
+                for(auto [id,share]:rest)check(loads.contains(id)&&rates::atMost(share,loads.at(id))&&
+                    rates::atMost(loads.at(id),share),id,"splitter ratio");
+                if(demand.size()==loads.size()){
+                    for(auto& [_,d]:demand)for(int id:d.arms)check(!meters.contains(id),id,"duplicate allocation");
+                    continue;
+                }
+            }
+            FeedProbe probe{material(key)};
+            IDs arrivals;
+            map<int,size_t> group;
+            set<int> withdrawals;
+            for(auto& [_,d]:demand)withdrawals.insert(d.arms.begin(),d.arms.end());
+            unsigned residual=0;
+            for(auto& goal:order){
+                auto& d=demand.at(goal);
+                int arm=*d.arms.begin();
+                if(!meters.contains(arm)){
+                    check(mode!="strong"&&(mode!="auto"||goal==order.back()),arm,"uncontrolled upstream withdrawal");
+                    ++residual;
+                    continue;
+                }
+                auto& m=*meters.at(arm);
+                int gate=m.at("gate"),incoming=m.at("arrivals");
+                check(m.at("pickups").get<set<int>>()==d.arms,gate,"delivery membership");
+                check(rank.at(m.at("stock"))<=firstPickup,gate,"downstream stock bypasses upstream quota");
+                double fraction=d.rate/total;
+                check(abs(m.at("part").get<double>()/m.at("total").get<double>()-fraction)<=1.e-10,gate,"delivery share");
+                IDs sensors=rows(m,local?"withdrawals":"deposits");
+                if(local)
+                    check(withdrawals==set<int>(sensors.begin(),sensors.end())&&withdrawals.contains(incoming),
+                          gate,"local withdrawal cut");
+                else if(sensors.empty())
+                    check(lastSource<rank.at(incoming)&&rank.at(incoming)<=firstPickup,gate,"common input cut");
+                else check(set<int>(sensors.begin(),sensors.end())==deposits&&
+                           (inlet?rank.contains(incoming):deposits.contains(incoming)),gate,"complete deposit cut");
+                if(!local&&!deposits.contains(incoming))sensors.push_back(incoming);
+                check(arrivals.empty()||arrivals==sensors,gate,"different arrival cuts");
+                arrivals=move(sensors);
+                for(int id:d.arms){
+                    group[id]=probe.fractions.size();
+                    probe.gates.push_back(id);
+                }
+                probe.fractions.push_back(fraction);
+            }
+            if(probe.fractions.empty()||mode=="minimal")continue;
+            if(order.size()<demand.size())++residual;
+            if(residual){
+                double left=1;
+                for(auto fraction:probe.fractions)left-=fraction;
+                probe.fractions.push_back(left);
+            }
+            if(probe.fractions.size()<2)continue;
+            // Reconstruct a directed tree over the observed belt cut,
+            // deposits, junctions and taps. Entity order alone would
+            // incorrectly connect sibling branches to one another.
+            physical::DirectedSupply network;
+            map<int,int> node;
+            map<int,int> priority,alternating;
+            for(auto& b:branches)(b.value("balanced",false)?alternating:priority)[b.at("splitter")]=b.at("assets").front();
+            for(auto& row:rows(path,"passage")){
+                int asset=row.at(0),parent=row.at(1);
+                check(rank.contains(asset)&&!node.contains(asset)&&(!parent||node.contains(parent)),asset,"passage order");
+                int before=parent?node.at(parent):-1;
+                check(row.at(3)>0&&row.at(2)>=0&&(!parent||row.at(2)>=network.stops.at(before).seconds),
+                      asset,"passage timing");
+                // No blocking in this isolated pulse experiment. A priority
+                // takeoff is open, so this pulse cannot also visit onward.
+                if(priority.contains(parent)&&priority.at(parent)!=asset)before=-1;
+                node[asset]=network.add(before,asset,row.at(3),row.at(2));
+            }
+            map<int,pair<int,double>> injections;
+            double unmeasured=total;
+            for(auto& tap:path.at("taps"))if(tap.at(3)>0&&(local||ranges::find(arrivals,tap.at(2).get<int>())!=arrivals.end())){
+                double amount=tap.at(3);
+                injections[tap.at(2)]={tap.at(1),amount};
+                unmeasured-=amount;
+            }
+            if(local){
+                arrivals.clear();
+                for(auto& [id,_]:injections)arrivals.push_back(id);
+                if(inlet)arrivals.push_back(path.at("assets").front());
+            }
+            for(int reader:arrivals){
+                auto [start,rate]=injections.contains(reader)?injections.at(reader):pair{reader,unmeasured};
+                check(rate>0&&node.contains(start),reader,"unbound arrival reader");
+                auto& input=probe.inputs.emplace_back(FeedProbe::Input{local?0:reader,rate});
+                auto visit=[&](int stop,int arm){
+                    check(node.contains(stop),stop,"unbound withdrawal");
+                    auto delay=network.travel(node.at(start),node.at(stop));
+                    if(delay<0)return;
+                    bool metered=group.contains(arm);
+                    if(!metered&&!residual)return;
+                    input.visits.push_back({int(ceil(60*delay-1.e-9)),metered?arm:0,
+                                            metered?group.at(arm):probe.fractions.size()-1,
+                                            metered||(local&&withdrawals.contains(arm))?arm:0});
+                    if(!alternating.empty()){
+                        auto& forks=input.visits.back().forks;
+                        for(int n=node.at(stop);n!=node.at(start);n=network.stops[n].parent){
+                            auto& child=network.stops[n];
+                            int id=network.stops[child.parent].asset;
+                            if(alternating.contains(id))forks.emplace_back(id,child.asset==alternating.at(id));
+                        }
+                        ranges::reverse(forks);
+                    }
+                };
+                for(auto& tap:path.at("taps"))if(tap.at(3)<0)visit(tap.at(1),tap.at(2));
+                if(outlet)visit(outlet,0);
+                ranges::stable_sort(input.visits,{},&FeedProbe::Visit::ticks);
+            }
+            p.feeds.push_back(move(probe));
+        }
+        for(auto& src:direct)if(served.at(src).size()>1){
+            check(mode!="strong",src.second,"uncontrolled shared direct output");
+            ++ratedDirect;
         }
     }
     void growth(const J& row,const Signal& item,IDs boxes){
@@ -446,13 +742,17 @@ struct Audit {
         auto& inputs=rows(layout,"signal_inputs");
         machinesAndTanks(inputs);
         shares(inputs);
+        distribution(entities);
         inventory();
         startup();
         check(actualLogic==p.logic&&actualActuators==p.actuators,0,"unclaimed control");
-        if(p.actuators.empty()&&p.wires.net.empty())return {};
-        return {{"audit",{{"actuators",p.actuators.size()},{"predicates",predicates},{"clocks",clocks},
-                          {"networks",p.wires.components.size()},{"combinators",p.logic.size()}}},
-                {"feedback",feedback(p,layout)}};
+        if(p.actuators.empty()&&p.wires.net.empty()&&!targets&&!balanced&&!ratedDirect)return {};
+        J report={{"audit",{{"actuators",p.actuators.size()},{"predicates",predicates},{"clocks",clocks},
+                          {"rated_direct_sources",ratedDirect},
+                          {"quota_targets",targets},{"capacity_limited",passive},{"balanced_forks",balanced},
+                          {"networks",p.wires.components.size()},{"combinators",p.logic.size()}}}};
+        if(!p.actuators.empty())report["feedback"]=feedback(p,layout);
+        return report;
     }
 };
 }

@@ -441,13 +441,20 @@ struct ForkSite {
     int release=-1;
     int together=1;
     bool closeEdge=false;
+    int count=1;
+    // Ancestors and descendants can start at the same withdrawal. Open
+    // the widest interval first so the next fork is on its child path.
+    pair<int,int> index()const{return {track,-count};}
     Point leaf()const{return trunk+delta[(dir+side+4)%4];}
     Point input()const{return trunk-delta[dir];}
     Point onward()const{return trunk+delta[dir];}
     Point takeoff()const{return leaf()+delta[dir];}
     auto operator<=>(const ForkSite&)const=default;
 };
-using SupplyBranches=map<int,ForkSite>;
+using SupplyBranches=map<pair<int,int>,ForkSite>;
+inline auto forksAt(const SupplyBranches& sites,int station){
+    return ranges::subrange(sites.lower_bound({station,INT_MIN}),sites.upper_bound({station,0}));
+}
 struct Routing {
     struct Leg {int src,dst,begin,end;};
     vector<Leg> legs;
@@ -511,24 +518,29 @@ inline void installPaths(const Problem& p,FactoryState& s,const Board& b,
             put(c.boundary,c.inward,c.span==1?0:1,c.tier);
             put(c.inlet()-delta[c.inward],c.inward,c.span==1?0:2,c.tier);
         }
+        vector<pair<size_t,vector<int>*>> continuations;
+        c.branches.reserve(forks.size());
+        size_t position=0;
         for(int id:c.tracks){
             auto& t=s.tracks[id];
             if(upstream)append(t.group);
-            if(auto pos=forks.find(id);pos!=forks.end()){
-                const auto* fork=&pos->second;
+            for(auto& [_,site]:forksAt(forks,id)){
+                const auto* fork=&site;
                 int splitter=s.add(fork->trunk,p.hw.belts.at(c.tier).splitter,fork->dir,0,c.key);
                 s.assets.at(splitter).branchSide=fork->side;
-                c.path.push_back(splitter);
-                path=&c.branches.emplace_back(Branch{id,splitter,{}}).path;
+                path->push_back(splitter);
+                continuations.emplace_back(position+fork->count,path);
+                path=&c.branches.emplace_back(Branch{id,splitter,{},fork->count}).path;
                 append(t.group);
             }
             upstream=true;
+            ++position;
             if(t.mate>=0&&shared.contains(t.mate)){
                 auto& tail=shared.at(t.mate);c.path.insert(c.path.end(),tail.begin(),tail.end());continue;
             }
             Point head=t.mate<0?t.taps.front().p:t.feed+delta[t.entry];
             auto mark=c.path.size();
-            int cells=1+distance(head,t.taps.back().p)-int(t.enterOnTap)-int(t.leaveOnTap);
+            int cells=1+distance(head,t.lastPickup(s.tracks))-int(t.enterOnTap)-int(t.leaveOnTap);
             if(t.enterOnTap)head=head+delta[t.dir];
             for(int i=0;i<cells;i++){
                 auto q=head+delta[t.dir]*i;
@@ -541,7 +553,9 @@ inline void installPaths(const Problem& p,FactoryState& s,const Board& b,
                     i+=gap.length;
                 }
             }
-            path=&c.path;
+            if(!continuations.empty()&&position==continuations.back().first){
+                path=continuations.back().second;continuations.pop_back();
+            }
             if(t.mate>=0)shared[id].assign(c.path.begin()+mark,c.path.end());
         }
         if(c.output||c.through){
@@ -585,6 +599,8 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
             }
         }
         int exitGrade=1;
+        vector<pair<size_t,const ForkSite*>> continuations;
+        size_t position=0;
         for(int id:c.tracks){
             auto& t=s.tracks[id];
             int grade=c.tier,branchGrade=c.tier,nextGrade=1;
@@ -607,17 +623,16 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
                 if(t.leaveOnTap)nextGrade=max(row,endpoint(t.taps.back()));
                 cut.demand-=consumed;
             }
-            if(auto pos=forks.find(id);pos!=forks.end()){
-                const auto* fork=&pos->second;
+            for(auto& [_,site]:forksAt(forks,id)){
+                const auto* fork=&site;
                 require(connected,"missing trunk supply");
                 // The two outputs have distinct starting cells. The main
                 // line continues to the next stop without visiting the leaf.
                 jobs.push_back({b.index(last),prev,b.index(fork->input()),fork->dir,grade,p.hw.count(),-1,0,0});
-                jobs.push_back({b.index(fork->takeoff()),fork->dir,b.index(t.start()),t.heading(),branchGrade,p.hw.count(),-1,0,0});
                 feedback.links.emplace_back(prior,id);
-                feedback.links.emplace_back(-1,id);
-                last=fork->onward();prev=fork->dir;prior=id;exitGrade=1;
-                continue;
+                continuations.emplace_back(position+fork->count,fork);
+                last=fork->takeoff();prev=fork->dir;prior=-1;
+                if(fork->count==1)grade=branchGrade;
             }
             if(connected){
                 jobs.push_back({b.index(last),prev,b.index(t.start()),t.heading(),grade,p.hw.count(),-1,0,0});
@@ -625,6 +640,14 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
             }
             last=t.end();prev=t.dir;connected=true;
             prior=id;exitGrade=nextGrade;
+            ++position;
+            if(!continuations.empty()&&position==continuations.back().first){
+                // The takeoff also owns the next trunk leg. A through
+                // outlet has no destination station to identify that net.
+                auto& branch=*continuations.back().second;
+                last=branch.onward();prev=branch.dir;exitGrade=1;
+                continuations.pop_back();
+            }
         }
         if(c.output||c.through){
             jobs.push_back({b.index(last),prev,b.index(s.outlet(c)-delta[c.inward]),c.inward,c.tier,p.hw.count(),-1,0,0});

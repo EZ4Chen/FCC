@@ -51,23 +51,40 @@ struct Balance {
     Micros cost=0;
     std::string unknown;
     bool comparable=true;
-    void include(int a,const Effort& work){
-        if(!area){area=a;cost=work.us;unknown=work.unknown;return;}
+    double holding=0,exposure=0;
+    void include(int a,const Effort& work,double items=0,double lost=0){
+        if(!area){area=a;cost=work.us;unknown=work.unknown;holding=items;exposure=lost;return;}
         area=std::min(area,a);
         cost=std::min(cost,work.us);
+        holding=std::min(holding,items);
+        exposure=std::min(exposure,lost);
         comparable&=unknown==work.unknown;
     }
     bool priced()const{return comparable&&cost>0;}
-    auto rank(int a,const Effort& work,double shape=0)const{
+    // One item is the smallest meaningful reference when direct
+    // transfer reduces the in-flight ideal below a single unit.
+    double delayLoss(double items)const{return (items-holding)/std::max(1.,holding);}
+    auto rank(int a,const Effort& work,double shape=0,double items=0,double lost=0)const{
         double space=double(a-area)/area;
         double labor=priced()?double(work.us-cost)/cost:0.;
-        return std::tuple{std::max({space,labor,shape}),space+labor+shape,a};
+        double delay=delayLoss(items);
+        // The lost rate has already been divided by nominal demand.
+        // Zero exposure is meaningful and needs no artificial denominator.
+        double risk=lost-exposure;
+        return std::tuple{std::max({space,labor,shape,delay,risk}),space+labor+shape+delay+risk,a};
     }
-    Json report(int a,const Effort& work,double shape=0)const;
+    Json report(int a,const Effort& work,double shape=0,double items=0,double lost=0)const;
 };
-// Only used between equal economic and shape scores. Measure the routes
+// Only used between equal economic, operating and shape scores. Measure the routes
 // on the installed grid, independent of how the search constructed them.
 using RouteOrder=std::tuple<int,int,int,int>;
+inline double holding(const Json& metrics){
+    return metrics.at("topology").value("holding_items",0.);
+}
+inline double exposure(const Json& metrics){
+    const auto& t=metrics.at("topology");
+    return std::max(t.value("outage_fraction",0.),t.value("unprimed_fraction",0.));
+}
 inline RouteOrder routeOrder(const Json& metrics){
     const auto& r=metrics.at("topology");
     return {r.at("steps"),r.at("turns"),r.at("underground_pairs"),r.at("single_beacons")};
@@ -80,6 +97,8 @@ struct Candidate {
     double shape=0;
     RouteOrder routes{};
     int infrastructure=0;
+    double holding=0,exposure=0;
+    bool serviceAtMost(const Candidate& v)const{return shape<=v.shape&&holding<=v.holding&&exposure<=v.exposure;}
     auto tieBreak()const{return std::tuple{routes,towers,machines,occupied};}
 };
 struct Selection {
@@ -87,7 +106,7 @@ struct Selection {
     size_t winner=0;
     std::vector<size_t> frontier;
 };
-Selection select(const std::vector<Candidate>&);
+Selection select(const std::vector<Candidate>&,std::vector<size_t>* admissible=nullptr);
 // A local rewrite has no knowledge of the two global minima. Only a
 // dominating installation can replace the reference without keeping both.
 inline bool dominates(int a,const Effort& work,int prior,const Effort& previous){
@@ -96,18 +115,18 @@ inline bool dominates(int a,const Effort& work,int prior,const Effort& previous)
 }
 // Called within one feasible inlet and machine allocation. The
 // projection lets the solver retain the actual replayable installations.
-template<class T,class Project,class Shape=double(*)(const T&)>
+template<class T,class Project,class Shape=double(*)(const T&),class Delay=double(*)(const T&),class Risk=double(*)(const T&)>
 bool admit(std::vector<T>& points,const T& next,Project costs,bool preferTie=false,
-           Shape shape=[](const T&){return 0.;}){
+           Shape shape=[](const T&){return 0.;},Delay delay=[](const T&){return 0.;},Risk risk=[](const T&){return 0.;}){
     auto [area,work]=costs(next);
     for(auto& v:points){
         auto [a,w]=costs(v);
-        if(shape(v)<=shape(next)&&(dominates(a,w,area,work)||
-           (a==area&&w==work&&(!preferTie||shape(v)<shape(next)))))return false;
+        if(shape(v)<=shape(next)&&delay(v)<=delay(next)&&risk(v)<=risk(next)&&(dominates(a,w,area,work)||
+           (a==area&&w==work&&(!preferTie||shape(v)<shape(next)||delay(v)<delay(next)||risk(v)<risk(next)))))return false;
     }
     std::erase_if(points,[&](const T& v){
         auto [a,w]=costs(v);
-        return shape(next)<=shape(v)&&(dominates(area,work,a,w)||(area==a&&w==work));
+        return shape(next)<=shape(v)&&delay(next)<=delay(v)&&risk(next)<=risk(v)&&(dominates(area,work,a,w)||(area==a&&w==work));
     });
     return true;
 }

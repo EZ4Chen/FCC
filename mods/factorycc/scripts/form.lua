@@ -58,6 +58,26 @@ return Locale.view(function(tr,lang)
     end
     return p
   end
+  local function select_devices(c)
+    local d=c.form
+    local f=d.settings
+    local profile=c.home_devices
+    for _,other in ipairs(d.device_profiles or {}) do
+      for _,world in ipairs(other.worlds) do if world==f.planet then profile=other end end
+    end
+    d.options,d.defaults,d.rejected=profile.options,profile.defaults,profile.rejected
+    local saved=preferences(c.index).devices
+    c.devices={}
+    for _,group in ipairs(groups) do
+      local k=group[1]
+      local initial=profile==c.home_devices and f.allowed_devices[k] or nil
+      local selected=saved[k] or set(initial or d.defaults[k] or {})
+      c.devices[k]={}
+      for _,v in ipairs(d.options[k]) do
+        if selected[v.name] then c.devices[k][v.name]=true end
+      end
+    end
+  end
   local function init(c)
     local d=c.form
     local f=d.settings
@@ -65,20 +85,8 @@ return Locale.view(function(tr,lang)
     if p.shape then f.optimization.shape=p.shape end
     if p.limit then f.limit=p.limit f.optimization.auto_limit=false end
     if f.adjustable~=nil and p.adjustable~=nil then f.adjustable=p.adjustable end
-    c.devices={}
-    for _,group in ipairs(groups) do
-      local k=group[1]
-      local saved=p.devices[k]
-      if saved then
-        local available={}
-        for _,v in ipairs(d.options[k]) do
-          if saved[v.name] then available[v.name]=true end
-        end
-        c.devices[k]=available
-      else
-        c.devices[k]=set(f.allowed_devices[k] or d.defaults[k] or {})
-      end
-    end
+    c.home_devices={options=d.options,defaults=d.defaults,rejected=d.rejected}
+    select_devices(c)
     c.rules=f.input_rules or {}
     c.limits={}
     c.grades={}
@@ -590,8 +598,9 @@ return Locale.view(function(tr,lang)
       if k=="auto_limit" and e.state then preferences(c.index).limit=nil end
     elseif a=="setting" then
       f[k]=value~="" and value or nil
+      if k=="planet" then select_devices(c) end
       if k=="delivery" and value=="chest" then f.regulation="off" c.accept="static" end
-      refresh=k=="delivery" or k=="input_layout"
+      refresh=k=="delivery" or k=="input_layout" or k=="planet"
     elseif a=="edge" then
       local edge=value:match("^(%a+)")
       c.rules[k]=edge and {edge=edge,through=value:sub(-1)=="+" or nil} or nil
@@ -625,7 +634,7 @@ return Locale.view(function(tr,lang)
       if (k=="workers" and search.auto_workers) or (k~="workers" and k~="seed" and k~="max_area" and search.mode=="auto") then search[k]=nil
       elseif k~="max_area" and not search[k] then error(tr("请填写","Enter ")..v[2]..tr("。","."),0) end
     end
-    local out={optimization=search,limit=f.limit,fixed_machines=f.fixed_machines,optimize_beacons=f.optimize_beacons,
+    local out={planet=f.planet,optimization=search,limit=f.limit,fixed_machines=f.fixed_machines,optimize_beacons=f.optimize_beacons,
       outlet_reserves=f.outlet_reserves,
       delivery=f.delivery,surplus_output=f.surplus_output,startup_mode=f.startup_mode,adjustable=f.adjustable,regulation=f.regulation,signals=f.signals,input_speed=f.input_speed,
       input_layout=f.input_layout,allowed_devices={},input_rules=next(c.rules) and c.rules or nil}

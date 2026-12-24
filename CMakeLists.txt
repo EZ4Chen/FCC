@@ -44,6 +44,7 @@ target_compile_definitions(fcc_options INTERFACE $<$<BOOL:${FCC_CUDA}>:FCC_CUDA>
 add_library(fcc_economy STATIC src/model/economy.cpp)
 target_link_libraries(fcc_economy PUBLIC fcc_options)
 add_library(fcc_assessment STATIC src/compiler/assessment/variability.cpp src/compiler/assessment/events.cpp
+  src/compiler/assessment/timing.cpp src/compiler/assessment/dispatch.cpp
   src/compiler/assessment/signals.cpp src/compiler/assessment/feedback.cpp)
 target_include_directories(fcc_assessment PRIVATE src/compiler)
 target_link_libraries(fcc_assessment PUBLIC fcc_options)
@@ -75,13 +76,14 @@ set(web "${CMAKE_CURRENT_SOURCE_DIR}/web")
 set(data "${CMAKE_CURRENT_SOURCE_DIR}/resources/prototypes")
 configure_file(LICENSE "${CMAKE_CURRENT_BINARY_DIR}/COPYING" COPYONLY)
 set(assets
-  "${web}/index.html" "${generated}/app.js" "${web}/drawing.js" "${web}/locale.js"
+  "${web}/index.html" "${generated}/app.js" "${web}/drawing.js" "${web}/locale.js" "${web}/history.js"
   "${web}/style.css" "${web}/example.json"
   "${data}/hardware-base.json" "${data}/hardware-space-age.json"
   "${CMAKE_CURRENT_SOURCE_DIR}/docs/guide.md" "${CMAKE_CURRENT_SOURCE_DIR}/docs/guide-en.md"
   "${CMAKE_CURRENT_BINARY_DIR}/COPYING"
+  "${font_dir}/LICENSE-pixel" "${font_dir}/pixel.gz"
   "${deps}/LICENSE-httplib" "${deps}/LICENSE-json" "${deps}/LICENSE-picosha2"
-  "${deps}/LICENSE-cppcodec" "${z}/LICENSE")
+  "${deps}/LICENSE-cppcodec" "${deps}/LICENSE-ftxui" "${z}/LICENSE")
 if(FCC_CUDA)
   include(cmake/Cuda.cmake)
 endif()
@@ -95,12 +97,13 @@ add_dependencies(fcc_resources fcc_identity)
 target_link_libraries(fcc_resources PRIVATE fcc_options)
 add_executable(FactoryCC
   app/main.cpp
-  app/service/diagnostic.cpp app/service/jobs.cpp app/service/transport.cpp)
+  app/service/diagnostic.cpp app/service/jobs.cpp app/service/transport.cpp
+  app/service/history.cpp app/service/preferences.cpp app/service/updates.cpp app/tui/font.cpp app/tui/terminal.cpp)
 add_dependencies(FactoryCC fcc_identity)
 target_include_directories(FactoryCC PRIVATE app)
-target_compile_definitions(FactoryCC PRIVATE FCC_PLATFORM="${fcc_os}")
+target_compile_definitions(FactoryCC PRIVATE FCC_PLATFORM="${fcc_os}" FCC_TARGET="${fcc_target}")
 target_precompile_headers(FactoryCC PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:<nlohmann/json.hpp$<ANGLE-R>>")
-target_link_libraries(FactoryCC PRIVATE fcc_compiler)
+target_link_libraries(FactoryCC PRIVATE fcc_compiler fcc_zlib ftxui::component)
 fcc_link_platform()
 
 if(FCC_CUDA)

@@ -11,10 +11,27 @@ struct Issue : invalid_argument {
     Issue(Outcome result,string key,string text,J data=J::object()):
         invalid_argument(move(text)),outcome(result),code(move(key)),details(move(data)){}
 };
+// An optional, read-only view of a reviewed trial. Coordinates refer to the
+// measured body, not the (usually larger) search canvas. No solver objects
+// or mutable references cross the worker/UI boundary.
+struct SearchPreview {
+    enum Kind { Machine, Logistics, Beacon, Output };
+    struct Rect {int x,y,w,h; Kind kind;};
+    int width=0,height=0,machines=0;
+    vector<Rect> rects;
+};
+struct SearchInfo {
+    int budget=0,workers=0,steps=0,machines=0;
+    bool fixed=false;
+};
 struct Progress {
     function<void(string)> stage;
     function<void(bool,int)> search;
     stop_token stop;
+    function<void(SearchInfo)> searching{};
+    // The factory is synchronous. Most trials need only a scalar comparison.
+    function<void(int,const function<shared_ptr<const SearchPreview>()>&)> reviewed{};
+    function<void()> reviewing{};
 };
 inline int researchTicks(string_view name){
     constexpr string_view prefix="custom-research-";
@@ -49,9 +66,10 @@ inline bool needsCharge(const J& ir,string_view kind){
 struct Catalog {
     J base, expansion;
     Catalog();
-    J describe(const J& production) const;
+    J describe(const J& production,string world={}) const;
     J resolve(const J& production,const J& options) const;
     const J& source(const J& production) const;
+    static void checkEquipment(const J& production,const J& layout);
 };
 struct Plan {
     J source, form;

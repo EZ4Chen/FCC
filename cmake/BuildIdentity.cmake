@@ -12,27 +12,22 @@ if(DEFINED EXPECT_RELEASE AND NOT RELEASE STREQUAL EXPECT_RELEASE)
   message(FATAL_ERROR "The release changed after configuration. Reconfigure the build tree.")
 endif()
 set(commit "")
+set(fingerprint "")
 set(public FALSE)
+# One contract for the Mod, browser and backend. Bump only for incompatible
+# payloads or changes to the meaning of measurements, settings or results.
+# Wire framing and on-disk document schemas have their own versions.
+set(api 1)
 if(EXISTS "${ROOT}/.git")
   find_program(git git REQUIRED)
   git_value(commit rev-parse HEAD)
-  git_value(revision describe --tags --long --always --abbrev=7 --match "v[0-9]*")
   git_value(changes status --porcelain --untracked-files=normal)
-  if(revision MATCHES "^v([0-9.]+)-([0-9]+)-(g[0-9a-f]+)$")
-    set(build "${RELEASE}-${CMAKE_MATCH_2}-${CMAKE_MATCH_3}")
-    if(NOT changes AND revision STREQUAL "v${RELEASE}-0-${CMAKE_MATCH_3}")
+  if(NOT changes)
+    git_value(tag tag --points-at HEAD --list "v${RELEASE}")
+    if(tag STREQUAL "v${RELEASE}")
       set(public TRUE)
     endif()
-  else()
-    # A shallow checkout need not contain a release tag.
-    string(SUBSTRING "${commit}" 0 7 short)
-    set(build "${RELEASE}-g${short}")
   endif()
-  if(changes)
-    string(APPEND build "-dirty")
-  endif()
-else()
-  set(build "${RELEASE}-src")
 endif()
 
 # Two edits to one checkout have the same HEAD. Fingerprint source inputs
@@ -47,16 +42,21 @@ if(changes OR NOT commit)
     string(APPEND manifest "${hash}  ${path}\n")
   endforeach()
   string(SHA256 fingerprint "${manifest}")
-  string(SUBSTRING "${fingerprint}" 0 12 short)
-  string(APPEND build "-${short}")
 endif()
 
-set(display "${build}")
+# Build IDs identify a distribution for diagnostics and packaging only.
 if(public)
+  set(key "${commit}")
   set(display "${RELEASE}")
+else()
+  string(SHA256 key "development:${RELEASE}:${commit}:${fingerprint}")
+  string(SUBSTRING "${key}" 0 6 code)
+  set(display "${RELEASE}-${code}")
 endif()
+string(SUBSTRING "${key}" 0 16 token)
+set(build "${RELEASE}-${token}")
 message(STATUS "FactoryCC ${display} (build ${build})")
-set(identity "{\"version\":\"${display}\",\"release\":\"${RELEASE}\",\"build\":\"${build}\",\"commit\":\"${commit}\"}")
+set(identity "{\"api\":${api},\"version\":\"${display}\",\"release\":\"${RELEASE}\",\"build\":\"${build}\",\"commit\":\"${commit}\"}")
 if(DEFINED VERIFY)
   file(READ "${VERIFY}" existing)
   string(JSON actual EQUAL "${existing}" "${identity}")
@@ -73,6 +73,7 @@ endif()
 string(REPLACE "." "," numbers "${RELEASE}")
 file(CONFIGURE OUTPUT "${OUT}/fcc_version.h" CONTENT [=[
 #pragma once
+#define FCC_API @api@
 #define FCC_VERSION "@display@"
 #define FCC_RELEASE "@RELEASE@"
 #define FCC_BUILD "@build@"

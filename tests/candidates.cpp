@@ -273,7 +273,18 @@ void endpointOrders(const J& hw){
         Trial trial;
         RouteFeedback feedback;
         split.prepare(m,trial,1);
+        // Verify the strict area comparison on the same physical leaf,
+        // independently of which neighbors a search happens to visit.
+        int lower=0,observed=0;
+        J bound;
+        ensure(!overArea(INT_MAX,split,m,trial.s,lower,bound)&&bound.at("area_lower_bound")==lower,
+               "unjustified area rejection");
+        J tight,equal;
+        ensure(lower>0&&overArea(lower-1,split,m,trial.s,observed,tight)&&observed==lower&&
+               tight.at("limit")==lower-1&&!overArea(lower,split,m,trial.s,observed,equal)&&observed==lower,
+               "area limit must exclude strictly larger leaves only");
         split.realize(p,trial,feedback);
+        ensure(lower<=trial.value.bodyArea,"area bound exceeded the routed body");
         fixture.replay(split.decisions(trial.forks.sites));
         auto& groups=split.internal.at("mid");
         groups.back().back()=groups.front().back();
@@ -507,6 +518,35 @@ void contactCapacity(const J& hw){
         }
         ensure(int(hands.size())==2*n,"wrong number of parallel transfers");
         for(int i=1;i<=2*n;++i)ensure(abs(balance[i]-(i<=n?4.:-4.))<1.e-9,"contact flow mismatch");
+    }
+}
+void laneChoices(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    auto row=smallRow("assembly","left","out");
+    row["ports"].push_back(pin("right",-1));
+    ir["modules"]=J::array({row});
+    ir["nets"]={{"left",item(1)},{"right",item(1)},{"out",item(0,1)}};
+    Physical fixture(ir);
+    Hardware hardware(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,hardware);
+    Arrangement d;
+    SiteKey site{"lanes",0,0};
+    for(int rank:{0,1,2}){
+        d.partition.sites[site]=rank;
+        Mapping m(p,p.limit,false,2,d.partition);
+        auto& b=m.banks.front();
+        ensure(m.siteDomain.last.at(site)==2&&b.tracks.size()==3,"lost logical lane choices");
+        auto& a=*ranges::find(b.tracks,"left",&Track::key);
+        auto& c=*ranges::find(b.tracks,"right",&Track::key);
+        ensure((a.mate>=0)==(rank>0)&&(c.mate>=0)==(rank>0),"lost independent belts");
+        if(!rank)continue;
+        ensure(a.lastPickup(b.tracks)==c.lastPickup(b.tracks)&&
+               a.feed+delta[a.entry]==c.feed+delta[c.entry],"inconsistent physical suffix");
+        ensure(a.selective(b.tracks,a.taps[0])==(rank==1)&&
+               (a.taps[0].arm==c.taps[0].arm)==(rank==2),"lane sharing fixed arm sharing");
+        if(rank==1)ensure(a.taps[0].p!=c.taps[0].p&&
+            hardware.at(b.assets[a.taps[0].arm].name).filters>0,"unfiltered parallel pickups");
     }
 }
 void sharedFace(const J& hw){
@@ -1025,6 +1065,84 @@ void localChoices(const J& hw){
     }while(permutations.product.next());
     ensure(orders.size()==24,"lost a joint permutation of four machine interfaces");
 }
+void selectDistribution(physical::Arrangement& d,const physical::Mapping& m,size_t cuts=0){
+    using namespace physical;
+    auto& p=m.p;
+    std::mt19937 rng(0);
+    d.plan(m,rng,0);
+    Trial trial;
+    d.prepare(m,trial,1);
+    auto domain=proposeBranches(p,trial.s,0,true);
+    if(cuts)erase_if(domain.balanced,[&](auto& v){return v.preferred.size()!=cuts;});
+    ensure(!domain.balanced.empty(),"no regional candidates");
+    set<int> flipped;
+    d.supplyForks=domain.take(d.chains,rng,flipped);
+    int id=0;
+    for(size_t i=0;i<m.banks.size();++i){
+        auto& rev=d.floor.poses[i].reverse;
+        for(int j=0;j<int(m.banks[i].tracks.size());++j)
+            if(flipped.contains(id++)&&!rev.erase(j))rev.insert(j);
+    }
+}
+void mixedBranch(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["signals"]="strong";ir["regulation"]="quota";
+    auto row=smallRow("assembly","left","out");
+    row["ports"].push_back(pin("right",-1));
+    ir["modules"]={row,smallRow("downstream","left","other")};
+    ir["nets"]={{"left",item(2)},{"right",item(1)},{"out",item(0,1)},{"other",item(0,1)}};
+    Physical fixture(ir);
+    Hardware hardware(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,hardware);
+    for(int rank:{1,2}){
+        Arrangement d;
+        d.depth=p.limit;d.effort=5;d.variant=1;
+        d.partition.sites[{"lanes",0,0}]=rank;
+        Mapping m(p,d.depth,d.opposed,d.gap,d.partition);
+        d.floor.width=36;d.floor.height=25;
+        for(int i=0;i<int(m.banks.size());++i)d.floor.poses.push_back({{8+12*i,12},0});
+        selectDistribution(d,m);
+        ensure(d.supplyForks.size()==1,"lost the split before a mixed pickup");
+        auto installed=fixture.replay(d.decisions());
+        auto& entities=installed.layout.at("entities");
+        auto n=ranges::count_if(entities,[](const J& e){return e.value("use_filters",false);});
+        ensure(n==(rank==1?2:0),"incorrect filters on a paired pickup");
+    }
+}
+void fourRegions(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["signals"]="strong";ir["regulation"]="quota";
+    ir["nets"]["feed"]=item(4);
+    for(int i=0;i<4;++i){
+        auto name="part"+to_string(i);
+        ir["modules"].push_back(smallRow(name,"feed",name.c_str()));
+        ir["nets"][name]=item(0,1);
+    }
+    Physical fixture(ir);
+    Hardware hardware(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,hardware);
+    Arrangement d;
+    d.depth=p.limit;d.effort=5;d.variant=1;
+    Mapping m(p,d.depth,d.opposed,d.gap,d.partition);
+    d.floor.width=60;d.floor.height=28;
+    for(int i=0;i<4;++i)d.floor.poses.push_back({{7+12*i,15},0});
+    auto partial=d;
+    selectDistribution(d,m);
+    ensure(d.supplyForks.size()==3,"no nested takeoff");
+    auto installed=fixture.replay(d.decisions());
+    auto& paths=installed.layout.at("paths");
+    ensure(ranges::any_of(paths,[](const J& path){
+        return path.contains("branches")&&path.at("branches").size()==3&&
+            ranges::all_of(path.at("branches"),[](const J& b){return b.value("balanced",false);});
+    }),"nested takeoffs did not certify their demand");
+    selectDistribution(partial,m,1);
+    auto local=fixture.replay(partial.decisions());
+    ensure(local.layout.at("feed_shares").size()==4&&ranges::any_of(local.layout.at("paths"),[](const J& path){
+        return path.contains("branches")&&path.at("branches").size()==1&&path.at("branches")[0].value("balanced",false);
+    }),"regional split lost its equal outlets or metered pickups");
+}
 void branches(const J& hw){
     auto ir=smallPlant(hw);
     ir["optimization"].update(J{{"seed",7},{"passes",6}});
@@ -1076,17 +1194,44 @@ void branches(const J& hw){
     auto count=domain.product.last.at(0)-domain.leaves.at(0).preferred.size();
     for(size_t k=0;k<count;++k)actualSites.insert(domain.site(track,k));
     ensure(actualSites==expectedSites&&actualSites.size()==count,"junction domain lost or duplicated a coordinate");
+    {
+        // A whole two-station delivery must be able to leave the first
+        // splitter recommendation without losing its order or orientation.
+        physical::BranchDomain grouped;
+        grouped.width=domain.width;grouped.height=domain.height;
+        auto first=*expectedSites.rbegin();
+        vector<int> stations{track,track+1,track+2};
+        physical::BranchDomain::Split split{{0,{first},0,-1,stations,{track+1}}};
+        split.route.sites.front().count=2;
+        split.preferred={{first}};
+        split.locations.axis(count);
+        grouped.balanced.push_back(move(split));
+        set<physical::ForkSite> reached;
+        std::mt19937 rng(0);
+        for(size_t test=0;test<=count;++test){
+            vector<vector<int>> chains(1);
+            set<int> flipped;
+            auto site=grouped.take(chains,rng,flipped).at({track,-2});
+            ensure(site.count==2&&chains[0]==stations&&flipped==set<int>{track+1},"grouped delivery changed");
+            site.count=1;
+            ensure(test||site==first,"lost preferred balanced junction");
+            reached.insert(site);
+        }
+        ensure(grouped.empty()&&reached==expectedSites,"the first junction fixed the delivery geometry");
+    }
     auto values=domain.product.value;
     ensure(values.size()==2,"lost an independent input circuit");
     for(size_t i=0;i<values.size();++i){
         int id=domain.leaves[i].track;
         physical::ForkSite expected{id,{7,4+3*id},1,1,false};
         for(values[i]=1;values[i]<=domain.product.last[i];++values[i])
-            if(domain.at(values).at(id)==expected)break;
+            if(domain.at(values).at(expected.index())==expected)break;
         ensure(values[i]<=domain.product.last[i],"ranked junctions removed a valid site");
     }
     std::mt19937 rng(7);
-    d.supplyForks=domain.take(d.chains,rng);
+    set<int> flipped;
+    d.supplyForks=domain.take(d.chains,rng,flipped);
+    ensure(flipped.empty(),"unrelated inlet rows were flipped");
     ensure(d.supplyForks==domain.at(values),"the joint proposal needs a successful serial route");
     auto serial=trial;
     physical::RouteFeedback feedback;
@@ -1124,6 +1269,7 @@ int main(){
         endpointOrders(hw);
         contactCapacity(hw);
         fixedSplits(hw);
+        laneChoices(hw);
         sharedFace(hw);
         outletConflicts(hw);
         controlBoundaries(hw);
@@ -1133,6 +1279,8 @@ int main(){
         powerDetour(hw);
         powerChoices(hw);
         localChoices(hw);
+        fourRegions(hw);
+        mixedBranch(hw);
         branches(hw);
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

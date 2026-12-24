@@ -20,7 +20,7 @@ inline set<CleanupSite> cleanupSites(const Problem& p,const FactoryState& s){
             if(c.output||end<0||!p.module(end).maturation)add(-1,id,c.key);
         };
         terminal(c.tracks.back(),c.path.back());
-        for(auto& branch:c.branches)terminal(branch.track,branch.path.back());
+        for(auto& branch:c.branches)terminal(c.stations(branch).back(),branch.path.back());
         for(int track:c.tracks)for(auto& u:s.tracks[track].taps){
             if(u.chest>=0)add(-1,u.chest,c.key);
             if(u.buffer>=0)add(-1,u.buffer,c.key);

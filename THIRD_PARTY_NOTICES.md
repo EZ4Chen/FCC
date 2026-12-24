@@ -4,6 +4,8 @@ FCC 自有代码采用 [GPL-3.0-only](LICENSE)。这里列出 C++ 构建使用�
 
 | 组件 | 用途 | 许可及作者 |
 | --- | --- | --- |
+| [Fusion Pixel 12px Mono zh-Hans](https://github.com/TakWolf/fusion-pixel-font/releases/tag/2026.11.10) | 可选终端像素字体，随程序内置原始 TTF | [SIL OFL 1.1](https://openfontlicense.org/) · TakWolf。原包的字体及来源许可收录在 `--licenses` 和字体导出目录中。 |
+| [FTXUI 6.1.9](https://github.com/ArthurSonzogni/FTXUI/tree/v6.1.9) | 交互式终端与鼠标操作 | [MIT](https://github.com/ArthurSonzogni/FTXUI/blob/v6.1.9/LICENSE) · Arthur Sonzogni |
 | [cpp-httplib 0.70.0](https://github.com/yhirose/cpp-httplib/tree/v0.70.0) | 本机 HTTP 接口 | [MIT](https://github.com/yhirose/cpp-httplib/blob/v0.70.0/LICENSE) · yhirose |
 | [nlohmann/json 3.12.0](https://github.com/nlohmann/json/tree/v3.12.0) | 交换格式与序列化 | [MIT](https://github.com/nlohmann/json/blob/v3.12.0/LICENSE.MIT) · Niels Lohmann |
 | [PicoSHA2 1.0.1](https://github.com/okdshin/PicoSHA2/tree/v1.0.1) | 设计与布局 SHA-256 摘要 | [MIT](https://github.com/okdshin/PicoSHA2/blob/v1.0.1/LICENSE) · okdshin |

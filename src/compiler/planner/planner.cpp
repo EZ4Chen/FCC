@@ -959,6 +959,9 @@ J lower(const J& snapshot){
         ensure(snapshot.at("schema")=="factorycc.production.v1",fcc::tr("需要生产 IR 或 Planner 快照","Expected production IR or a Planner snapshot"));
         ir=snapshot;
     }else{
+        if(snapshot.contains("schema_version")&&snapshot.at("schema_version")!=1)
+            throw Issue(Outcome::Unsupported,"SNAPSHOT_VERSION",
+                fcc::tr("无法读取该版本的规划快照，请用当前 Mod 重新采集。","Unsupported planner snapshot version. Capture it again with the current mod."));
         ensure(snapshot.contains("planner")&&snapshot.contains("recipes")&&snapshot.contains("evaluated"),
                fcc::tr("请导入包含配方和实测设备的 Planner 快照，或 FactoryCC 生产 IR","Import a Planner snapshot containing recipes and measured equipment, or FactoryCC production IR"));
         ir=Reader(snapshot).read();

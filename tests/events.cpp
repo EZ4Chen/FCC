@@ -1,10 +1,67 @@
 #include "assessment/events.hpp"
+#include "assessment/timing.hpp"
 #include <iostream>
 
 namespace {
 using namespace fcc;
 using namespace fcc::assessment;
 void check(bool ok,const char* message){if(!ok)throw runtime_error(message);}
+void firstWave(){
+    timing::Plant p;
+    p.tasks={{2,0.5,{{"a",1}},{{"b",1}}},{4,.25,{{"b",1},{"c",1}},{{"d",1}}}};
+    auto link=[&](string k,int from,int to,double lag){
+        int source=p.add(k,-1,0,1);
+        p.stops[source].put.push_back({from,1});
+        int sink=p.add(k,source,lag,1);
+        p.stops[sink].take.push_back({to,1});
+    };
+    link("a",-1,0,3);link("b",0,1,7);link("c",-1,1,2);link("d",1,-1,1);
+    auto f=p.forecast();
+    check(f.at("first_seconds").at("d")==18&&f.at("max_join_wait_seconds")==10&&
+          f.at("critical_material")=="b","series travel or batch join missing");
+    p.stops[0].put.clear();
+    check(p.forecast().at("complete")==false,"unseeded input invented stock");
+    link("b",-1,1,1);
+    check(p.forecast().at("max_first_seconds")==8,"earlier parallel supply ignored");
+}
+void simultaneousFlow(){
+    timing::Plant p;
+    p.tasks={{1,1,{{"a",1}},{{"b",2}}},{1,1,{{"b",1},{"c",1}},{{"d",1}}}};
+    auto inlet=[&](string k,int machine,double travel){
+        int s=p.add(k,-1,0,4);
+        p.stops[s].put.push_back({-1,1});
+        int end=p.add(k,s,travel,4);
+        p.stops[end].take.push_back({machine,1});
+    };
+    inlet("a",0,1);inlet("c",1,2);
+    int b=p.add("b",-1,0,4);
+    p.stops[b].put.push_back({0,2});
+    int left=p.add("b",b,2,4),right=p.add("b",b,1,4);
+    p.stops[left].take.push_back({1,1});
+    p.stops[right].take.push_back({-1,1});
+    int d=p.add("d",-1,0,4);
+    p.stops[d].put.push_back({1,1});
+    p.stops[d].take.push_back({-1,1});
+    auto trace=p.run({{12,1},{22,0},{32,1}},5000);
+    check(!trace.truncated&&trace.samples.size()==3,"event cycle did not settle");
+    auto& first=trace.samples[0];auto& pause=trace.samples[1];auto& last=trace.samples[2];
+    check(first.first.at("d")==6&&first.first.at("b")==4.25,"belt delay or batch timing lost");
+    check(pause.supplied==first.supplied&&pause.finished[0]==12&&pause.finished[1]==12,"unfunded production");
+    check(pause.delivered.at("b")+pause.taken[1].at("b")==2*pause.finished[0],"duplicated a fork packet");
+    check(last.delivered.at("d")>pause.delivered.at("d")&&p.run({{100,1}},10).truncated,
+          "missing restart or ignored event budget");
+    auto report=p.evaluate({20,12,.5,20000});
+    auto& full=report.at("nominal");
+    check(full.at("minimum_fulfillment")==1&&full.at("deliveries").at("d").at("cumulative_deficit")>0,
+          "cold deficit confused with sustained loss");
+    check(full.at("inventory_change").at("b")==0&&report.at("limited").at("minimum_fulfillment")==1,
+          "material ledger or proportional reference drifted");
+    check(report.at("recovered_by_seconds")==24&&!p.evaluate({20,12,.5,10}).contains("nominal"),
+          "unobserved recovery or partial samples received a score");
+    p.stops[2].put.clear();
+    auto starved=p.evaluate({20,12,.5,20000}).at("nominal");
+    check(starved.at("limiting_input")=="c","full sibling bin blamed for a missing input");
+}
 void compareRisks(){
     J a={{"seed",1},{"seconds",60},{"trials",3},{"steady",2},{"truncated",false},{"blocked",0},
          {"shortage",1},{"spoiled",0},{"pending",0},{"restart",{{"truncated",false},{"restarted",false}}}};
@@ -109,6 +166,6 @@ void unloadDuringIdle(){
 }
 }
 int main(){
-    try{compareRisks();exercise();protectedSeed();unloadDuringIdle();return 0;}
+    try{firstWave();simultaneousFlow();compareRisks();exercise();protectedSeed();unloadDuringIdle();return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

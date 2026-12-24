@@ -33,6 +33,37 @@ pin(LICENSE-httplib https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.70.
 pin(LICENSE-json https://raw.githubusercontent.com/nlohmann/json/v3.12.0/LICENSE.MIT 46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603)
 pin(picosha2-1.0.1.tar.gz https://codeload.github.com/okdshin/PicoSHA2/tar.gz/refs/tags/v1.0.1 9983136544234e573fe07cc1a22fdf978ad7979043e7be2e9082f6d4991ff8a8)
 pin(cppcodec-0.2.tar.gz https://codeload.github.com/tplgy/cppcodec/tar.gz/refs/tags/v0.2 0edaea2a9d9709d456aa99a1c3e17812ed130f9ef2b5c2d152c230a5cbc5c482)
+pin(ftxui-6.1.9.tar.gz https://codeload.github.com/ArthurSonzogni/FTXUI/tar.gz/refs/tags/v6.1.9 45819c1e54914783d4a1ca5633885035d74146778a1f74e1213cdb7b76340e71)
+set(ftxui "${deps}/FTXUI-6.1.9")
+# Ship one unmodified face and its complete license chain. Unpack only the
+# simplified Chinese mono face, which also includes Latin and other scripts.
+set(font_version "2026.11.10")
+set(font_dir "${deps}/fusion-pixel-${font_version}")
+set(font_file "fusion-pixel-12px-monospaced-zh_hans.ttf")
+pin(fusion-pixel-12-ttf.zip
+    "https://github.com/TakWolf/fusion-pixel-font/releases/download/${font_version}/fusion-pixel-font-12px-monospaced-ttf-v${font_version}.zip"
+    2d13900c20b57a01c00eea13b1f050a96a3392d1db7fbf2b1b6b8aee59ca7859)
+set(font_notices OFL.txt LICENSES/ark-pixel/OFL.txt LICENSES/cubic-11/OFL.txt LICENSES/galmuri/LICENSE.txt)
+file(ARCHIVE_EXTRACT INPUT "${deps}/fusion-pixel-12-ttf.zip" DESTINATION "${font_dir}"
+     PATTERNS "${font_file}" ${font_notices})
+set(font_license "")
+foreach(notice IN LISTS font_notices)
+  file(READ "${font_dir}/${notice}" contents)
+  string(APPEND font_license "${notice}\n${contents}\n")
+endforeach()
+file(CONFIGURE OUTPUT "${font_dir}/LICENSE-pixel" CONTENT "@font_license@" @ONLY NEWLINE_STYLE LF)
+if(NOT EXISTS "${font_dir}/pixel.gz")
+  file(ARCHIVE_CREATE OUTPUT "${font_dir}/pixel.gz" PATHS "${font_dir}/${font_file}"
+       FORMAT raw COMPRESSION GZip)
+endif()
+if(NOT EXISTS "${ftxui}/CMakeLists.txt")
+  file(ARCHIVE_EXTRACT INPUT "${deps}/ftxui-6.1.9.tar.gz" DESTINATION "${deps}")
+endif()
+configure_file("${ftxui}/LICENSE" "${deps}/LICENSE-ftxui" COPYONLY)
+set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(FTXUI_QUIET ON CACHE BOOL "" FORCE)
+set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+add_subdirectory("${ftxui}" "${CMAKE_BINARY_DIR}/ftxui" EXCLUDE_FROM_ALL)
 set(pico "${deps}/PicoSHA2-1.0.1")
 set(cppcodec "${deps}/cppcodec-0.2")
 if(NOT EXISTS "${pico}/picosha2.h")

@@ -65,6 +65,54 @@ article{flex:1;min-width:0;padding:18px 22px 16px;display:flex;flex-direction:co
 @keyframes computing{to{transform:rotate(1turn)}}
 dialog{color:var(--ink);border:none;border-radius:15px;width:min(650px,94vw);padding:0;box-shadow:0 18px 100px #061f3652;max-height:89vh;overflow:auto}
 dialog::backdrop{background:#10212f75}dialog>.line{position:sticky;top:0;background:#fff;padding:18px 23px;border-bottom:1px solid var(--line)}
+/* A saved layout and its plan share an identity, but not a viewport. */
+#library{width:min(1780px,96vw);max-width:96vw;height:91dvh;max-height:94dvh;background:#f2f6f6;overflow:hidden}
+#library[open],#shelf,#preview,.pairFrame{display:flex;flex-direction:column;min-width:0;min-height:0}
+.shelfHead,.shelfFilter,.shelfMeta,#libraryBody,#pairHead,#pair,.pairTools,.pairLegend,.pairLegend span{display:flex;align-items:center;gap:10px}
+.shelfHead{padding:14px 20px;border-bottom:1px solid var(--line);background:white}
+.shelfHead h2{font-size:19px}
+#historyClose{margin-left:8px}
+#libraryBody,#pair{align-items:stretch;flex:1;min-height:0;gap:0}
+#shelf{flex:0 0 clamp(238px,21vw,316px);background:white;border-right:1px solid var(--line)}
+.shelfFilter{padding:14px;gap:8px}
+#lookup{border:1px solid #cedbdd;flex:1;min-width:0;min-height:36px;padding:7px 10px;border-radius:7px;color:var(--ink);background:#f8fafb;margin:0;font-size:13px}
+#refreshHistory{font-size:19px;flex-shrink:0}
+#shelfList{overflow-y:auto;flex:1;padding:0 9px}
+.shelfItem{display:flex;align-items:stretch;flex-direction:column;gap:6px;text-align:left;padding:12px;width:100%;border-left:3px solid transparent;margin-bottom:3px}
+.shelfItem strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:600}
+.shelfItem[aria-pressed=true]{background:var(--mint);border-color:var(--teal);color:#075f53}
+.shelfMeta{justify-content:space-between;font-size:12px;color:var(--muted);font-weight:400}
+#shelfFoot{border-top:1px solid var(--line);padding:12px 18px;color:var(--muted);font-size:12px}
+#preview{flex:1;padding:15px 18px 18px;gap:12px}
+#pairHead{flex-wrap:wrap;gap:4px 14px}
+#pairTitle{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pairInfo{color:var(--muted);font-size:13px}
+#pairMessage{margin:auto;overflow-wrap:anywhere;color:var(--teal)}
+#pair{gap:12px}
+.pairFrame{flex:1;background:var(--board);color:#d6e7ed;border-radius:11px;overflow:hidden}
+.pairTools{padding:11px 12px;gap:4px;border-bottom:1px solid #29424f}
+.pairTools strong{font-size:14px;color:#8ce7ce}
+.pairTools button{font-size:12px;color:#d6e7ed;background:#223b4a;min-height:28px;padding:4px 8px}
+.pairTools button:hover{background:#365869;color:white}
+.pairPad{flex:1;min-height:0;position:relative;overflow:hidden}
+.pairCanvas{width:100%;height:100%;display:block;position:absolute;inset:0;cursor:grab;touch-action:none}
+.pairCanvas:active{cursor:grabbing}
+.pairTip{position:absolute;background:#05151fee;border:1px solid #38505e;padding:8px 12px;pointer-events:none;white-space:pre-line;line-height:1.6;font-size:12px;border-radius:7px;max-width:min(90%,320px);overflow-wrap:anywhere}
+.pairLegend{padding:10px 12px;gap:6px 12px;flex-wrap:wrap;color:#b6cbd4;font-size:11px}
+.pairLegend span{gap:5px}.pairLegend i{width:8px;height:8px;border-radius:2px}
+@media(max-width:1050px){
+  #preview{padding:10px}#pair{flex-direction:column;overflow:auto}
+  .pairFrame{flex:1 0 300px}#pairHead{display:block}#pairInfo{font-size:12px}
+  .pairTools{padding:6px 10px}#backend{display:none}
+}
+@media(max-width:720px){
+  #library{height:96dvh;max-height:96dvh}.shelfHead{padding:10px;gap:6px}.shelfHead h2{font-size:14px}
+  .shelfHead button{font-size:12px;padding:5px 8px}#historyClose{margin:0}#libraryBody{flex-direction:column}
+  #shelf{flex:0 0 auto;border-right:0;border-bottom:1px solid var(--line)}
+  #shelfList{display:flex;overflow-x:auto;gap:4px;padding-bottom:6px}.shelfItem{flex:0 0 208px;padding:7px 10px}
+  .shelfFilter{padding:8px 10px}#shelfFoot{display:none}#history svg,header #open svg{display:none}
+  header{flex-wrap:wrap}#history{padding-inline:4px}
+}
 #details{padding:20px 24px;color:#324d56;overflow-wrap:anywhere;line-height:1.7}#details p{margin:0 0 13px}#details h3{margin:20px 0 7px;color:#152b34}
 #details details{margin:6px 0;border:1px solid var(--line);border-radius:6px;padding:7px 12px}
 #details summary{cursor:pointer;color:#086f62;font-weight:600}

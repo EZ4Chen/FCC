@@ -28,17 +28,15 @@ local function worlds(conditions)
   return list
 end
 local function recipe_process(r,bonus)
-  local inputs={}
+  local inputs,priced={},true
   for _,i in pairs(r.ingredients) do
     -- Temperature-sensitive supply needs its own material balance. Never
     -- treat an arbitrary unit of cold fluid as its hot counterpart.
-    if i.minimum_temperature or i.maximum_temperature or i.temperature then return end
+    if i.minimum_temperature or i.maximum_temperature or i.temperature then priced=false end
     add(inputs,i.type.."/"..i.name,i.amount)
   end
   local outputs=products(r.products,math.min(bonus,r.maximum_productivity or bonus))
-  if next(inputs) and next(outputs) then
-    return {inputs=inputs,outputs=outputs,worlds=worlds(r.surface_conditions)}
-  end
+  return {inputs=inputs,outputs=outputs,worlds=worlds(r.surface_conditions)},priced and next(inputs)~=nil
 end
 local function standards()
   local drills={}
@@ -93,6 +91,7 @@ local function extract(processes)
   end
 end
 local Construction={}
+Construction.worlds=worlds
 function Construction.scan(c)
   local placing,processes={},{}
   for name,spec in pairs(c.entities) do
@@ -107,15 +106,48 @@ function Construction.scan(c)
   extract(processes)
   return {placing=placing,extraction=processes}
 end
-function Construction.project(c,force)
-  local processes={}
-  for key,v in pairs(c.construction.extraction) do processes[key]=v end
-  for name,r in pairs(c.recipes) do
-    local actual=force.recipes[name]
-    if actual and actual.enabled and not r.hidden then
-      processes["craft/"..name]=recipe_process(r,actual.productivity_bonus)
+function Construction.project(c,force,access)
+  local processes,unpriced,supply={},{},{}
+  local function record(key,p,priced)
+    if not next(p.outputs) or (p.worlds and not next(p.worlds)) then return end
+    if priced then processes[key]=p end
+    for k,q in pairs(p.outputs) do
+      -- A returned catalyst is not an acquisition route. Free crafts and
+      -- temperature-sensitive recipes can supply equipment without a price.
+      if k:sub(1,5)=="item/" and q>(p.inputs[k] or 0) then
+        supply[k:sub(6)]=true
+        if not priced then unpriced[k]=true end
+      end
     end
   end
-  return {placing=c.construction.placing,processes=processes}
+  for key,v in pairs(c.construction.extraction) do record(key,v,true) end
+  for name,r in pairs(c.recipes) do
+    if not r.hidden then
+      if access.enabled[name] then
+        record("craft/"..name,recipe_process(r,force.recipes[name].productivity_bonus))
+      elseif access.enabled[name]==false then
+        for _,p in pairs(r.products) do
+          if p.type=="item" and supply[p.name]==nil then supply[p.name]=false end
+        end
+      end
+    end
+  end
+  -- Select a placing item per force without modifying the shared prototypes.
+  -- A missing route (nil) is distinct from a known locked recipe (false).
+  local placing,locked={},{}
+  for name,e in pairs(c.entities) do
+    local item=c.construction.placing[name]
+    for _,stack in pairs(e.placing or {}) do
+      if supply[stack.name] then
+        locked[name]=nil
+        if not item or not supply[item.name] then
+          item={name=stack.name,count=stack.count,watts=item and item.watts}
+        end
+        break
+      elseif supply[stack.name]==false then locked[name]=true end
+    end
+    placing[name]=item
+  end
+  return {placing=placing,processes=processes,unpriced_sources=next(unpriced) and unpriced or nil},locked
 end
 return Construction

@@ -36,9 +36,9 @@ Trial evaluate(const Problem& p,Draft& d,int variant,int version,SearchWork* wor
     trial.value=score(p,s);
     return trial;
 }
-J replay(const Problem& p,const J& placement){
-    if(placement.contains("paired_rows"))return replayPaired(p,placement);
-    if(placement.contains("chains"))return replayFit(p,placement);
+J replay(const Problem& p,const J& placement,optional<stop_token> observe={}){
+    if(placement.contains("paired_rows"))return replayPaired(p,placement,observe);
+    if(placement.contains("chains"))return replayFit(p,placement,observe);
     require(!p.inventory,"stock delivery needs a bounded site");
     Draft d;
     d.aspect=placement.at("aspect");d.gap=placement.at("gap");
@@ -55,7 +55,7 @@ J replay(const Problem& p,const J& placement){
     }
     require(covered.size()==p.owner.size()&&decisions(d,variant)==placement,"incomplete placement");
     auto trial=evaluate(p,d,variant,0);
-    return {{"metrics",check(p,trial)},{"layout",materialize(p,trial.s,trial.wires)}};
+    return {{"metrics",check(p,trial,nullptr,nullptr,nullptr,observe)},{"layout",materialize(p,trial.s,trial.wires)}};
 }
 struct SearchProfile {
     Duration search{},paired{},replay{};
@@ -90,7 +90,7 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             int remaining=pairQuota-allocation.paired;
             int windows=min(count-i,remaining/cfg.samples);
             budget.passes=(remaining+windows-1)/windows;
-            pairedCandidates(plants[i].problem,budget,limit,paired[i],elapsed.pairedWork,stop);
+            pairedCandidates(plants[i].problem,budget,limit,paired[i],elapsed.pairedWork,stop,cache.front().observer);
             allocation.paired+=trials(paired[i]);
         }
         for(int i=0;i<cfg.islands;++i)
@@ -200,9 +200,11 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         if(cfg.feedback&&!screened)for(int id:ready){
             int i=id%jobs;
             auto& p=plants[owner(i)].problem;
-            if(passes[i]<=cfg.samples||(!p.stochastic&&p.perish.empty()))continue;
+            if(passes[i]<=cfg.samples||(!p.stochastic&&p.perish.empty()&&!p.competingItems))continue;
             probe=i;
-            cache[i].simulate=[&,i](const J& layout)->J{
+            cache[i].simulate=[&,i](const Problem& problem,const Trial& t)->J{
+                if(!problem.stochastic&&problem.perish.empty())return observeDelivery(problem,t.s,stop);
+                auto layout=materialize(problem,t.s,t.wires);
                 if(!fcc::assessment::needsSimulation(production,layout))return {};
                 auto& plant=plants[owner(i)];
                 auto ir=production;
@@ -429,6 +431,12 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     require(cfg.islands>0&&cfg.islands<=64&&cfg.rounds>=0&&cfg.rounds<=32&&cfg.workers>0,
             "invalid search dimensions");
     require(cfg.passes>0&&cfg.passes<=512&&cfg.samples>=2&&cfg.samples<=32,"invalid sample budget");
+    if(observer.progress&&observer.progress->searching){
+        const auto& modules=production.at("modules");
+        fcc::SearchInfo info{Allocation(cfg).budget(),cfg.workers,int(modules.size()),0,production.value("fixed_machines",true)};
+        for(auto& m:modules)info.machines+=m.at("count").get<int>();
+        observer.progress->searching(info);
+    }
     vector<Plant> plants;
     J trace=J::array();
     int least=INT_MAX,examined=0;
@@ -698,7 +706,7 @@ J dispatch(J request,SearchObserver observer){
     Problem p(production,hardware,placement.value("buffer",""));
     placement.erase("buffer");
     p.guidance=guide;
-    auto response=replay(p,placement);
+    auto response=replay(p,placement,observer.progress?observer.progress->stop:stop_token{});
     if(resize){
         response["machines"]=move(production.at("modules"));
         response["nets"]=move(production.at("nets"));

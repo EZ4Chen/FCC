@@ -322,7 +322,10 @@ struct Problem {
     vector<Reserve> reserves;
     retention::Loops loops;
     retention::Rules retention,localFuel;
+    fcc::sharing::Destinations destinations;
     fcc::sharing::Feeds feeds;
+    bool competingItems=false;
+    set<int> deliveryLimits;
     map<string,double> primingFluids;
     bool requester=false;
     vector<int> owner;
@@ -385,7 +388,7 @@ struct Problem {
         return it==entries.end()?Entry{productDir(),false}:it->second;
     }
     double fixtureRating=0;
-    Problem(const J& ir,const Hardware& profile,const string& boxKey={}):hw(profile),moves(profile),loops(retention::circulation(ir)),retention(retention::derive(ir,loops)),feeds(fcc::sharing::feeds(ir,retention)){
+    Problem(const J& ir,const Hardware& profile,const string& boxKey={}):hw(profile),moves(profile),loops(retention::circulation(ir)),retention(retention::derive(ir,loops)),feeds(fcc::sharing::feeds(ir,retention,destinations)){
         if(!hw.buffers.empty()){
             auto selected=boxKey.empty()?hw.buffers.begin():ranges::find(hw.buffers,boxKey,&Hardware::Chest::name);
             require(selected!=hw.buffers.end(),"unavailable transfer chest");
@@ -399,13 +402,12 @@ struct Problem {
         centralized=inletLayout=="centralized";
         lightning=hw.lightningRange>0;
         if(ir.contains("heat")){
-            auto& pipe=ir.at("hardware").at("heat");
             auto& h=heat.emplace();
             h.process=ir.at("heat").at("process");h.heating=ir.at("heat").at("heating");
-            h.capacity=pipe.at("capacity");h.maximum=pipe.at("maximum");h.gradient=pipe.at("gradient");
+            h.capacity=hw.heatCapacity;h.maximum=hw.heatMaximum;h.gradient=hw.heatGradient;
             if(h.heating>0){
-                h.radius=pipe.at("radius");
-                h.loads=pipe.at("loads").get<map<string,double>>();
+                h.radius=hw.heatingRadius;
+                h.loads=ir.at("hardware").at("heat").at("loads").get<map<string,double>>();
             }
         }
         inventory=ir.at("delivery")=="chest";
@@ -421,6 +423,7 @@ struct Problem {
         require(corner.empty()||topSurplus||corner=="bottom-right","invalid surplus corner");
         for(auto& [k,n]:ir.at("nets").items()){
             require(n.at("kind")!="fluid"||hw.pipeReach>0,"missing fluid devices");
+            if(n.at("kind")!="fluid"&&feeds.contains(k)&&!retention.contains(k))competingItems=true;
             if(n.contains("quality"))itemGrades.emplace(k,n.at("quality").get<string>());
             if(n.contains("prototype"))fluidNames.emplace(k,n.at("prototype").get<string>());
             if(n.contains("temperature"))fluidTemperatures.emplace(k,n.at("temperature").get<double>());
@@ -704,6 +707,9 @@ struct Problem {
                 reserves.push_back(move(rule));
             }
         }
+        if(quota)for(auto& m:modules)if(ranges::any_of(m.pins,[&](auto& pin){
+            return pin.amount>0&&boundary.at(pin.key)<0;
+        }))for(int i=m.first;i<m.first+m.count;++i)deliveryLimits.insert(i);
         // An isolated self-fuelling machine can reserve its own fuel on a
         // short return belt. Only the fuel crosses that belt. Sending the
         // entire saleable output through the same station would impose an
@@ -952,11 +958,23 @@ struct Track {
     bool sortedStart()const{return separateOutlet&&!taps.empty()&&taps.front().sorted>=0;}
     Point start()const{return mate>=0?feed:enterOnTap||sortedStart()?taps.front().p:taps.front().p-delta[dir];}
     int heading()const{return mate<0?dir:entry;}
+    // Different arms can be staggered on a common pair of lanes. Both
+    // logical paths occupy the suffix up to the last physical pickup.
+    Point lastPickup(const vector<Track>& tracks)const{
+        auto end=taps.back().p;
+        if(mate<0)return end;
+        auto other=tracks.at(mate).taps.back().p,head=feed+delta[entry];
+        return distance(head,other)>distance(head,end)?other:end;
+    }
+    bool selective(const vector<Track>& tracks,const Tap& tap)const{
+        return mate>=0&&ranges::none_of(tracks.at(mate).taps,[&](auto& peer){return peer.arm==tap.arm;});
+    }
     Point end()const{return leaveOnTap||separateInlet?taps.back().p:taps.back().p+delta[dir];}
 };
 struct Branch {
     int track,splitter;
     vector<int> path;
+    int count=1;
 };
 struct Circuit {
     string key;
@@ -974,9 +992,13 @@ struct Circuit {
     bool laneSupply=false; // upstream deposits with bounded load on each lane
     int inward=1; // direction of travel at the boundary
     bool through=false; // carry unused capacity to the next copy, not a product
-    // Each priority outlet serves one consumer row. The main path
-    // retains upstream and downstream connections, including a join.
+    // A leaf serves a contiguous run of whole withdrawal stations.
     vector<Branch> branches;
+    vector<int> stations(const Branch& b)const{
+        auto it=ranges::find(tracks,b.track);
+        require(b.count>0&&tracks.end()-it>=b.count,"invalid supply branch span");
+        return {it,it+b.count};
+    }
     int outletPump=-1;
     // The boundary rate applies per physical pipe mouth. The same header
     // can serve several mouths even when it terminates at a single machine.
@@ -1070,6 +1092,10 @@ struct MachineControl {
 struct FeedShare {
     int arrivals,stock,part,total,watermark;
     vector<int> pickups;
+    vector<int> deposits;
+    string key;
+    bool withdrawals=false;
+    int ceiling=0;
     bool operator==(const FeedShare&)const=default;
 };
 struct FeedMeter {
@@ -1115,6 +1141,10 @@ struct Cleanup {
 };
 struct FactoryState {
     int version=0,width=0,height=0;
+    fcc::sharing::Consumers destinations;
+    fcc::sharing::Claim serving(int id,const fcc::sharing::Claim& declared)const{
+        return {declared,destinations,id};
+    }
     vector<Machine> machines;
     vector<Point> serviceStrip;
     vector<Asset> assets;

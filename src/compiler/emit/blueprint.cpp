@@ -226,16 +226,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         validate(ir);
     }
     auto proof=audit(ir,hardware,layout,metrics);
-    if(ir.contains("hardware")&&ir.at("hardware").contains("locked")){
-        auto& locked=ir.at("hardware").at("locked");
-        // audit() matched the first entities to the planned machines. Players
-        // can supply those machines before unlocking their crafting recipes.
-        const auto& entities=layout.at("entities");
-        for(size_t i=layout.at("machines").size();i<entities.size();++i){
-            auto name=str(entities.at(i).at("name"));
-            if(locked.contains(name))throw Issue(Outcome::Infeasible,"TECH_REQUIRED",fcc::tr("当前阵营尚未解锁蓝图所需设备 ","A required blueprint entity is locked for this force: ")+name);
-        }
-    }
+    Catalog::checkEquipment(ir,layout);
     auto signal=wires(layout,false);
     const auto mode=ir.value("signals","auto");
     ensure(mode!="none"||signal.empty(),fcc::tr("无信号模式出现了信号线","Circuit wires found in a layout with circuits disabled"));
@@ -309,6 +300,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     if(ir.contains("input_limits"))result.summary["input_limits"]=ir.at("input_limits");
     if(auto intake=boundary(ir,"consumption_target");!intake.empty())result.summary["consumption"]=move(intake);
     if(layout.contains("feed_shares"))result.summary["feed_shares"]=layout.at("feed_shares");
+    if(metrics.contains("delivery_timing"))result.summary["delivery_timing"]=metrics.at("delivery_timing");
     if(layout.contains("fluid_networks"))result.summary["fluid_networks"]=layout.at("fluid_networks");
     if(layout.contains("cleanup"))result.summary["cleanup"]=layout.at("cleanup");
     for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization","topology"})result.summary[k]=metrics.at(k);
@@ -428,6 +420,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     for(auto& path:layout.at("paths"))if(path.contains("branches"))for(auto& b:path.at("branches")){
         J row={{"key",path.at("key")}};
         for(auto key:{"splitter","incoming","rate","onward"})row[key]=b.at(key);
+        row["balanced"]=b.value("balanced",false);
         branches.push_back(move(row));
     }
     result.summary["branches"]=branches.size();

@@ -408,12 +408,14 @@ return Locale.view(function(tr,lang)
   local function connection(index)
     if game.is_multiplayer() then return tr("多人只读","Read-only"),DIM,tr("多人游戏可查看产线，不连接本机编译器。","Multiplayer supports the production graph only. The local compiler stays disconnected.") end
     local c=Client.players[index] or {}
-    local hint="Mod  "..Build.build..tr("\n后端  ","\nBackend  ")..(c.backend or tr("未连接","Disconnected"))
+    local hint="Mod  "..Build.version..tr("\n后端  ","\nBackend  ")..(c.backend or tr("未连接","Disconnected"))
+    hint=hint.."\nMod API "..Build.api.."  ·  "..tr("后端 API ","Backend API ")..tostring(c.backend_api or "—")
+    if c.backend_build then hint=hint.."\n"..Build.build.."\n"..c.backend_build end
     if c.platform and c.architecture then
       hint=hint.."\n"..c.platform.." · "..c.architecture
     end
     if c.status=="mismatch" then
-      return tr("后端构建不匹配","Build mismatch"),GOLD,tr("请关闭旧后端，使用与 Mod 同一套构建的程序。\n","Close the old backend and start the one packaged with this mod.\n")..hint
+      return tr("接口不兼容","Incompatible API"),GOLD,(c.error or "").."\n"..hint
     end
     if c.status=="unsupported" then return tr("后端协议不匹配","Protocol mismatch"),GOLD,hint end
     if c and (c.pending or c.poll_at) then
@@ -422,7 +424,7 @@ return Locale.view(function(tr,lang)
       return tr("后端通信中","Transferring"),BLUE,hint
     end
     if c.status=="offline" then
-      return tr("后端未响应","No response"),{1,0.55,0.45},tr("请启动本机 FactoryCC 后端，确认游戏启动选项包含 --enable-lua-udp 18434。\n","Start the local FactoryCC backend and check that the game launch options include --enable-lua-udp 18434.\n")..hint
+      return tr("后端未响应","No response"),{1,0.55,0.45},tr("请单独启动 FactoryCC，并核对终端与模组设置中的后端端口。\n","Start FactoryCC separately. Check the backend port in the terminal and Mod settings.\n")..hint
     end
     if c.status=="online" or c.status=="busy" then
       local suffix=c.cuda and tr("CUDA 可用","CUDA available") or "CPU"
@@ -468,9 +470,7 @@ return Locale.view(function(tr,lang)
       frame=screen.add{type="frame",name="fcc_main",direction="vertical"}
       local head=row(frame)
       head.name="header"
-      local revision=Build.build:sub(#Build.release+2)
-      local caption=Build.version==Build.release and "FCC "..Build.release or {"fcc.build",Build.release,revision}
-      local t=head.add{type="label",caption=caption,style="frame_title"}
+      local t=head.add{type="label",caption="FCC "..Build.version,style="frame_title"}
       t.style.maximal_width=width-tr(390,450)
       t.tooltip="FactoryCC "..Build.build.."\n"..Build.commit
       t.drag_target=frame

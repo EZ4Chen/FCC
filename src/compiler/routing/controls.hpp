@@ -2,6 +2,7 @@
 #include "placement/power.hpp"
 #include "placement/place.hpp"
 #include "routing/fluids.hpp"
+#include "routing/supply_plan.hpp"
 
 namespace physical {
 
@@ -49,15 +50,12 @@ inline map<int,MachineControl> machineControls(const Problem& p,const FactorySta
             if(r.release)shared.insert(id);
         }
     }
-    if(!p.quota&&shared.empty())return result;
-    for(int id=0;id<int(s.machines.size());++id){
+    shared.insert(p.deliveryLimits.begin(),p.deliveryLimits.end());
+    for(int id:shared){
         auto& m=p.module(id);
         auto& machine=s.machines[id];
-        if(fcc::rates::atMost(machine.capacity(m),machine.load))continue;
-        if(!shared.contains(id)&&(!p.quota||ranges::none_of(m.pins,[&](auto& pin){
-            return pin.amount>0&&p.boundary.at(pin.key)<0;
-        })))continue;
-        result[id].pulses=machine.load*(1+m.bonus);
+        DeliveryLimit ceiling{machine.load,machine.capacity(m)};
+        if(ceiling.needsClock())result[id].pulses=ceiling.rate*(1+m.bonus);
     }
     return result;
 }
@@ -68,8 +66,12 @@ inline Point meterCenter2(Point a,int dir){return a+secondCell(a,dir)+Point{1,1}
 inline set<Point> controlSpace(const Problem& p,const FactoryState& s,Board& occupied){
     // A belt tail must stay clear of the added two-tile control devices.
     for(auto& c:s.circuits)if(!c.fluid){
-        auto& t=s.assets.at(c.path.back());
-        occupied.wall[occupied.index(t.p+delta[t.dir])]=1;
+        auto keep=[&](int id){
+            auto& t=s.assets.at(id);
+            occupied.wall[occupied.index(t.p+delta[t.dir])]=1;
+        };
+        keep(c.path.back());
+        for(auto& b:c.branches)keep(b.path.back());
     }
     set<Point> powered;
     for(auto& a:s.assets)if(auto pole=p.hw.pole(a.name)){
@@ -95,12 +97,12 @@ inline void placeMachineControls(const Problem& p,FactoryState& s,Board& occupie
     };
     auto radius=[&](double span){return 1+int(ceil(min(span,double(max(s.width,s.height)))));};
     array<vector<Point>,2> markers;
-    int supplyRange=radius(min(hw.markerWire,arithmetic));
+    int supplyRange=radius(min(hw.constantWire,arithmetic));
     for(int dir:{0,1}){
         Point a=meterCenter2({},dir);
         auto distance2=[&](Point v){return length2(a,v*2+Point{1,1});};
         for(int y=-supplyRange;y<=supplyRange;++y)for(int x=-supplyRange;x<=supplyRange;++x)
-            if(circuitFits(distance2({x,y}),hw.markerWire,arithmetic))markers[dir].push_back({x,y});
+            if(circuitFits(distance2({x,y}),hw.constantWire,arithmetic))markers[dir].push_back({x,y});
         ranges::stable_sort(markers[dir],{},distance2);
     }
     for(auto& [i,control]:s.controls){
@@ -167,7 +169,7 @@ inline void placeMachineControls(const Problem& p,FactoryState& s,Board& occupie
                     }
                     int clock=put(a,hw.arithmetic),debit=put(b,hw.arithmetic);
                     occupied.claim(c);
-                    int supply=s.add(c,hw.marker);
+                    int supply=s.add(c,hw.constant);
                     auto [inc,cost]=clockRatio(control.pulses);
                     int phase=int(int64_t(cost)*(id-m.first)/m.count);
                     if(gate)control.gate=put(*gate,hw.decider);
@@ -218,9 +220,9 @@ inline void reviewMachineControls(const Problem& p,const FactoryState& s,set<int
         auto a=check(q.credit,hw.arithmetic),b=check(q.debit,hw.arithmetic);
         auto& c=s.assets.at(q.constant);
         require(circuitFits(length2(a,enable),v.gate>=0?hw.controlWire:m.wire,hw.arithmeticWire),"invalid enable wire");
-        require(m.finished&&c.name==hw.marker&&used.insert(q.constant).second&&
+        require(m.finished&&c.name==hw.constant&&used.insert(q.constant).second&&
                 circuitFits(length2(a,b),hw.arithmeticWire,hw.arithmeticWire)&&
-                circuitFits(length2(a,c.p*2+Point{1,1}),hw.markerWire,hw.arithmeticWire)&&
+                circuitFits(length2(a,c.p*2+Point{1,1}),hw.constantWire,hw.arithmeticWire)&&
                 circuitFits(length2(b,center),m.wire,hw.arithmeticWire)&&
                 q.phase==int64_t(q.cost)*(id-m.first)/m.count,"invalid delivery clock");
     }

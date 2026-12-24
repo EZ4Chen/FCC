@@ -3,6 +3,49 @@
 
 namespace physical {
 
+inline Bounds rigidBounds(const Arrangement& d,const Mapping& m,const FactoryState& s){
+    auto fixed=machineBounds(m.p,s);
+    // Cover may slide an arm to open a power site.
+    if(d.grid!=GridPolicy::Cover)
+        for(size_t i=0;i<m.banks.size();++i)for(auto& a:m.banks[i].assets)
+            if(m.p.hw.arm(a.name))fixed.include(m.banks[i].position(d.floor.poses[i],a.p),1);
+    return fixed;
+}
+
+// A side trim translates all banks by the same vector. Internal belt
+// taps stay in the body, whereas the external inlet strip can move.
+// This bound says nothing about a different pose, cover or grouping.
+inline int trimLowerBound(Bounds fixed,const Arrangement& d,const FactoryState& s){
+    if(d.grid!=GridPolicy::Cover)for(auto& c:s.circuits)if(!c.fluid&&!c.input)
+        for(int id:c.tracks)for(auto& tap:s.tracks.at(id).taps)fixed.include(tap.p,1);
+    return fixed.area();
+}
+
+// A hard area limit is independent of the objective and the proposed
+// route. Report the lower bound even at equality for independent checks.
+inline bool overArea(int limit,const Arrangement& d,const Mapping& m,const FactoryState& s,int& lower,J& event){
+    auto fixed=rigidBounds(d,m,s);
+    for(auto& c:s.circuits)if(!c.fluid){
+        if(c.output&&!c.input&&!c.through&&!c.opposedOutput){
+            // The tangential lane may move during reservation. The rectangle
+            // between a rigid machine and ANY admissible outlet contains
+            // the projection of that machine onto the admissible interval.
+            auto q=c.boundary;
+            if(c.range.pitch){
+                int lane=laneAt(s.machines.front().origin,c.inward);
+                q=s.edge((c.inward+2)%4,clamp(lane,c.range.lo,c.range.hi));
+            }
+            fixed.include(q,1);
+        }
+        if(d.grid!=GridPolicy::Cover)for(int id:c.tracks)
+            for(auto& tap:s.tracks.at(id).taps)fixed.include(tap.p,1);
+    }
+    lower=fixed.area();
+    event["area_lower_bound"]=lower;
+    if(lower>limit){event["limit"]=limit;return true;}
+    return false;
+}
+
 // A rectangle of area A and aspect r has long side sqrt(A*max(r,1/r)).
 // Use the installed bank envelopes (including service strips), not a
 // machine count, to propose shorter intervals. This is a packing scale,

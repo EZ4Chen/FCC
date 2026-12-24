@@ -399,6 +399,47 @@ struct PowerGrid {
         auto it=p.hw.circuitReach.find(pole.name);
         return {center2(pos,pole),it==p.hw.circuitReach.end()?0.:it->second};
     }
+    // Covering each terminal does not ensure a connected signal network:
+    // other controllers may have claimed the intermediate poles. Grow
+    // either frontier by a real, powered relay. This is a constructive
+    // move only. An unresolved gap is local to this wire assignment.
+    int bridge(ReservePin a,ReservePin z,vector<array<int,2>>& copper){
+        vector<int> degree(s.assets.size(),0),posts;
+        for(auto [i,j]:copper){++degree[i];++degree[j];}
+        for(int i=0;i<int(s.assets.size());++i)if(p.hw.pole(s.assets[i].name)&&
+            degree[i]+(s.assets[i].p==s.anchor)<type(i).connections)posts.push_back(i);
+        auto gap=separation2(a.center2,z.center2);
+        tuple<int64_t,int,int64_t> rank{gap,INT_MAX,INT64_MAX};
+        Point best{};
+        const Pole* selected=nullptr;
+        int peer=-1;
+        for(int end:{0,1}){
+            if(end)swap(a,z);
+            for(auto& pole:options){
+                auto it=p.hw.circuitReach.find(pole.name);
+                if(it==p.hw.circuitReach.end()||it->second<=0||pole.connections<1)continue;
+                int span=int(ceil(min(a.reach,it->second)+.5*pole.size));
+                for(int y=max(0,a.center2.y/2-span);y<=min(s.height-pole.size,a.center2.y/2+span);++y)
+                for(int x=max(0,a.center2.x/2-span);x<=min(s.width-pole.size,a.center2.x/2+span);++x){
+                    Point q{x,y};
+                    auto pin=relay(q,pole);
+                    auto left=separation2(pin.center2,z.center2);
+                    if((left>=gap&&!pin.reaches(z))||!pin.reaches(a)||!fits(q,pole.size))continue;
+                    auto cost=tuple{pin.reaches(z)?int64_t{0}:left,pole.weight,left};
+                    if(cost>=rank)continue;
+                    for(int id:posts)if(copperLength(separation2(pin.center2,center(id)),type(id),pole)){
+                        best=q;selected=&pole;peer=id;rank=cost;
+                        break;
+                    }
+                }
+            }
+        }
+        if(!selected)return -1;
+        int id=add(best,*selected);
+        ++report.relays;
+        copper.push_back({peer,id});
+        return id;
+    }
     // A large substation can power a control outside the reach of its
     // red/green wire. Include these loads before building the copper tree.
     void signalLoads(){

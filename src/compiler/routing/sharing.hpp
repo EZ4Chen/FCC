@@ -1,6 +1,8 @@
 #pragma once
 #include "routing/controls.hpp"
+#include "routing/flow.hpp"
 #include "routing/reservoir.hpp"
+#include "routing/transit.hpp"
 
 namespace physical {
 
@@ -19,78 +21,91 @@ inline pair<int,int> shareRatio(double fraction,int hands){
         if(abs(fraction*q-n)<=1.e-10)break;
         x=1./(x-k);
     }
-    if(c<=0||c>=d)throw Blocked("unrepresentable pickup share");
+    if(c<=0||c>=d||abs(double(c)/d-fraction)>1.e-10)
+        throw Blocked(Conflict::Controls,"unrepresentable pickup share");
     return {c,d};
 }
 
-// Identify competition on the routed belt, not across separate inlets
-// carrying the same item. A downstream pickup cannot starve an earlier
-// one. Even a faster upstream row is harmless when its entire peak draw
-// fits into the allocation of all rows making the same product.
+// Bind the abstract policy to readers. Count each arrival exactly once.
+// A single belt cut is cheaper. Where sources and withdrawals interleave,
+// the input mouth and the producer arms form the incoming cut instead.
 inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
     vector<FeedShare> result;
     if(p.feeds.empty())return result;
     for(auto& line:s.circuits){
-        auto spec=p.feeds.find(line.key);
-        if(spec==p.feeds.end()||line.fluid||line.through||p.retention.contains(line.key))continue;
+        auto plan=withdrawalPlan(p,s,line);
+        auto logic=allocation(plan,line,p.signalMode);
+        if(logic.meter.empty())continue;
+        if(p.signalMode=="none")throw Blocked(Conflict::Controls,"shared feed requires signals",-1,line.key);
+        if(p.hw.controlWire<=0||p.hw.arithmeticWire<=0)throw Blocked(Conflict::Controls,"missing pickup control",-1,line.key);
         auto& path=line.path;
         map<Point,int> order;
         for(int i=0;i<int(path.size());++i){
             order[s.assets[path[i]].p]=i;
-            if(auto leaf=line.branchAt(path[i]))for(int id:leaf->path)order[s.assets[id].p]=i;
+            auto mark=[&](auto& self,int splitter)->void{
+                if(auto leaf=line.branchAt(splitter))for(int id:leaf->path){
+                    auto& a=s.assets[id];order[a.p]=i;
+                    if(a.branchSide)self(self,id);
+                }
+            };
+            if(s.assets[path[i]].branchSide)mark(mark,path[i]);
         }
-        struct Group {
-            double need=0;
-            int last=-1;
-            vector<pair<int,const Tap*>> taps;
-        };
-        map<fcc::sharing::Delivery,Group> groups;
-        int first=int(path.size()),last=-1,producer=-1;
-        // The end of a shared belt receives the residual, without an
-        // arm. Never count the whole factory's export on each route.
-        double total=line.output;
-        if(line.output>0){
-            last=int(path.size())-1;
-            auto& outlet=groups[{line.key}];
-            outlet.need=line.output;
-            outlet.last=last;
-        }
+        int first=int(path.size()),producer=-1;
         for(int id:line.tracks)for(auto& u:s.tracks[id].taps){
             int at=order.at(u.p);
-            if(u.amount>0){producer=max(producer,at);continue;}
-            first=min(first,at);last=max(last,at);total-=u.amount;
-            if(u.machine<0&&u.chest<0)continue;
-            auto use=u.machine>=0?spec->second.find(p.owner.at(u.machine)):spec->second.end();
-            if(u.chest<0&&use==spec->second.end())continue;
-            auto& group=u.chest>=0?groups[{line.key}]:groups[use->second];
-            group.need-=u.amount;
-            group.last=max(group.last,at);
-            group.taps.emplace_back(at,&u);
+            if(u.amount>0)producer=max(producer,at);
+            else first=min(first,at);
         }
-        if(groups.size()<2)continue;
-        for(auto& [name,g]:groups){
-            if(g.taps.empty())continue;
-            int other=-1;
-            for(auto& [key,v]:groups)if(key!=name)other=max(other,v.last);
-            double peak=0;
+        auto readable=[&](int i){
+            auto& a=s.assets.at(path.at(i));
+            return !a.kind&&!a.branchSide&&p.hw.circuitReach.contains(a.name);
+        };
+        auto reader=[&](int begin,int end){
+            for(int i=begin;i<=end;++i)if(readable(i))return path[i];
+            return -1;
+        };
+        // Tail inventory may be waiting on a different ingredient. It
+        // cannot be picked up upstream. Release the whole set of accounts
+        // only when backpressure reaches the common side of the first cut.
+        int stock=first;
+        while(stock>=0&&!readable(stock))--stock;
+        if(stock<0)throw controlObstruction("no shared belt stock sensor",line.key,{s.assets.at(path.at(first)).p});
+        // Count as close as possible to the first contested pickup.
+        // Prefer a complete belt tile of lead for the two logic stages.
+        int sensor=-1;
+        for(int i=stock-1;i>producer;--i)if(readable(i)){sensor=path[i];break;}
+        vector<int> deposits;
+        // A through belt can carry arbitrary additional flow to the next
+        // plant. Credit the sum of local withdrawals, never the inlet.
+        // This also leaves protected release hands under their sole owner.
+        bool local=line.through||p.retention.contains(line.key);
+        if(local){
+            for(auto& [_,group]:plan.demands)for(auto& w:group.withdrawals)if(w.arm>=0)deposits.push_back(w.arm);
+            ranges::sort(deposits);
+            deposits.erase(unique(deposits.begin(),deposits.end()),deposits.end());
+            if(deposits.empty())throw Blocked(Conflict::Controls,"no local withdrawal cut",-1,line.key);
+            sensor=deposits.front();
+        }else if(sensor<0){
+            int start=stock-1;
+            for(auto& w:plan.sources)if(w.station>=0){
+                if(w.arm<0)throw Blocked(Conflict::Controls,"unmeasurable supply deposit",-1,line.key);
+                deposits.push_back(w.arm);
+                for(auto& u:s.tracks[w.station].taps)if(u.amount>0)start=min(start,order.at(u.p)-1);
+            }
+            ranges::sort(deposits);
+            deposits.erase(unique(deposits.begin(),deposits.end()),deposits.end());
+            if(line.input>0)sensor=reader(0,start);
+            else if(!deposits.empty())sensor=deposits.front();
+            if(sensor<0)throw Blocked(Conflict::Controls,"no shared belt measurement span",-1,line.key);
+        }
+        set<int> readers(deposits.begin(),deposits.end());
+        readers.insert(sensor);
+        DirectedSupply measured;
+        if(!local)measured=BeltSpan(p,s,line).graph(p,s,line,readers);
+        for(auto& goal:logic.meter){
+            auto& g=plan.demands.at(goal);
             vector<int> arms;
-            for(auto [at,t]:g.taps){
-                if(p.signalMode=="strong"||at<=other)
-                    peak+=t->chest>=0?s.assets.at(t->arm).armRate(p.hw,line.key):peakRate(p,s,*t);
-                arms.push_back(t->arm);
-            }
-            if(fcc::rates::atMost(peak,g.need))continue;
-            if(p.signalMode=="none")throw Blocked("shared feed requires signals",-1,line.key);
-            // Read each arrival once, after all deposits and before any
-            // pickup. A priority takeoff diverts material at its splitter.
-            int sensor=-1;
-            for(int i=producer+1;i<=first;++i){
-                auto& a=s.assets[path[i]];
-                if(!a.kind&&!a.branchSide){sensor=path[i];break;}
-            }
-            auto& tail=s.assets[path[last]];
-            if(sensor<0||sensor==path[last]||tail.kind||tail.branchSide)
-                throw Blocked("no shared belt measurement span",-1,line.key);
+            for(auto& w:g.withdrawals)if(w.arm>=0)arms.push_back(w.arm);
             ranges::sort(arms);
             arms.erase(unique(arms.begin(),arms.end()),arms.end());
             int hands=0;
@@ -101,11 +116,16 @@ inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
                 auto& a=s.assets.at(arm);
                 hands+=p.hw.hand(p.hw.at(a.name),line.key);
             }
-            auto [part,all]=shareRatio(g.need/total,hands);
-            // Three of the four positions on each active lane indicate
-            // backpressure. An internal producer drops onto one lane.
-            int lanes=line.input>0&&s.tracks.at(line.tracks.back()).mate<0?2:1;
-            result.push_back({sensor,path[last],part,all,3*lanes,move(arms)});
+            auto [part,all]=shareRatio(g.rate/plan.total,hands);
+            bool shared=ranges::any_of(line.tracks,[&](int id){
+                auto& t=s.tracks[id];
+                return t.mate>=0&&order.at(t.feed+delta[t.entry])<=stock;
+            });
+            int lanes=!shared&&(line.input>0||line.opposedOutput||line.laneSupply)?2:1;
+            int watermark=LaneUse::stock(lanes,p.hw.layers(line.key),true);
+            double flight=measured.outstanding(readers,{arms.begin(),arms.end()});
+            result.push_back({sensor,path[stock],part,all,watermark,move(arms),deposits,line.key,local});
+            result.back().ceiling=DirectedSupply::creditLimit(hands,all,flight);
         }
     }
     return result;
@@ -124,7 +144,9 @@ inline ReservePin meterPin(const Problem& p,const FactoryState& s,int i){
     auto n=p.hw.side(a.name);
     return {a.p*2+Point{n,n},it->second};
 }
-inline vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
+inline vector<MeterWire> feedWires(PowerGrid grid,vector<array<int,2>>& copper){
+    auto& p=grid.p;
+    auto& s=grid.s;
     vector<MeterWire> wires;
     if(s.meters.empty())return wires;
     int first=int(s.machines.size())+1;
@@ -134,7 +156,7 @@ inline vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
         taken.at(k-1).insert(b-first);
     }
     auto pin=[&](int i){return meterPin(p,s,i);};
-    auto connect=[&](int start,int color,vector<int> targets,bool output=false){
+    auto connect=[&](int start,int color,vector<int> targets,string material,bool output=false){
         auto& used=taken[color-1];
         // Every terminal can relay this signal. Only poles may be used
         // between terminals. Claim only the paths that reach a terminal.
@@ -164,7 +186,30 @@ inline vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
                     queue.push_back(b);
                 }
             }
-            if(end<0)throw controlObstruction("pickup signal out of reach",s.assets[start].net,{s.assets[start].p});
+            if(end<0){
+                // Also expand backwards through unused poles. Only bridge
+                // the gap between components that actually need to meet.
+                vector<int> other;
+                for(int i=1;i<=int(targets.size());++i)if(parent[i]<0){
+                    other.push_back(i);parent[i]=-2;
+                }
+                tuple<int64_t,int,int> closest{INT64_MAX,-1,-1};
+                for(size_t i=0;i<other.size();++i){
+                    int x=other[i];
+                    for(int y=0;y<int(nodes.size());++y){
+                        if(parent[y]>=0)closest=min(closest,tuple{separation2(points[x].center2,points[y].center2),x,y});
+                        else if(parent[y]==-1&&points[x].reaches(points[y])){
+                            other.push_back(y);parent[y]=-2;
+                        }
+                    }
+                }
+                auto [gap,a,b]=closest;
+                int id=grid.bridge(points[a],points[b],copper);
+                if(id<0)throw controlObstruction("pickup signal out of reach",material,
+                                                {s.assets[nodes[a]].p,s.assets[nodes[b]].p});
+                nodes.push_back(id);points.push_back(pin(id));
+                continue;
+            }
             for(int j=end;parent[j]!=j;j=parent[j]){
                 int a=parent[j];
                 wires.push_back({nodes[a],color+(output&&!a?2:0),nodes[j],color});
@@ -175,7 +220,9 @@ inline vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
     };
     map<int,vector<int>> sources,stocks;
     for(auto& m:s.meters){
-        sources[m.share.arrivals].push_back(m.credit);
+        auto& incoming=sources[m.share.arrivals];
+        if(incoming.empty())for(int id:m.share.deposits)if(id!=m.share.arrivals)incoming.push_back(id);
+        incoming.push_back(m.credit);
         stocks[m.share.stock].push_back(m.gate);
         for(int i:{m.credit,m.debit,m.gate}){
             if(!pin(i).reaches(pin(m.gate)))throw Blocked("pickup counter span");
@@ -185,17 +232,16 @@ inline vector<MeterWire> feedWires(const Problem& p,const FactoryState& s){
         // the actual item pulse. The debit reads only the material.
         auto arms=m.share.pickups;
         arms.push_back(m.debit);
-        connect(m.gate,2,move(arms),true);
+        connect(m.gate,2,move(arms),m.share.key,true);
     }
-    for(auto& [id,targets]:sources)connect(id,1,targets);
-    for(auto& [id,targets]:stocks)connect(id,2,targets);
+    for(auto& [id,targets]:sources)connect(id,1,targets,s.assets[id].net);
+    for(auto& [id,targets]:stocks)connect(id,2,targets,s.assets[id].net);
     return wires;
 }
 
 inline void placeFeedMeters(const Problem& p,FactoryState& s,Board& board,bool planPower){
     auto shares=feedShares(p,s);
     if(shares.empty())return;
-    if(p.hw.controlWire<=0||p.hw.arithmeticWire<=0)throw Blocked("missing pickup control",-1,s.assets[shares.front().arrivals].net);
     auto powered=controlSpace(p,s,board);
     struct Slot {Point a,b,center;int dir;};
     vector<Slot> slots;
@@ -252,6 +298,7 @@ inline vector<ReservePin> meterRelays(const Problem& p,const FactoryState& s){
     };
     for(auto& m:s.meters){
         link(m.share.arrivals,m.credit);
+        for(int id:m.share.deposits)link(id,m.credit);
         link(m.share.stock,m.gate);
         for(int id:m.share.pickups)link(m.gate,id);
     }
@@ -306,6 +353,7 @@ inline void reviewFeedMeters(const Problem& p,const FactoryState& s,set<int>& us
     map<Pin,set<Pin>> sensors;
     for(auto& m:s.meters){
         sensors[{m.share.arrivals,1}].insert({m.credit,1});
+        for(int id:m.share.deposits)sensors[{m.share.arrivals,1}].insert({id,1});
         sensors[{m.share.stock,2}].insert({m.gate,2});
         check({{m.credit,3},{m.debit,3},{m.gate,1},{m.gate,3}});
         set<Pin> pickups{{m.gate,4},{m.debit,2}};
@@ -323,20 +371,27 @@ inline void emitFeedMeters(const Problem& p,const FactoryState& s,int first,J& l
     auto control=[&](int id)->J&{return entities.at(first+id-1)["control_behavior"];};
     for(auto& m:s.meters){
         const auto& q=m.share;
-        auto& key=s.assets.at(q.arrivals).net;
+        auto& key=q.key;
         J item={{"type","item"},{"name",key},{"quality",p.itemQuality(key)}};
-        for(auto [i,mode]:{pair{q.arrivals,0},pair{q.stock,1}})
-            control(i)={{"circuit_read_hand_contents",true},{"circuit_contents_read_mode",mode}};
+        if(!ranges::binary_search(q.deposits,q.arrivals))
+            control(q.arrivals)={{"circuit_read_hand_contents",true},{"circuit_contents_read_mode",0}};
+        control(q.stock)={{"circuit_read_hand_contents",true},{"circuit_contents_read_mode",1}};
+        for(int id:q.deposits){
+            J pulse={{"circuit_read_hand_contents",true},{"circuit_hand_read_mode",0}};
+            if(q.withdrawals&&entities.at(first+id-1).contains("control_behavior")&&
+               control(id).value("circuit_enabled",false))continue;
+            require(!entities.at(first+id-1).contains("control_behavior")||control(id)==pulse,"deposit already controlled");
+            control(id)=move(pulse);
+        }
         for(auto [id,factor]:{pair{m.credit,q.part},pair{m.debit,-q.total}})
             control(id)["arithmetic_conditions"]={{"first_signal",item},{"operation","*"},
                 {"second_constant",factor},{"output_signal",value}};
-        int hands=0;
         J ids=J::array();
         for(int id:q.pickups){
-            auto& a=s.assets.at(id);
-            hands+=p.hw.hand(p.hw.at(a.name),key);
             ids.push_back(first+id);
-            require(!entities.at(first+id-1).contains("control_behavior"),"pickup already controlled");
+            require(!entities.at(first+id-1).contains("control_behavior")||(q.withdrawals&&
+                    !control(id).contains("circuit_condition")&&control(id).value("circuit_hand_read_mode",-1)==0),
+                    "pickup already controlled");
             // Zero is open. Never set a hand limit or an external rate.
             control(id)={{"circuit_enabled",true},{"circuit_read_hand_contents",true},
                 {"circuit_hand_read_mode",0},{"circuit_condition",{
@@ -347,11 +402,12 @@ inline void emitFeedMeters(const Problem& p,const FactoryState& s,int first,J& l
         control(m.gate)["decider_conditions"]={
             {"conditions",J::array({
                 J{{"first_signal",item},{"comparator","<"},{"constant",q.watermark}},
-                J{{"first_signal",value},{"comparator","<"},{"constant",2*hands*q.total},{"compare_type","and"}}})},
+                J{{"first_signal",value},{"comparator","<"},{"constant",q.ceiling},{"compare_type","and"}}})},
             {"outputs",J::array({J{{"signal",value},{"copy_count_from_input",true}}})}};
         layout["feed_shares"].push_back({{"item",key},{"arrivals",first+q.arrivals},{"stock",first+q.stock},
-            {"part",q.part},{"total",q.total},{"watermark",q.watermark},{"pickups",move(ids)},
+            {"part",q.part},{"total",q.total},{"watermark",q.watermark},{"ceiling",q.ceiling},{"pickups",move(ids)},
             {"credit",first+m.credit},{"debit",first+m.debit},{"gate",first+m.gate}});
+        for(int id:q.deposits)layout["feed_shares"].back()[q.withdrawals?"withdrawals":"deposits"].push_back(first+id);
     }
     for(auto [a,i,b,j]:s.meterWires)layout["feed_wires"].push_back({first+a,i,first+b,j});
 }

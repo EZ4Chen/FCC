@@ -9,7 +9,7 @@ import sys
 import time
 import zlib
 
-from backend import HOST, ROOT, backend, check
+from backend import HOST, ROOT, backend, check, free_port
 
 PAGE = 3584
 
@@ -58,10 +58,16 @@ def request(peer, session, rid, op, page_size=PAGE, **args):
 
 def exercise(server, build):
     check(server.build == build, "wrong executable")
-    wrong = subprocess.run([server.app, "--quiet", "--udp", "18434"], env=server.env, capture_output=True, timeout=3)
-    check(wrong.returncode != 0 and b"18433" in wrong.stderr, "ambiguous game port accepted")
+    for invalid in ("0", "65536"):
+        wrong = subprocess.run([server.app, "--quiet", "--udp", invalid], env=server.env, capture_output=True, timeout=3)
+        check(wrong.returncode != 0, "out-of-range port accepted")
+    port = str(free_port(socket.SOCK_DGRAM))
+    collision = subprocess.run([server.app, "--udp", port, "--launch", "unused-test-path", "--enable-lua-udp", port],
+                               env=server.env, capture_output=True, timeout=3)
+    check(collision.returncode != 0 and b"UDP" in collision.stderr and port.encode() in collision.stderr
+          and not collision.stdout, "conflicting UDP ports were not diagnosed before startup")
     duplicate = subprocess.run(server.cmd, env=server.env, capture_output=True, timeout=3)
-    check(duplicate.returncode != 0 and build.encode() in duplicate.stderr, "occupied UDP port misidentified")
+    check(duplicate.returncode != 0 and server.version["FactoryCC"].encode() in duplicate.stderr, "occupied UDP port misidentified")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
         peer.settimeout(3)
         peer.connect((HOST, server.udp))
@@ -71,7 +77,24 @@ def exercise(server, build):
             reply = json.loads(peer.recv(4096))
             check(reply["request"] == rid and reply["kind"] == "protocol" and
                   reply["error"].startswith("Transfer not found") == (locale == "en"), "wrong UDP locale")
-        hello = request(peer, "", "hello", "hello", mod_version=build)
+        for i, (fields, kind) in enumerate([({}, 'api'), (dict(api=server.api+1), 'api'),
+                                           (dict(api=server.api, requires=['history']), 'capability')]):
+            refused = request(peer, "", f"bad-api-{i}", "hello", mod_version=build, **fields)
+            check(refused.get("kind") == kind and not refused.get("session"), "invalid handshake accepted")
+        # Pre-API clients sent a descriptive build number and no API field.
+        # Their actionable upgrade error must not be masked by an ID check.
+        legacy = request(peer, "", "pre-api", "hello", mod_version="0.2.8-0-g835a722")
+        check(legacy.get('kind') == 'api' and not legacy.get('session') and
+              legacy.get('diagnostic', {}).get('code') == 'API_MISMATCH' and
+              legacy.get('api') == server.api, 'Old Mod did not receive an API upgrade diagnostic')
+        invalid = request(peer, "", "display-id", "hello", mod_version="0.2.9-123456", api=server.api)
+        check(invalid.get('kind') == 'identity' and not invalid.get('session'),
+              'API declaration allowed a short display label to replace the build ID')
+        # Different release + full build ID, same interface. Exercise the whole
+        # prepare/compile/delivery exchange on the resulting UDP session.
+        partner = dict(mod_version="0.1.0-0123456789abcdef", api=server.api,
+                       requires=['prepare', 'compile', 'status', 'verify', 'blueprint', 'disconnect'])
+        hello = request(peer, "", "hello", "hello", **partner)
         check(hello["ok"] and hello["game_port"] == peer.getsockname()[1], "game handshake")
         check(0 < hello["page_size"] <= PAGE and hello["build"] == build, "wrong build or page size")
         send = partial(request, peer, page_size=hello["page_size"])
@@ -87,7 +110,7 @@ def exercise(server, build):
         payload = dict(snapshot_id=plan["snapshot_id"], settings=settings, accept="static")
         job = send(sid, "run", "compile", **payload)
         check(job["ok"] and send(sid, "run", "compile", **payload) == job, "duplicate job")
-        other = send("", "second", "hello", mod_version=build)["session"]
+        other = send("", "second", "hello", mod_version=build, api=server.api)["session"]
         check(send(other, "close", "disconnect")["ok"], "disconnect unrelated client")
         for n in range(100):
             result = send(sid, f"status-{n}", "status", job_id=job["job_id"])
@@ -97,11 +120,16 @@ def exercise(server, build):
         check(result.get("state") == "done", result.get("error", "unfinished"))
         bp = send(sid, "read", "blueprint", result_id=result["result_id"])
         check(bp["ok"] and bp["code"].startswith("0"), "blueprint delivery")
+        check(not send(sid, "library", "history")["ok"], "game session could browse local history")
+        server.connect()
+        saved = server.call("history_view", id=result["history_id"])
+        check(saved["record"]["source"] == "game" and saved["code"] == bp["code"],
+              "game result differs from local web preview")
         check(send(sid, "run2", "compile", **payload)["ok"], "second job")
         check(send(sid, "close", "disconnect")["ok"], "disconnect owner")
         old = send(sid, "stale", "status", job_id=job["job_id"])
         check(not old["ok"] and old["kind"] == "session", "disconnected session reused")
-        fresh = send("", "reconnect", "hello", mod_version=build)["session"]
+        fresh = send("", "reconnect", "hello", mod_version=build, api=server.api)["session"]
         check(fresh != sid, "session reused")
         for n in range(100):
             health = send(fresh, f"check-{n}", "health")

@@ -78,6 +78,24 @@ void balance(){
     expect(!choice.balance.priced()&&choice.winner==0,"never treat an unknown price as free");
     expect(dominates(100,{20,"x"},100,{45,"x"}),"equal unknown purchases cancel");
     expect(!dominates(100,{20,"x"},100,{45,"y"}),"different unknown purchases cannot be ranked by subtotal");
+    {
+        std::vector<Candidate> flow={{100,{10,{}},110,0},{104,{11,{}},115,0},{106,{13,{}},118,0}};
+        flow[0].holding=20;flow[1].holding=10;flow[2].holding=12;
+        auto selected=select(flow);
+        expect(selected.winner==1&&selected.frontier.size()==2&&selected.balance.holding==10,
+               "area alone discarded the shorter competing supply");
+        auto robust=flow;
+        robust[0].exposure=.4;robust[1].exposure=.3;
+        auto stable=select(robust);
+        // The second and third choices both lose 30% on their worst
+        // axis. Total loss is .44 versus .56, so the second wins.
+        expect(stable.frontier.size()==3&&stable.winner==1&&stable.balance.exposure==0,
+               "availability trade-off disappeared from the frontier");
+        robust[1].exposure=.31;
+        expect(select(robust).winner==2,"a lower peak loss did not change the recommendation");
+        flow[1].effort.unknown="circuit";
+        expect(select(flow).winner==1,"unknown circuit price erased measured travel");
+    }
     points={{100,{10,{}},110,6,9},{150,{15,{}},200,5,8},{145,{15,{}},180,5,8},
             {100,{10,{}},110,6,8},{100,{10,{}},110,5,9}};
     choice=select(points);

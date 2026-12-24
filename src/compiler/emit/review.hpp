@@ -17,6 +17,8 @@ struct Evidence {
     Score score;
     Balance balance;
     Footprint footprint;
+    int sharedBelts;
+    map<string,DirectedSupply::Exposure> hydraulic;
 };
 // Rebuild occupancy and connectivity from individual devices, installed assets
 // and sockets only. No packing group or router cache enters this function.
@@ -184,7 +186,8 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
     for(auto& u:s.deposits)inspectChest(u,s.assets.at(u.chest).net);
     b.protectGaps(p,s);
     set<int> onward;
-    map<int,int> sharing;
+    SharedBelts occupiedLanes;
+    map<int,int> sharedArms;
     if(p.centralized){
         map<pair<string,int>,vector<double>> groups;
         for(auto& c:s.circuits)if(c.input>0&&!c.fluid){
@@ -250,50 +253,44 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
                     (other.entry+2)%4==terminal.entry&&terminal.dir%2!=terminal.entry%2&&
                     junction>=0&&junction==at(other.feed+delta[other.entry])&&
                     terminal.tier==other.tier&&terminal.rate()<0&&other.rate()<0&&
-                    c.output==0&&terminal.taps.size()==other.taps.size(),"invalid two-lane join");
+                    c.output==0&&terminal.lastPickup(s.tracks)==other.lastPickup(s.tracks),"invalid two-lane join");
         }
         bool common=false;
         map<int,int> leaf;
-        set<int> branches;
-        if(!c.branches.empty()){
-            require(!c.fluid&&!c.output&&partner<0&&!c.laneSupply&&
-                    (c.input>0||s.tracks.at(c.tracks.front()).rate()>0),"invalid supply tree");
-            for(auto& branch:c.branches){
-                require(!branch.path.empty()&&branches.insert(branch.track).second&&
-                        ranges::find(c.tracks,branch.track)!=c.tracks.end(),"invalid takeoff");
-                auto& t=s.tracks.at(branch.track);
-                require(t.mate<0&&!t.ordered&&ranges::all_of(t.taps,[](auto& tap){return tap.amount<0;}),
-                        "branch must end at a consumer");
-            }
-        }
-        for(int i=0;i<int(c.path.size());++i){
-            int id=c.path[i];
-            if(id==junction){
-                require(i>0&&at(terminal.feed)==c.path[i-1]&&s.assets.at(id).dir==terminal.dir,"bad side load");
-                common=true;
-            }
-            if(common&&used.contains(id)){
-                require(sharing.contains(id)&&sharing.at(id)==partner,"unexpected belt reuse");
-                sharing.erase(id);
-            }else{
-                require(s.assets.at(id).net==c.key&&used.insert(id).second,"bad asset reference");
-                if(common)sharing[id]=tail;
-            }
-            index[id]=int(index.size());
-            if(s.assets.at(id).branchSide){
-                const auto* branch=c.branchAt(id);
-                require(branch&&i>0&&i+1<int(c.path.size()),"missing splitter branch");
-                for(int u:branch->path){
-                    auto& a=s.assets.at(u);
-                    require(!a.branchSide&&a.net==c.key&&used.insert(u).second,"bad branch asset");
-                    index[u]=int(index.size());
-                    leaf.emplace(u,branch->track);
+        map<int,int> branches;
+        if(!c.branches.empty())require(!c.fluid&&!c.output&&!c.laneSupply&&
+                (c.input>0||s.tracks.at(c.tracks.front()).rate()>0),"invalid supply tree");
+        size_t connected=0;
+        auto visit=[&](auto& self,const vector<int>& path,int parent)->void{
+            for(int i=0;i<int(path.size());++i){
+                int id=path[i];
+                if(id==junction){
+                    require(parent<0&&i>0&&at(terminal.feed)==path[i-1]&&s.assets.at(id).dir==terminal.dir,"bad side load");
+                    common=true;
                 }
+                bool reused=!used.insert(id).second;
+                if(common)require(occupiedLanes.bind(id,c.key,LaneUse::pair(tail,partner,terminal.dir,terminal.entry),reused),
+                                  "unexpected belt reuse");
+                else require(!reused,"unexpected path overlap");
+                if(!reused)require(s.assets.at(id).net==c.key,"bad asset reference");
+                if(parent>=0)leaf.emplace(id,parent);
+                index[id]=int(index.size());
+                if(!s.assets.at(id).branchSide)continue;
+                const auto* branch=c.branchAt(id);
+                require(!common&&branch&&!branch->path.empty()&&i>0&&i+1<int(path.size()),"missing splitter branch");
+                ++connected;
+                for(int station:c.stations(*branch)){
+                    auto& t=s.tracks.at(station);
+                    auto it=branches.find(station);
+                    require((it==branches.end()?-1:it->second)==parent&&t.mate<0&&!t.ordered&&
+                            ranges::all_of(t.taps,[](auto& tap){return tap.amount<0;}),"invalid takeoff");
+                    branches[station]=id;
+                }
+                self(self,branch->path,id);
             }
-        }
-        for(auto& branch:c.branches)
-            require(leaf.contains(branch.path.front())&&leaf.at(branch.path.front())==branch.track,
-                    "disconnected supply branch");
+        };
+        visit(visit,c.path,-1);
+        require(connected==c.branches.size(),"disconnected supply branch");
         require(common==(partner>=0),"missing mixed belt");
         if(c.input||c.output)require(index.contains(at(c.boundary)),"missing boundary");
         if(c.fluid){
@@ -351,7 +348,7 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
                 }
                 require(a.name==p.hw.belts.at(c.tier).splitter&&first.p==a.other()+v&&
                         first.dir!=(a.dir+2)%4&&(!first.kind||first.dir==a.dir),"broken priority outlet");
-                transfers[branch.splitter]=s.tracks.at(branch.track).rate();
+                for(int id:c.stations(branch))transfers[branch.splitter]+=s.tracks.at(id).rate();
             }
             auto laneLoads=c.laneSupply?installedLaneLoads(p,s,c):map<Point,double>{};
             auto directed=[&](const vector<int>& path,double flow,double output,bool through){
@@ -419,7 +416,7 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
             };
             directed(c.path,c.input,c.output,c.through);
             for(auto& branch:c.branches){
-                double flow=-s.tracks.at(branch.track).rate();
+                double flow=-transfers.at(branch.splitter);
                 if(load){
                     auto origin=s.assets.at(branch.splitter).other(),head=s.assets.at(branch.path.front()).p;
                     load->segment(origin,head,flow);
@@ -432,7 +429,7 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
         for(int t:c.tracks)for(auto& tap:s.tracks.at(t).taps){
             int q=at(tap.p);require(index.contains(q),"missing socket");
             require(!s.assets.at(q).branchSide&&
-                    (branches.contains(t)?leaf.contains(q)&&leaf.at(q)==t:!leaf.contains(q)),
+                    (branches.contains(t)?leaf.contains(q)&&leaf.at(q)==branches.at(t):!leaf.contains(q)),
                     "pickup outside assigned supply branch");
             if(!c.fluid&&tap.amount>0&&p.hw.layers(c.key)>1){
                 auto& drop=s.assets.at(tap.arm);
@@ -500,7 +497,7 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
             require(src==tap.p&&reaches(dst,tap.machine,tap.amount>0),
                     "wrong inserter face");
             if(!used.insert(tap.arm).second){
-                require(t==tail&&partner>=0&&sharing.contains(tap.arm)&&sharing.at(tap.arm)==partner,
+                require(t==tail&&partner>=0&&sharedArms.contains(tap.arm)&&sharedArms.at(tap.arm)==partner,
                         "unexpected inserter reuse");
                 auto& other=s.tracks[partner];
                 auto j=ranges::find(other.taps,tap.arm,&Tap::arm);
@@ -508,8 +505,9 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
                 // fractions of the available swing time must fit together.
                 require(j!=other.taps.end()&&j->machine==tap.machine&&
                         a.sharedLoad(p.hw,c.key,tap.amount,other.key,j->amount)<=1+eps,"shared inserter capacity");
-                sharing.erase(tap.arm);
-            }else if(t==tail&&partner>=0)sharing[tap.arm]=tail;
+                sharedArms.erase(tap.arm);
+            }else if(t==tail&&partner>=0&&ranges::any_of(s.tracks.at(partner).taps,
+                    [&](const Tap& other){return other.arm==tap.arm;}))sharedArms[tap.arm]=tail;
         }
     }
     // Check both faces of a join. A dangling belt or an open pipe must
@@ -527,16 +525,18 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
                 throw Blocked("unexpected pipe across join",-1,a.net);
         }
     }
-    require(sharing.empty()&&used.size()==s.assets.size(),"unused infrastructure");
+    require(occupiedLanes.open.empty()&&sharedArms.empty()&&used.size()==s.assets.size(),"unused infrastructure");
     auto verified=solve_static({p,s});
     require(verified.shipments.size()==s.shipments.size(),"shipment count");
     for(size_t i=0;i<s.shipments.size();++i){
         auto& a=s.shipments[i];auto& v=verified.shipments[i];
         require(a.key==v.key&&a.from==v.from&&a.to==v.to&&abs(a.rate-v.rate)<=eps,"shipment mismatch");
     }
-    FluidGraph(p,s).audit(s,verified.shipments);
+    FluidGraph installed(p,s);
+    auto hydraulic=installed.outages(p);
+    installed.audit(s,verified.shipments);
     Footprint geometry(p,s);
-    return {score(p,s,geometry.body.area()),move(verified),geometry};
+    return {score(p,s,geometry.body.area()),move(verified),geometry,occupiedLanes.shared,move(hydraulic)};
 }
 
 inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
@@ -560,6 +560,9 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         if(!v.requests.empty())e["items"]=v.requests;
         loads.push_back({v.key,i-v.first,m.load});
     }
+    set<int> balanced;
+    for(auto& c:s.circuits)if(equalTakeoffs(p,s,c))
+        for(auto& b:c.branches)balanced.insert(b.splitter);
     for(auto& a:s.assets){
         auto& e=add(a.p,p.hw.prototype(a.name),a.dir,p.hw.side(a.name)/2.);
         if(p.hw.variants.contains(a.name))e["quality"]=p.hw.quality(a.name);
@@ -576,7 +579,7 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             auto offset=a.other()-a.p;
             e["position"]["x"]=a.p.x+.5+.5*offset.x-s.width/2;
             e["position"]["y"]=a.p.y+.5+.5*offset.y-s.height/2;
-            e["output_priority"]=a.branchSide<0?"left":"right";
+            if(!balanced.contains(int(&a-s.assets.data())))e["output_priority"]=a.branchSide<0?"left":"right";
         }
         if(a.stroke.active()){
             auto& h=a.stroke;
@@ -618,10 +621,10 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         int index=0;
         for(auto& key:stage.reserved)e["filters"].push_back(itemFilter(stage.machine,key,++index));
     }
-    auto filter=[&](const Tap& u,const string& key){
+    auto filter=[&](const Tap& u,const string& key,bool selective=false){
         if(u.machine<0||u.arm<0)return;
         const auto& m=p.module(u.machine);
-        if(m.filtered.contains(key)){
+        if(selective||m.filtered.contains(key)){
             if(!p.hw.at(s.assets[u.arm].name).filters)throw Blocked("selective transfer requires filtered inserter",-1,key);
             if(p.perish.contains(key))entities.at(first-1+u.arm)["spoil_priority"]="fresh-first";
             entities.at(first-1+u.arm)["use_filters"]=true;
@@ -633,8 +636,8 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             }
         }
     };
-    for(auto& t:s.tracks)for(auto& tap:t.taps)if(t.mate<0){
-        filter(tap,t.key);
+    for(auto& t:s.tracks)for(auto& tap:t.taps)if(t.mate<0||t.selective(s.tracks,tap)){
+        filter(tap,t.key,t.mate>=0);
         if(tap.relay>=0){
             auto direct=tap;
             direct.arm=tap.relay;
@@ -684,6 +687,8 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
                          {"taps",J::array()},{"direct",J::array({f.from+1,f.to+1,f.rate})}});
         if(dynamic)paths.back()["transport"]={{"rate",f.rate},{"seconds",halfSwing(p,s,a.arm)},{"slots",0}};
     }
+    set<int> readers;
+    for(auto& meter:s.meters)readers.insert(meter.share.arrivals);
     for(auto& c:s.circuits){
         J path=J::array(),taps=J::array();
         map<Point,int> ids;
@@ -694,22 +699,28 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         if(!c.branches.empty())for(int id:c.tracks)
             for(auto& u:s.tracks.at(id).taps)transfers[u.p]+=s.researchRate(p,c.key,u.machine,u.amount);
         auto addId=[&](int i){path.push_back(i+first);ids[s.assets[i].p]=i+first;};
-        for(int i:c.path){
-            addId(i);
-            if(auto branch=c.branchAt(i)){
-                J branchIds=J::array();
-                for(int j:branch->path){addId(j);branchIds.push_back(j+first);}
-                double draw=0.;
-                for(auto& u:s.tracks.at(branch->track).taps)draw-=s.researchRate(p,c.key,u.machine,u.amount);
-                branches.push_back({{"splitter",i+first},{"assets",move(branchIds)},
-                                    {"rate",draw},{"incoming",supply},{"onward",max(0.,supply-draw)}});
-                supply-=draw;
+        auto exportPath=[&](auto& self,const vector<int>& route,double available)->void{
+            for(int i:route){
+                addId(i);
+                if(auto branch=c.branchAt(i)){
+                    J branchIds=J::array();
+                    for(int j:branch->path)branchIds.push_back(j+first);
+                    double draw=0.;
+                    for(int id:c.stations(*branch))for(auto& u:s.tracks.at(id).taps)
+                        draw-=s.researchRate(p,c.key,u.machine,u.amount);
+                    branches.push_back({{"splitter",i+first},{"assets",move(branchIds)},
+                                        {"rate",draw},{"incoming",available},{"onward",max(0.,available-draw)}});
+                    if(balanced.contains(i))branches.back()["balanced"]=true;
+                    self(self,branch->path,draw);
+                    available-=draw;
+                }
+                if(!transfers.empty()){
+                    auto t=transfers.find(s.assets.at(i).p);
+                    if(t!=transfers.end())available+=t->second;
+                }
             }
-            if(!transfers.empty()){
-                auto t=transfers.find(s.assets.at(i).p);
-                if(t!=transfers.end())supply+=t->second;
-            }
-        }
+        };
+        exportPath(exportPath,c.path,supply);
         for(int i:c.tracks)for(auto& t:s.tracks[i].taps){
             if(t.chest>=0)deposit(t);
             if(t.sorted>=0){
@@ -718,8 +729,19 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             }else taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,s.researchRate(p,c.key,t.machine,t.amount)});
         }
         paths.push_back({{"key",c.key},{"tier",c.tier},{"assets",move(path)},{"taps",move(taps)}});
+        if(p.retention.contains(c.key)&&releasedSupply(s,c))paths.back()["released"]=true;
         if(!c.fluid&&p.hw.layers(c.key)>1)paths.back()["stack_height"]=p.hw.layers(c.key);
-        if(dynamic&&!c.fluid)paths.back()["transport"]=BeltSpan(p,s,c).describe(p,s,c);
+        bool measured=!readers.empty()&&p.feeds.contains(c.key);
+        if(!c.fluid&&(dynamic||measured)){
+            BeltSpan span(p,s,c);
+            if(dynamic)paths.back()["transport"]=span.describe(p,s,c);
+            if(measured){
+                auto network=span.graph(p,s,c,readers);
+                auto& stops=paths.back()["passage"]=J::array();
+                for(auto& stop:network.stops)stops.push_back({stop.asset+first,
+                    stop.parent<0?0:network.stops.at(stop.parent).asset+first,stop.seconds,stop.capacity});
+            }
+        }
         if(!branches.empty())paths.back()["branches"]=move(branches);
         if(c.input||c.output){
             int id=ids.at(c.boundary);
@@ -791,12 +813,13 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             vector<int> pickups;
             for(int i:share.pickups){
                 auto& arm=s.assets.at(i);
-                hands+=p.hw.hand(p.hw.at(arm.name),s.assets.at(share.arrivals).net);
+                hands+=p.hw.hand(p.hw.at(arm.name),share.key);
                 pickups.push_back(first+i);
             }
             inputs["picks"].push_back({{"pickups",pickups},{"hands",hands},{"arrivals",first+share.arrivals},
                 {"stock",first+share.stock},{"part",share.part},{"total",share.total},{"watermark",share.watermark},
-                {"item",s.assets.at(share.arrivals).net}});
+                {"item",share.key}});
+            for(int id:share.deposits)inputs["picks"].back()[share.withdrawals?"withdrawals":"deposits"].push_back(first+id);
         }
     }
     J startWires=J::array();

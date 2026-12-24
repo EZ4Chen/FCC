@@ -1,3 +1,4 @@
+local mod_gui=require("mod-gui")
 local Locale=require("scripts.locale")
 local Nav=require("scripts.navigation")
 local Plan=require("scripts.plan")
@@ -6,6 +7,7 @@ local Client=require("scripts.client")
 local Bench=require("scripts.workbench")
 local Form=require("scripts.form")
 local Diagnostics=require("scripts.diagnostics")
+local Technology=require("scripts.technology")
 local update_events
 local function state(player)
   storage.views=storage.views or {}
@@ -67,16 +69,21 @@ local function toggle(player)
   if player.gui.screen.fcc_main then close(player)
   else open(player) end
 end
+local function toolbar(player)
+  local old=player.gui.top.fcc_toggle
+  if old then old.destroy() end
+  local buttons=mod_gui.get_button_flow(player)
+  if not buttons.fcc_toggle then
+    buttons.add{type="sprite-button",name="fcc_toggle",sprite="fcc-logo",style=mod_gui.button_style,
+      tooltip={"fcc.toggle"},tags={fcc="toggle"}}
+  end
+end
 local function setup(player)
   -- Rebuild the derived graph from the saved import, without syncing FP.
   -- Saved display labels must never be reused as material role IDs.
   local s=storage.views and storage.views[player.index]
   if s and s.packed then s.g=Plan.parse(s.packed,Locale.text(player)) end
-  if not player.gui.top.fcc_toggle then
-    local b=player.gui.top.add{type="button",name="fcc_toggle",caption="FCC",tags={fcc="toggle"}}
-    b.style.width=62
-  end
-  player.gui.top.fcc_toggle.tooltip={"fcc.toggle"}
+  toolbar(player)
 end
 local function init()
   storage.views={}
@@ -188,6 +195,15 @@ script.on_event({defines.events.on_research_finished,defines.events.on_research_
   storage.research_epoch=storage.research_epoch or {}
   storage.research_epoch[force]=(storage.research_epoch[force] or 0)+1
 end)
+-- This setting changes the captured catalogue, not the imported FP plan.
+-- Discard even in-flight deliveries and stay idle until the next connection.
+script.on_event(defines.events.on_runtime_mod_setting_changed,function(e)
+  if e.setting~=Technology.setting or not e.player_index then return end
+  local p=game.get_player(e.player_index)
+  Client.drop(e.player_index)
+  update_events()
+  if p and p.gui.screen.fcc_main then UI[Locale.code(p)].draw(p,state(p)) end
+end)
 script.on_event({defines.events.on_player_created,defines.events.on_player_joined_game},function(e) setup(game.get_player(e.player_index)) end)
 script.on_event(defines.events.on_player_locale_changed,function(e)
   local p=game.get_player(e.player_index)
@@ -262,9 +278,10 @@ end
 local function restore()
   script.on_event(defines.events.on_tick,nil)
   for _,p in pairs(game.players) do
+    toolbar(p)
     if p.gui.screen.fcc_main then UI[Locale.code(p)].close(p) open(p) end
   end
 end
 script.on_load(function()
-  if storage.views and next(storage.views) then script.on_event(defines.events.on_tick,restore) end
+  if storage.views then script.on_event(defines.events.on_tick,restore) end
 end)

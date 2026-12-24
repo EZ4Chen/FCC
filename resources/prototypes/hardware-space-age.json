@@ -471,6 +471,7 @@
       "wire": 9
     },
     "constant-combinator": {
+      "constant_signals": true,
       "kind": "constant-combinator",
       "size": [
         1,

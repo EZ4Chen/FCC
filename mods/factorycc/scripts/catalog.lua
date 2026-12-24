@@ -49,7 +49,8 @@ function Catalog.start()
   return c
 end
 
-function Catalog.project(c,force)
-  return Hardware.project(c,force),Construction.project(c,force)
+function Catalog.project(c,force,access)
+  local construction,locked=Construction.project(c,force,access)
+  return Hardware.project(c,force,access,locked),construction
 end
 return Catalog

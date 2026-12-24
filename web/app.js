@@ -1,8 +1,10 @@
 import {locale,tr,localizePage} from './locale.js'
 import {Board,label,fmt,sides,rate} from './drawing.js'
+import {blueprintLibrary} from './history.js'
 
 localizePage()
-const client={version:'@display@',release:'@RELEASE@',build:'@build@',commit:'@commit@'}
+const requiredOps=['prepare','compile','status','verify','blueprint','disconnect','view','history','history_view']
+const client={api:@api@,version:'@display@',release:'@RELEASE@',build:'@build@',commit:'@commit@'}
 const $=id=>document.getElementById(id)
 const state={session:'',plan:null,source:null,job:null,result:null,view:null,edited:false,busy:false}
 const board=new Board($('canvas'),$('hover'),$('legend'),$('fit'))
@@ -100,15 +102,17 @@ function lock(busy){
   $('verify').disabled=busy||!state.session||!state.result||($('accept').value!=='static'&&state.view?.layout.ir.delivery==='chest')
   $('report').disabled=busy||!state.result
   $('physical').disabled=!state.view
+  $('compare').disabled=busy||!state.view
+  $('history').disabled=busy||!state.session
 }
 async function api(op,payload={},id=crypto.randomUUID()){
   const reply=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','Accept-Language':locale},
     body:JSON.stringify({v:1,player:1,session:state.session,request:id,body:{op,...payload}})})
   const response=await reply.json()
-  if(op==='hello'&&response.build!==client.build){
-    const backend=response.build||response.version||response.diagnostic?.backend||tr('未知','unknown')
-    const reason=tr('构建不匹配。后端 ','Build mismatch. Backend ')+backend+tr('，网页 ',', web client ')+client.build+tr('。请刷新网页并检查正在运行的后端。','. Refresh the page and check the running backend.')
-    $('backend').textContent=tr('后端构建不匹配','Build mismatch')
+  if(op==='hello'&&response.api!==client.api&&(response.ok||response.version||response.kind==='api')){
+    const reason=tr('接口不兼容，请刷新网页。后端 API ','Incompatible API. Refresh the page. Backend API ')+(response.api??'—')+
+      tr('，网页 API ',', web API ')+client.api
+    $('backend').textContent=tr('接口不兼容','Incompatible API')
     throw Object.assign(Error(reason),{diagnostic:response.diagnostic&&{...response.diagnostic,error:reason}})
   }
   if(!response.ok){
@@ -116,6 +120,15 @@ async function api(op,payload={},id=crypto.randomUUID()){
       state.session='';$('backend').textContent=tr('连接已过期 · 刷新后重新导入','Session expired · Refresh and reimport');$('backend').classList.remove('live')
     }
     throw Object.assign(Error(response.error||tr('请求失败','Request failed')),{diagnostic:response.diagnostic})
+  }
+  if(op==='hello'){
+    for(const [list,needs] of [[response.operations,requiredOps],[response.accepts,['static']],[response.guides,['off','cpu']]]){
+      for(const k of needs)if(!Array.isArray(list)||!list.includes(k))
+        throw Error(tr('后端缺少必要能力 ','Backend lacks required capability ')+k)
+    }
+    if(!response.session||!response.build)throw Error(tr('握手信息不完整','Incomplete handshake'))
+    response.accepts=Object.keys(modeName).filter(k=>response.accepts.includes(k))
+    response.guides=Object.keys(guideName).filter(k=>response.guides.includes(k))
   }
   return response
 }
@@ -266,7 +279,7 @@ function showDevices(plan,s){
   const arms=[]
   $('adjustable').onchange=()=>arms.forEach(update=>update())
   $('deviceRows').replaceChildren()
-  $('catalog').textContent=(state.source.hardware?tr('游戏实测目录','Measured in game'):tr('内置原型目录','Built-in catalog'))+' · '+plan.base+' · '+label(plan.planet)
+  $('catalog').textContent=(state.source.hardware?tr('游戏实测目录','Measured in game'):tr('内置原型目录','Built-in catalog'))+' · '+plan.base+' · '+label(s.planet)
   for(const [key,title] of Object.entries(categories)){
     const section=node('section');section.dataset.group=key
     section.append(node('h3',title))
@@ -297,6 +310,19 @@ function fill(){
   $('fixed').value=s.fixed_machines?'fixed':'resize'
   $('planetOption').hidden=!(p.eligible_planets?.length>1)
   options($('planet'),(p.eligible_planets??[p.planet]).map(k=>[k,label(k)]),s.planet)
+  const initial={options:p.options,defaults:p.defaults,rejected:p.rejected},chosen={}
+  $('deviceRows').onchange=event=>{
+    const group=event.target.closest('[data-group]')
+    if(group)chosen[group.dataset.group]=Array.from(group.querySelectorAll('input:checked'),box=>box.value)
+  }
+  $('planet').onchange=()=>{
+    const planet=$('planet').value
+    const profile=p.device_profiles?.find(v=>v.worlds.includes(planet))??initial
+    p.options=profile.options;p.defaults=profile.defaults;p.rejected=profile.rejected
+    const allowed_devices={...(profile===initial?s.allowed_devices:{}),...chosen}
+    showDevices(p,{planet,allowed_devices,adjustable:s.adjustable===undefined?undefined:$('adjustable').checked})
+    refresh()
+  }
   $('beaconOption').hidden=s.optimize_beacons===undefined
   $('optimizeBeacons').checked=!!s.optimize_beacons
   $('surplusBlock').hidden=!Object.keys(p.surplus||{}).length
@@ -613,6 +639,7 @@ async function submit(verify){
   if(!r.assessment.passed)showError({diagnostic:r.diagnostic,message:tr('验收未通过','Acceptance failed')},r.assessment)
   figures();showSummary()
   if(!verify)setView('physical')
+  if(r.history_error)message(tr('已生成蓝图，无法写入历史记录。','Blueprint ready. Could not save history. ')+r.history_error,true)
   if(verify||!r.assessment.passed)report()
 }
 function dialog(title,...items){
@@ -648,6 +675,23 @@ function constructionReport(r,nodes){
   const modes={none:tr('无信号','None'),minimal:tr('最少信号','Minimal'),auto:tr('自动','Auto'),strong:tr('强控制','Strict')}
   nodes.push(node('p',tr('信号网络 · ','Circuits · ')+modes[r.signals.mode]+tr(' · 红绿线 ',' · Red/green wires ')+r.signals.links+tr(' 条','')))
   const feedback=r.signals.feedback
+  const audit=r.signals.audit,t=r.topology
+  if(audit?.rated_direct_sources)nodes.push(node('p',audit.rated_direct_sources+
+    tr(' 处直插共用出料库存，仅校验额定流量。要控制缺料分配，请选强控制。',' shared direct outputs checked at rated flow only. Use Strict for shortage control.'),'note'))
+  if(audit?.quota_targets)nodes.push(node('p',tr('末端限产 · 装机产能限制 ','Output limits · Capped by capacity ')+audit.capacity_limited+
+    tr(' 台 · 完工脉冲限制 ',' machines · By completion pulses ')+(audit.quota_targets-audit.capacity_limited)+tr(' 台',' machines')))
+  if(t?.holding_items!=null)nodes.push(node('p',tr('物流估算 · 在途 ','Transport estimate · In transit ')+fmt(t.moving_items)+
+    tr(' 件 · 分支到料时间差折合 ',' items · Branch delay equivalent ')+fmt(t.alignment_items)+tr(' 件',' items'),'note'))
+  if(t?.outage_fraction!=null)nodes.push(node('p',tr('单个供料点停供，按剩余供给等比缩减需求后，线路导致的最大额外缺口约占该物料计划需求的 ',
+    'With one source offline and demand scaled to remaining supply, routing alone can leave an estimated ')+
+    fmt(t.outage_fraction*100)+tr('%。','% of planned material demand unmet in the worst case.'),'note'))
+  if(t?.unprimed_fraction>0)nodes.push(node('p',tr('优先出口持续畅通时，最多有 ',
+    'While priority outputs accept every item, up to ')+fmt(t.unprimed_fraction*100)+
+    tr('% 的物料需求需等待优先支路积料。','% of demand for a material depends on the priority branch backing up.'),'note'))
+  const probe=feedback?.shortage
+  if(probe)nodes.push(node('p',tr('缺料检查 · 供料带 ','Shortage check · Feeds ')+probe.feeds+
+    tr(' · 每条单件到料次数 ',' · Isolated item pulses per feed ')+probe.arrivals+tr(' · 超出偏差范围 ',' · Outside tolerance ')+probe.outside_envelope+
+    tr(' · 未取走 ',' · Unclaimed ')+probe.unclaimed+tr(' 件 · 最长到达时间 ',' items · Longest travel ')+probe.longest_transit_ticks+' ticks'))
   if(feedback?.components)nodes.push(node('p',tr('局部反馈检查 · ','Local feedback · ')+feedback.components+
     tr(' 组回路 · 最长 ',' loops · up to ')+feedback.max_ticks+tr(' tick · 响应符合预期 ',' ticks · expected responses ')+
     feedback.observed+tr(' · 未判定 ',' · inconclusive ')+feedback.inconclusive+tr(' · 异常 ',' · unexpected ')+feedback.violations))
@@ -687,7 +731,7 @@ function report(){
   const last=assessment.attempts.at(-1),stats=last.static
   const author=state.view.design.compiler
   const nodes=[node('p',(assessment.passed?tr('通过 · ','Passed · '):tr('未通过 · ','Failed · '))+modeName[assessment.mode]+' · '+fmt(assessment.elapsed_ms)+' ms'),
-    node('p',tr('编译构建 ','Compiler build ')+(author?.build||tr('未记录','Not recorded'))+tr(' · 复核构建 ',' · Verification build ')+assessment.compiler.build,'note'),
+    node('p',tr('编译版本 ','Compiler version ')+(author?.version||tr('未记录','Not recorded'))+tr(' · 复核版本 ',' · Verification version ')+assessment.compiler.version,'note'),
     table([tr('对外输出','Outputs'),tr('目标 / 秒','Target / s'),tr('副产物 / 秒','Byproduct / s'),tr('合计核对 / 秒','Total checked / s')],Object.entries(r.targets).map(([name,q])=>{const extra=r.surplus?.[name]||0;return [label(name),fmt(q-extra),fmt(extra),fmt(stats.outputs[name])]})),
     node('p',tr('按装机负载逐台核对配方、燃料、供需与实际供货路径。最大流量残差 ','Recipes, fuel, supply, demand and routes checked by installed machine load. Maximum flow residual ')+stats.max_residual.toExponential(2)+tr('/s。','/s.'),'note')]
   if(r.consumption)nodes.push(table([tr('原料','Input'),tr('净消耗目标 / 秒','Net intake target / s'),tr('核对 / 秒','Checked / s')],
@@ -775,6 +819,21 @@ function report(){
       node('p',tr('按停料阈值、箱容量或带位估算。两种极端情况仅用于比较，冷启动没有预填库存。','Based on cutoff thresholds, chest capacity or belt slots. Extremes are for comparison. Cold starts have no prefilled inventory.'),'note'))
     for(const t of v.covariance)nodes.push(node('p',label(t.a)+tr(' 与 ',' and ')+label(t.b)+tr(' 每次常规完工的协方差为 ',' have covariance per regular craft of ')+fmt(t.normal)+tr('。','.')))
   }
+  if(r.delivery_timing){
+    const t=r.delivery_timing
+    nodes.push(node('h3',tr('多级物流估算','Production and transport estimates')))
+    if(t.truncated)nodes.push(node('p',tr('达到事件上限，未使用部分结果选型。','Event limit reached. Partial results were excluded from ranking.'),'note'))
+    else{
+      nodes.push(node('p',tr('从空线启动。第 ','From empty, after ')+fmt(t.warmup_seconds)+tr(' 秒起观察 ',' s of warm-up, observed for ')+fmt(t.window_seconds)+
+        tr(' 秒。缺料时各入口均按计划的 ',' s. Limited input is ')+fmt(100*t.supply_fraction)+tr('% 供料。仅为估算，实际产量以游戏为准。','% of plan. Actual output may vary.'),'note'),
+        table([tr('产物','Product'),tr('首件（秒）','First (s)'),tr('目标 / 秒','Target / s'),tr('满供 / 秒','Full / s'),tr('缺料 / 秒','Limited / s'),tr('满供成品库存变化','Finished stock change at full supply')],
+          Object.entries(t.nominal.deliveries).map(([k,v])=>[label(k),v.first_seconds==null?'—':fmt(v.first_seconds),fmt(v.reference_per_second),
+            fmt(v.delivered_per_second),fmt(t.limited.deliveries[k].delivered_per_second),fmt(v.unshipped_change)])),
+        node('p',t.recovered_by_seconds!=null?tr('恢复满供后 ','Within ')+fmt(t.recovered_by_seconds)+
+          tr(' 秒内，所有出口至少有一个共同窗口达到目标。',' s of restoring supply all outlets met their targets in the same window.'):
+          tr('恢复供料后的观察期内，未见所有出口同时达标。','No window met all targets after supply was restored.'),'note'))
+    }
+  }
   if(r.simulation){
     const t=r.simulation,u=r.runtime_selection
     nodes.push(node('h3',tr('离散事件模拟 · ','Discrete event simulation · ')+t.seconds+tr(' 秒',' s')),
@@ -823,6 +882,8 @@ function report(){
     nodes.push(node('h3',tr('物料带布局','Belt layout')),
       node('p',fmt(t.steps)+tr(' 格路径 · ',' tiles of travel · ')+fmt(t.turns)+tr(' 处转弯 · ',' turns · ')+fmt(t.underground_pairs)+tr(' 对地下带',' underground pairs')),
       node('p',count(t.internal_belts,' 条厂内独立带路','internal belt circuit')+' · '+count(t.trunks,' 条分支主干','trunk')+' · '+count(t.takeoffs,' 处取料口','takeoff'),'note'))
+    if(t.shared_belt_assets)nodes.push(node('p',tr('两种物料分左右两侧共用 ','Two ingredients share ')+fmt(t.shared_belt_assets)+
+      tr(' 个传送带实体，建造清单只计一次。',' belt entities on opposite lanes. Each is counted once in construction.'),'note'))
   }
   if(r.beacons){
     const b=r.beacons
@@ -879,8 +940,8 @@ function report(){
   if(r.reserves.length)nodes.push(node('h3',tr('库存反馈','Inventory feedback')),...r.reserves.map(v=>node('p',
     label(v.fluid)+tr(' · 读数高于 ',' · Above ')+fmt(v.minimum)+tr(' 时允许 ',', allow ')+v.consumers.length+tr(' 台设备消耗余量',' machines to use surplus')+
     (v.meters?.length?tr('，其中 ',', of which ')+v.meters.length+tr(' 台还按计划加工速率取料。',' also draw at the planned rate.'):''))))
-  const branches=r.branch_flows.map(b=>[label(b.key),b.splitter,fmt(b.incoming),fmt(b.rate),fmt(b.onward)])
-  if(branches.length)nodes.push(node('h3',tr('分流器负载 / 秒','Splitter load / s')),table([tr('物料','Material'),tr('实体','Entity'),tr('流入','Incoming'),tr('优先支路','Priority branch'),tr('继续供给','Onward')],branches))
+  const branches=r.branch_flows.map(b=>[label(b.key),b.splitter,b.balanced?tr('均分','Equal split'):tr('支路优先','Branch priority'),fmt(b.incoming),fmt(b.rate),fmt(b.onward)])
+  if(branches.length)nodes.push(node('h3',tr('分流器负载 / 秒','Splitter load / s')),table([tr('物料','Material'),tr('实体','Entity'),tr('分配','Policy'),tr('流入','Incoming'),tr('支路','Branch'),tr('继续供给','Onward')],branches))
   if(assessment.mode!=='static'&&last[assessment.mode]){
     nodes.push(node('h3',modeName[assessment.mode]))
     for(const [i,v] of assessment.attempts.entries()){
@@ -942,10 +1003,10 @@ async function blueprint(){
   if(reply.result_id!==result_id||!reply.code.startsWith('0'))throw Error(tr('蓝图与本次结果不一致','Blueprint does not match this result'))
   return reply.code
 }
-function download(text,ext,name=$('title').textContent){
+function download(text,ext,name=$('title').textContent,version=client.version){
   const a=node('a')
   const url=URL.createObjectURL(new Blob([text],{type:ext.endsWith('txt')?'text/plain':'application/json'}))
-  a.href=url;a.download=name.replace(/[\\/:*?"<>|]/g,'_')+'-FCC-'+client.build+ext
+  a.href=url;a.download=(name+'-FCC-'+version).replace(/[\\/:*?"<>|]/g,'_')+ext
   a.click();setTimeout(()=>URL.revokeObjectURL(url),4000)
 }
 function save(){
@@ -990,6 +1051,9 @@ $('accept').onchange=()=>lock(state.busy)
 $('reset').onclick=()=>{fill();change();notify(tr('已还原导入时的编译设置','Restored the imported settings'))}
 $('tabs').onclick=e=>{if(e.target.dataset.tab)openTab(e.target.dataset.tab)}
 $('physical').onclick=()=>setView('physical')
+const library=blueprintLibrary({api,download})
+$('history').onclick=()=>library.open()
+$('compare').onclick=()=>library.current(state.plan,state.view.layout,state.result,deliverable()?blueprint:null)
 $('graph').onclick=()=>setView('graph')
 $('less').onclick=()=>board.zoom(.8)
 $('more').onclick=()=>board.zoom(1.25)
@@ -1013,9 +1077,11 @@ window.addEventListener('dragover',e=>{e.preventDefault();if(!state.busy)$('drop
 window.addEventListener('dragleave',e=>{if(!e.relatedTarget)$('drop').hidden=true})
 window.addEventListener('drop',e=>{e.preventDefault();$('drop').hidden=true;if(!state.busy)guard(()=>read(e.dataTransfer.files[0]))})
 guard(async()=>{
-  state.cap=await api('hello',{web_version:client.build})
+  state.cap=await api('hello',{web_version:client.build,api:client.api,requires:requiredOps})
   state.session=state.cap.session
   $('backend').textContent=tr('本机服务已连接 · C++ ','Local backend connected · C++ ')+state.cap.version;$('backend').classList.add('live')
-  $('backend').title='FactoryCC '+state.cap.build+'\n'+state.cap.commit
-  await example()
+  $('backend').title='API '+client.api+'\nFactoryCC '+state.cap.build+'\nWeb '+client.build+'\n'+state.cap.commit
+  const saved=/^#history(?:\/([a-f0-9]{32}))?$/.exec(location.hash)
+  if(saved)await library.open(saved[1])
+  else await example()
 })

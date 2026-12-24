@@ -1,5 +1,6 @@
 #pragma once
 #include "search/state.hpp"
+#include "routing/directed_supply.hpp"
 
 namespace physical {
 template<class F>
@@ -178,14 +179,14 @@ struct FluidGraph {
             const auto& users=p.feeds.at(key);
             vector<int> queue{start},members;
             set<int> visited;
-            set<fcc::sharing::Delivery> deliveries;
+            set<fcc::sharing::Claim> deliveries;
             for(size_t i=0;i<queue.size();++i){
                 int at=queue[i];
                 if(!visited.insert(at).second)continue;
                 if(outlets.contains(at))deliveries.insert(fcc::sharing::Delivery{key});
                 for(int next:edges[at])queue.push_back(next);
                 for(int id:loads[at]){
-                    deliveries.insert(users.at(p.owner[id]));
+                    deliveries.insert(s.serving(id,users.at(p.owner[id])));
                     members.push_back(id);
                 }
             }
@@ -199,6 +200,38 @@ struct FluidGraph {
                 result.insert(id);
             }
         }
+        return result;
+    }
+    // Use the same installed contacts as the nominal audit, before its
+    // reporting pass joins weak components. This tests capacity after a
+    // loss. It does not assert proportional pressure at a real machine.
+    map<string,DirectedSupply::Exposure> outages(const Problem& p){
+        struct Medium {
+            DirectedSupply network;
+            map<int,int> boxes;
+            vector<pair<int,int>> edges;
+            int box(int id){
+                auto [it,added]=boxes.emplace(id,int(boxes.size()));
+                if(added)network.add(-1,id,0,0);
+                return it->second;
+            }
+        };
+        map<string,Medium> media;
+        int inlet=-1;
+        for(auto& t:terminals){
+            auto& key=keys[t.node];
+            if(!p.feeds.contains(key)||p.retention.contains(key))continue;
+            auto& m=media[key];
+            int n=m.box(root(t.node));
+            if(t.rate>0)m.network.deposits.push_back({n,t.machine<0?inlet--:t.machine,-1,t.rate});
+            else if(t.rate<0)m.network.draws.push_back({n,t.machine,-1,-t.rate});
+        }
+        for(auto [a,b]:valves)if(auto it=media.find(keys[a]);it!=media.end()){
+            auto& m=it->second;
+            m.edges.emplace_back(m.box(root(a)),m.box(root(b)));
+        }
+        map<string,DirectedSupply::Exposure> result;
+        for(auto& [key,m]:media)result.emplace(key,m.network.hydraulic(m.edges));
         return result;
     }
     // A one-way port may serve several loads. Match only reachable pairs

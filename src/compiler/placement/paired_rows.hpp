@@ -281,7 +281,7 @@ struct PairedRows {
     }
 };
 
-J replayPaired(const Problem& p,const J& placement){
+J replayPaired(const Problem& p,const J& placement,optional<stop_token> observe={}){
     PairedRows rows(p);
     int tier=placement.at("tier"),phase=placement.at("phase");
     bool spaced=placement.value("service_strips",false);
@@ -300,12 +300,12 @@ J replayPaired(const Problem& p,const J& placement){
     RouteFeedback feedback;
     rows.build(tier,phase,0,spaced,prune,t,feedback);
     compactEntry(p,t,&placement);
-    return {{"metrics",check(p,t)},{"layout",materialize(p,t.s,t.wires)}};
+    return {{"metrics",check(p,t,nullptr,nullptr,nullptr,observe)},{"layout",materialize(p,t.s,t.wires)}};
 }
 
 // A belt grade and arm phase are independent trials. Visit the smallest
 // sufficient grades first, even when there is only one trial left.
-void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& result,J& totals,std::stop_token stop){
+void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& result,J& totals,std::stop_token stop,const SearchObserver& observer){
     auto& trace=result.events;
     // The local mixed-belt pattern has fixed mouths on three sides.
     if(!p.perish.empty()||!p.beacons.empty()||!p.reserves.empty()||!p.retention.empty()||p.modules.size()>2)return;
@@ -314,7 +314,17 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
     // Simultaneous arm offsets must never mutate the same route cache.
     array<SearchWork,2> phaseWork;
     for(auto& work:phaseWork)work.channels.work.stop=stop;
-    struct Group {Solution main;vector<Solution> variants;};
+    struct Group {
+        Solution main;
+        vector<Solution> variants;
+        shared_ptr<const fcc::SearchPreview> preview;
+    };
+    // A joint branch only consumes a trial once admitted within this budget.
+    auto publishTrial=[&](const Group* group){
+        observer.update(false);
+        if(group&&group->preview)
+            observer.progress->reviewed(group->main.value.bodyArea,[&]{return group->preview;});
+    };
     vector<Group> local,trees;
     int version=0;
     int maxTier=rows.routed()?rows.inletTier:p.hw.count();
@@ -355,7 +365,8 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
                     if(t.routeLeg)plan["route_leg"]=*t.routeLeg;
                     if(!t.forks.sites.empty())plan["forks"]=t.forks.sites;
                     if(t.powerEntry)plan["power_entry"]=*t.powerEntry;
-                    return Group{{t.value,move(metrics),move(plan),layoutIdentity(p,t)},move(variants)};
+                    auto view=observer.watching()?SearchObserver::snapshot(p,t,metrics):nullptr;
+                    return Group{{t.value,move(metrics),move(plan),layoutIdentity(p,t)},move(variants),move(view)};
                 };
                 auto standard=candidate(trial,options),joint=splits.points.empty()?nullopt:candidate(splits.take(),splits);
                 if(!standard)standard=exchange(joint,nullopt);
@@ -371,6 +382,7 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
             return Attempt{move(e),{},{}};
         };
         auto publish=[&](Attempt r){
+            publishTrial(r.feasible?&*r.feasible:nullptr);
             if(r.feasible)local.push_back(move(*r.feasible));
             if(r.tree)trees.push_back(move(*r.tree));
             trace.push_back(move(r.event));
@@ -411,6 +423,7 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
     // ordinary arrangement available when a straighter trunk costs more.
     for(auto& t:trees){
         if(version==cfg.passes){complete=false;break;}
+        publishTrial(&t);
         t.main.metrics["version"]=++version;
         auto e=t.main.metrics;e["phase"]="screened";e["request"]="joint takeoffs";
         trace.push_back(move(e));
@@ -431,7 +444,9 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
     if(!ready)summary["pending"]="paired rows";
     trace.push_back(move(summary));
     if(!ready)return;
-    for(auto& [candidate,variants]:local){
+    for(auto& group:local){
+        auto& candidate=group.main;
+        auto& variants=group.variants;
         for(auto& v:variants){
             v.metrics["version"]=candidate.metrics.at("version");
             result.closed.push_back(move(v));

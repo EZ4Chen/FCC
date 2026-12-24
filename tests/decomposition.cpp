@@ -2,6 +2,9 @@
 #include "placement/transport.hpp"
 #include "routing/supply_order.hpp"
 #include "routing/supply_groups.hpp"
+#include "routing/supply_plan.hpp"
+#include "routing/lane_use.hpp"
+#include "routing/directed_supply.hpp"
 #include "search/combinations.hpp"
 #include "search/domain.hpp"
 #include "search/permutation.hpp"
@@ -12,6 +15,190 @@ namespace {
 using namespace physical;
 void check(bool value,const char* reason){
     if(!value)throw std::runtime_error(reason);
+}
+void laneUse(){
+    SharedBelts ledger;
+    auto left=LaneUse::pair(3,4,2,1),right=LaneUse::pair(4,3,2,3);
+    check(ledger.bind(9,"a",left,false)&&!ledger.open.empty(),"logical passage missing");
+    check(!ledger.bind(9,"b",LaneUse::pair(4,3,2,1),true)&&!ledger.bind(9,"a",right,true),
+          "same lane or material claimed twice");
+    check(ledger.bind(9,"b",right,true)&&ledger.shared==1&&ledger.open.empty(),"double priced belt");
+    check(!ledger.bind(9,"c",left,true)&&LaneUse::capacity(15,2)==15&&LaneUse::capacity(15,1)==7.5,
+          "lane identity or item-specific stack lost");
+    check(LaneUse::stock(1,4,true)==16&&LaneUse::stock(2,1,false)==6,"stock thresholds ignored lane stacks");
+}
+void reachability(){
+    DirectedSupply g;
+    g.add(-1,10,7,0);
+    g.add(0,12,7,1);
+    g.add(1,16,7,3);
+    g.add(2,18,7,5);
+    g.add(0,22,7,2);
+    g.deposits={{0,3,101,1},{0,3,102,1},{2,4,103,2}};
+    g.draws={{1,5,104,1},{3,6,105,2},{4,7,106,1}};
+    std::vector<double> work;
+    check(g.travel(0,3)==5&&g.travel(2,1)<0&&g.travel(1,4)<0&&g.travel(0,4)==2,"direction or split lost");
+    auto loss=g.outage();
+    check(g.unmet(1.,-9,work)==0&&loss.source==3&&loss.lost==1,"downstream injection paid for upstream draw");
+    g.stops[1].overflow=true;
+    check(g.unprimed()==.25&&g.outage().lost==1,"open priority ignored the downstream deposit or changed steady reach");
+    g.stops[1].overflow=false;
+    g.stops[3].capacity=.75;
+    check(g.unmet(1.,-9,work)==1.25,"oversubscribed lane");
+    g.deposits[2].node=0;
+    g.stops[3].capacity=7;
+    check(g.outage().lost==0,"independent source at common fork lost reach");
+    DirectedSupply branch;
+    branch.add(-1,14,4,0);
+    branch.deposits={{0,8,13,4}};
+    branch.draws={{0,9,15,4}};
+    g.append(branch);
+    check(g.outage().source==8&&g.outage().fraction==.25&&g.travel(0,5)<0,
+          "independent production regions shared an imaginary path");
+}
+void creditInTransit(){
+    DirectedSupply g;
+    g.add(-1,10,5,0);g.add(0,11,5,1);g.add(1,12,5,8);g.add(0,13,5,90);
+    g.deposits={{0,4,20,4},{1,5,21,1}};
+    g.draws={{2,6,22,1.5},{3,7,23,3.5}};
+    check(g.outstanding({20,21},{22})==12&&g.outstanding({11},{22})==10.5,
+          "overlapping deposits credited twice or missing sensor delay");
+    check(g.outstanding({11},{23})==0&&g.outstanding({},{22})==0,"credit crossed a fork or a local withdrawal");
+    check(g.creditLimit(1,7,10.5)==91&&g.creditLimit(1,7,0)==14,"credit clear inside the fill wave");
+}
+void directedMedia(){
+    DirectedSupply pipes;
+    for(int i=0;i<3;++i)pipes.add(-1,i,0,0);
+    pipes.deposits={{0,1,-1,5},{1,2,-1,5}};
+    pipes.draws={{1,3,-1,4},{2,4,-1,6}};
+    check(pipes.hydraulic({{0,2},{1,2}}).lost==2,"upstream one-way cut supplied the wrong sink");
+    check(pipes.hydraulic({{0,2},{1,2},{2,1}}).lost==0,"converging fluid supplies lost a route");
+    using J=nlohmann::json;
+    J ir={{"signals","strong"},{"nets",{{"fuel",{{"demand",0}}},{"x",{{"demand",1}}},{"y",{{"demand",1}}}}}};
+    for(auto key:{"x","y"})ir["modules"].push_back({{"ports",J::array({{{"side","out"},{"net",key}}})},
+                                                   {"fuel",{{"net","fuel"}}}});
+    fcc::sharing::Destinations routes;
+    auto result=fcc::sharing::feeds(ir,{},routes);
+    check(result.at("fuel").at(0).declared==fcc::sharing::Delivery{"x"}&&result.at("fuel").at(1).declared==fcc::sharing::Delivery{"y"},
+          "fuel disappeared when only the products were exported");
+}
+void physicalDeliveries(){
+    using namespace fcc::sharing;
+    using J=nlohmann::json;
+    J ir={{"signals","strong"}};
+    auto add=[&](const char* input,const char* output){
+        ir["modules"].push_back({{"ports",J::array({{{"side","in"},{"net",input}},{{"side","out"},{"net",output}}})}});
+        ir["nets"][input]["demand"]=0;
+        ir["nets"][output]["demand"]=1;
+    };
+    add("base","part");add("part","unit");add("unit","x");add("unit","y");
+    Destinations g;
+    auto users=feeds(ir,{},g);
+    check(users.at("base").at(0).declared==Delivery{"x","y"},"row lost potential customers before routing");
+    std::vector<int> owner{0,0,1,1,2,3};
+    std::vector<Destinations::Leg> legs{{"part",{0},{2}},{"part",{1},{3}},{"unit",{2},{4}},{"unit",{3},{5}}};
+    auto bound=g.bind(owner,legs);
+    check(bound==Consumers{{0,{"x"}},{1,{"y"}},{2,{"x"}},{3,{"y"}}},"physical partition did not propagate upstream");
+    auto x=Claim({"x","y"},bound,0);
+    check(x!=Claim{"x"}&&x==Claim({"x","y"},bound,2)&&x!=Claim({"x","y"},bound,1),
+          "narrowing a route merged previously distinct pickup credits");
+    legs.push_back({"part",{0},{3}});
+    check(!g.bind(owner,legs).contains(0),"one producer serving both deliveries lost a customer");
+    legs[2].to.insert(5);legs[3].to.insert(4);
+    check(g.bind(owner,legs).empty(),"common stream declared independent");
+    legs.resize(2);
+    Destinations::Stream stream{legs,"unit"};
+    stream.put(2);stream.take(4);stream.put(3);stream.take(5);
+    check(g.bind(owner,legs)==Consumers{{1,{"y"}},{3,{"y"}}},
+          "downstream deposit was credited with a customer upstream");
+}
+void complementaryWork(){
+    using namespace fcc::sharing;
+    using J=nlohmann::json;
+    J ir={{"signals","strong"}};
+    for(auto k:{"ore","plate","spring","product"})ir["nets"][k]["demand"]=int(std::string(k)=="product");
+    for(auto [product,n]:{std::pair{"spring",1},{"plate",1},{"spring",2}})
+        ir["modules"].push_back({{"ports",J::array({{{"side","in"},{"net","ore"},{"amount",n}},
+                                                     {{"side","out"},{"net",product},{"amount",n}}})}});
+    ir["modules"].push_back({{"ports",J::array({{{"side","in"},{"net","plate"}},{{"side","in"},{"net","spring"}},
+                                                 {{"side","out"},{"net","product"}}})}});
+    Destinations routes;
+    auto claims=feeds(ir,{},routes).at("ore");
+    check(claims.at(0).declared==claims.at(1).declared&&claims.at(0)!=claims.at(1),
+          "complementary inputs to a single delivery shared credit");
+    check(claims.at(0)==claims.at(2),"equivalent rows split by batch size");
+    SupplyCuts cuts;
+    cuts.inject();
+    auto a=cuts.draw(claims.at(0));
+    check(a==cuts.draw(claims.at(2)),"one common supply cut was fragmented");
+    cuts.inject();cuts.inject();
+    auto b=cuts.draw(claims.at(2));
+    check(a!=b&&a.work()==b.work(),"new injection did not separate the withdrawal accounts");
+    check(Claim(claims.at(0),{},0)!=Claim(claims.at(1),{},1),"physical binding erased conversion");
+    ir["signals"]="auto";
+    check(!feeds(ir,{},routes).contains("ore"),"strong-only obligation escaped control mode");
+}
+void demandGroups(){
+    SupplyPlan p;
+    p.add({"a"},{7,0,2,3,.25,.5});
+    p.add({"a"},{8,1,3,4,.75,.75});
+    p.add({"b"},{9,1,3,5,1.,2.});
+    auto& a=p.demands.at({"a"});
+    check(p.demands.size()==2&&a.rate==1&&a.peak==1.25&&p.total==2,"delivery grouping changed demand");
+    check(a.withdrawals.size()==2&&a.withdrawals[1].bank==p.demands.at({"b"}).withdrawals[0].bank,
+          "controller identity depends on the physical group");
+    check(p.legs().empty(),"shared station cut in half");
+}
+void supplyTopology(){
+    SupplyPlan p;
+    for(int k=0;k<4;++k)p.sources.push_back({k,k/2,k,.5});
+    p.add({"a"},{4,2,10,4,.25,.5});
+    p.add({"a"},{5,3,11,5,.75,.75});
+    p.add({"b"},{6,4,12,6,1,2});
+    auto cut=p.independent();
+    check(cut.size()==2&&cut[0].from==std::vector<int>{0}&&cut[0].to==std::vector<int>({10,11})&&
+          cut[1].from==std::vector<int>{1}&&cut[1].rate==1,"independent delivery support");
+    p.sources[1].station=1;
+    check(p.independent().empty()&&p.legs().size()==2,"rounded a fractional source or lost the trunk");
+    const std::vector<int> order{0,1,10,11,12};
+    check(p.control(order,{{10,11}},"strong").rule==Distribution::Balanced&&
+          !p.balanced(order,{{10}})&&!p.balanced({0,10,1,11,12},{{10,11}}),"splitter proof ignored a cut");
+    for(auto& [_,g]:p.demands)for(auto& w:g.withdrawals)w.peak=w.rate;
+    check(!DeliveryLimit{1,1}.needsClock()&&DeliveryLimit{1,1.1}.needsClock(),"incorrect rate ceiling");
+    check(p.control(order,{},"strong").meter.size()==2&&p.control(order,{},"auto").meter.size()==1&&
+          p.control(order,{},"minimal").meter.empty(),"peak rate used as a shortage proof");
+    p.demands.at({"b"}).rate+=.1;
+    p.total+=.1;
+    check(!p.balanced(order,{{10,11}}),"unequal demands claimed an even fork");
+    p.total+=.01;
+    check(p.legs().empty(),"ignored residual obligation");
+    SupplyPlan cascade;
+    cascade.add({"z"},{1,0,5,0,.4,.4});
+    cascade.add({"y"},{2,0,6,1,.2,.2});
+    cascade.add({"x"},{3,1,7,2,.2,.2});
+    auto tree=cascade.binary({6,7,5});
+    check(tree.size()==3&&tree.front().to.front()==5&&cascade.balanced({5,6,7},{{5},{6}}),
+          "lost multi-stage split");
+    SupplyPlan multi;
+    std::vector<int> order4{10,11,12,13};
+    for(int id:order4)multi.add({std::to_string(id)},{id,0,id,id,.25,.25});
+    auto split=SupplyPlan::regions(multi.binary(order4));
+    check(split==SupplyPlan::Regions{{10,11},{10},{12}}&&multi.balanced(order4,split),
+          "both children must be free to split");
+    check(!multi.balanced(order4,{{10,11},{11,12},{12}})&&
+          !multi.balanced(order4,{{10},{11},{12}}),"crossed or unequal takeoff was a proof");
+    SupplyPlan many;
+    std::vector<int> serial;
+    for(int i=0;i<20;++i){
+        serial.push_back(i);
+        many.add({std::to_string(i)},{i,0,i,i,.05,.05});
+    }
+    auto groups=many.binary(serial);
+    auto coarse=SupplyPlan::regions(groups,1),fine=SupplyPlan::regions(groups);
+    serial.clear();
+    for(auto& g:groups)serial.insert(serial.end(),g.to.begin(),g.to.end());
+    check(coarse.size()==1&&fine.size()==3&&fine.front().size()==10&&many.equalCuts(serial,fine)&&!many.balanced(serial,fine)&&
+          many.control(serial,fine,"strong").meter.size()==20,"regional takeoffs erased the remaining contracts");
 }
 void pricedFlow(){
     // A greedy first contact at cost one would leave a cost-ten leg.
@@ -388,6 +575,14 @@ void resumedCapacity(){
 }
 }
 int main(){
+    laneUse();
+    reachability();
+    creditInTransit();
+    directedMedia();
+    physicalDeliveries();
+    complementaryWork();
+    demandGroups();
+    supplyTopology();
     pricedFlow();
     balancedRegions();
     proposalStream();

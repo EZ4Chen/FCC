@@ -1,6 +1,7 @@
 #pragma once
 #include "search/permutation.hpp"
 #include "placement/mapping.hpp"
+#include "routing/supply_order.hpp"
 
 namespace physical {
 
@@ -220,7 +221,8 @@ public:
         }
         return clamp(int(ceil(demand/sqrt(double(m.banks.size()))))-1,0,rules.reach);
     }
-    explicit Floorplanner(const Mapping& mapping,int gap=0):m(mapping),count(int(mapping.banks.size())),
+    explicit Floorplanner(const Mapping& mapping,int gap=0,const InternalStations& internal={},bool byDelivery=false):
+        m(mapping),count(int(mapping.banks.size())),
         xy(count),wh(count),latest(count),front(count),target(0),ratio(1.){
         vector<int> coefficient(count);
         centers.resize(count);
@@ -250,6 +252,8 @@ public:
             clearance.push_back(pad);
         }
         map<string,set<int>> adj;
+        map<pair<string,fcc::sharing::Claim>,set<int>> services;
+        vector<int> stationBanks;
         map<pair<string,int>,set<int>> withdrawals;
         map<string,int> inlets,outlets;
         set<string> fluids;
@@ -266,13 +270,33 @@ public:
             }
         }
         for(int i=0;i<count;i++)for(auto& t:m.banks[i].tracks){
-            adj[t.key].insert(i);
+            if(!internal.empty())stationBanks.push_back(i);
+            if(!internal.contains(t.key))adj[t.key].insert(i);
+            if(byDelivery&&t.dir>=0&&m.p.feeds.contains(t.key)&&!internal.contains(t.key)){
+                auto& users=m.p.feeds.at(t.key);
+                for(auto& u:t.taps)if(u.amount<0&&u.machine>=0){
+                    auto it=users.find(m.p.owner.at(u.machine));
+                    if(it!=users.end())services[{t.key,it->second}].insert(i);
+                }
+            }
             if(t.inletGroup>=0&&m.feeds.stations.contains(t.key))
                 withdrawals[{t.key,t.inletGroup}].insert(i);
             if(t.dir<0)fluids.insert(t.key);
             else if(t.separateInlet&&t.rate()<0)++inlets[t.key];
             else if(t.separateOutlet)++outlets[t.key];
         }
+        // Price the actual connected sets of a proposed supply cut. There
+        // is no transport edge between independent deliveries.
+        for(auto& [_,groups]:internal)for(auto& group:groups){
+            set<int> banks;
+            for(int id:group)banks.insert(stationBanks.at(id));
+            if(banks.size()>1)nets.push_back({{banks.begin(),banks.end()},0});
+        }
+        // A narrow envelope around the common trunk can still hide
+        // long detours inside each delivery. Charge each distinct
+        // downstream span once in the service-aware packing proposal.
+        for(auto& [key,banks]:services)if(banks.size()>1&&banks!=adj.at(key.first))
+            nets.push_back({{banks.begin(),banks.end()},0});
         // Keep the material together at the edge and group the consumers
         // of each individual inlet, including machines fed from two belts.
         for(auto& [port,groups]:withdrawals)

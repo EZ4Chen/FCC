@@ -1,4 +1,5 @@
 local pipeline=require("scripts.pipeline")
+local Construction=require("scripts.construction")
 local Hardware={}
 function Hardware.scan(c)
   local items,reach={}, {}
@@ -6,8 +7,12 @@ function Hardware.scan(c)
   local qualities=c.qualities
   -- Each variant carries measured values, not a vanilla quality multiplier.
   local function put(p,kind,d,measure)
+    -- Loaders belong to the test rig. Logistics robots are supplied as
+    -- items to a roboport. All other selected entities enter the blueprint.
+    if kind~="loader" and kind~="logistic-robot" and p.has_flag("not-blueprintable") then return end
     d.kind=kind
     d.size={p.tile_width,p.tile_height}
+    d.worlds=Construction.worlds(p.surface_conditions)
     if measure then
       for k,v in pairs(measure("normal")) do d[k]=v end
       if #qualities>1 then
@@ -77,8 +82,12 @@ function Hardware.scan(c)
         end
       elseif k=='decider-combinator' or k=='arithmetic-combinator' or k=='constant-combinator' then
         local source=p.electric_energy_source_prototype
-        put(p,k,{wire=p.get_max_circuit_wire_distance('normal'),
-          watts=source and (p.get_max_energy_usage('normal')+source.drain)*60 or 0})
+        local device={wire=p.get_max_circuit_wire_distance('normal'),
+          watts=source and (p.get_max_energy_usage('normal')+source.drain)*60 or 0}
+        if k=='constant-combinator' then
+          device.constant_signals=prototypes.mod_data["factorycc-constant-signals"].data[name]==true
+        end
+        put(p,k,device)
       elseif k=='lightning-attractor' then
         put(p,k,{},function(q) return {radius=p.get_attraction_range_elongation(q)} end)
       elseif k=='heat-pipe' and p.heat_buffer_prototype then
@@ -164,30 +173,12 @@ local function bob_vectors(force,p)
     diagonal=known('bob-more-inserters-1'),free=known('bob-more-inserters-2'),offset=known('bob-near-inserters')}
 end
 
-function Hardware.project(c,force)
-  local known,available,locked={}, {}, {}
-  for id,r in pairs(c.recipes) do
-    local live=force.recipes[id]
-    if live and not r.hidden then
-      for _,product in pairs(r.products) do
-        if product.type=="item" then
-          known[product.name]=true
-          if live.enabled then available[product.name]=true end
-        end
-      end
-    end
-  end
-  for name,e in pairs(c.entities) do
-    for _,stack in pairs(e.placing or {}) do
-      if available[stack.name] then locked[name]=nil break end
-      if known[stack.name] then locked[name]=true end
-    end
-  end
-  local items,marker={},false
+function Hardware.project(c,force,access,locked)
+  local items={}
   local grades={}
   for i=2,#c.qualities do
     local q=c.qualities[i]
-    if force.is_quality_unlocked(q) then grades[#grades+1]=q end
+    if access.qualities[q] then grades[#grades+1]=q end
   end
   for name,base in pairs(c.hardware.items) do
     local v={}
@@ -204,11 +195,8 @@ function Hardware.project(c,force)
       end
       -- Being writable alone grants no adjustable positions.
       if p.allow_custom_vectors and script.active_mods.bobinserters then v.vectors=bob_vectors(force,p) end
-    elseif v.kind=="constant-combinator" and not v.locked and v.size[1]==1 and v.size[2]==1 then marker=true end
+    end
     items[name]=v
-  end
-  for _,v in pairs(items) do
-    if v.kind=="belt" then v.open_inlet=not marker or not v.tunnel or locked[v.tunnel] end
   end
   return {schema='factorycc.hardware.v1',mods=script.active_mods,items=items,circuit_reach=c.hardware.reach,
     home=c.home,worlds=c.worlds,belt_stack_limit=1+force.belt_stack_size_bonus,locked=locked}

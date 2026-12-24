@@ -10,10 +10,11 @@ inline void to_json(J& j,const ForkSite& v){
     if(v.release>=0)j["release"]=v.release;
     if(v.together>1)j["together"]=v.together;
     if(v.closeEdge)j["close_edge"]=true;
+    if(v.count>1)j["count"]=v.count;
 }
 inline void from_json(const J& j,ForkSite& v){
     v={j.at("track"),{j.at("x"),j.at("y")},j.at("dir"),j.at("side"),j.at("reverse"),j.value("release",-1),
-       j.value("together",1),j.value("close_edge",false)};
+       j.value("together",1),j.value("close_edge",false),j.value("count",1)};
     require(j==J(v)&&v.together>=1&&(!v.closeEdge||v.together>1)&&v.dir>=0&&v.dir<4&&(v.side==-1||v.side==1),"invalid splitter site");
 }
 struct SupplyCut {
@@ -39,12 +40,9 @@ inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
            p.hw.belts.at(c.tier).splitter.empty())continue;
         if(ranges::any_of(c.tracks,[&](int id){
             auto& t=s.tracks[id];
-            return t.mate>=0||t.ordered||t.sortedStart()||t.intakeOrder||
+            return (t.mate>=0&&id!=c.tracks.back())||t.ordered||t.sortedStart()||t.intakeOrder||
                    ranges::any_of(t.taps,[](auto& u){return u.machine<0;});
         }))continue;
-        // A frozen window reprices the withdrawal side only. Internal
-        // injections and their arm loads are negotiated before routing.
-        if(!c.path.empty()&&(!c.input||ranges::any_of(c.tracks,[&](int id){return s.tracks[id].rate()>0;})))continue;
         map<Point,int> index;
         vector<int> cost{0};
         for(int k:c.path){
@@ -52,12 +50,12 @@ inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
             cost.push_back(cost.back()+p.hw.prices.at(a.name));
         }
         map<int,const Asset*> takeoffs;
-        for(auto& b:c.branches)takeoffs[b.track]=&s.assets[b.splitter];
+        for(auto& b:c.branches)for(int id:c.stations(b))takeoffs[id]=&s.assets[b.splitter];
         for(int j=0;j+1<int(c.tracks.size())+int(c.through);++j){
             int id=c.tracks[j];
             if(takeoffs.contains(id))continue;
             auto& t=s.tracks[id];
-            if((!c.input&&!j)||!t.enterOnTap||!ranges::all_of(t.taps,[](auto& u){return u.amount<0;}))continue;
+            if(t.mate>=0||(!c.input&&!j)||!t.enterOnTap||!ranges::all_of(t.taps,[](auto& u){return u.amount<0;}))continue;
             SupplyCut v{ci,id};
             v.a=c.inlet();v.heading=c.inward;
             if(j){
@@ -85,8 +83,13 @@ inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
                 cuts.push_back(v);
                 continue;
             }
+            // Reopen the routed interval only, preserving every injection,
+            // inlet mouth and tunnel pair outside it. An internal trunk can
+            // start on a deposit, with no two-tile boundary prefix.
+            if(!index.contains(v.a)||!index.contains(v.b)||t.underArms)continue;
             v.begin=index.at(v.a);v.end=index.at(v.b)+1;
-            require(v.begin>=2&&v.begin<v.end,"supply cut is not on the trunk");
+            if(v.begin<(c.input?2:0)||v.begin>=v.end||
+               s.assets[c.path[v.begin]].kind==2||s.assets[c.path[v.end-1]].kind==1)continue;
             int width=distance(t.taps.front().p,t.taps.back().p)+1;
             int keep=10*distance(v.a,v.b)/max(10,p.hw.channels.reach+1);
             v.potential=cost[v.end]-cost[v.begin]-
@@ -267,7 +270,7 @@ struct ForkGeometry {
     }
     // Orientations, row endpoints and real obstacles all affect the
     // best splitter position. Reverse labels score all sites in one pass.
-    vector<pair<int,ForkSite>> proposals()const{
+    vector<pair<int,ForkSite>> proposals(bool divides=false,bool continues=false)const{
         int tier=s.circuits[cut.circuit].tier;
         array<Request,3> goals{{{-1,0,fixed.index(cut.a),(cut.heading+2)%4,tier,p.hw.count(),-1,0,0},
                                 {-1,0,fixed.index(cut.b),cut.exit,tier,p.hw.count(),-1,0,0},
@@ -281,6 +284,9 @@ struct ForkGeometry {
             for(int d=0;d<4;d++)for(int side:{-1,1}){
                 ForkSite v{cut.track,{x,y},d,side,backward,release};
                 if(!fits(v))continue;
+                // The terminal can be an outlet tile only if no child
+                // junction still has to be connected on that side.
+                if((divides&&v.takeoff()==head)||(continues&&v.onward()==cut.b))continue;
                 int u=cost(0,v.input(),(d+2)%4),a=cost(1,v.onward(),d),b=cost(2,v.takeoff(),d);
                 if(max({u,a,b})>=guide::unreachable)continue;
                 best.emplace_back(u+a+b,v);
@@ -292,18 +298,39 @@ struct ForkGeometry {
     }
 };
 
+inline SupplyCut leafCut(const vector<SupplyCut>& cuts,int id,int count){
+    auto first=ranges::find(cuts,id,&SupplyCut::track);
+    if(count<1||cuts.end()-first<count)throw Blocked("invalid supply leaf");
+    auto result=*first;
+    for(int i=1;i<count;++i){
+        if(first[i].circuit!=result.circuit||first[i].track!=result.next)throw Blocked("disconnected supply leaf");
+        result.b=first[i].b;result.next=first[i].next;result.exit=first[i].exit;
+    }
+    return result;
+}
 inline void reserveBranches(const Problem& p,FactoryState& s,Board& b,const SupplyBranches& sites,ExitConflicts& conflicts){
     set<int> leaves;
     auto cuts=supplyCuts(p,s);
-    for(auto& [id,site]:sites){
-        if(id!=site.track||ranges::find(cuts,id,&SupplyCut::track)==cuts.end())throw Blocked("invalid supply leaf");
-        leaves.insert(id);
-        s.tracks.at(id).leaveOnTap=false;
+    size_t assigned=0;
+    for(auto& c:s.circuits){
+        SupplyPlan::Regions spans;
+        for(int id:c.tracks)for(auto& [_,site]:forksAt(sites,id)){
+            leafCut(cuts,id,site.count);
+            auto span=c.stations({id,-1,{},site.count});
+            leaves.insert(span.back());
+            s.tracks.at(span.back()).leaveOnTap=false;
+            spans.push_back(move(span));
+        }
+        if(!spans.empty()&&SupplyPlan::intervals(c.tracks,spans,c.through).size()!=spans.size())
+            throw Blocked("crossing supply branches");
+        assigned+=spans.size();
     }
+    if(assigned!=sites.size())throw Blocked("unknown supply station");
     b.reserve(p,s,&conflicts,leaves);
     if(conflicts.pendingOutlets())return;
-    for(auto& cut:supplyCuts(p,s))if(auto it=sites.find(cut.track);it!=sites.end()){
-        auto& v=it->second;
+    cuts=supplyCuts(p,s);
+    for(auto& [_,v]:sites){
+        auto cut=leafCut(cuts,v.track,v.count);
         auto& t=s.tracks[cut.track];
         if(!ForkGeometry{p,s,b,cut,t.start(),t.heading()}.fits(v))throw Blocked("splitter footprint",t.group,t.key);
         for(auto q:{v.trunk,v.leaf(),v.input(),v.onward(),v.takeoff()})b.wall[b.index(q)]=1;
@@ -328,7 +355,7 @@ struct BranchWindow:FrozenWindow {
     // Negotiate three new connections and at most one displaced leg.
     // Unchanged belts, pipes, labels and underground resources stay locked.
     void apply(const ForkSite& v,FactoryState& next,Routing& routing,ChannelWork* work)const{
-        if(!geometry().fits(v))throw Blocked("splitter footprint");
+        if(v.count!=1||!geometry().fits(v))throw Blocked("splitter footprint");
         auto wall=fixed.wall;
         for(auto q:{v.trunk,v.leaf(),v.input(),v.onward(),v.takeoff()})wall[fixed.index(q)]=1;
         int grade=s.circuits[cut.circuit].tier;

@@ -116,7 +116,8 @@ struct Allocation {
             auto selection=fcc::economy::select(pool.options);
             auto [island,chosen]=points[pool.ids[selection.winner]];
             auto loss=[&](const Solution& s){
-                return Loss{selection.balance.rank(s.value.bodyArea,s.value.effort,cfg.shapeLoss(s.metrics)),
+                return Loss{selection.balance.rank(s.value.bodyArea,s.value.effort,cfg.shapeLoss(s.metrics),
+                                                   fcc::economy::holding(s.metrics),fcc::economy::exposure(s.metrics)),
                             cfg.candidate(s.value,s.metrics).tieBreak()};
             };
             // A new ideal can move every relative score. Reprice the

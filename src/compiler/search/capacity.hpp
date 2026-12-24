@@ -18,9 +18,9 @@ optional<J> quotaDeficit(const Problem& p){
         if(m.crafts>=m.count*(minimum-eps))continue;
         double wire=min(m.wire,p.hw.arithmeticWire);
         double nearest=(min(m.dimensions.x,m.dimensions.y)+1)*.5;
-        if(!m.finished||p.hw.markerWire<=0||wire+eps<nearest)
+        if(!m.finished||p.hw.constantWire<=0||wire+eps<nearest)
             return J{{"module",m.key},{"machine",m.name},{"completion",m.finished},
-                     {"marker_wire",p.hw.markerWire},{"wire",wire},{"minimum_wire",nearest}};
+                     {"constant_wire",p.hw.constantWire},{"wire",wire},{"minimum_wire",nearest}};
     }
     return {};
 }
