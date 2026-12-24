@@ -58,6 +58,52 @@ inline SupplyGroups deliveryGroups(const std::vector<int>& ids,Rate rate,Distanc
     return result;
 }
 
+// Match whole sources to the existing delivery areas. Each equal-rate
+// class has integer quotas, so min-cost flow with unit supplies assigns
+// one entire station at a time. Other rates (including tails) keep their
+// own quotas. A candidate still has to pass the inventory and route checks.
+template<class Rate,class Distance>
+inline SupplyGroups nearbySuppliers(const SupplyGroups& current,Rate rate,Distance reach){
+    struct Lots {std::vector<int> ids;std::map<int,int> quota;};
+    std::map<double,Lots> lots;
+    SupplyGroups sinks(current.size());
+    for(int j=0;j<int(current.size());++j){
+        for(int id:current[j]){
+            double q=rate(id);
+            if(q>0){
+                auto& bin=lots[q];
+                bin.ids.push_back(id);
+                ++bin.quota[j];
+            }else if(q<0)sinks[j].push_back(id);
+            else return {};
+        }
+        if(sinks[j].empty())return {};
+    }
+    auto result=sinks;
+    for(auto& [_,bin]:lots){
+        if(bin.quota.size()==1){
+            auto& fixed=result[bin.quota.begin()->first];
+            fixed.insert(fixed.end(),bin.ids.begin(),bin.ids.end());
+            continue;
+        }
+        std::vector<int> area;
+        std::vector<double> counts;
+        for(auto [j,n]:bin.quota){area.push_back(j);counts.push_back(n);}
+        auto price=[&](int i,int j){
+            int cost=INT_MAX;
+            for(int id:sinks[area[j]])cost=std::min(cost,reach(bin.ids[i],id));
+            return cost;
+        };
+        auto assignment=nearbyDeliveries(std::vector<double>(bin.ids.size(),1),counts,price,0.);
+        if(assignment.size()!=bin.ids.size())return {};
+        for(auto [i,j,q]:assignment){
+            if(q!=1)return {};
+            result[area[j]].push_back(bin.ids[i]);
+        }
+    }
+    return result;
+}
+
 // The cheapest supplier-to-customer matching need not give the shortest
 // belt. Reopen a pair of equally loaded stations using the incident legs of
 // the actual traversal. This price only chooses a neighbour to propose.

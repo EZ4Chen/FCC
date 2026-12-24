@@ -272,7 +272,7 @@ inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expe
 // chain, branch and bus choices remain available to the physical search.
 inline void proposeGroups(const Problem& p,const FactoryState& s,const InternalStations& selected,SupplyChoices& choices){
     InternalStations paths;
-    for(auto& c:s.circuits)if(!c.fluid&&!c.input&&!c.output&&!selected.contains(c.key))
+    for(auto& c:s.circuits)if(!c.fluid&&!c.input&&!c.output)
         paths[c.key].push_back(c.tracks);
     for(auto& [key,current]:paths){
         auto parent=membership(current);
@@ -301,6 +301,12 @@ inline void proposeGroups(const Problem& p,const FactoryState& s,const InternalS
         size_t sources=ranges::count_if(ids,[&](int id){return rate(id)>0;});
         size_t sinks=ids.size()-sources;
         if(sources<2||sinks<2)continue;
+        if(selected.contains(key)){
+            // A dedicated partition fixes the claims, not the positions
+            // of interchangeable whole sources. Keep its parent intact.
+            if(sources<=page/sinks)offer(nearbySuppliers(parent,rate,reach));
+            continue;
+        }
         if(p.feeds.contains(key)){
             auto plan=withdrawalPlan(p,s,Circuit{key,false,0,ids,0.,0.});
             SupplyGroups byGoal;

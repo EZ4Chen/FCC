@@ -213,6 +213,11 @@ void fractionalSupply(const J& hw){
         plan.add({"second"},{4,4,4,4,1.5,1.5});
         ensure(nearly(produced,2.5)&&plan.independent().size()==(separate?2:0),
                "lost a feasible whole-machine supply cut or changed total production");
+        plan.demands.clear();
+        plan.total=0;
+        plan.add({"first"},{3,3,3,3,1.5,1.5});
+        plan.add({"second"},{4,4,4,4,1,1});
+        ensure(plan.independent().size()==(separate?2:0),"goal order forced a fractional split");
     };
     check(false);
     check(true);

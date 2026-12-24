@@ -2046,7 +2046,6 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                     // with absolute splitter sites needs a fresh placement.
                     packed=shrinking=true;
                     rebuild=!d.supplyForks.empty();
-                    if(rebuild){d.external.clear();d.internal.clear();}
                     pending="close interior gap";
                 }
             }
@@ -2544,8 +2543,9 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             if(opened>=0)event["moved"]=opened;
             if(packed||opened>=0)RoutePressure::rebind(d,m,edits);
             if(local&&!pressure.edit(d,m,edits,relocate))throw Blocked("no local move");
-            if(init||reorder){d.external.clear();d.internal.clear();}
             if(init){
+                d.external.clear();
+                d.internal.clear();
                 if(request&&!request->dedicated.empty()&&start==Start::Remap){
                     d.internal=projectSupply(m,request->dedicated);
                     event["delivery_cuts"]=d.internal.size();
@@ -2568,7 +2568,11 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 // A fresh, topology-neutral start counts the shared
                 // material edge once until its policy is bound.
                 bool service=p.competingItems&&(start==Start::Remap||!d.internal.empty());
-                Floorplanner place(m,gap,d.internal,service);
+                // Explore the bank envelope first. A retry of this mapping
+                // prices actual taps, including turns of square banks.
+                bool priceTaps=cfg.feedback&&starts>1&&!d.internal.empty();
+                Floorplanner place(m,gap,d.internal,service,priceTaps);
+                if(priceTaps)event["delivery_pins"]=true;
                 if(gap){
                     budget=min(gridLimit,budget+int(footprint(gap))-cells);
                     event["routing_gap"]=gap;

@@ -1,6 +1,7 @@
 #pragma once
 #include <fcc/model/sharing.hpp>
 #include <fcc/model/rates.hpp>
+#include <queue>
 #include <vector>
 
 namespace physical {
@@ -78,9 +79,11 @@ struct SupplyPlan {
         if(!same(sum,total))return {};
         return result;
     }
-    // One constructive support of the transportation problem. Never
-    // round a fractional supplier up to a whole station. An empty result
-    // says nothing about other permutations or other partitions.
+    // Prefer contiguous cuts within existing rows. If one would split a
+    // station, allocate whole lots to the largest residual demand instead.
+    // This is exact for identical full lots plus a single partial lot:
+    // while a full lot remains at least one residual must accommodate it.
+    // For heterogeneous sources a miss is not a proof of infeasibility.
     Routes independent()const{
         auto routes=legs();
         if(routes.empty())return {};
@@ -96,7 +99,25 @@ struct SupplyPlan {
                 sum+=it->second;
                 leg.from.push_back(it++->first);
             }
-            if(!same(sum,leg.rate))return {};
+            if(!same(sum,leg.rate)){
+                std::priority_queue<std::pair<double,size_t>> demand;
+                for(size_t j=0;j<routes.size();++j){
+                    routes[j].from.clear();
+                    demand.emplace(routes[j].rate,j);
+                }
+                std::vector<std::pair<int,double>> lots(supplied.begin(),supplied.end());
+                std::stable_sort(lots.begin(),lots.end(),[](auto a,auto b){return a.second>b.second;});
+                for(auto [id,q]:lots){
+                    if(demand.empty())return {};
+                    auto [left,j]=demand.top();
+                    demand.pop();
+                    if(!fcc::rates::atMost(q,left))return {};
+                    routes[j].from.push_back(id);
+                    if(!same(q,left))demand.emplace(left-q,j);
+                }
+                if(!demand.empty())return {};
+                return routes;
+            }
         }
         if(it!=supplied.end())return {};
         return routes;

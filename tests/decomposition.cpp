@@ -226,9 +226,16 @@ void balancedRegions(){
     SupplyGroups local{{1,5,6},{3,7,8}},cross{{1,5,7},{3,6,8}};
     check(membership(deliveryGroups(ids,rate,distance,1e-8))==local,"lost balanced support");
     check(membership(stationExchange(cross,rate,distance,1e-8))==local,"froze a station on its old belt");
+    SupplyGroups remote{{1,7,8},{3,5,6}};
+    check(membership(nearbySuppliers(remote,rate,distance))==local,"fixed suppliers before placement");
+    q[2]=.5;q[6]=-1.5;
+    check(membership(nearbySuppliers({{1,7,8},{2,3,5,6}},rate,distance))==
+          SupplyGroups{{1,2,5,6},{3,7,8}},"lost a fractional supply quota");
+    q[2]=0;q[6]=-1;
     check(!closedGroups({{1,5,6},{3,6,8}},ids,rate,1e-8),"duplicate station at replay");
     check(!closedGroups({{1,5},{3,6,7,8}},ids,rate,1e-8),"invented inter-region transfer");
     q[1]=1.5;q[3]=2.5;
+    check(membership(nearbySuppliers(remote,rate,distance))==remote,"swapped unequal rates");
     check(deliveryGroups(ids,rate,distance,1e-8).empty(),"split a shared fractional station");
 }
 void proposalStream(){
