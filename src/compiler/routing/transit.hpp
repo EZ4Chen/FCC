@@ -254,9 +254,9 @@ struct TransitCost {
         auto forecast=timing.plant.forecast();
         if(!timing.covered)forecast["complete"]=false;
         if(forecast.contains("first_seconds"))metrics["timing"]=move(forecast);
-        // Extra units that the faster deliveries would hold while
-        // waiting for the slowest mean arrival of this material.
-        // An estimate for ranking, never a feasibility constraint.
+        // Express differences in branch arrival time in equivalent items.
+        // Independent receivers do not wait for each other. An actual
+        // join is a requirement of a consuming task, covered by timing.
         double wait=0,gap=0;
         for(auto& [_,users]:groups)if(users.size()>1){
             double latest=0;
@@ -270,7 +270,7 @@ struct TransitCost {
         metrics["moving_items"]=moving;
         metrics["alignment_items"]=wait;
         metrics["max_mean_gap_seconds"]=gap;
-        metrics["holding_items"]=moving+wait;
+        metrics["holding_items"]=moving;
         double worst=0,unprimed=0;
         for(auto& [key,network]:supply){
             unprimed=max(unprimed,network.unprimed());

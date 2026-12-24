@@ -83,11 +83,14 @@ struct Finalists {
     }
     void add(const Settings& cfg,const Solution& s,size_t id){add(cfg,s.value,s.metrics,id);}
     size_t winner()const{return ids.at(fcc::economy::select(options).winner);}
-    // Only the edge walk needs an area-improving direction. Keep walking
-    // the compact end of the same frontier when it trades work for area.
-    // All other moves still start from the balanced recommendation.
+    // Trimming changes the routes themselves. Today's transit time and
+    // exposure are not bounds on a child's, and must not displace a
+    // tighter or cheaper parent before its edges have been explored.
+    // Project only this walk. The archive and delivery keep all axes.
     size_t compact()const{
-        auto choice=fcc::economy::select(options);
+        auto geometry=options;
+        for(auto& v:geometry)v.holding=v.exposure=0;
+        auto choice=fcc::economy::select(geometry);
         auto id=choice.frontier.front();
         if(options[choice.winner].body==options[id].body)return ids[choice.winner];
         return ids[id];

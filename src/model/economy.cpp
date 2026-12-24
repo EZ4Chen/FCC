@@ -433,23 +433,24 @@ Selection select(const vector<Candidate>& options,vector<size_t>* admissible){
     });
     if(admissible)*admissible=order;
     auto& balance=result.balance;
-    if(!balance.priced()){
-        // Unknown purchases can never win by artificially lowering the
-        // subtotal. Shape and occupied space are still measurable.
-        result.winner=*ranges::min_element(order,{},[&](size_t id){
-            auto& v=options[id];
-            return tuple{balance.rank(v.body,v.effort,v.shape,v.holding,v.exposure),!v.effort.unknown.empty(),v.tieBreak()};
-        });
-        result.frontier.push_back(result.winner);
-        return result;
-    }
-    auto rank=[&](size_t id){auto& v=options[id];return pair{balance.rank(v.body,v.effort,v.shape,v.holding,v.exposure),v.tieBreak()};};
+    // A missing price removes the cost axis, not the other trade-offs.
+    // In particular a compact installation can remain a useful parent
+    // even if a different layout wins on in-flight stock.
+    if(!balance.priced())stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
+        auto key=[](const auto& v){return tuple{v.body,v.shape,v.holding,v.exposure,!v.effort.unknown.empty(),v.tieBreak()};};
+        return key(options[a])<key(options[b]);
+    });
+    auto rank=[&](size_t id){
+        auto& v=options[id];
+        return tuple{balance.rank(v.body,v.effort,v.shape,v.holding,v.exposure),
+                     !balance.priced()&&!v.effort.unknown.empty(),v.tieBreak()};
+    };
     for(auto id:order){
         auto& v=options[id];
         // Area order is monotone. A smaller plant dominates this one
         // only if its bill and its shape deviation are also no worse.
         if(ranges::any_of(result.frontier,[&](auto i){
-            return options[i].effort.us<=v.effort.us&&options[i].serviceAtMost(v);
+            return (!balance.priced()||options[i].effort.us<=v.effort.us)&&options[i].serviceAtMost(v);
         }))continue;
         if(result.frontier.empty()||rank(id)<rank(result.winner))result.winner=id;
         result.frontier.push_back(id);

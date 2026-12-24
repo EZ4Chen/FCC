@@ -94,7 +94,10 @@ void balance(){
         robust[1].exposure=.31;
         expect(select(robust).winner==2,"a lower peak loss did not change the recommendation");
         flow[1].effort.unknown="circuit";
-        expect(select(flow).winner==1,"unknown circuit price erased measured travel");
+        auto unpriced=select(flow);
+        expect(unpriced.winner==1,"unknown circuit price erased measured travel");
+        expect(unpriced.frontier==std::vector<size_t>{0,1},
+               "unpriced selection lost the compact alternative");
     }
     points={{100,{10,{}},110,6,9},{150,{15,{}},200,5,8},{145,{15,{}},180,5,8},
             {100,{10,{}},110,6,8},{100,{10,{}},110,5,9}};

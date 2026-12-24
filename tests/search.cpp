@@ -74,7 +74,10 @@ void checkSharedPickup(const Result& result,int part,int total){
         // at reduced supply. Check both physical groups, including the tail.
         int weight=q.at("part");
         ensure(metered.insert(weight).second&&q.at("item")=="iron-plate"&&(weight==part||weight==total-part)&&
-               q.at("total")==total&&q.at("watermark")==6&&!q.at("pickups").empty(),"wrong share of physical input");
+               q.at("total")==total&&!q.at("pickups").empty(),"wrong share of physical input");
+        // The common sensor sees two single-layer lanes. A moving belt
+        // with a vacant position on either lane must not clear credit.
+        ensure(q.at("watermark")==8,"released the common input before both lanes filled");
         set<int> expected;
         for(auto& path:layout.at("paths"))if(path.at("key")=="iron-plate"&&ranges::count(path.at("assets"),q.at("arrivals"))){
             ensure(ranges::count(path.at("assets"),q.at("stock"))==1,"stock sensor on a different path");
@@ -88,8 +91,9 @@ void checkSharedPickup(const Result& result,int part,int total){
         ensure(control("credit").at("arithmetic_conditions").at("second_constant")==weight&&
                control("debit").at("arithmetic_conditions").at("second_constant")==-total,"wrong pickup accounting");
         auto& reset=control("gate").at("decider_conditions").at("conditions");
-        ensure(reset.at(0).at("constant")==6&&reset.at(0).at("comparator")=="<"&&
-               reset.at(1).at("compare_type")=="and","backpressure must clear pickup debt");
+        ensure(reset.at(0).at("constant")==q.at("watermark")&&reset.at(0).at("comparator")=="<"&&
+               reset.at(1).at("constant")==q.at("ceiling")&&reset.at(1).at("compare_type")=="and",
+               "backpressure must clear pickup debt");
         for(int id:q.at("pickups")){
             auto& e=entity(id);
             auto& arm=e.at("control_behavior");
@@ -908,7 +912,7 @@ void sharedIntermediate(const J& hw){
         controlled.replay(winner->at("placement"));
     }
     auto& counters=internal.layout.at("feed_shares");
-    ensure(counters.size()==1&&counters[0].at("watermark")==3&&counters[0].at("item")=="mid"&&
+    ensure(counters.size()==1&&counters[0].at("watermark")==4&&counters[0].at("item")=="mid"&&
            counters[0].at("part")==1&&counters[0].at("total")==2,"missing internal belt share");
     auto signals=ir;
     signals["signals"]="minimal";

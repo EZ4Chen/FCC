@@ -79,7 +79,10 @@ struct Run {
                 // A working lot plus the lots needed during one round
                 // trip. This is a staging estimate, never starting stock.
                 double lot=(input?t.inputs:t.outputs).at(s.key);
-                bin.room=max(bin.room,lot+max(double(pin.hand),lot*ceil(2*pin.delay/t.cycle)));
+                // A direct link has a single physical hand, represented on
+                // the take side. The put port identifies its source only.
+                const auto& hand=s.direct?s.take.at(0):pin;
+                bin.room=max(bin.room,lot+max(double(hand.hand),lot*ceil(2*hand.delay/t.cycle)));
             };
             for(auto& pin:s.put)bind(pin,false);
             for(auto& pin:s.take)bind(pin,true);
@@ -223,9 +226,8 @@ struct Run {
             double q=min(1.,room(id));
             if(pin.machine>=0){
                 auto& bin=machines[pin.machine].outputs.at(s.key);
-                q=min(bin.here,double(pin.hand));
-                if(q<=eps)continue;
-                q=s.direct?take(id,0,q):min(q,room(id));
+                if(bin.here<=eps)continue;
+                q=s.direct?take(id,0,bin.here):min({bin.here,double(pin.hand),room(id)});
                 if(q<=eps)continue;
                 bin.here-=q;
                 pulse(pin.pulse,q);

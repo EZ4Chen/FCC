@@ -39,10 +39,10 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     auto offer=[&](auto score){
         optional<size_t> best;
         for(auto i:admissible){
-            if(!firstWave(*rows[i])||ranges::find(shortlist,i)!=shortlist.end())continue;
+            if(!firstWave(*rows[i]))continue;
             if(!best||score(i)<score(*best))best=i;
         }
-        if(best)shortlist.push_back(*best);
+        if(best&&ranges::find(shortlist,*best)==shortlist.end())shortlist.push_back(*best);
     };
     auto skew=[&](size_t i){return rows[i]->at("topology").at("timing").at("max_join_wait_seconds").get<double>();};
     offer([&](size_t i){return tuple{firstWave(*rows[i]),skew(i),cost(i)};});
@@ -54,6 +54,8 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     };
     vector<Observation> examined;
     double fastest=numeric_limits<double>::infinity();
+    const auto& observation=next.summary.at("delivery_timing");
+    const double horizon=observation.at("warmup_seconds").get<double>()+observation.at("window_seconds").get<double>();
     for(auto id:shortlist){
         Result candidate;
         if(id!=chosen)candidate=rebuild(*rows[id]);
@@ -72,10 +74,12 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     // Same minimax regret as the economic choice. A slowest delivery
     // is measured against its own order, never compensated by extra output
     // elsewhere. Recovery is measured against the original order too.
-    // Count overlap with the nominal shortfall only once in the sum.
+    // A startup delay of dt with order rate q represents q*dt units
+    // missed out of q*horizon. Dividing by the fastest arrival instead
+    // can make a short delay cost more than losing the entire order.
     auto rank=[&](const Observation& row){
         auto [peak,sum,area]=cost(row.id);
-        double lag=(row.first-fastest)/max(fastest,1.e-8);
+        double lag=(row.first-fastest)/horizon;
         double loss=1.-min({row.full,row.limited,row.recovery});
         return tuple{max({peak,lag,loss}),sum+lag+loss,area};
     };

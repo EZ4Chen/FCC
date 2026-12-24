@@ -62,6 +62,24 @@ void simultaneousFlow(){
     auto starved=p.evaluate({20,12,.5,20000}).at("nominal");
     check(starved.at("limiting_input")=="c","full sibling bin blamed for a missing input");
 }
+void directBatch(){
+    timing::Plant p;
+    p.tasks={{1,1,{},{{"batch",3}}},{1,1,{{"batch",3}},{{"part",1}}}};
+    int hand=p.add("batch",-1,0,3);
+    p.stops[hand].direct=true;
+    p.stops[hand].put.push_back({0,3});
+    p.stops[hand].take.push_back({1,3,.5,3});
+    int out=p.add("part",-1,0,1);
+    p.stops[out].put.push_back({1,1});
+    p.stops[out].take.push_back({-1,1});
+    auto log=p.run({{1.5,1},{2.5,1}},100);
+    check(!log.truncated&&log.samples[0].taken[1].at("batch")==3&&
+          log.samples[1].delivered.at("part")==1,"direct hand lost a batch or its travel time");
+    p.stops[hand].take[0].hand=1;
+    auto small=p.run({{2.5,1}},100);
+    check(small.samples[0].taken[1].at("batch")==2&&small.samples[0].started[1]==0,
+          "direct supply exceeded the installed hand capacity");
+}
 void compareRisks(){
     J a={{"seed",1},{"seconds",60},{"trials",3},{"steady",2},{"truncated",false},{"blocked",0},
          {"shortage",1},{"spoiled",0},{"pending",0},{"restart",{{"truncated",false},{"restarted",false}}}};
@@ -166,6 +184,6 @@ void unloadDuringIdle(){
 }
 }
 int main(){
-    try{firstWave();simultaneousFlow();compareRisks();exercise();protectedSeed();unloadDuringIdle();return 0;}
+    try{firstWave();simultaneousFlow();directBatch();compareRisks();exercise();protectedSeed();unloadDuringIdle();return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

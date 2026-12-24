@@ -140,6 +140,8 @@ Use **Find startup charges** in the material menu. Supply only the listed amount
 
 Some loops accumulate their own initial charge. For uranium processing, the default 99.999% cold start target requires up to 10,395 draws to collect 40 U-235 at that confidence. The estimate assumes independent draws and adequate supplies. It measures startup probability only.
 
+When production lines compete for an item and FCC can trace the full route, it estimates deliveries from an empty start, at two-thirds supply and after full supply resumes. Independent branches can start at different times. Only ingredients required by the same recipe need to arrive together. The branch delay estimate does not count as inventory in transit.
+
 Random output is planned at its long-term mean. The report estimates inventory variation, extreme fill and drain times and samples with starvation, blockage or recovery. Finite buffers can run empty even when average supply equals demand. Event simulation estimates transport and waiting time. It excludes incomplete samples from the statistics and does not resolve every belt collision.
 
 ### Ground factories, recycling and launches
