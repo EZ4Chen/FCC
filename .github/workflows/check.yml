@@ -27,8 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-14 g++-14 ninja-build lua5.2
       - run: cmake --preset linux-x64
-      - run: cmake --build --preset linux-x64 --parallel 2 --target FactoryCC economy_test events_test decomposition_test candidates_test
+      - run: cmake --build --preset linux-x64 --parallel 2 --target FactoryCC economy_test events_test decomposition_test candidates_test search_test
       - name: Check the Mod, backend, planner and fixed plans
         run: >-
           ctest --preset linux-x64 --no-tests=error --output-on-failure
-          -R '^(mod\.(hardware|idle|transport)|app\.(transport|process)|compiler\.(economy|events|decomposition|candidates|history))$'
+          -R '^(mod\.(hardware|idle|transport)|app\.(transport|process)|compiler\.(economy|events|decomposition|candidates|search|history))$'
