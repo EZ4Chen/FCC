@@ -64,7 +64,7 @@ void quote(){
 void balance(){
     {
         // The current best arrival can change when another candidate is observed.
-        Rank a{.1,.15,100},b{.12,.14,102},c{.6,.7,95};
+        Rank a{.1,.15,100,0},b{.12,.14,102,0},c{.6,.7,95,0};
         const auto upper=withDelivery(a,.2,.85);
         expect(b<upper&&c>upper,"a possible improvement was excluded or a proven loss was competitive");
         for(double reference:{0.,.03,.1,.2}){
@@ -93,20 +93,26 @@ void balance(){
         std::vector<Candidate> flow={{100,{10,{}},110,0},{104,{11,{}},115,0},{106,{13,{}},118,0}};
         flow[0].holding=20;flow[1].holding=10;flow[2].holding=12;
         auto selected=select(flow);
-        expect(selected.winner==1&&selected.frontier.size()==2&&selected.balance.holding==10,
-               "area alone discarded the shorter competing supply");
+        expect(selected.winner==0&&selected.frontier.size()==2&&selected.balance.holding==10,
+               "inventory displaced a cheaper, smaller plant or was lost from the frontier");
+        auto tied=flow;
+        tied[1].body=tied[0].body;
+        tied[1].effort=tied[0].effort;
+        expect(select(tied).winner==1,"inventory was not used to settle an economic tie");
+        tied[1].effort.us=11;
+        expect(select(tied).winner==0,"fewer moving items justified a more expensive line");
         auto robust=flow;
         robust[0].exposure=.4;robust[1].exposure=.3;
         auto stable=select(robust);
         // The second and third choices both lose 30% on their worst
-        // axis. Total loss is .44 versus .56, so the second wins.
-        expect(stable.frontier.size()==3&&stable.winner==1&&stable.balance.exposure==0,
+        // axis. Total loss is .44 versus .36 before the inventory tie.
+        expect(stable.frontier.size()==3&&stable.winner==2&&stable.balance.exposure==0,
                "availability trade-off disappeared from the frontier");
-        robust[1].exposure=.31;
-        expect(select(robust).winner==2,"a lower peak loss did not change the recommendation");
+        robust[1].exposure=.29;
+        expect(select(robust).winner==1,"a lower peak loss did not change the recommendation");
         flow[1].effort.unknown="circuit";
         auto unpriced=select(flow);
-        expect(unpriced.winner==1,"unknown circuit price erased measured travel");
+        expect(unpriced.winner==0&&!unpriced.balance.priced(),"unknown circuit price displaced the compact plant");
         expect(unpriced.frontier==std::vector<size_t>{0,1},
                "unpriced selection lost the compact alternative");
     }

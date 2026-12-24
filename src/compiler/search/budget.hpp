@@ -56,7 +56,7 @@ struct Allocation {
         vector<set<size_t>> discoveries(cfg.islands);
         set<size_t> found;
         using Loss=pair<decltype(fcc::economy::Balance{}.rank(1,{})),decltype(fcc::economy::Candidate{}.tieBreak())>;
-        const Loss worst{{numeric_limits<double>::infinity(),numeric_limits<double>::infinity(),INT_MAX},{}};
+        const Loss worst{{numeric_limits<double>::infinity(),numeric_limits<double>::infinity(),INT_MAX,0.},{}};
         vector<Loss> best(cfg.islands,worst),prior=best,now=best;
         map<string,int> failures;
         for(int i=0;i<jobs;++i){

@@ -44,7 +44,9 @@ public:
     Json describe(const Json& entities,size_t fixed,const Json& changes=Json::array())const;
 };
 
-using Rank=std::tuple<double,double,int>;
+// In-flight inventory is a latency estimate. It breaks ties only after
+// construction, footprint, shape and service have been compared.
+using Rank=std::tuple<double,double,int,double>;
 // Both penalties are nonnegative. For any common first-delivery reference
 // in [0, first], the static score bounds the result from below and the
 // score with a zero reference bounds it from above, including tie breaks.
@@ -81,7 +83,7 @@ struct Balance {
         // The lost rate has already been divided by nominal demand.
         // Zero exposure is meaningful and needs no artificial denominator.
         double risk=lost-exposure;
-        return std::tuple{std::max({space,labor,shape,delay,risk}),space+labor+shape+delay+risk,a};
+        return {std::max({space,labor,shape,risk}),space+labor+shape+risk,a,delay};
     }
     Json report(int a,const Effort& work,double shape=0,double items=0,double lost=0)const;
 };

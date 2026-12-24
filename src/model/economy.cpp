@@ -369,7 +369,7 @@ Json Book::describe(const Json& entities,size_t fixed,const Json& changes)const{
             {"total_us",total.effort.us},{"variable_us",layout.effort.us},{"sizing_saved_us",saving}};
 }
 Json Balance::report(int a,const Effort& work,double shape,double items,double lost)const{
-    auto [loss,total,_]=rank(a,work,shape,items,lost);
+    auto loss=get<0>(rank(a,work,shape,items,lost));
     Json result={{"min_body_area",area},{"min_variable_us",priced()?Json(cost):Json(nullptr)},
             {"comparable",comparable},{"area_loss",double(a-area)/area},
             {"cost_loss",priced()?Json(double(work.us-cost)/cost):Json(nullptr)},{"shape_loss",shape},{"max_loss",loss}};
@@ -380,6 +380,7 @@ Json Balance::report(int a,const Effort& work,double shape,double items,double l
     if(holding||items){
         result["min_holding_items"]=holding;
         result["holding_loss"]=delayLoss(items);
+        result["holding_tiebreak"]=true;
     }
     return result;
 }
