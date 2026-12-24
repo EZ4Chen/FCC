@@ -7,6 +7,17 @@ using namespace fcc;
 using namespace fcc::assessment;
 void check(bool ok,const char* message){if(!ok)throw runtime_error(message);}
 void firstWave(){
+    {
+        timing::EventBudget small(40,128),standard(128,128);
+        check(small.limit<standard.limit&&small.next()==timing::Window{}.events,"lost the full first observation");
+        small.account(720000);
+        check(small.next()==small.limit-small.used,"unaccounted second observation");
+        small.account(300000,false);
+        check(small.estimate==720000,"a bounded prefix underestimated a full evaluation");
+        check(!small.next()&&small.used<=small.limit,"partial window was used as complete evidence");
+        standard.account(200000);
+        check(standard.next()==timing::Window{}.events,"cheap observation consumed another full window");
+    }
     timing::Plant p;
     p.tasks={{2,0.5,{{"a",1}},{{"b",1}}},{4,.25,{{"b",1},{"c",1}},{{"d",1}}}};
     auto link=[&](string k,int from,int to,double lag){
@@ -79,6 +90,12 @@ void directBatch(){
     auto small=p.run({{2.5,1}},100);
     check(small.samples[0].taken[1].at("batch")==2&&small.samples[0].started[1]==0,
           "direct supply exceeded the installed hand capacity");
+    timing::Window window{5,10};
+    auto complete=p.evaluate(window);
+    double gap=1.-complete.at("nominal").at("minimum_fulfillment").get<double>();
+    auto cut=p.evaluate(window,{},gap/2.);
+    check(gap>0&&cut.at("nominal_loss_bound")==gap&&cut.at("events")<complete.at("events")&&
+          !cut.contains("recovery")&&p.evaluate(window,{},gap)==complete,"nominal cut lost a tie or invented recovery");
 }
 void compareRisks(){
     J a={{"seed",1},{"seconds",60},{"trials",3},{"steady",2},{"truncated",false},{"blocked",0},

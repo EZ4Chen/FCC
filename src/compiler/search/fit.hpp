@@ -407,7 +407,7 @@ struct SearchObserver {
 struct RemapQueue;
 struct FitWorkspace : SearchWork {
     SearchObserver observer;
-    function<J(const Problem&,const Trial&)> simulate;
+    function<J(const Problem&,const Trial&,const J&)> simulate;
     mt19937 edits;
     DirectSites::Cache sites;
     using RowKey=tuple<int,bool,int,Partition>;
@@ -2874,23 +2874,15 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 // pass on a measured bottleneck without enlarging the batch.
                 if(cache.simulate&&!probing&&version<stop&&feasible.size()+1>=size_t(cfg.samples)){
                     auto simulate=exchange(cache.simulate,{});
-                    auto report=simulate(m.p,trial);
+                    auto report=simulate(m.p,trial,metrics);
                     if(!report.is_null()){
                         set<string> affectedKeys;
-                        bool delivery=report.value("scope","")=="contact_events";
+                        bool delivery=report.value("scope","")=="first_wave";
                         auto& feedback=event["runtime_feedback"];
                         if(delivery){
-                            for(auto key:{"scope","events","truncated"})feedback[key]=report.at(key);
-                            if(!report.at("truncated").get<bool>()){
-                                for(auto name:{"nominal","limited"}){
-                                    auto& period=report.at(name);
-                                    feedback[name]=period.at("minimum_fulfillment");
-                                    if(period.at("minimum_fulfillment")<1.&&period.contains("limiting_input"))
-                                        affectedKeys.insert(period.at("limiting_input").get<string>());
-                                }
-                                auto& topology=metrics.at("topology");
-                                if(topology.contains("timing")&&topology.at("timing").at("complete")==true)
-                                    affectedKeys.insert(topology.at("timing").at("critical_material").get<string>());
+                            feedback={{"scope","first_wave"},{"events",0},{"complete",report.at("complete")}};
+                            if(report.at("complete")==true&&report.contains("critical_material")){
+                                affectedKeys.insert(report.at("critical_material").get<string>());
                                 if(choices&&choices->reopenSupply(m,d,affectedKeys)){
                                     event["reopen_supply"]=affectedKeys;
                                     reserveChoices();

@@ -1,7 +1,8 @@
 #include "assessment/timing.hpp"
 #include <fcc/language.hpp>
 #include <cmath>
-#include <set>
+#include <bit>
+#include <cstdint>
 #include <limits>
 #include <queue>
 
@@ -23,7 +24,7 @@ struct Event {
     }
 };
 struct Bin {
-    double here=0,incoming=0,room=0;
+    double here=0,incoming=0,room=0,lot=0;
     double waiting=-1;
     vector<int> contacts;
 };
@@ -34,8 +35,29 @@ struct Worker {
 };
 struct Passage {
     vector<double> put,take;
+    vector<Bin*> sources,sinks;
     double present=0,flying=0,limit=0,next=0,wake=inf;
     size_t turn=0;
+};
+// A dense set of stop ids. Preserve the ordering of simultaneous moves,
+// including newly awakened lower ids, without allocating a tree node per item.
+struct Ready {
+    vector<uint64_t> words;
+    size_t first;
+    explicit Ready(size_t stops):words((stops+63)/64),first(words.size()){}
+    bool empty()const{return first==words.size();}
+    void insert(int id){
+        size_t i=size_t(id)/64;
+        words[i]|=uint64_t{1}<<(id%64);
+        first=min(first,i);
+    }
+    int pop(){
+        auto& word=words[first];
+        int id=int(first*64)+countr_zero(word);
+        word&=word-1;
+        while(first<words.size()&&!words[first])++first;
+        return id;
+    }
 };
 struct Balance {
     double x=0;
@@ -50,10 +72,10 @@ struct Run {
     priority_queue<Event,vector<Event>,greater<>> pending;
     // Zero-delay notifications are work at the current event, not a
     // separate trip through the future-event heap for every neighbour.
-    set<int> ready;
+    Ready ready;
     Frame frame;
     double now=0,scale=0;
-    Run(const Plant& plant):p(plant),machines(p.tasks.size()),lines(p.stops.size()),meters(p.meters.size()){
+    Run(const Plant& plant):p(plant),machines(p.tasks.size()),lines(p.stops.size()),meters(p.meters.size()),ready(lines.size()){
         frame.started.resize(machines.size());
         frame.finished.resize(machines.size());
         frame.taken.resize(machines.size());
@@ -61,8 +83,8 @@ struct Run {
         for(int id=0;id<int(machines.size());++id){
             auto& m=machines[id];
             auto& t=p.tasks[id];
-            for(auto& [k,n]:t.inputs)m.inputs[k].room=n;
-            for(auto& [k,n]:t.outputs)m.outputs[k].room=n;
+            for(auto& [k,n]:t.inputs)m.inputs[k].room=m.inputs[k].lot=n;
+            for(auto& [k,n]:t.outputs)m.outputs[k].room=m.outputs[k].lot=n;
             pending.push({0,Begin,id});
         }
         for(int id=0;id<int(lines.size());++id){
@@ -70,9 +92,11 @@ struct Run {
             l.limit=max(1.,ceil(s.transit*s.capacity-eps));
             l.put.resize(s.put.size());l.take.resize(s.take.size());
             for(int i:s.stock)meters[i].sensor=id;
-            auto bind=[&](const Port& pin,bool input){
+            // Bins are allocated once for the run. A physical pin never
+            // changes which machine inventory it addresses.
+            auto bind=[&](const Port& pin,bool input)->Bin*{
                 if(pin.debit>=0)meters[pin.debit].stops.push_back(id);
-                if(pin.machine<0)return;
+                if(pin.machine<0)return nullptr;
                 auto& w=machines[pin.machine];auto& t=p.tasks[pin.machine];
                 auto& bin=(input?w.inputs:w.outputs).at(s.key);
                 bin.contacts.push_back(id);
@@ -83,9 +107,10 @@ struct Run {
                 // the take side. The put port identifies its source only.
                 const auto& hand=s.direct?s.take.at(0):pin;
                 bin.room=max(bin.room,lot+max(double(hand.hand),lot*ceil(2*hand.delay/t.cycle)));
+                return &bin;
             };
-            for(auto& pin:s.put)bind(pin,false);
-            for(auto& pin:s.take)bind(pin,true);
+            for(auto& pin:s.put)l.sources.push_back(bind(pin,false));
+            for(auto& pin:s.take)l.sinks.push_back(bind(pin,true));
         }
     }
     void wake(int id,double at){
@@ -114,16 +139,14 @@ struct Run {
     void start(int id){
         auto& m=machines[id];auto& t=p.tasks[id];
         if(m.busy||m.available>now+eps)return;
-        for(auto& [k,q]:t.outputs){
-            auto& bin=m.outputs.at(k);
-            if(bin.here+q>bin.room+eps)return;
+        for(auto& [k,bin]:m.outputs){
+            if(bin.here+bin.lot>bin.room+eps)return;
         }
         // Count ingredient stalls only when the clock, the machine and
         // all output bins would allow another batch to start.
         bool missing=false;
-        for(auto& [k,q]:t.inputs){
-            auto& bin=m.inputs.at(k);
-            if(bin.here+eps<q){
+        for(auto& [k,bin]:m.inputs){
+            if(bin.here+eps<bin.lot){
                 missing=true;
                 if(bin.waiting<0)bin.waiting=now;
             }else if(bin.waiting>=0){
@@ -132,9 +155,8 @@ struct Run {
             }
         }
         if(missing)return;
-        for(auto& [k,q]:t.inputs){
-            auto& bin=m.inputs.at(k);
-            bin.here-=q;
+        for(auto& [k,bin]:m.inputs){
+            bin.here-=bin.lot;
             notify(bin);
         }
         ++frame.started[id];
@@ -146,9 +168,8 @@ struct Run {
         auto& m=machines[id];
         ++frame.finished[id];
         m.busy=false;
-        for(auto& [k,q]:p.tasks[id].outputs){
-            auto& bin=m.outputs.at(k);
-            bin.here+=q;
+        for(auto& [k,bin]:m.outputs){
+            bin.here+=bin.lot;
             notify(bin);
         }
         pending.push({max(now,m.available),Begin,id});
@@ -181,7 +202,7 @@ struct Run {
         }
         if(l.take[i]>now+eps){wake(id,l.take[i]);return 0;}
         if(pin.debit>=0&&meters[pin.debit].x<0)return 0;
-        auto& bin=machines[pin.machine].inputs.at(s.key);
+        auto& bin=*l.sinks[i];
         double q=min({double(pin.hand),available,bin.room-bin.here-bin.incoming});
         if(q<=eps)return 0;
         bin.incoming+=q;
@@ -225,7 +246,7 @@ struct Run {
             if(l.put[i]>now+eps){wake(id,l.put[i]);continue;}
             double q=min(1.,room(id));
             if(pin.machine>=0){
-                auto& bin=machines[pin.machine].outputs.at(s.key);
+                auto& bin=*l.sources[i];
                 if(bin.here<=eps)continue;
                 q=s.direct?take(id,0,bin.here):min({bin.here,double(pin.hand),room(id)});
                 if(q<=eps)continue;
@@ -262,7 +283,7 @@ struct Run {
         case Drop:{
             auto& s=p.stops[id];
             int machine=s.take[e.pin].machine;
-            auto& b=machines[machine].inputs.at(s.key);
+            auto& b=*lines[id].sinks[e.pin];
             b.incoming-=e.count;b.here+=e.count;
             start(machine);
             break;
@@ -278,9 +299,7 @@ Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_to
         state.supply(scale);
         while(!state.ready.empty()||(!state.pending.empty()&&state.pending.top().at<=end+eps)){
             if(!state.ready.empty()&&(state.pending.empty()||state.pending.top().at>state.now)){
-                auto id=*state.ready.begin();
-                state.ready.erase(state.ready.begin());
-                state.move(id);
+                state.move(state.ready.pop());
                 continue;
             }
             if(result.events>=budget){result.truncated=true;return result;}

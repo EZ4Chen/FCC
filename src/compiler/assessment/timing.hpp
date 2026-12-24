@@ -45,6 +45,28 @@ struct Window {
     double warmup=300,seconds=120,fraction=2./3.;
     size_t events=1000000;
 };
+struct Observation {
+    stop_token cancel;
+    size_t limit=Window{}.events;
+    double upper=1.;
+    double* milliseconds=nullptr;
+};
+// A full first observation is always reserved. The old two alternative
+// windows are shared at standard intensity, scaled down with the trial
+// allowance. A cheap observation leaves more work for other contenders.
+struct EventBudget {
+    size_t limit,used=0,estimate=0;
+    EventBudget(size_t trials,size_t standard):
+        limit(Window{}.events+2*Window{}.events*min(trials,standard)/standard){}
+    size_t next()const{
+        const auto left=limit-used;
+        return left<estimate?0:min(left,Window{}.events);
+    }
+    void account(size_t count,bool completed=true){
+        used+=count;
+        if(completed)estimate=count;
+    }
+};
 struct Plant {
     vector<Task> tasks;
     vector<Stop> stops;
@@ -58,6 +80,6 @@ struct Plant {
     J forecast()const;
     // Cumulative sample times, with one input multiplier per interval.
     Trace run(const vector<pair<double,double>>& phases,size_t budget,stop_token cancel={})const;
-    J evaluate(Window window={},stop_token cancel={})const;
+    J evaluate(Window window={},stop_token cancel={},double upper=1.)const;
 };
 }

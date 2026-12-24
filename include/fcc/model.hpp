@@ -3,6 +3,7 @@
 #include <fcc/model/retention.hpp>
 
 namespace fcc {
+inline constexpr int standardSearchTrials=128;
 enum class Outcome { Infeasible, Unsupported, SearchExhausted, Failed };
 struct Issue : invalid_argument {
     Outcome outcome;

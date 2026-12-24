@@ -36,7 +36,7 @@ Trial evaluate(const Problem& p,Draft& d,int variant,int version,SearchWork* wor
     trial.value=score(p,s);
     return trial;
 }
-J replay(const Problem& p,const J& placement,optional<stop_token> observe={}){
+J replay(const Problem& p,const J& placement,optional<fcc::assessment::timing::Observation> observe={}){
     if(placement.contains("paired_rows"))return replayPaired(p,placement,observe);
     if(placement.contains("chains"))return replayFit(p,placement,observe);
     require(!p.inventory,"stock delivery needs a bounded site");
@@ -202,8 +202,11 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             auto& p=plants[owner(i)].problem;
             if(passes[i]<=cfg.samples||(!p.stochastic&&p.perish.empty()&&!p.competingItems))continue;
             probe=i;
-            cache[i].simulate=[&,i](const Problem& problem,const Trial& t)->J{
-                if(!problem.stochastic&&problem.perish.empty())return observeDelivery(problem,t.s,stop);
+            cache[i].simulate=[&,i](const Problem& problem,const Trial& t,const J& metrics)->J{
+                // A geometric repair only needs the critical material. Use
+                // the already computed forecast, never a second full window.
+                if(!problem.stochastic&&problem.perish.empty())
+                    return metrics.at("topology").value("timing",J{});
                 auto layout=materialize(problem,t.s,t.wires);
                 if(!fcc::assessment::needsSimulation(production,layout))return {};
                 auto& plant=plants[owner(i)];
@@ -706,7 +709,13 @@ J dispatch(J request,SearchObserver observer){
     Problem p(production,hardware,placement.value("buffer",""));
     placement.erase("buffer");
     p.guidance=guide;
-    auto response=replay(p,placement,observer.progress?observer.progress->stop:stop_token{});
+    fcc::assessment::timing::Observation probe{observer.progress?observer.progress->stop:stop_token{}};
+    probe.limit=request.value("contact_limit",probe.limit);
+    probe.upper=request.value("contact_upper",probe.upper);
+    double contactMs=0.;
+    if(request.contains("contact_limit"))probe.milliseconds=&contactMs;
+    auto response=replay(p,placement,probe);
+    if(probe.milliseconds)response["contact_ms"]=contactMs;
     if(resize){
         response["machines"]=move(production.at("modules"));
         response["nets"]=move(production.at("nets"));

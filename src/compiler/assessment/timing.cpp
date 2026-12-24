@@ -123,19 +123,16 @@ J Plant::forecast()const{
     return out;
 }
 
-J Plant::evaluate(Window w,stop_token cancel)const{
+J Plant::evaluate(Window w,stop_token cancel,double upper)const{
     map<string,double> orders;
     for(auto& s:stops)for(auto& p:s.take)if(p.machine<0)orders[s.key]+=p.rate;
     if(orders.empty())return {};
     double end=w.warmup+w.seconds;
     auto nominal=run({{w.warmup,1},{end,1}},w.events,cancel);
-    auto stress=run({{w.warmup,w.fraction},{end,w.fraction},{end+w.seconds,1},{end+2*w.seconds,1}},
-                    w.events-nominal.events,cancel);
     J result={{"scope","contact_events"},{"warmup_seconds",w.warmup},{"window_seconds",w.seconds},
-              {"supply_fraction",w.fraction},{"events",nominal.events+stress.events},
-              {"truncated",nominal.truncated||stress.truncated}};
+              {"supply_fraction",w.fraction},{"events",nominal.events},{"truncated",nominal.truncated}};
     // Never score the prefix of an unfinished observation.
-    if(nominal.truncated||stress.truncated)return result;
+    if(nominal.truncated)return result;
     auto get=[](const auto& values,const string& key){
         auto it=values.find(key);
         return it==values.end()?0.:it->second;
@@ -182,7 +179,19 @@ J Plant::evaluate(Window w,stop_token cancel)const{
         stats["minimum_fulfillment"]=worst;
         return stats;
     };
-    result["nominal"]=measure(nominal.samples[0],nominal.samples[1],1);
+    auto full=measure(nominal.samples[0],nominal.samples[1],1);
+    // Stress and recovery cannot improve the minimum across windows.
+    // Only a strict loss after the entire nominal period certifies a cut.
+    double loss=1.-full.at("minimum_fulfillment").get<double>();
+    if(loss>upper){
+        result["nominal_loss_bound"]=loss;
+        return result;
+    }
+    auto stress=run({{w.warmup,w.fraction},{end,w.fraction},{end+w.seconds,1},{end+2*w.seconds,1}},
+                    w.events-nominal.events,cancel);
+    result["events"]=nominal.events+stress.events;
+    if(stress.truncated){result["truncated"]=true;return result;}
+    result["nominal"]=move(full);
     result["limited"]=measure(stress.samples[0],stress.samples[1],w.fraction);
     for(size_t i=2;i<stress.samples.size();++i){
         auto row=measure(stress.samples[i-1],stress.samples[i],1);

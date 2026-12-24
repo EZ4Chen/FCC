@@ -213,7 +213,7 @@ J searchSettings(const J& ir){
                      constraints.at("max_inputs")>2||constraints.at("fixed_edges")>0;
         bool wide=freedom.at("equipment")>0||freedom.at("beacons")>0||freedom.at("groupable_rows")>2;
         int starts=small?1:wide&&!coupled?4:2;
-        int budget=c.at("intensity")=="quick"?32:c.at("intensity")=="fine"?256:128;
+        int budget=c.at("intensity")=="quick"?32:c.at("intensity")=="fine"?256:standardSearchTrials;
         c["budget"]=budget;
         int depth=small?8:coupled?32:16;
         c["islands"]=starts;

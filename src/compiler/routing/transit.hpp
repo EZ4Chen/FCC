@@ -181,20 +181,13 @@ struct ProductionTiming {
         stop.put.push_back({flow.from,flow.rate});
         stop.take.push_back({flow.to,flow.rate,swing,p.hw.hand(p.hw.at(a.name),flow.key),arm});
     }
-    J observe(stop_token cancel)const{
-        if(!covered)return {};
-        return plant.evaluate({},cancel);
+    J observe(fcc::assessment::timing::Observation probe)const{
+        if(!covered||!probe.limit)return {};
+        fcc::assessment::timing::Window window;
+        window.events=min(probe.limit,window.events);
+        return plant.evaluate(window,probe.cancel,probe.upper);
     }
 };
-inline J observeDelivery(const Problem& p,const FactoryState& s,stop_token cancel){
-    if(!p.competingItems)return {};
-    ProductionTiming t(p,s);
-    if(!t.covered)return {};
-    for(auto& c:s.circuits)if(!c.fluid)
-        t.passage(p,s,c.key,BeltSpan(p,s,c).graph(p,s,c,t.readers));
-    for(auto& d:s.direct)t.direct(p,s,d.flow,d.arm,halfSwing(p,s,d.arm));
-    return t.observe(cancel);
-}
 
 // Little's law for the installed solid flows. For a mixed stream the
 // first moment of the remaining supply changes at each injection. This
