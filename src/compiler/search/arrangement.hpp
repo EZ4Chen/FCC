@@ -449,6 +449,7 @@ struct Arrangement {
         if(!partition.sockets.empty())row["sockets"]=partition.sockets;
         if(!partition.avoid.empty())row["avoid_beacons"]=partition.avoid;
         if(partition.tailQuota)row["tail_quota"]=true;
+        if(partition.supplyTails)row["supply_tails"]=true;
         if(partition.directSink>=0)row["direct_focus"]={partition.directSink,partition.directKey};
         if(!partition.inlets.empty())row["inlet_counts"]=partition.inlets;
         if(!partition.feedOrder.empty())row["inlet_order"]={partition.feedKey,partition.feedOrder};
@@ -958,6 +959,7 @@ inline J replayFit(const Problem& p,const J& placement,optional<stop_token> obse
         require(id>=0&&id<int(p.owner.size())&&!mode.empty(),"invalid transfer selection");
     require(!d.partition.headerInlet||d.partition.fluidRows,"header inlet requires a fluid row");
     d.partition.tailQuota=placement.value("tail_quota",false);
+    d.partition.supplyTails=placement.value("supply_tails",false);
     d.partition.partial=placement.value("partial_direct",false);
     if(placement.contains("direct_edges"))
         d.partition.handoffs=placement.at("direct_edges").get<set<Handoff>>();

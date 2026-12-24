@@ -40,7 +40,7 @@ struct Topology {
 struct Partition : Topology {
     set<int> spaced;
     string powerPrototype;
-    bool tailQuota=false,balanced=false,beaconRows=false,fluidRows=false,headerInlet=false;
+    bool tailQuota=false,supplyTails=false,balanced=false,beaconRows=false,fluidRows=false,headerInlet=false;
     // A full pickup face can open service bays even without an explicit
     // spacing request. Both the row cache and a new pole trial use this.
     bool poleGeometry()const{return !spaced.empty()||fluidRows||beaconRows;}
@@ -315,6 +315,26 @@ struct Netlist {
                 fill_n(load.begin()+m.first,m.count-1,m.cap);
                 load[m.first+m.count-1]=tail;
             }
+        }
+        // A uniform residual load can hide an exact split across whole
+        // suppliers. Concentrate the spare capacity on one free machine
+        // of the same operation. Never redistribute a direct commitment.
+        if(choice.supplyTails)for(auto& m:p.modules){
+            if(m.count<2||m.beacon>=0||!plainItemFlow(p,m))continue;
+            if(!ranges::any_of(m.pins,[&](const Pin& x){
+                return x.amount>0&&p.boundary.at(x.key)==0&&p.feeds.contains(x.key)&&!p.retention.contains(x.key);
+            }))continue;
+            vector<int> available;
+            double total=0;
+            for(int i=m.first;i<m.first+m.count;++i)if(!mapped[i]){
+                available.push_back(i);
+                total+=load[i];
+            }
+            if(available.size()<2)continue;
+            double tail=total-(available.size()-1)*m.cap;
+            if(tail<=eps||tail>=m.cap-eps)continue;
+            for(int id:available)load[id]=m.cap;
+            load[available.back()]=tail;
         }
         InletPlan::loadTails(p,mapped,load,choice.inlets);
         // Coalesce equal physical interfaces even when speed or productivity

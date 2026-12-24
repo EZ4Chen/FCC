@@ -865,8 +865,11 @@ optional<Remap> divideSupply(const Mapping& m,const Arrangement& root,const set<
             if(u.amount>0)plan.sources.push_back({u.machine,u.machine,u.arm,u.amount});
             else{
                 auto it=users->second.find(m.p.owner.at(u.machine));
-                if(it==users->second.end()){exclude.insert(t.key);break;}
-                plan.add(it->second,{u.machine,-1,u.machine,u.arm,-u.amount,-u.amount});
+                // Intermediate consumers without a final delivery claim
+                // still need a complete allocation of their own. They
+                // cannot be dropped from the physical balance.
+                plan.add(it==users->second.end()?SupplyPlan::Goal{}:it->second,
+                         {u.machine,-1,u.machine,u.arm,-u.amount,-u.amount});
             }
         }
     }
@@ -3441,6 +3444,20 @@ Batch fitBatch(const Problem& p,Settings cfg,int limit,int island,int generation
                 auto site=siteEnvelope(rows,cells,1,cfg.aspect?cfg.aspect:1.);
                 split=transfer.footprint(rows,root,cfg.aspect,max(site.x,site.y));
                 independent=divideSupply(rows,root);
+                // Without pickup meters a shared serial trunk may have
+                // no legal controller. Try a second supply partition in
+                // the same search window. Preserve the uniform alternative.
+                if(p.competingItems&&(p.signalMode=="none"||p.hw.controlWire<=0||p.hw.arithmeticWire<=0)){
+                    root.partition.supplyTails=true;
+                    auto& variant=cache.rows(p,root.depth,root.opposed,root.gap,root.partition,true);
+                    auto divided=divideSupply(variant,root);
+                    if(divided&&(!independent||divided->dedicated!=independent->dedicated)){
+                        if(!independent||divided->dedicated.size()>independent->dedicated.size())
+                            swap(divided,independent);
+                        if(divided&&transfer.divided.emplace(RemapQueue::key(divided->plan),divided->dedicated).second)
+                            transfer.pending.push_back(move(*divided));
+                    }
+                }
             }catch(const Blocked&){
                 // The first ordinary trial owns this diagnostic and its edits.
             }

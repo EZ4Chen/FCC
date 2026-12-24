@@ -185,6 +185,39 @@ void independentDeliveries(const J& hw){
     ir["modules"][0].update(J{{"count",1},{"cycle",.375}});
     check(false);
 }
+void fractionalSupply(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["signals"]="none";
+    auto s=smallRow("source","feed","part");
+    s.update(J{{"count",3},{"crafts",2.5}});
+    ir["modules"]={s,smallRow("a","part","first"),smallRow("b","part","second",1.5)};
+    ir["nets"]={{"feed",item(2.5)},{"part",item()},{"first",item(0,1)},{"second",item(0,1)}};
+    Physical fixture(ir);
+    Hardware devices(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,devices);
+    Partition choice;
+    choice.handoffs.emplace();
+    auto check=[&](bool separate){
+        choice.supplyTails=separate;
+        Netlist net(p,choice);
+        SupplyPlan plan;
+        double produced=0;
+        for(int i=0;i<3;++i){
+            double q=net.rate(p,i,"part");
+            ensure(q>0&&q<=p.module(i).cap,"supplier over capacity or unused");
+            plan.sources.push_back({i,i,-1,q});
+            produced+=q;
+        }
+        plan.add({"first"},{3,3,3,3,1,1});
+        plan.add({"second"},{4,4,4,4,1.5,1.5});
+        ensure(nearly(produced,2.5)&&plan.independent().size()==(separate?2:0),
+               "lost a feasible whole-machine supply cut or changed total production");
+    };
+    check(false);
+    check(true);
+    check(false);
+}
 void sharedOutlet(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -1265,6 +1298,7 @@ int main(){
         auto hw=fcc::J::parse(fcc::resource("FCC_EXAMPLE_JSON")).at("hardware");
         partitionChoices(hw);
         independentDeliveries(hw);
+        fractionalSupply(hw);
         sharedOutlet(hw);
         endpointOrders(hw);
         contactCapacity(hw);
