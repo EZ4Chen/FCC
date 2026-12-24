@@ -33,7 +33,7 @@ package.loaded["scripts.build"]={version="short",build="test",api=1}
 local sent,captures,clears={},0,0
 package.loaded["scripts.plan"]={
   read=function() return {},{},"test" end,context=function() return "test" end,
-  capture=function() captures=captures+1 return {} end
+  capture=function(_,_,bench) captures=captures+1 return {token=tostring(captures),bench=bench} end
 }
 package.loaded["scripts.catalog"]={clear=function() clears=clears+1 end}
 local transport={page_size=1,setting="port",bind=noop,pump=noop,poll=noop,
@@ -48,8 +48,8 @@ local transport={page_size=1,setting="port",bind=noop,pump=noop,poll=noop,
 package.loaded["scripts.transport"]=transport
 dofile("mods/factorycc/control.lua")
 local client=require("scripts.client")
-local function click(action,id)
-  handlers.on_gui_click{player_index=1,button=1,element={valid=true,tags={fcc=action,id=id},get_mod=function() return "factorycc" end}}
+local function click(action,id,shift)
+  handlers.on_gui_click{player_index=1,button=1,shift=shift,element={valid=true,tags={fcc=action,id=id},get_mod=function() return "factorycc" end}}
 end
 local function idle()
   assert(not handlers.on_tick and not handlers.on_udp_packet_received)
@@ -137,5 +137,16 @@ assert(not client.players[1] and sent[#sent]=="disconnect" and view.packed==pack
 click("cc_connect")
 handshake("s3")
 assert(captures==3 and sent[#sent]=="prepare")
+-- An explicit local export captures a new environment without modifying
+-- the snapshot owned by the connected player.
+local session=client.players[1].snapshot
+local saved={}
+helpers={table_to_json=function(value) return value end,
+         write_file=function(path,data) saved[path]=data end}
+player.print=noop
+click("export",nil,true)
+assert(saved["factorycc/bench-4-short.json"].bench and client.players[1].snapshot==session)
+click("export")
+assert(saved["factorycc/planner-3-short.json"]==session and not session.bench and captures==4)
 click("cc_disconnect")
 idle()
