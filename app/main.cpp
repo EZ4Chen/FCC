@@ -92,7 +92,7 @@ int run(const vector<string>& argv){
 #endif
                   "  FactoryCC [--tui] [--udp PORT] [--companion] [--launch factorio ...]\n"
                   "  FactoryCC --web [--http 18432] [--udp PORT]\n"
-                  "  Options: [--quiet] [--history-dir DIR] [--fb FactoryBench-project-root] [--fb-timeout seconds]\n";
+                  "  Options: [--quiet] [--history-dir DIR] [--fb FactoryBench-install-dir] [--fb-timeout seconds]\n";
             return 0;
         }else throw invalid_argument(fcc::tr("未知参数，请用 --help 查看","Unknown argument. Use --help to see available options"));
     }

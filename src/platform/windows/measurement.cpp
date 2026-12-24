@@ -4,14 +4,12 @@
 
 namespace fcc {
 bool Evaluation::available()const{
-    return !root.empty()&&fs::is_regular_file(root/L".venv/Scripts/python.exe")&&
-           fs::is_regular_file(root/L"FactoryCC/tools/measure_closed.py")&&
-           fs::is_regular_file(root/L"FactoryBench/evaluator/blueprint.py");
+    return !root.empty()&&fs::is_regular_file(root/L"FactoryBench.exe");
 }
 optional<int> platform::runMeasurement(const fs::path& root,const fs::path& folder,
                                       stop_token stop,Clock::time_point deadline){
-    auto python=root/L".venv/Scripts/python.exe";
-    wstring cmd=L"python.exe -X utf8 -B -m FactoryCC tool measure_closed \""+folder.wstring()+L"\"";
+    auto executable=root/L"FactoryBench.exe";
+    wstring cmd=L"FactoryBench.exe verify \""+folder.wstring()+L"\"";
     // Only the evaluation subprocess tree belongs to this job. The player's
     // game and any separately started companion are never assigned to it.
     struct Handle{
@@ -24,7 +22,7 @@ optional<int> platform::runMeasurement(const fs::path& root,const fs::path& fold
         throw runtime_error(fcc::tr("无法建立独立的 FactoryBench 验收进程组","Could not create an isolated FactoryBench process group"));
     STARTUPINFOW info{};info.cb=sizeof(info);
     PROCESS_INFORMATION child{};
-    ensure(CreateProcessW(python.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,
+    ensure(CreateProcessW(executable.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,
            nullptr,root.c_str(),&info,&child)!=FALSE,fcc::tr("无法启动 FactoryBench","Could not start FactoryBench"));
     Handle process{child.hProcess},thread{child.hThread};
     if(!AssignProcessToJobObject(group.h,process.h)){

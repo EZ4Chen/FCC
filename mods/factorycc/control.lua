@@ -125,7 +125,7 @@ local function click(event)
     return
   end
   if a=="export" then
-    local ok,msg=pcall(Client.export,player,s)
+    local ok,msg=pcall(Client.export,player,s,event.shift)
     if not ok then Diagnostics.record(player.index,"capture",msg,nil,{planner=s.packed,mods=script.active_mods}) UI[Locale.code(player)].status(player) end
     player.print("FactoryCC  "..tostring(msg),{game_state=false,color=ok and {0.58,0.92,0.64} or {1,0.55,0.45}})
     return

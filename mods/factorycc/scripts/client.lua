@@ -57,19 +57,22 @@ end
 
 -- The full prototype catalogue is only needed while measuring a plan.
 -- A connected client owns its snapshot. An offline export owns no session.
-local function capture(player,s)
-  local ok,data=pcall(Plan.capture,player,s)
+local function capture(player,s,benchmark)
+  local ok,data=pcall(Plan.capture,player,s,benchmark)
   Catalog.clear()
   if not ok then error(data,0) end
   return data
 end
-function C.export(player,s)
+function C.export(player,s,benchmark)
   local tr=Locale.text(player)
   if game.is_multiplayer() then error(tr("导出编译快照仅支持单人游戏。","Compilation snapshots can only be exported in single-player."),0) end
   require_plan(player,s)
   local c=C.players[player.index]
-  local data=c and c.snapshot or capture(player,s)
-  local path="factorycc/planner-"..data.token.."-"..Build.version..".json"
+  -- A private benchmark export must never enrich the online session,
+  -- regular snapshots, or diagnostic exports with the player's settings.
+  local data=not benchmark and c and c.snapshot or capture(player,s,benchmark)
+  local prefix=benchmark and "factorycc/bench-" or "factorycc/planner-"
+  local path=prefix..data.token.."-"..Build.version..".json"
   helpers.write_file(path,helpers.table_to_json(data),false,player.index)
   return tr("已导出到 script-output/","Exported to script-output/")..path
 end

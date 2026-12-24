@@ -128,7 +128,11 @@ A red belt in FP can be a unit of throughput. FCC uses only the equipment and qu
 
 **Equipment changes on this layout** lists replacements made after routing. Each end of an underground belt counts as one entity. FCC shows the difference in gathering time only when it has construction data and both bills have identical unpriced items and quantities. This figure measures the replacements on one layout. It cannot compare two blueprints.
 
-Static checks cover installed machines, supply, demand, routing and available capacity. Test startup, congestion and sustained delivery in the game. On systems configured with a separate FactoryBench environment, `--web --fb <project-root>` enables three-window measurements. Initial charges use a cold start. Other eligible plans use a warm start. Chests, power generation and research use static checks.
+Static checks cover installed machines, supply, demand, routing and available capacity. Test startup, congestion and sustained delivery in the game. Chest delivery, power generation and research support static checks only.
+
+For an isolated test, set `FACTORIO_EXE` to the matching game executable. For extra mods, set `FACTORIO_MODS` to a trusted directory with the exact versions and settings. Run `--web --fb <FactoryBench-install-dir>` with the directory containing the native FactoryBench executable and its mod.
+
+In single-player, hold Shift and click **Export snapshot**. Import `script-output/factorycc/bench-*.json` into the local web app. Keep this file private. It includes your map seed, research and mod settings. Ordinary exports omit this environment. FactoryBench measures three consecutive windows. Plans with an initial charge require a cold start. Other eligible belt deliveries use a warm start.
 
 ### Startup and inventory
 

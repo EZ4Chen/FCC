@@ -239,9 +239,9 @@ function P.context(player,g)
   end
   return table.concat(signature,"/")
 end
-function P.capture(player,s)
+function P.capture(player,s,benchmark)
   local tr=Locale.text(player)
-  local snap=Snapshot.capture(s.packed,player.force,tr,Technology.preview(player))
+  local snap=Snapshot.capture(s.packed,player.force,tr,Technology.preview(player),benchmark)
   local count=0
   for _ in pairs(snap.evaluated) do count=count+1 end
   local mismatch=tr("采集工序与当前工厂不一致，请检查 Factory Planner 的求解结果。","Captured steps differ from the factory. Check the Factory Planner solution.")

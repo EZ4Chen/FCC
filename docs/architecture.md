@@ -198,7 +198,7 @@ FCC 的输入是已经求解的生产计划。物理搜索需要决定机组怎�
 - `build` 标识源代码，`api` 定义请求与结果语义，UDP 外层 `v` 定义分片传输格式。`hello` 按连接来源核对身份、接口及操作清单。游戏端和网页端核对返回的必需操作及验收、搜索模式，按双方支持的选项显示功能。未声明接口或缺少必需操作的客户端不会获得会话。启动器用只读 `health` 检查已有服务，不创建游戏会话。
 - [服务层](../app/service)按会话管理快照，导入与重放在会话锁外执行，断开时撤销发布资格。UDP 握手按本机回环路径能承载的报文和协议上限协商每页字节数。双方对上传、下载和重试使用同一个页长，只有完整请求可提交一次。取消信号传递到设备选择、试排、布线、事件评估和外部验收，取消不产生不可行证据。
 - `fcc_bench` 执行 FCC 自带的静态复核。它能比对物流分配、生产合同、实装插件与插件塔覆盖。静态通过不能证明实际吞吐量。
-- `fcc_factorio` 是[独立 FactoryBench 的进程接口](../src/factorio/evaluation.cpp)。游戏实测需要另外配置开发环境和游戏。完整的 FactoryBench 建图、动态仿真与隔离游戏验收尚未迁入本仓库。普通编译和静态复核都不调用它。
+- `fcc_factorio` 通过[进程接口](../src/factorio/evaluation.cpp)把实装蓝图、逐机负荷、物料、边界、控制目标和显式导出的游戏环境写入独立目录的 `request.json`，按 `factorybench.acceptance.v1` 调用原生 `FactoryBench verify <目录>`。FB 在独立项目中重建连接并测量。FCC 核对 `factorybench.report.v1` 的请求摘要、身份、冷热模式、退出状态和三个窗口，再按原始供料上限与交付目标复核。普通编译和静态复核不调用 FB。
 - `FactoryCC` 负责入口、[本机服务](../app/service)、[Windows 入口](../app/windows)、[POSIX 入口](../app/posix)和 [macOS 菜单栏](../app/macos)。[离线网页](../web)走 HTTP，[游戏 Mod](../mods/factorycc)走 Lua UDP，两端使用同一套任务和编译逻辑。程序默认只启动游戏服务。
 
 [平台接口](../include/fcc/platform)隔离本机网络、会话标识和外部验收进程。Windows 与 POSIX 共用同一个生产合同、编译器和蓝图编码。平台和 CUDA 编译状态只进入后端清单与诊断。macOS 的清单描述通用包，运行信息描述当前芯片架构。

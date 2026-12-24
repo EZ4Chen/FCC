@@ -515,7 +515,9 @@ return Locale.view(function(tr,lang)
     else label(bar,tr("生产规划","Production plan"),GOLD) end
     fill(bar)
     if s.packed then
-      local export=button(bar,tr("导出快照","Export snapshot"),"export",nil,tr("将已导入的工厂及设备目录写入 script-output/factorycc，供离线网页导入。","Save the imported factory and equipment catalog to script-output/factorycc for the offline web app."))
+      local export=button(bar,tr("导出快照","Export snapshot"),"export",nil,tr(
+        "将已导入的工厂及设备目录写入 script-output/factorycc，供离线网页导入。\nShift + 点击可另存 FactoryBench 验收快照，含地图种子、科技和模组设置。请勿公开分享。",
+        "Save the imported factory and equipment catalog to script-output/factorycc for the offline web app.\nShift-click to export a private FactoryBench snapshot with the map seed, research and mod settings. Keep it local."))
       export.enabled=not game.is_multiplayer()
       if not export.enabled then export.tooltip=tr("导出编译快照仅支持单人游戏。","Compilation snapshots can only be exported in single-player.") end
       local b=button(bar,tr("编译蓝图","Compile"),"tab",4,tr("编译已导入的规划。如果已在 FP 中修改，请先同步。","Compile the imported plan. Sync changes from FP first."))

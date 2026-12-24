@@ -451,7 +451,31 @@ local function recipe_modes(grades,recipe,operation,proto,chance,roll_force)
   return next(modes) and modes or nil
 end
 
-function Snapshot.capture(packed, force, tr, preview)
+-- Capture only for a local acceptance export. Neither planning mod is
+-- loaded on the separate evaluation map.
+local function bench_environment(force)
+  local env={mods={},game_version=script.active_mods.base,map_seed=game.surfaces[1].map_gen_settings.seed,
+    force={technologies={},bonuses={}},settings={startup={},global={}}}
+  for name,v in pairs(script.active_mods) do
+    if name~="factorycc" and name~="factoryplanner" then env.mods[name]=v end
+  end
+  for name,t in pairs(force.technologies) do
+    env.force.technologies[name]={level=t.level,researched=t.researched}
+  end
+  for _,key in ipairs{"inserter_stack_size_bonus","bulk_inserter_capacity_bonus","belt_stack_size_bonus"} do
+    env.force.bonuses[key]=force[key]
+  end
+  for scope,dest in pairs(env.settings) do
+    for name,v in pairs(scope=="startup" and settings.startup or settings.global) do
+      if not name:match("^factorycc") and not name:match("^factoryplanner") and not name:match("^fp%-") then
+        dest[name]=v.value
+      end
+    end
+  end
+  return env
+end
+
+function Snapshot.capture(packed, force, tr, preview, benchmark)
   if not packed or not packed.top_floor then error(tr("请先选中并求解 Factory Planner 工厂。","Select and solve a Factory Planner factory first."),0) end
   local catalog=Catalog.start()
   local access=Technology.project(catalog,force,preview)
@@ -638,6 +662,7 @@ function Snapshot.capture(packed, force, tr, preview)
     end
     walk(packed.top_floor,"floor")
     snapshot.hardware,snapshot.construction=Catalog.project(catalog,force,access)
+    if benchmark then snapshot.hardware.bench_environment=bench_environment(force) end
     local heat,frost=false,false
     for _,v in pairs(packed.top_floor.ingredients or {}) do
       heat=heat or v.proto.name=="custom-heat-power"
