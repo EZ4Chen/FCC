@@ -500,6 +500,43 @@ void sharedOutlet(const J& hw){
     pick.handoffs->emplace("mid",0,2);
     check(pick,.75);
 }
+void inventoryDestinations(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["signals"]="strong";ir["regulation"]="quota";
+    auto a=smallRow("a","feed","x"),b=smallRow("b","x","y");
+    a["ports"][1]["amount"]=2;
+    b.update(J{{"count",2},{"crafts",2.}});
+    ir["modules"]={a,b,smallRow("c","y","one"),smallRow("d","y","two")};
+    ir["nets"]={{"feed",item(1)},{"x",item()},{"y",item()},
+                {"one",item(0,1)},{"two",item(0,1)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    FactoryState s;
+    for(int id=0;id<5;++id)s.machines.push_back({{},0,1.});
+    auto leg=[&](const string& key,int from,int to){
+        int i=int(s.tracks.size());
+        s.tracks.push_back({key,from,1,1,{{from,{0,i},1.,i}}});
+        s.tracks.push_back({key,to,1,1,{{to,{1,i},-1.,i+1}}});
+        s.circuits.push_back({key,false,1,{i,i+1},0,0});
+        s.shipments.push_back({key,from,to,1});
+    };
+    leg("x",0,1);leg("x",0,2);
+    leg("y",1,3);leg("y",2,4);
+    bindDestinations(p,s);
+    ensure(s.destinations.at(1)==sharing::Delivery{"one"}&&s.destinations.at(2)==sharing::Delivery{"two"},
+           "identical conversions did not refine downstream goals");
+    bool blocked=false;
+    try{checkInventorySharing(p,s);}catch(const Blocked& e){blocked=e.conflict==Conflict::Controls&&e.net=="x";}
+    ensure(blocked,"independent belts bypassed shared source control");
+    // Put both outputs into one connected supply. Each side of x now
+    // serves the same two end customers. Recompute, do not reuse the cut.
+    s.circuits.pop_back();
+    s.circuits.back().tracks={4,6,5,7};
+    bindDestinations(p,s);
+    checkInventorySharing(p,s);
+}
 void inventoryCircuits(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -1845,6 +1882,7 @@ int main(){
         fractionalSupply(hw);
         sharedOutlet(hw);
         inventoryCircuits(hw);
+        inventoryDestinations(hw);
         endpointOrders(hw);
         contactCapacity(hw);
         fixedSplits(hw);

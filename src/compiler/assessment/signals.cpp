@@ -465,7 +465,8 @@ struct Audit {
         // drawing on the same producer inventory can bypass one another.
         using Source=pair<string,int>;
         map<Source,set<Goal>> served;
-        set<Source> direct;
+        set<Source> direct,multiple;
+        map<Source,const J*> outlets;
         for(auto& path:layout.at("paths")){
             auto key=str(path.at("key"));
             if(!feeds.contains(key)||(stock.contains(key)&&!path.value("released",false))||
@@ -534,7 +535,9 @@ struct Audit {
                 d.outputs.insert(leaf.contains(pos)?leaf.at(pos):0);
             }
             for(auto& tap:path.at("taps"))if(tap.at(3)>0&&tap.at(0)>0){
-                auto& goals=served[{key,tap.at(0)}];
+                Source src{key,tap.at(0)};
+                if(outlets.try_emplace(src,&path).first->second!=&path)multiple.insert(src);
+                auto& goals=served[src];
                 if(routed){
                     auto& traced=servedByArm[tap.at(2)];
                     goals.insert(traced.begin(),traced.end());
@@ -702,6 +705,8 @@ struct Audit {
             }
             p.feeds.push_back(move(probe));
         }
+        for(auto& src:multiple)if(served.at(src).size()>1)
+            check(mode!="strong",src.second,"uncontrolled shared inventory");
         for(auto& src:direct)if(served.at(src).size()>1){
             check(mode!="strong",src.second,"uncontrolled shared direct output");
             ++ratedDirect;

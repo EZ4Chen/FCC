@@ -86,12 +86,25 @@ inline bool equalTakeoffs(const Problem& p,const FactoryState& s,const Circuit& 
 inline Distribution allocation(const SupplyPlan& plan,const Circuit& c,const string& mode){
     return plan.control(c.tracks,takeoffs(c),mode);
 }
-// A dedicated direct hand is independent even on a material used by
-// several deliveries. Only a shared output inventory can bypass a strict
-// proportional withdrawal controller. Reopen that sink, not all contacts.
-inline void checkDirectSharing(const Problem& p,const FactoryState& s){
-    if(p.signalMode!="strong"||p.feeds.empty()||s.direct.empty())return;
-    map<pair<string,int>,set<SupplyPlan::Goal>> goals;
+// A shared source is a physical inventory, not a recipe. Different
+// histories inside one controlled circuit are handled by its allocation
+// policy. Independent outlets cannot borrow that policy from one another.
+// Check AFTER bindDestinations has refined the end customers.
+inline void checkInventorySharing(const Problem& p,const FactoryState& s){
+    if(p.feeds.empty())return;
+    using Source=pair<string,int>;
+    bool strict=p.signalMode=="strong";
+    map<Source,const Circuit*> first;
+    set<Source> shared;
+    for(auto& c:s.circuits){
+        if(c.fluid||!p.feeds.contains(c.key)||(!strict&&!p.competingDraw(c.key)))continue;
+        for(int id:c.tracks)for(auto& t:s.tracks[id].taps)if(t.machine>=0&&t.amount>0){
+            Source src{c.key,t.machine};
+            if(first.try_emplace(src,&c).first->second!=&c)shared.insert(src);
+        }
+    }
+    if(shared.empty()&&(!strict||s.direct.empty()))return;
+    map<Source,set<SupplyPlan::Goal>> goals;
     for(auto& c:s.circuits){
         auto plan=withdrawalPlan(p,s,c);
         for(auto& src:plan.sources)if(src.machine>=0)
@@ -99,6 +112,9 @@ inline void checkDirectSharing(const Problem& p,const FactoryState& s){
                 [&](auto& w){return s.network->reaches(src.station,w.station);}))
                 goals[{c.key,src.machine}].insert(goal.work());
     }
+    for(auto& src:shared)if(goals[src].size()>1)
+        throw Blocked(Conflict::Controls,"shared inventory bypasses pickup control",-1,src.first);
+    if(!strict)return;
     for(auto& hand:s.direct){
         auto& f=hand.flow;
         auto users=p.feeds.find(f.key);
@@ -106,7 +122,7 @@ inline void checkDirectSharing(const Problem& p,const FactoryState& s){
         auto use=users->second.find(p.owner.at(f.to));
         if(use==users->second.end())continue;
         auto& targets=goals[{f.key,f.from}];
-        targets.insert(s.serving(f.to,use->second));
+        targets.insert(s.serving(f.to,use->second).work());
         if(targets.size()>1){
             Blocked clash(Conflict::Controls,"shared output bypasses pickup control",-1,f.key);
             clash.release=f.to;
@@ -200,7 +216,7 @@ inline map<Point,double> installedLaneLoads(const Problem& p,const FactoryState&
 }
 inline Balance solve_static(ProductionView v){
     const auto& [p,s]=v;
-    checkDirectSharing(p,s);
+    checkInventorySharing(p,s);
     Balance result{s.version,{}};
     auto boundary=p.boundary;
     // Relay stock is not external supply or delivery. Carry its producer
@@ -873,42 +889,14 @@ inline bool independentGroups(const FactoryState& s,const vector<int>& ids,const
 // Independence is sufficient for a cheap proposal. A complete selection
 // can also contain coupled circuits: one physical arm belongs to one track,
 // and all arms at a machine draw from the same gross balance in solve_static.
-// Do not let the same unconstrained outlet bypass another delivery's control.
+// Only the completed directed connection can establish delivery identities.
 inline bool coupledGroups(const Problem& p,const FactoryState& s,const string& key,
                           const vector<int>& ids,const SupplyGroups& groups,bool variable){
     double limit=p.outgoing(key)>0?p.hw.lane(key):0.;
     if(!closedGroups(groups,ids,[&](int id){return s.tracks[id].rate();},eps,limit,variable))return false;
-    map<int,size_t> hand,source;
-    set<int> shared;
-    for(size_t i=0;i<groups.size();++i)for(int id:groups[i])for(auto& tap:s.tracks[id].taps){
+    map<int,size_t> hand;
+    for(size_t i=0;i<groups.size();++i)for(int id:groups[i])for(auto& tap:s.tracks[id].taps)
         if(tap.arm>=0&&hand.try_emplace(tap.arm,i).first->second!=i)return false;
-        if(tap.amount>0&&source.try_emplace(tap.machine,i).first->second!=i)shared.insert(tap.machine);
-    }
-    if(shared.empty())return true;
-    bool competing=p.competingDraw(key);
-    if(!competing&&p.signalMode!="strong")return true;
-    map<int,set<SupplyPlan::Goal>> targets;
-    auto users=p.feeds.find(key);
-    for(auto& group:groups){
-        set<int> owners;
-        set<SupplyPlan::Goal> draws;
-        double balance=0;
-        for(int id:group)for(auto& tap:s.tracks[id].taps){
-            balance+=tap.amount;
-            if(tap.amount>0){
-                if(shared.contains(tap.machine))owners.insert(tap.machine);
-            }else if(users!=p.feeds.end()){
-                auto use=users->second.find(p.owner.at(tap.machine));
-                if(use!=users->second.end())draws.insert(s.serving(tap.machine,use->second).work());
-            }
-        }
-        if(limit>0&&balance>eps)draws.insert(SupplyPlan::Goal{key});
-        for(int owner:owners){
-            auto& goals=targets[owner];
-            goals.insert(draws.begin(),draws.end());
-            if(goals.size()>1)return false;
-        }
-    }
     return true;
 }
 
