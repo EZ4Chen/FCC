@@ -474,6 +474,31 @@ void signalTicks(){
     auto passing=p.run({{2+2./60,1}},200);
     check(passing.samples[0].credits[0]==2,"a transient level reset a same-tick balance");
 }
+void outletClosure(){
+    timing::Plant p;
+    for(auto key:{"a","b"}){
+        int stop=p.add(key,-1,0,5,2);
+        p.stops[stop].put.push_back({-1,1});
+        p.stops[stop].take.push_back({-1,1});
+    }
+    vector<pair<double,double>> phases{{5,1},{11,1},{18,1}};
+    auto base=p.run(phases,200);
+    auto open=p.run(phases,200,{},{{},{},{}});
+    check(!open.truncated&&base.samples==open.samples&&base.events==open.events,
+          "observing outlets changed event order or work");
+    auto shut=p.run(phases,200,{},{{},{"a"},{}});
+    check(!shut.truncated&&shut.samples.size()==3&&shut.service.size()==3,"incomplete outlet experiment");
+    for(auto& f:shut.samples)ledger(p,f);
+    auto& hold=shut.samples[1];
+    check(hold.delivered["a"]==shut.samples[0].delivered["a"]&&hold.on_belt["a"]==2&&
+          hold.delivered["b"]==base.samples[1].delivered["b"]&&shut.service[1].at("a").gap==6,
+          "closed outlet lost stock, accepted goods or stopped its independent peer");
+    check(shut.service.back().at("a").first==11&&shut.samples.back().delivered["a"]>hold.delivered["a"],
+          "opening the outlet did not release its waiting inventory");
+    auto shortRun=p.run(phases,1,{},{{},{"a"},{}});
+    check(shortRun.truncated&&shortRun.service.empty()&&shortRun.samples.empty()&&shortRun.events==1,
+          "an incomplete measurement was reported as a delivery");
+}
 void adjacentWindows(){
     timing::Plant p;
     p.tasks={{1,1,{},{{"x",1}}}};
@@ -970,7 +995,7 @@ void unloadDuringIdle(){
 int main(){
     try{
         beltService();passageCuts();joinedPassages();localSpace();unloadBatch();sparsePickup();serviceFamily();blockedHand();movingPickup();sharedHands();staging();signalTicks();
-        passageTimers();adjacentWindows();deliveryBounds();deliveryOrder();sharedInventory();outletDrift();firstWave();simultaneousFlow();directBatch();
+        passageTimers();outletClosure();adjacentWindows();deliveryBounds();deliveryOrder();sharedInventory();outletDrift();firstWave();simultaneousFlow();directBatch();
         independentService();compareRisks();exercise();protectedSeed();unloadDuringIdle();
         return 0;
     }

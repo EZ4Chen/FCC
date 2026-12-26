@@ -126,6 +126,23 @@ struct Run {
     Ready ready;
     vector<int> restarts;
     Frame frame;
+    const set<string>* blocked=nullptr;
+    map<string,Trace::Service>* service=nullptr;
+    double opened=0;
+    void outlets(const set<string>& closed,map<string,Trace::Service>& readings){
+        opened=now;
+        service=&readings;
+        for(int i=0;i<int(p.stops.size());++i){
+            auto& stop=p.stops[i];
+            if(!ranges::any_of(stop.take,[](auto& port){return port.external();}))continue;
+            readings.try_emplace(stop.key);
+            // A closed outlet has no timer. Release its existing inventory
+            // at the boundary without resetting the belt or control state.
+            if(blocked&&blocked->contains(stop.key)&&!closed.contains(stop.key))wake(i,now);
+        }
+        for(auto& key:closed)if(!readings.contains(key))throw invalid_argument("unknown blocked delivery");
+        blocked=&closed;
+    }
     double now=0,scale=0;
     Run(const Plant& plant):p(plant),machines(p.tasks.size()),stores(p.stores.size()),
         lines(p.stops.size()),meters(p.meters.size()),ready(lines.size()){
@@ -353,8 +370,15 @@ struct Run {
         auto& s=p.stops[id];auto& pin=s.take[i];
         auto& l=lines[id];
         if(pin.external()){
+            if(blocked&&blocked->contains(s.key))return 0;
             if(!l.crossing.empty()&&l.crossing.front().first>now)return 0;
             double q=min(double(s.layers),l.crossing.empty()?available:l.crossing.front().second);
+            if(service){
+                auto& span=service->at(s.key);
+                if(span.first<0)span.first=now;
+                span.gap=max(span.gap,now-(span.last<0?opened:span.last));
+                span.last=now;
+            }
             frame.delivered[s.key]+=q;
             frame.first.try_emplace(s.key,now);
             return q;
@@ -572,7 +596,9 @@ struct Run {
     }
 };
 }
-Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_token cancel)const{
+Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_token cancel,
+                 const vector<set<string>>& blocked)const{
+    if(!blocked.empty()&&blocked.size()!=phases.size())throw invalid_argument("incomplete delivery schedule");
     Run state(*this);
     Trace result;
     for(size_t phase=0;phase<phases.size();++phase){
@@ -581,8 +607,11 @@ Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_to
         // Only passive observations may absorb a rounding error. Applying
         // that tolerance to a control edge lets a late arrival in another
         // component move the intervention time of an unrelated inlet.
-        bool change=phase+1<phases.size()&&phases[phase+1].second!=scale;
+        bool change=phase+1<phases.size()&&(phases[phase+1].second!=scale||
+                    (!blocked.empty()&&blocked[phase]!=blocked[phase+1]));
         double horizon=change?end:end+eps;
+        map<string,Trace::Service> readings;
+        if(!blocked.empty())state.outlets(blocked[phase],readings);
         state.supply(scale);
         while(!state.restarts.empty()||!state.ready.empty()||state.pending.next()<=horizon){
             if(!state.restarts.empty()&&state.pending.next()>state.now){
@@ -607,6 +636,11 @@ Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_to
                 state.frame.starved[i][key]+=max(0.,end-bin.waiting);
                 bin.waiting=end;
             }
+        if(!blocked.empty()){
+            for(auto& [_,s]:readings)s.gap=max(s.gap,end-(s.last<0?state.opened:s.last));
+            result.service.push_back(move(readings));
+            state.service=nullptr;
+        }
         result.samples.push_back(state.snapshot());
     }
     return result;

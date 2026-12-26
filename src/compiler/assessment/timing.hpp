@@ -77,6 +77,12 @@ struct Trace {
     size_t events=0;
     bool truncated=false;
     vector<Frame> samples;
+    // Only requested by an explicit boundary experiment. Include both
+    // window edges in the longest no-delivery interval.
+    struct Service {
+        double first=-1,last=-1,gap=0;
+    };
+    vector<map<string,Service>> service;
 };
 // A common diagnostic interval for all candidates. These perturbations
 // do not change the planner, its order rates, or the acceptance criteria.
@@ -122,7 +128,8 @@ struct Plant {
     }
     J forecast()const;
     // Cumulative sample times, with one input multiplier per interval.
-    Trace run(const vector<pair<double,double>>& phases,size_t budget,stop_token cancel={})const;
+    Trace run(const vector<pair<double,double>>& phases,size_t budget,stop_token cancel={},
+              const vector<set<string>>& blocked={})const;
     J evaluate(Window window={},stop_token cancel={},double upper=1.,ComponentCache* cache=nullptr)const;
 };
 // External supply history is a boundary condition. Only complete traces
