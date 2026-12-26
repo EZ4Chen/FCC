@@ -109,10 +109,22 @@ inline void checkInventorySharing(const Problem& p,const FactoryState& s){
     for(auto& c:s.circuits){
         if(c.fluid||!p.feeds.contains(c.key)||(!strict&&!p.competingDraw(c.key)))continue;
         auto plan=withdrawalPlan(p,s,c);
+        fcc::sharing::Passage::Shares loads;
+        for(auto& [goal,group]:plan.demands)for(auto& w:group.withdrawals)
+            loads[c.network?w.station:0].add(goal,w.rate);
+        if(c.network){
+            fcc::sharing::Passage graph;
+            auto& net=*s.network;
+            for(size_t j=0;j<net.plan.links.size();++j){
+                auto leg=net.streams[j].find(c.key);
+                if(leg==net.streams[j].end())continue;
+                auto& arc=net.plan.links[j];
+                graph.connect(arc.from,arc.to,leg->second.rate);
+            }
+            graph.attribute(net.order,loads);
+        }
         for(auto& src:plan.sources)if(src.machine>=0){
-            fcc::sharing::Entitlement reached;
-            for(auto& [goal,group]:plan.demands)for(auto& w:group.withdrawals)
-                if(!c.network||s.network->reaches(src.station,w.station))reached.add(goal,w.rate);
+            auto reached=loads[c.network?src.station:0];
             auto [it,fresh]=goals.try_emplace({c.key,src.machine},move(reached));
             if(!fresh&&!it->second.equivalent(reached))
                 throw Blocked(Conflict::Controls,"shared inventory bypasses pickup control",-1,c.key);

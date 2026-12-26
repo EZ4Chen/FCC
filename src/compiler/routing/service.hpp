@@ -37,6 +37,22 @@ struct Passage {
     std::set<int> forks;
 
     void connect(int from,int to,double rate){next[from].push_back({to,rate});}
+    // Reverse the flow of service obligations, not the reachability sets.
+    // Every arriving edge owes exactly its own rate times the downstream
+    // mix. A deposit after a fork must not enlarge the upstream shares.
+    using Shares=std::map<int,Entitlement>;
+    void attribute(const std::vector<int>& order,Shares& loads)const{
+        for(auto i=order.rbegin();i!=order.rend();++i){
+            auto row=next.find(*i);
+            if(row==next.end())continue;
+            for(auto& edge:row->second){
+                auto downstream=loads.find(edge.to);
+                if(edge.rate<=0||downstream==loads.end()||downstream->second.total<=0)continue;
+                auto& v=downstream->second;
+                for(auto& [goal,rate]:v.rates)loads[*i].add(goal,edge.rate*(rate/v.total));
+            }
+        }
+    }
     void inject(int at,int source){origins[at].insert(source);}
     void propagate(const std::vector<int>& order){
         for(int id:order){

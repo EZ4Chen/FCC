@@ -254,17 +254,5 @@ struct BeltNetwork {
         }
     }
 
-    bool reaches(int from,int to)const{
-        if(from==to)return true;
-        auto& key=nodes.at(from).items.begin()->first;
-        set<int> visited{from};
-        for(int u:order)if(visited.contains(u))for(int edge:nodes.at(u).out)
-            if(edge>=0&&streams[edge].contains(key)){
-                int v=plan.links[edge].to;
-                if(v==to)return true;
-                visited.insert(v);
-            }
-        return false;
-    }
 };
 } // namespace physical

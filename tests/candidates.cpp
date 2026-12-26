@@ -599,6 +599,55 @@ void inventoryRatios(const J& hw){
     s.circuits[0].tracks={0,2,5};s.circuits[1].tracks={1,3,4,6,7};
     checkInventorySharing(p,s);
 }
+void downstreamInjection(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["signals"]="strong";ir["regulation"]="off";
+    auto a=smallRow("a","feed","x"),b=smallRow("b","feed","x");
+    auto c=smallRow("c","x","one"),d=smallRow("d","x","two");
+    a["ports"][1]["amount"]=4;
+    c.update(J{{"count",2},{"crafts",2.}});
+    d.update(J{{"count",3},{"crafts",3.}});
+    ir["modules"]={a,b,c,d};
+    ir["nets"]={{"feed",item(2)},{"x",item()},{"one",item(0,2)},{"two",item(0,3)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    FactoryState s;
+    s.width=48;s.height=24;
+    for(int id=0;id<7;++id)s.machines.push_back({{},0,1.});
+    for(int i=0;i<8;++i)s.tracks.push_back({"x",i,1,1,{{max(0,i-1),{0,i},i<2?2.:i==2?1.:-1.,i}}});
+    s.circuits={{"x",false,1,{0,1,2,3,4,5,6,7},0,0}};
+    s.circuits.front().network=true;
+    PortPlan split;
+    for(int y:{6,14})split.devices.push_back({{12,y},1,1,kit.belts.at(1).splitter});
+    // A injects twice. Each fork sends exactly one unit to each goal.
+    // B contributes one more only after the first fork on the D side.
+    split.links={{0,0,-1,0},{-1,0,3,0},{-1,1,2,0},{2,0,5,0},{5,0,6,0},
+                 {1,0,-2,0},{-2,0,4,0},{-2,1,7,0}};
+    s.network=make_shared<const BeltNetwork>(p,s,split);
+    bindDestinations(p,s);
+    checkInventorySharing(p,s);
+    J layout={{"entities",J::array()},{"ports",J::array()},
+              {"machines",{{"a"},{"b"},{"c"},{"c"},{"d"},{"d"},{"d"}}}};
+    J x={{"key","x"},{"assets",{10,11,12,13,14,15,16,17,18,19}},
+         {"segments",{{10,12,0,0,2},{11,13,0,0,2},{12,15,0,0,1},{12,14,1,0,1},{14,17,0,0,2},
+                      {17,18,0,0,1},{13,16,0,0,1},{13,19,1,0,1}}},
+         {"taps",{{1,10,1,2},{1,11,2,2},{2,14,3,1},{3,15,4,-1},{4,16,5,-1},
+                  {5,17,6,-1},{6,18,7,-1},{7,19,8,-1}}}};
+    layout["paths"]=J::array({x});
+    auto& entities=layout["entities"];
+    for(int id=1;id<=19;++id)entities.push_back({{"entity_number",id},
+        {"name",id<9?"inserter":id==12||id==13?"splitter":"transport-belt"}});
+    auto audit=signals::assess(fixture.ir,layout,entities,J::array());
+    ensure(audit.at("audit").at("balanced_forks")==2,"downstream supply changed the two upstream obligations");
+    auto& segments=layout["paths"][0]["segments"];
+    segments[2][4]=.75;segments[3][4]=1.25;
+    bool refused=false;
+    try{signals::assess(fixture.ir,layout,entities,J::array());}
+    catch(const invalid_argument& e){refused=string(e.what()).find("uncontrolled shared inventory")!=string::npos;}
+    ensure(refused,"different upstream shares passed an independent signal check");
+}
 void inventoryCircuits(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -1946,6 +1995,7 @@ int main(){
         inventoryCircuits(hw);
         inventoryDestinations(hw);
         inventoryRatios(hw);
+        downstreamInjection(hw);
         endpointOrders(hw);
         contactCapacity(hw);
         fixedSplits(hw);
