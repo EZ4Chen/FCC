@@ -18,6 +18,7 @@ struct Part {
 };
 using Bill=std::map<Part,std::int64_t>;
 void addModules(Bill&,const Json& requests);
+Bill purchases(const Json& entities,size_t first=0);
 
 // Money has no cross-mod unit. Compare standard extraction work, with
 // identical unknown lines cancelling on both sides of a comparison.
@@ -107,6 +108,16 @@ struct Candidate {
     // Fixed production machines are common to all layouts. Include them
     // when their count is itself a decision.
     int installations()const{return infrastructure+towers+machines;}
+    // The search already holds the bill. Independent selection recovers
+    // the same axes from the checked archive, including unpriced devices.
+    static Candidate installed(const Json& row,Effort effort,double shape){
+        return {row.at("body_area"),std::move(effort),row.at("area"),row.value("tower_count",0),
+                row.value("machine_count",0),shape,routeOrder(row),row.at("topology").at("infrastructure"),
+                economy::holding(row),economy::exposure(row)};
+    }
+    static Candidate installed(const Json& row){
+        return installed(row,{row.at("variable_us"),row.at("unpriced_key"),row.at("purchases")},row.at("shape_loss"));
+    }
     bool serviceAtMost(const Candidate& v)const{return shape<=v.shape&&holding<=v.holding&&exposure<=v.exposure;}
     bool atMost(const Candidate& v,bool priced)const{
         return body<=v.body&&serviceAtMost(v)&&(!priced||effort.us<=v.effort.us);

@@ -467,7 +467,6 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     // FB attempt. The physical search selects the admissible class once.
     vector<const J*> candidates;
     for(auto& row:search.at("archive"))if(row.value("eligible",false))candidates.push_back(&row);
-    auto effort=[](const J& row)->economy::Effort{return {row.at("variable_us"),str(row.at("unpriced_key")),row.at("purchases")};};
     Result result;
     auto deadline=Clock::time_point::max();
     set<string> seen;
@@ -475,9 +474,7 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     while(!candidates.empty()){
         checkStop(progress.stop);
         vector<economy::Candidate> options;
-        for(auto row:candidates)options.push_back({row->at("body_area"),effort(*row),
-            row->at("area"),row->value("tower_count",0),row->value("machine_count",0),row->at("shape_loss"),
-            economy::routeOrder(*row),row->at("topology").at("infrastructure"),economy::holding(*row),economy::exposure(*row)});
+        for(auto row:candidates)options.push_back(economy::Candidate::installed(*row));
         vector<size_t> admissible;
         auto choice=economy::select(options,&admissible);
         // The reference class is the full eligible archive before any
@@ -591,6 +588,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
                    "route_expansions","route_splits","route_cut_checks","route_cut_expansions","route_lookups",
                    "diagnostics","pipes_us","guide_us","equipment_us","power_us"})
         result.summary["profile"][key]=result.profile.at(key);
+    for(auto& [key,value]:result.profile.items())
+        if(key.starts_with("port_")||key.starts_with("joint_")||key=="tree_resumed")
+            result.summary["profile"][key]=value;
     result.summary["profile"]["limit"]=ir.at("limit");
     return result;
 }

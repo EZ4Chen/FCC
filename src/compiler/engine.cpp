@@ -45,6 +45,12 @@ J replay(const Problem& p,const J& placement,fcc::assessment::timing::Observatio
         J result={{"metrics",check(installed,t,nullptr,nullptr,nullptr,observe)},
                   {"layout",materialize(installed,t.s,t.wires)}};
         if(record||transport){
+            // Costs alone cannot distinguish two unpriced assets. Check
+            // the installed prototype, quality, module and count before
+            // projecting shared equipment onto multiple material paths.
+            size_t first=installed.machinePurchases.empty()?t.s.machines.size():0;
+            require(fcc::economy::purchases(result.at("layout").at("entities"),first)==variablePurchases(installed,t.s),
+                    "installed equipment differs from the variable purchase list");
             auto bound=installedTransport(installed,t.s);
             auto graph=fcc::logistics::Decision::write(bound,true);
             if(transport)require(graph==*transport,"reconstructed transport does not match the signed decision");

@@ -58,9 +58,7 @@ struct Settings {
         return {metrics.value("signal_links",0),metrics.value("age_seconds",0)};
     }
     fcc::economy::Candidate candidate(const Score& v,const J& metrics)const{
-        return {v.bodyArea,v.effort,v.area,v.beacons,metrics.value("machine_count",0),shapeLoss(metrics),
-                fcc::economy::routeOrder(metrics),metrics.at("topology").at("infrastructure"),
-                fcc::economy::holding(metrics),fcc::economy::exposure(metrics)};
+        return fcc::economy::Candidate::installed(metrics,v.effort,shapeLoss(metrics));
     }
 };
 struct Solution {

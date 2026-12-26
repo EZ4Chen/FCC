@@ -327,18 +327,19 @@ bool Effort::fewerPremium(const Effort& other)const{
     }
     return saved;
 }
-Json Book::describe(const Json& entities,size_t fixed,const Json& changes)const{
-    check(entities.is_array()&&fixed<=entities.size(),fcc::tr("蓝图设备清单无效","Invalid blueprint equipment list"));
-    Bill all,variable;
-    for(size_t i=0;i<entities.size();++i){
+Bill purchases(const Json& entities,size_t first){
+    check(entities.is_array()&&first<=entities.size(),fcc::tr("蓝图设备清单无效","Invalid blueprint equipment list"));
+    Bill bill;
+    for(size_t i=first;i<entities.size();++i){
         auto& entity=entities.at(i);
-        auto add=[&](Bill& b){
-            ++b[{entity.at("name").get<string>(),entity.value("quality","normal"),true}];
-            if(entity.contains("items"))addModules(b,entity.at("items"));
-        };
-        add(all);
-        if(i>=fixed)add(variable);
+        ++bill[{entity.at("name").get<string>(),entity.value("quality","normal"),true}];
+        if(entity.contains("items"))addModules(bill,entity.at("items"));
     }
+    return bill;
+}
+Json Book::describe(const Json& entities,size_t fixed,const Json& changes)const{
+    auto all=purchases(entities);
+    auto variable=fixed?purchases(entities,fixed):all;
     auto total=data->quote(all,true),layout=data->quote(variable,true);
     // Reverse only the recorded substitutions on the selected geometry.
     // Quote the whole factory again so shared ingredients are debited once.

@@ -1351,13 +1351,17 @@ inline int installedBill(const Problem& p,const FactoryState& s){
     int bill=0;for(auto& a:s.assets)bill+=p.hw.prices.at(a.name);
     return bill;
 }
-inline Score score(const Problem& p,const FactoryState& s,int bodyArea){
+inline fcc::economy::Bill variablePurchases(const Problem& p,const FactoryState& s){
     auto variable=p.machinePurchases;
     for(auto& a:s.assets){
         auto* tower=a.beacon>=0?&p.beacons.at(a.beacon):nullptr;
         ++variable[{p.hw.prototype(a.name),tower?tower->quality:p.hw.quality(a.name),true}];
         if(tower)fcc::economy::addModules(variable,tower->requests);
     }
+    return variable;
+}
+inline Score score(const Problem& p,const FactoryState& s,int bodyArea){
+    auto variable=variablePurchases(p,s);
     auto effort=p.hw.construction.evaluate(variable);
     if(!p.hw.variants.empty())effort.record(variable,p.hw.qualityLevels);
     return {bodyArea,move(effort),s.width*s.height,towerCount(p,s),installedBill(p,s)};
