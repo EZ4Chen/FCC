@@ -482,7 +482,14 @@ class PortSketch {
             InventoryUse owners;
             bool exchangeable=ranges::any_of(s.tracks,[&](auto& t){return t.key==key&&owners.repeated(t);})||
                 ranges::any_of(s.direct,[&](auto& hand){return hand.flow.key==key;});
-            if(exchangeable&&!select(JointChoices::Assignment,2))plan.pooled.insert(key);
+            if(!exchangeable||select(JointChoices::Assignment,2))continue;
+            plan.pooled.insert(key);
+            // A positive assignment may still require an unavailable
+            // meter. Keep both free and equal-load choices per fork.
+            if(p.feeds.contains(key))for(auto& link:plan.links)if(link.from<0&&link.out==1){
+                auto& d=plan.devices.at(~link.from);
+                if(d.filter.empty())d.equalLoad=select(JointChoices::Assignment,2)!=0;
+            }
         }
         // Size the sockets against a *complete* feasible flow. Resolve
         // again at binding, since the cheaper grade can move the optimum.

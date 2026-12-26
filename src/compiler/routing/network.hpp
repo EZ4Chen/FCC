@@ -14,6 +14,7 @@ struct PortPlan {
         string name;
         int priority=-1;
         string filter;
+        bool equalLoad=false;
         bool operator==(const Device&)const=default;
         bool join()const{return !side;}
         Point cell(int port)const{return port&&side?p+delta[(dir+side+4)%4]:p;}
@@ -35,7 +36,10 @@ struct PortPlan {
     bool operator==(const PortPlan&)const=default;
     J encode()const{
         J sites=J::array(),edges=J::array();
-        for(auto& d:devices)sites.push_back({d.p.x,d.p.y,d.dir,d.side,d.name,d.priority,d.filter});
+        for(auto& d:devices){
+            sites.push_back({d.p.x,d.p.y,d.dir,d.side,d.name,d.priority,d.filter});
+            if(d.equalLoad)sites.back().push_back(true);
+        }
         for(auto& e:links)edges.push_back({e.from,e.out,e.to,e.in,e.tier});
         J result={{"devices",move(sites)},{"links",move(edges)}};
         if(!pooled.empty())result["pooled"]=pooled;
@@ -52,7 +56,10 @@ struct PortPlan {
             require(keys.is_array()&&!keys.empty()&&keys.size()<=edges.size(),"invalid shared port inventories");
             for(auto& key:keys)require(plan.pooled.insert(key.get<string>()).second,"duplicate shared inventory");
         }
-        for(auto& v:sites)plan.devices.push_back({{v.at(0),v.at(1)},v.at(2),v.at(3),v.at(4),v.at(5),v.at(6)});
+        for(auto& v:sites){
+            require(v.is_array()&&(v.size()==7||(v.size()==8&&v.at(7)==true)),"invalid junction service");
+            plan.devices.push_back({{v.at(0),v.at(1)},v.at(2),v.at(3),v.at(4),v.at(5),v.at(6),v.size()==8});
+        }
         for(auto& v:edges)plan.links.push_back({v.at(0),v.at(1),v.at(2),v.at(3),v.at(4)});
         return plan;
     }
@@ -170,6 +177,9 @@ struct BeltNetwork {
                 if(v.inputs()==2)admit(input(1).size()==1&&input(1).contains(key),"mixed distributor input");
                 v.items.emplace(key,Channel{});
             }
+            if(id<0&&device(id).equalLoad)
+                admit(v.outputs()==2&&v.items.size()==1&&plan.pooled.contains(v.items.begin()->first),
+                      "equal service requires a shared single-material fork");
             for(int j:{0,1})if(int e=v.out[j];e>=0){
                 auto& output=streams[e];
                 if(id<0&&!device(id).filter.empty()){
@@ -214,6 +224,7 @@ struct BeltNetwork {
         bool feasible=contacts.assign([&](TransferFlow& t){
             auto& f=t.flow;
             for(auto [_,e]:used)if(!f.open(e))return false;
+            vector<pair<CapacityFlow::Edge,CapacityFlow::Edge>> cuts;
             // Prefer equal service where the other outlets can actually donate
             // flow on a residual cycle. A constrained downstream cut may instead
             // require backpressure. Do not prescribe half before solving the cut.
@@ -221,12 +232,22 @@ struct BeltNetwork {
                 auto& v=nodes.at(id);
                 if(v.outputs()!=2||!arcs.contains(v.out[0])||!arcs.contains(v.out[1]))continue;
                 auto a=arcs.at(v.out[0]),b=arcs.at(v.out[1]);
+                if(id<0&&device(id).equalLoad){cuts.emplace_back(a,b);continue;}
                 double gap=f.amount(b)-f.amount(a);
                 if(abs(gap)<=eps)continue;
                 auto before=f;
                 f.pivot(gap>0?a:b,0.,abs(gap)*.5);
                 if(ranges::any_of(used,[&](auto& item){return f.amount(item.second)<=0;})||
                    ranges::any_of(t.loads,[&](auto& load){return f.amount(load.edge)<=0;}))f=move(before);
+            }
+            if(!cuts.empty()){
+                vector<CapacityFlow::Edge> unlocked;
+                for(auto& slot:t.loads)unlocked.push_back(slot.edge);
+                for(auto [j,e]:used){
+                    int id=plan.links[j].from;
+                    if(id>=0||!device(id).equalLoad)unlocked.push_back(e);
+                }
+                if(!f.equalize(cuts,unlocked,eps))return false;
             }
             for(auto [j,e]:used){
                 double q=streams[j].at(key).rate=f.amount(e);

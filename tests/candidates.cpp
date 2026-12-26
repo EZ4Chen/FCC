@@ -679,6 +679,63 @@ void downstreamInjection(const J& hw){
     catch(const invalid_argument& e){refused=string(e.what()).find("uncontrolled shared inventory")!=string::npos;}
     ensure(refused,"different upstream shares passed an independent signal check");
 }
+void constrainedJunction(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["signals"]="strong";
+    auto g=smallRow("g","feed","x");
+    g["ports"][1]["amount"]=4;
+    ir["modules"]={g,smallRow("a","x","one",2),smallRow("b","x","two",2)};
+    ir["nets"]={{"feed",item(1)},{"x",item()},{"one",item(0,1)},{"two",item(0,1)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    auto spec=kit.arms.front();
+    kit.arms.clear();
+    auto add=[&](string name,double speed,int reach){
+        spec.name=name;spec.reach=reach;spec.hand=1;spec.full=false;spec.swings=speed;
+        spec.rings.clear();spec.weight=int(10*speed);
+        kit.arms.push_back(spec);
+    };
+    add("supply",5,2);add("small",.7,1);add("large",1.1,1);
+    Problem p(fixture.ir,kit);
+    FactoryState seed;
+    seed.width=48;seed.height=24;
+    for(int j=0;j<3;++j)seed.machines.push_back({{},0,1.});
+    for(int i:{0,1,1,2,2,2}){
+        int id=int(seed.tracks.size());
+        seed.assets.push_back({{1,id},i==0?"supply":i==1?"large":"small",0,0,"x"});
+        seed.tracks.push_back({"x",id,1,1,{{i,{0,id},i==0?4.:i==1?-1.:-2./3,id}}});
+    }
+    PortPlan plan;
+    for(int y:{6,12,18})plan.devices.push_back({{12,y},1,1,kit.belts.at(1).splitter});
+    plan.links={{0,0,-1,0},{-1,0,-2,0},{-1,1,-3,0},{-2,0,1,0},{-2,1,3,0},
+                {-3,0,2,0},{-3,1,4,0},{4,0,5,0}};
+    plan.pooled.insert("x");
+    // Free service fits all existing hands. Equal service requires one
+    // full unit on B's first arm, which is currently limited to 0.7.
+    auto state=seed;
+    BeltNetwork free(p,state,plan);
+    ensure(state.assets[3].name=="small"&&-state.tracks[3].rate()<1.,"free witness forced an upgrade");
+    for(auto& d:plan.devices)d.equalLoad=true;
+    auto replay=PortPlan::read(plan.encode(),seed.width*seed.height);
+    ensure(plan==replay,"lost equal service on replay");
+    state=seed;
+    BeltNetwork balanced(p,state,replay);
+    ensure(state.assets[3].name=="large"&&abs(state.tracks[3].rate()+1)<eps,
+           "a free positive flow prevented the equal-service arm change");
+    for(int j:{1,3,5})ensure(abs(balanced.streams[j].at("x").rate-balanced.streams[j+1].at("x").rate)<eps,
+                             "a later flow edit undid a sibling's equal load");
+    // The free witness still fits, but B now requires a filter, which
+    // the only faster replacement cannot provide.
+    p.modules[2].filtered.insert("x");
+    kit.arms[1].filters=1;
+    kit.arms.back().filters=0;
+    state=seed;
+    bool refused=false;
+    try{BeltNetwork denied(p,state,replay);}catch(const Blocked& e){refused=e.conflict==Conflict::Capacity;}
+    ensure(refused&&state.assets[3].name=="small"&&abs(state.tracks[3].rate()+2./3)<eps,
+           "an impossible equal-service projection changed its parent");
+}
 void pooledJunction(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -2132,6 +2189,7 @@ int main(){
         sharedGoalMix();
         downstreamInjection(hw);
         pooledJunction(hw);
+        constrainedJunction(hw);
         endpointOrders(hw);
         contactCapacity(hw);
         fixedSplits(hw);

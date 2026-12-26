@@ -59,6 +59,44 @@ struct CapacityFlow {
         a.room-=q;graph[a.to][a.back].room+=q;
         return q;
     }
+    // Project a *proposal* onto selected equal-output cuts in topological
+    // order. At the current incoming rate, shifting d from b to a is
+    // exactly a residual flow of d from head(a) to head(b). Remove both
+    // arcs during that search so later corrections cannot change the cut.
+    // A failure concerns this choice of incoming rates only. The caller
+    // discards the scratch flow and keeps the unrestricted alternative.
+    bool equalize(const std::vector<std::pair<Edge,Edge>>& cuts,const std::vector<Edge>& free,
+                  double tolerance){
+        struct Fixed {Edge e;double rate,room;};
+        std::vector<Fixed> fixed;
+        for(auto [a,b]:cuts){
+            if(amount(a)>amount(b))std::swap(a,b);
+            double target=(amount(a)+amount(b))*.5,need=target-amount(a);
+            if(target<=0)return false;
+            for(Edge e:{a,b}){
+                auto& arc=graph[e.from][e.index];
+                double left=arc.room+amount(e)-target;
+                if(left < -tolerance)return false;
+                fixed.push_back({e,target,std::max(0.,left)});
+                arc.room=graph[arc.to][arc.back].room=0;
+            }
+            int from=graph[a.from][a.index].to,to=graph[b.from][b.index].to;
+            while(from!=to&&need>tolerance){
+                double sent=augment(from,to,0.,need,Path::Exchange);
+                if(!sent)return false;
+                need-=sent;
+            }
+        }
+        // Saturating a residual path may have emptied a contact. Reopen
+        // every selected free arc before making the equal pairs available.
+        for(auto e:free)if(!open(e))return false;
+        for(auto [e,rate,room]:fixed){
+            auto& arc=graph[e.from][e.index];
+            arc.room=room;
+            graph[arc.to][arc.back].room=rate;
+        }
+        return true;
+    }
 private:
     enum class Path { Send, Preserve, Exchange };
     std::vector<Edge> parent;
