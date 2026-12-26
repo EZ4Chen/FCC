@@ -17,11 +17,20 @@
 
 ## 分支与验收
 
-以 [EZ4Chen/FCC 的 main](https://github.com/EZ4Chen/FCC/tree/main) 为已验收基线。仓库同时连接多个远端时，先核对仓库地址和跟踪分支。新任务从这一基线建立短期分支。已有任务在自己的工作树继续，开始前用 `git worktree list` 和 `git status -sb` 核对位置与改动。
+FCC 只保留两条分支。
 
-玩家反馈、需要协调或留待以后处理的问题可开 [Issue](https://github.com/EZ4Chen/FCC/issues)，附上版本、复现步骤、预期和实际结果。小改动可以直接做。每个独立任务用一个 [PR](.github/pull_request_template.md) 汇总改动、验证结果和未测范围。提交前移除私有快照、路径与密钥。
+| 分支 | 用途 |
+| --- | --- |
+| [`main`](https://github.com/EZ4Chen/FCC/tree/main) | 已验收的稳定版本，作为发布基线 |
+| [`dev`](https://github.com/EZ4Chen/FCC/tree/dev) | 所有日常开发、缺陷修复、测试和文档修改 |
 
-[PR 检查](.github/workflows/check.yml) 在 Linux 上构建 CPU 后端，运行 Mod 和通信测试、算法单测与固定规划回归。验收后再合入主分支，发布另行决定。结束分支前先核实改动已进入目标历史，工作树无未提交和未跟踪的成果。FactoryBench 独立开发，FCC 只维护采集、请求、进程与报告复核。
+开始工作前用 `git worktree list` 找到 `dev` 所在的工作树，再用 `git status -sb` 核对跟踪分支和已有改动。多个任务共用 `dev`，按任务分别提交，不再创建短期分支。仓库同时连接多个远端时，先核对仓库地址。
+
+玩家反馈、需要协调或留待以后处理的问题可开 [Issue](https://github.com/EZ4Chen/FCC/issues)，附上版本、复现步骤、预期和实际结果。小改动可以直接做。提交前移除私有快照、路径与密钥。
+
+准备稳定版本时，从 `dev` 向 `main` 提交 [PR](.github/pull_request_template.md)，汇总本次改动、验证结果和未测范围。[PR 检查](.github/workflows/check.yml) 在 Linux 上构建 CPU 后端，运行 Mod 和通信测试、算法单测与固定规划回归。验收通过并获授权后合入 `main`，保留 `dev` 继续开发。发布另行决定。
+
+FactoryBench 独立开发，FCC 只维护采集、请求、进程与报告复核。
 
 ## 固定历史回归
 
