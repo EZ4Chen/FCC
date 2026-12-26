@@ -327,13 +327,12 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
                             "two-lane collector must be a straight belt");
                 }
                 for(int t:c.tracks)for(auto& u:s.tracks[t].taps){
-                    auto& a=s.assets.at(u.arm);
-                    auto bias=a.stroke.displacement(p.hw.at(a.name),a.dir);
-                    require(u.amount>0&&bias.y!=0,"invalid collector drop");
-                    lanes[bias.y<0]+=u.amount;
+                    require(u.amount>0,"invalid collector drop");
+                    addDeposit(lanes,p.hw,s,u,1);
                 }
                 double peak=max(lanes[0],lanes[1]);
-                require(peak<=p.hw.capacity(c.key,c.tier)+eps,"collector lane overload");
+                if(peak>p.hw.capacity(c.key,c.tier)+eps)
+                    throw Blocked(Conflict::Capacity,"collector lane overload",-1,c.key);
                 if(load)load->peak=max(load->peak,peak/p.hw.capacity(c.key,c.tier));
             }
             map<int,double> transfers;

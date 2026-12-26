@@ -1307,7 +1307,17 @@ void transferUpgrades(const J& hardware){
             replacement.dropOffset=0;
             ensure(!project(different)&&project(shifted)&&!shifted.assets[0].stroke.active(),
                    "a centred native deposit was not distinguished from a far-side deposit");
+            double sides[2]{};
+            addDeposit(sides,hw,shifted,Tap{0,{},2.,0},0);
+            ensure(sides[0]==2&&sides[1]==2,"a centre deposit was assumed to have a guaranteed lane");
             replacement.dropOffset=offset;
+            auto slowExtension=replacement;
+            slowExtension.rotation=.1;slowExtension.extension=.01;slowExtension.swings=1.5;
+            slowExtension.offset=true;slowExtension.rings={1};
+            auto centred=Stroke{{1,0},{-1,0},{}};
+            auto same=centred.on(old,slowExtension,1);
+            ensure(same&&same->active()&&same->swings(slowExtension)==6.,
+                   "explicit stroke reused an unrelated native extension time");
             ensure(project(adjustable)&&!adjustable.assets[0].stroke.active()&&
                    adjustable.assets[0].name=="fast-inserter"&&adjustable.direct[0].flow.rate==3.,
                    "same endpoints hidden by the old arm's explicit vector");

@@ -255,9 +255,8 @@ struct Stroke {
         double x=to.x+bias.x*step,y=to.y+bias.y*step;
         double turn=atan2(abs(from.x*y-from.y*x),from.x*x+from.y*y);
         double travel=abs(hypot(x,y)-hypot(double(from.x),double(from.y)));
-        // A straight arm set to a different reach has the same angular
-        // cycle as its prototype when extension fits inside that cycle.
-        if(turn>=acos(-1.)-eps&&travel/a.extension<=.5/a.rotation)return a.swings;
+        // The prototype may have paid for a longer extension. An explicit
+        // motion always pays for its own travel and angular displacement.
         double ticks=max({1.,ceil(turn/(2*acos(-1.)*a.rotation)-eps),ceil(travel/a.extension-eps)});
         return 30./ticks;
     }
