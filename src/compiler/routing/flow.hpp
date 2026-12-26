@@ -96,7 +96,7 @@ inline void checkInventorySharing(const Problem& p,const FactoryState& s){
     bool strict=p.signalMode=="strong";
     // A circuit can contain disjoint legs, or two injections downstream
     // of the same fork. A common circuit id does not control either draw.
-    // Compare the set of reachable service obligations per release point.
+    // Compare the shares of reachable service obligations per release point.
     set<Source> first;
     bool shared=false;
     for(auto& c:s.circuits){
@@ -105,17 +105,16 @@ inline void checkInventorySharing(const Problem& p,const FactoryState& s){
             shared|=!first.emplace(c.key,t.machine).second;
     }
     if(!shared&&(!strict||s.direct.empty()))return;
-    map<Source,set<SupplyPlan::Goal>> goals;
+    map<Source,fcc::sharing::Entitlement> goals;
     for(auto& c:s.circuits){
         if(c.fluid||!p.feeds.contains(c.key)||(!strict&&!p.competingDraw(c.key)))continue;
         auto plan=withdrawalPlan(p,s,c);
         for(auto& src:plan.sources)if(src.machine>=0){
-            set<SupplyPlan::Goal> reached;
-            for(auto& [goal,group]:plan.demands)if(!c.network||ranges::any_of(group.withdrawals,
-                [&](auto& w){return s.network->reaches(src.station,w.station);}))
-                reached.insert(goal.work());
-            auto [it,fresh]=goals.try_emplace({c.key,src.machine},reached);
-            if(!fresh&&it->second!=reached)
+            fcc::sharing::Entitlement reached;
+            for(auto& [goal,group]:plan.demands)for(auto& w:group.withdrawals)
+                if(!c.network||s.network->reaches(src.station,w.station))reached.add(goal,w.rate);
+            auto [it,fresh]=goals.try_emplace({c.key,src.machine},move(reached));
+            if(!fresh&&!it->second.equivalent(reached))
                 throw Blocked(Conflict::Controls,"shared inventory bypasses pickup control",-1,c.key);
         }
     }
@@ -127,8 +126,8 @@ inline void checkInventorySharing(const Problem& p,const FactoryState& s){
         auto use=users->second.find(p.owner.at(f.to));
         if(use==users->second.end())continue;
         auto& targets=goals[{f.key,f.from}];
-        targets.insert(s.serving(f.to,use->second).work());
-        if(targets.size()>1){
+        targets.add(s.serving(f.to,use->second),f.rate);
+        if(targets.rates.size()>1){
             Blocked clash(Conflict::Controls,"shared output bypasses pickup control",-1,f.key);
             clash.release=f.to;
             clash.directSource=f.from;

@@ -576,6 +576,29 @@ void inventoryDestinations(const J& hw){
     bindDestinations(p,s);
     checkInventorySharing(p,s);
 }
+void inventoryRatios(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["signals"]="strong";
+    auto source=smallRow("a","feed","x"),c=smallRow("c","x","one"),d=smallRow("d","x","two");
+    source["ports"][1]["amount"]=6;
+    for(auto* row:{&c,&d})row->update(J{{"count",3},{"crafts",3.}});
+    ir["modules"]={source,c,d};
+    ir["nets"]={{"feed",item(1)},{"x",item()},{"one",item(0,3)},{"two",item(0,3)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    FactoryState s;
+    for(int id=0;id<7;++id)s.machines.push_back({{},0,1.});
+    for(int i=0;i<8;++i)s.tracks.push_back({"x",i,1,1,{{max(0,i-1),{0,i},i<2?3.:-1.,i}}});
+    s.circuits={{"x",false,1,{0,2,3,5},0,0},{"x",false,1,{1,4,6,7},0,0}};
+    bool blocked=false;
+    try{checkInventorySharing(p,s);}catch(const Blocked& e){blocked=e.conflict==Conflict::Controls&&e.net=="x";}
+    ensure(blocked,"distinct 2:1 and 1:2 meters credited as 1:1");
+    s.tracks[0].taps[0].amount=2;s.tracks[1].taps[0].amount=4;
+    s.circuits[0].tracks={0,2,5};s.circuits[1].tracks={1,3,4,6,7};
+    checkInventorySharing(p,s);
+}
 void inventoryCircuits(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -1922,6 +1945,7 @@ int main(){
         sharedOutlet(hw);
         inventoryCircuits(hw);
         inventoryDestinations(hw);
+        inventoryRatios(hw);
         endpointOrders(hw);
         contactCapacity(hw);
         fixedSplits(hw);

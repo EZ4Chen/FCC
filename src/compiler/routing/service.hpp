@@ -3,6 +3,28 @@
 #include <fcc/model/sharing.hpp>
 
 namespace fcc::sharing {
+// With unrestricted competition for a single inventory, outlet fractions
+// are unknown. A mixture preserves the goal vector for every such fraction
+// iff each outlet supplies the same normalized vector. The installer and
+// the final audit build these vectors from different directed graphs.
+struct Entitlement {
+    std::map<Claim,double> rates;
+    double total=0;
+    void add(const Claim& goal,double q){
+        rates[goal.work()]+=q;
+        total+=q;
+    }
+    bool equivalent(const Entitlement& other)const{
+        if(rates.size()!=other.rates.size())return false;
+        for(auto& [goal,q]:rates){
+            auto it=other.rates.find(goal);
+            if(it==other.rates.end())return false;
+            double a=q/total,b=it->second/other.total;
+            if(!fcc::rates::atMost(a,b)||!fcc::rates::atMost(b,a))return false;
+        }
+        return true;
+    }
+};
 // A topological order gives a traversal, never a connection. Both the
 // installer and the independent signal check supply their own arcs.
 struct Passage {

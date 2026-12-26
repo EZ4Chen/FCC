@@ -466,7 +466,7 @@ struct Audit {
         using Source=pair<string,int>;
         map<Source,set<Goal>> served;
         set<Source> direct;
-        map<Source,set<Goal>> outlets;
+        map<Source,sharing::Entitlement> outlets;
         for(auto& path:layout.at("paths")){
             auto key=str(path.at("key"));
             if(!feeds.contains(key)||(stock.contains(key)&&!path.value("released",false))||
@@ -506,7 +506,7 @@ struct Audit {
             sharing::SupplyCuts cuts;
             bool routed=path.contains("segments");
             sharing::Passage graph;
-            map<int,set<Goal>> servedByArm;
+            map<int,sharing::Entitlement> servedByArm;
             if(routed)graph=networkOf(path);
             for(auto& t:path.at("taps")){
                 int id=t.at(0),arm=t.at(2),pos=t.at(1);
@@ -526,7 +526,7 @@ struct Audit {
                     if(it==feeds.at(key).end())continue;
                     goal=Goal(it->second,bound,id);
                     goal=routed?graph.claim(goal,pos,mode=="strong"):cuts.draw(goal);
-                    if(routed)for(int source:graph.origins.at(pos))servedByArm[source].insert(goal.work());
+                    if(routed)for(int source:graph.origins.at(pos))servedByArm[source].add(goal,-q);
                 }
                 auto& d=demand[goal];
                 if(d.arms.empty())order.push_back(goal);
@@ -537,12 +537,12 @@ struct Audit {
             for(auto& tap:path.at("taps"))if(tap.at(3)>0&&tap.at(0)>0){
                 Source src{key,tap.at(0)};
                 auto& goals=served[src];
-                set<Goal> reached;
+                sharing::Entitlement reached;
                 if(routed)reached=servedByArm[tap.at(2)];
-                else for(auto& [goal,_]:demand)reached.insert(goal.work());
-                goals.insert(reached.begin(),reached.end());
-                auto [it,fresh]=outlets.try_emplace(src,reached);
-                check(mode!="strong"||fresh||it->second==reached,src.second,"uncontrolled shared inventory");
+                else for(auto& [goal,d]:demand)reached.add(goal,d.rate);
+                for(auto& [goal,q]:reached.rates)goals.insert(goal);
+                auto [it,fresh]=outlets.try_emplace(src,move(reached));
+                check(mode!="strong"||fresh||it->second.equivalent(reached),src.second,"uncontrolled shared inventory");
             }
             if(demand.size()<2)continue;
             int common=0;
