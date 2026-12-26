@@ -1070,6 +1070,9 @@ struct Circuit {
         return nullptr;
     }
     Point inlet()const{return boundary+delta[inward]*(span+1);}
+    // A topological service order does not imply a serial belt.
+    bool network=false;
+    vector<int> terminals;
 };
 using fcc::logistics::Shipment;
 // A mixed leg joins two independently placed terminals. In the mapping
@@ -1191,6 +1194,8 @@ struct Cleanup {
     string result;
     vector<int> path;
 };
+struct BeltNetwork;
+struct InstalledNetwork;
 struct FactoryState {
     int version=0,width=0,height=0;
     fcc::sharing::Consumers destinations;
@@ -1215,6 +1220,8 @@ struct FactoryState {
         return rate;
     }
     vector<Circuit> circuits;
+    shared_ptr<const BeltNetwork> network;
+    shared_ptr<const InstalledNetwork> installed;
     vector<Shipment> shipments;
     vector<SortingStage> sorters;
     Collection collection;

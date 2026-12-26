@@ -33,7 +33,10 @@ inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
     vector<FeedShare> result;
     if(p.feeds.empty())return result;
     for(auto& line:s.circuits){
-        auto plan=withdrawalPlan(p,s,line);
+        fcc::sharing::Passage graph;
+        auto plan=withdrawalPlan(p,s,line,line.network?&graph:nullptr);
+        if(plan.demands.size()<2)continue;
+        if(line.network&&graph.separated(line.path))continue;
         auto logic=allocation(plan,line,p.signalMode);
         if(logic.meter.empty())continue;
         if(p.signalMode=="none")throw Blocked(Conflict::Controls,"shared feed requires signals",-1,line.key);
@@ -67,14 +70,15 @@ inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
         // Tail inventory may be waiting on a different ingredient. It
         // cannot be picked up upstream. Release the whole set of accounts
         // only when backpressure reaches the common side of the first cut.
+        int earliest=line.network?max(producer+1,graph.commonSuffix(path)):0;
         int stock=first;
-        while(stock>=0&&!readable(stock))--stock;
-        if(stock<0)throw controlObstruction("no shared belt stock sensor",line.key,
+        while(stock>=earliest&&!readable(stock))--stock;
+        if(stock<earliest)throw controlObstruction("no shared belt stock sensor",line.key,
                                            {s.assets.at(path.at(first)).p},Blocked::ControlSite::Path);
         // Count as close as possible to the first contested pickup.
         // Prefer a complete belt tile of lead for the two logic stages.
         int sensor=-1;
-        for(int i=stock-1;i>producer;--i)if(readable(i)){sensor=path[i];break;}
+        for(int i=stock-1;i>producer&&i>=earliest;--i)if(readable(i)){sensor=path[i];break;}
         vector<int> deposits;
         // A through belt can carry arbitrary additional flow to the next
         // plant. Credit the sum of local withdrawals, never the inlet.

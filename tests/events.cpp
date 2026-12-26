@@ -2,6 +2,7 @@
 #include "assessment/timing.hpp"
 #include "assessment/components.hpp"
 #include "assessment/delivery_order.hpp"
+#include "routing/directed_supply.hpp"
 #include <iostream>
 
 namespace {
@@ -133,6 +134,70 @@ void passageCuts(){
         p.stops[slow].capacity=3*r;
         p.stops[root].capacity=2*r;
         check(sample(p)==40*r,"independent outgoing clocks bypassed the common trunk");
+    }
+}
+void joinedPassages(){
+    // The first packet takes the short leg. The long leg is the primary
+    // parent at the merge, so following only that parent gives a wrong ETA.
+    physical::DirectedSupply g;
+    int root=g.add(-1,10,4,0),fast=g.add(root,11,2,.25),slow=g.add(root,12,2,1);
+    int join=g.add(slow,13,2,2),tail=g.add(join,14,2,2.5);
+    g.join(join,fast,.25,2);
+    g.stops[join].service=4;
+    g.deposits={{root,0,20,4}};g.draws={{tail,1,21,4}};
+    check(g.travel(root,tail)==1&&g.travel(fast,slow)<0&&g.travel(join,fast)<0&&
+          g.outstanding({20},{21})==10,"shortest flight or longest credit window lost at merge");
+    vector<double> work;
+    check(g.unmet(1,-1,work)==2,"two legs paid for a shared tail twice");
+    g.stops[tail].capacity=g.stops[tail].service=4;
+    g.stops[join].service=3;
+    check(g.unmet(1,-1,work)==1,"merge service counted per parent");
+    g.stops[join].service=4;
+    check(g.unmet(1,-1,work)==0,"one inlet of a feasible merge was discarded");
+
+    timing::Plant p;
+    int source=p.add("x",-1,0,4,2);
+    int a=p.add("x",source,.25,2,2),b=p.add("x",source,1,2,2);
+    int hub=p.add("x",b,1,4,8),end=p.add("x",hub,.5,2,4);
+    p.join(hub,a,.25);
+    p.stops[source].put.push_back({-1,4});
+    p.stops[end].take.push_back({-1,2});
+    auto trace=p.run({{1,1},{1.25,1},{16,1},{24,1},{48,0}},1024);
+    check(!trace.truncated,"diamond did not settle");
+    for(auto& frame:trace.samples)ledger(p,frame);
+    auto& f=trace.samples;
+    check(f[0].supplied.at("x")==4&&f[0].on_belt.at("x")==4&&f[0].delivered.empty()&&
+          f[1].first.at("x")==1.25&&p.forecast().at("first_seconds").at("x")==1.25,
+          "first packet bypassed transit or missed the short leg");
+    check(f[3].delivered.at("x")-f[2].delivered.at("x")==16&&
+          f[4].delivered==f[3].supplied&&f[4].on_belt.at("x")==0,"shared tail lost stock or exceeded service");
+
+    // Each parent has a real intermittent pickup. A full local input bin
+    // leaves the next packet available to the merge, even with a hand here.
+    for(int primary:{0,1}){
+        timing::Plant two;
+        for(int i:{0,1}){
+            two.tasks.push_back({.25,4,{},{{"x",1}}});
+            int id=two.add("x",-1,0,4,2);
+            two.stops[id].put.push_back({i,4,.0625});
+            two.stops[id].take.push_back({i+2,.25,.125});
+        }
+        for(int i=0;i<2;++i)two.tasks.push_back({4,.25,{{"x",1}},{}});
+        int outlet=two.add("x",primary,0,1,1);
+        two.join(outlet,1-primary,0);
+        two.stops[outlet].take.push_back({-1,1});
+        auto log=two.run({{16,1},{48,1}},2048);
+        check(!log.truncated,"symmetric merge did not settle");
+        for(auto& frame:log.samples)ledger(two,frame);
+        auto& x=log.samples.front();auto& y=log.samples.back();
+        check(y.delivered.at("x")-x.delivered.at("x")==32,"ready inlets left the common outlet idle");
+        for(int i:{0,1}){
+            double local=y.taken[i+2].at("x")-x.taken[i+2].at("x");
+            double sent=y.withdrawn[i][0]-x.withdrawn[i][0]-local;
+            // Half of 32, allowing two parent slots, one loading hand,
+            // one outlet slot and a single alternating turn at the boundary.
+            check(local==8&&abs(sent-16)<=5,"a ready parent starved behind a lower stop id");
+        }
     }
 }
 void localSpace(){
@@ -904,7 +969,7 @@ void unloadDuringIdle(){
 }
 int main(){
     try{
-        beltService();passageCuts();localSpace();unloadBatch();sparsePickup();serviceFamily();blockedHand();movingPickup();sharedHands();staging();signalTicks();
+        beltService();passageCuts();joinedPassages();localSpace();unloadBatch();sparsePickup();serviceFamily();blockedHand();movingPickup();sharedHands();staging();signalTicks();
         passageTimers();adjacentWindows();deliveryBounds();deliveryOrder();sharedInventory();outletDrift();firstWave();simultaneousFlow();directBatch();
         independentService();compareRisks();exercise();protectedSeed();unloadDuringIdle();
         return 0;

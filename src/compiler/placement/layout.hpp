@@ -20,6 +20,7 @@ struct LayoutDecision {
     Partition partition;
     Floorplan floor;
     vector<vector<int>> chains;
+    PortPlan network;
     ExternalStations external;
     InternalStations internal;
     set<string> expedited;
@@ -37,7 +38,7 @@ struct LayoutDecision {
     // Called only after establishing identical physical mappings. A
     // concrete junction is reserved later than this pre-route snapshot.
     bool sameBinding(const LayoutDecision& d)const{
-        return variant==d.variant&&external==d.external&&internal==d.internal&&expedited==d.expedited&&
+        return network==d.network&&variant==d.variant&&external==d.external&&internal==d.internal&&expedited==d.expedited&&
                floor.width==d.floor.width&&floor.height==d.floor.height&&floor.poses==d.floor.poses&&chains==d.chains;
     }
 
@@ -49,6 +50,7 @@ struct LayoutDecision {
         if(pinned)require(pinned->service.size()==chains.size(),"wrong service count");
         for(size_t i=0;i<chains.size();++i){
             auto& c=s.circuits[i];
+            if(c.network&&chains[i]!=c.tracks)throw Blocked("inconsistent network station order");
             if(pinned&&!c.fluid){
                 map<fcc::logistics::Station,int> available;
                 for(int id:c.tracks)

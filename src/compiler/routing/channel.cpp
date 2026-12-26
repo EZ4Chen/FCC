@@ -310,6 +310,7 @@ struct Maze {
                 if(sink?pair{e.deferred,base}>=pair{landingDeferred,bestCost}&&landing>=0:rank+base>=dist[q*4+h])continue;
                 int best=100000000,choice=0;
                 for(int layer=t.minLevel;layer<=t.maxLevel;++layer){
+                    if((p==t.a&&layer<t.firstLevel)||(sink&&layer<t.lastLevel))continue;
                     if(rules.span[layer]<len)continue;
                     if(tariff&&!rules.mouth[layer])continue;
                     int premium=tariff?2*rules.mouth[layer]:(layer-t.minLevel)*2;
@@ -363,6 +364,8 @@ struct Maze {
             r.tiles.push_back({p,a,len>1?1:0,grade});r.use.push_back(p);
         }
         reverse(r.tiles.begin(),r.tiles.end());
+        if(t.firstLevel)r.tiles.front().level=max(r.tiles.front().level,t.firstLevel);
+        if(t.lastLevel)r.tiles.back().level=max(r.tiles.back().level,t.lastLevel);
         return true;
     }
 };

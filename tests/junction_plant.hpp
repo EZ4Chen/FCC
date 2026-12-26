@@ -1,0 +1,295 @@
+#pragma once
+
+// L3. Fix only the physical witness under test. Each internal station is
+// a real machine port. All raw inputs and final products use normal routing.
+void junctionPlant(const J& hardware){
+    int opened=0,attempted=0,reviewed=0;
+    struct Station {int x,y,rate;string key="mid";};
+    struct Hop {int from,out,to,in,rate,tier=0;};
+    auto run=[&](const char* label,vector<Station> sites,vector<int> junctions,vector<Hop> hops,
+                 bool compete=false){
+        auto ir=smallPlant(hardware);
+        bool tiers=ranges::any_of(hops,[](auto& e){return e.tier>1;});
+        bool parallel=tiers&&!junctions.empty();
+        bool divided=ranges::any_of(hops,[](auto& e){return e.out==1;});
+        if(tiers)ir["allowed_devices"]["belts"].push_back("fast-transport-belt");
+        if(compete){ir["signals"]="strong";ir["regulation"]="quota";}
+        set<string> keys;
+        map<string,int> outputs;
+        for(int i=0;i<int(sites.size());++i){
+            auto& [x,y,q,key]=sites[i];
+            keys.insert(key);
+            ir["nets"][key]=item();
+            auto id="station"+to_string(i);
+            if(q>0){
+                auto feed="raw"+to_string(i);
+                ir["nets"][feed]=item(1);
+                auto row=smallRow(id,feed.c_str(),key.c_str());
+                row["ports"][1]["amount"]=q;
+                ir["modules"].push_back(row);
+            }else{
+                auto product=compete?"part"+to_string(i):"part-"+key;
+                ir["nets"][product]=item(0,++outputs[product]);
+                ir["modules"].push_back(smallRow(id,key.c_str(),product.c_str(),-q));
+            }
+        }
+        test::Physical fixture(ir);
+        if(divided){
+            auto search=fixture.search();
+            ensure(search.at("attempts")<=ir.at("optimization").at("passes"),"extra junction budget");
+            for(auto& e:search.at("trace")){
+                opened+=e.contains("junction_proposals");
+                if(e.contains("junction_key")){
+                    ++attempted;
+                    reviewed+=e.value("reviewed",false);
+                    cout<<label<<" search reviewed="<<e.value("reviewed",false)
+                        <<" devices="<<e.value("junction_devices",0)<<" "<<e.value("error",string{})<<'\n';
+                }
+            }
+        }
+        Hardware hw(fixture.hardware,fixture.ir);
+        Problem p(fixture.ir,hw);
+        if(compete)ensure(p.feeds.contains("mid"),"missing competing production goals");
+        if(tiers)ensure(hw.count()==2&&hw.capacity("mid",1)<10&&hw.capacity("mid",1)>=5&&
+                           hw.capacity("mid",2)>=10,"parallel witness has no capacity cut");
+        Arrangement d;
+        d.depth=1;d.effort=5;d.opposed=false;d.partition.handoffs.emplace();
+        Mapping m(p,d.depth,d.opposed,d.gap,d.partition);
+        d.floor={54,38,{}};
+        Ids tracks(sites.size(),-1);
+        map<int,bool> reverse;
+        int first=0;
+        for(auto& bank:m.banks){
+            ensure(bank.devices.size()==1,"junction witness requires separate banks");
+            auto& [id,machine]=bank.devices.front();
+            auto& site=sites.at(id);
+            auto it=ranges::find(bank.tracks,site.key,&Track::key);
+            ensure(it!=bank.tracks.end()&&!it->taps.empty()&&it->rate()==site.rate&&
+                   ranges::count(bank.tracks,site.key,&Track::key)==1,"incorrect machine margin");
+            // Place the machine outside the channel regardless of which
+            // face the actual mapping chose. All internal tracks run east.
+            auto tap=it->taps[it->taps.size()/2].p;
+            Pose pose;
+            pose.turn=((tap.x<machine.origin.x)!=(site.y>18))?3:1;
+            pose.pos=Point{site.x,site.y}-bank.position(pose,tap);
+            d.floor.poses.push_back(pose);
+            int track=tracks[id]=first+int(it-bank.tracks.begin());
+            ensure(it->dir%2==0,"expected a longitudinal machine track");
+            reverse[track]=(it->dir+pose.turn)%4!=1;
+            first+=int(bank.tracks.size());
+        }
+        ensure(ranges::find(tracks,-1)==tracks.end(),"unbound junction station");
+        bool mixed=keys.size()==2;
+        for(int x:junctions){
+            bool join=mixed&&d.network.devices.empty();
+            auto& belt=hw.belts.at(parallel?2:1);
+            d.network.devices.push_back({{x,18},1,join?0:1,join?belt.name:belt.splitter,
+                                         mixed&&!join?1:-1,mixed&&!join?"other":""});
+        }
+        auto node=[&](int i){return i<0?i:tracks.at(i);};
+        using Edge=array<int,4>;
+        map<string,map<Edge,pair<int,int>>> expected;
+        for(auto [a,out,b,in,rate,tier]:hops){
+            d.network.links.push_back({node(a),out,node(b),in,tier});
+            for(auto& k:keys){
+                if((a>=0&&sites[a].key!=k)||(b>=0&&sites[b].key!=k))continue;
+                int lane=mixed&&a<0&&b<0?int(k=="other"):-1;
+                expected[k][{node(a),out,node(b),in}]={rate,lane};
+            }
+        }
+        mt19937 rng(0);
+        // Only supply the station poses. Neither the port graph nor any
+        // device location or branch flow is passed to the generator.
+        if(!junctions.empty()){
+            bool found=false;
+            for(auto& offer:PortMove::offers(m,0)){
+                auto proposal=d;
+                proposal.network={};
+                try{PortSketch::apply(proposal,m,offer,rng);}catch(const Blocked&){continue;}
+                auto sockets=[](const PortPlan& plan){
+                    set<Edge> edges;
+                    for(auto& e:plan.links)edges.emplace(Edge{e.from,e.out,e.to,e.in});
+                    return edges;
+                };
+                if(sockets(proposal.network)!=sockets(d.network))continue;
+                auto generated=fixture.replay(proposal.decisions());
+                ensure(generated.metrics.at("verified"),"unverified generated junction");
+                cout<<label<<" generated devices="<<proposal.network.devices.size()
+                    <<" links="<<proposal.network.links.size()<<'\n';
+                found=true;break;
+            }
+            ensure(found,"the physical witness was missing from the generic port neighbourhood");
+        }
+        d.plan(m,rng,0);
+        d.orient(m,[&](int id,set<int>& flipped,int local){
+            if(auto it=reverse.find(id);it!=reverse.end()){
+                if(it->second)flipped.insert(local);
+                else flipped.erase(local);
+            }
+        });
+        auto built=fixture.replay(d.decisions());
+        measure(label,built);
+        auto& entities=built.layout.at("entities");
+        set<int> splitters;
+        for(auto& e:entities)if(hw.splitters.contains(str(e.at("name")))){
+            splitters.insert(e.at("entity_number").get<int>());
+            if(mixed)ensure(e.at("filter").at("name")=="other"&&e.at("output_priority")=="right",
+                            "missing physical lane separator");
+            else ensure(!e.contains("filter")&&!e.contains("output_priority"),
+                        "equal service changed to filtering or priority");
+        }
+        ensure(splitters.size()==junctions.size()-size_t(mixed),"wrong number of physical distributors");
+        ensure(built.summary.at("branches")==int(divided&&!mixed),"missing or duplicate junction fork");
+        auto joined=ranges::any_of(hops,[](auto& e){return e.in==1;});
+        ensure(built.summary.value("junction_merges",0)==int(joined&&!mixed),"wrong number of physical joins");
+        if(compete){
+            auto meters=built.layout.value("feed_shares",J::array());
+            if(divided)ensure(meters.empty(),"meter on separated users");
+            else{
+                ensure(meters.size()==2,"competing serial draws lost their meters after a merge");
+                auto& paths=built.layout.at("paths");
+                auto path=ranges::find_if(paths,[](auto& v){return v.at("key")=="mid";});
+                ensure(path!=paths.end()&&ranges::count_if(path->at("passage"),[](auto& row){
+                    return row.size()==5&&row.at(4).size()==1;
+                })==1,"meter audit lost the second incoming path");
+            }
+            auto bp=J::parse(decode(built.code.substr(1))).at("blueprint");
+            auto audit=[&]{signals::assess(fixture.ir,built.layout,bp.at("entities"),bp.value("wires",J::array()));};
+            audit();
+            bool rejected=false;
+            if(divided){
+                for(auto& e:bp.at("entities"))if(splitters.contains(e.at("entity_number").get<int>()))
+                    e["output_priority"]="right";
+            }else built.layout.at("feed_shares").clear();
+            try{audit();}catch(const invalid_argument&){rejected=true;}
+            ensure(rejected,"changed distribution rule bypassed signal audit");
+        }
+        vector<double> margins(sites.size());
+        vector<int> middle;
+        set<int> branches;
+        for(auto& path:built.layout.at("paths")){
+            auto key=str(path.at("key"));
+            if(!keys.contains(key))continue;
+            auto& missing=expected.at(key);
+            set<int> ids;
+            for(int id:path.at("assets"))ensure(ids.insert(id).second,"duplicate path asset");
+            ensure(ranges::includes(ids,splitters),"missing distributor in physical path");
+            for(auto& tap:path.at("taps")){
+                int i=tap[0].get<int>()-1;
+                ensure(sites.at(i).key==key&&ids.contains(tap[1].get<int>())&&tap[2]>0,
+                       "missing machine contact on junction path");
+                margins.at(i)+=tap[3].get<double>();
+            }
+            for(auto& c:path.at("connections")){
+                Edge edge{c.at("from"),c.at("out"),c.at("to"),c.at("in")};
+                auto it=missing.find(edge);
+                ensure(it!=missing.end()&&abs(c.at("rate").get<double>()-it->second.first)<eps&&
+                       c.at("lane")==it->second.second,"wrong connection, lane or load");
+                auto assets=c.at("assets").get<vector<int>>();
+                ensure(!assets.empty(),"empty routed connection");
+                for(int id:assets)ensure(ids.contains(id),"connection outside physical path");
+                if(tiers){
+                    bool checked=false;
+                    auto gradeRequest=ranges::find_if(d.network.links,[&](auto& e){
+                        return Edge{e.from,e.out,e.to,e.in}==edge;
+                    });
+                    ensure(gradeRequest!=d.network.links.end(),"extra graded connection");
+                    for(int id:assets){
+                        auto grade=hw.grades.find(str(entities.at(id-1).at("name")));
+                        if(grade==hw.grades.end())continue;
+                        ensure(grade->second==gradeRequest->tier,"ignored the selected segment tier");
+                        ensure(branches.insert(id).second,"parallel branches reuse one belt");
+                        checked=true;
+                    }
+                    ensure(checked,"parallel connection has no conveyor");
+                }
+                if(it->second.second>=0){
+                    if(middle.empty())middle=assets;
+                    else ensure(middle==assets,"mixed channels were built as independent belts");
+                }
+                missing.erase(it);
+            }
+        }
+        for(auto& [_,edges]:expected)ensure(edges.empty(),"missing junction connection");
+        for(int i=0;i<int(sites.size());++i)
+            ensure(abs(margins[i]-sites[i].rate)<eps,"changed gross machine rate");
+        if(sites.size()==5){
+            map<pair<int,int>,double> deliveries;
+            for(auto& row:built.layout.at("shipments"))if(row[0]=="mid")
+                deliveries[{row[1].get<int>()-1,row[2].get<int>()-1}]+=row[3].get<double>();
+            ensure(deliveries==map<pair<int,int>,double>{{{0,3},1},{{0,4},1},{{1,3},1},{{2,4},1}},
+                   "a local injection reached the opposite branch");
+        }
+        auto reject=[&](PortPlan changed,const char* reason){
+            auto bad=d;bad.network=move(changed);
+            try{fixture.replay(bad.decisions());}
+            catch(const invalid_argument&){return;}
+            throw runtime_error(reason);
+        };
+        auto bad=d.network;
+        if(mixed){
+            Trial trial;
+            RouteFeedback feedback;
+            d.prepare(m,trial,0);d.realize(p,trial,feedback);
+            review(p,trial.s,trial.wires);
+            auto installed=make_shared<InstalledNetwork>(*trial.s.installed);
+            auto& shared=installed->links.at(2);
+            ensure(!shared.empty(),"shared leg missing from installation");
+            int tile=shared[shared.size()/2];
+            // Two distinct side claims still exist. A mid-span swap is
+            // impossible without an actual device that switches sides.
+            for(auto& [_,pass]:installed->passages)pass.lanes.at(tile)^=1;
+            trial.s.installed=installed;
+            bool refused=false;
+            try{review(p,trial.s,trial.wires);}
+            catch(const runtime_error& e){refused=string_view(e.what())=="discontinuous network lane";}
+            ensure(refused,"accepted a mid-span swap on a shared belt");
+            bad.links[1].in=0;
+            reject(bad,"two materials accepted on one side");
+            bad=d.network;bad.devices.back().filter="mid";
+            reject(bad,"separator routed each material to the wrong machine");
+        }else if(parallel){
+            bad.devices.clear();
+            bad.links={{tracks[0],0,tracks[1],0,1}};
+            reject(bad,"one low-tier lane carried the full parallel demand");
+        }else if(tiers){
+            bad.links.back().tier=1;
+            reject(bad,"one slow leg carried the combined station flow");
+        }else if(junctions.size()==2){
+            bad.devices[1].p=bad.devices[0].p;
+            reject(bad,"overlapping split and merge");
+            bad=d.network;bad.links.erase(bad.links.begin()+3);
+            reject(bad,"missing return to the common suffix");
+        }else if(sites.size()==5){
+            bad.links.erase(bad.links.begin()+1,bad.links.begin()+3);
+            bad.links.push_back({~0,0,tracks[3],0});
+            reject(bad,"lost local producer");
+            bad=d.network;bad.links.push_back(bad.links[2]);
+            reject(bad,"duplicated local producer");
+        }else{
+            swap(bad.links[0].from,bad.links[0].to);
+            reject(bad,"reversed distributor input");
+            bad=d.network;bad.links.push_back({tracks[0],0,~0,2});
+            reject(bad,"third distributor input");
+            bad=d.network;bad.devices.front().priority=1;
+            reject(bad,"priority displaced equal service");
+        }
+    };
+    // A2. Each branch receives its own local injection before withdrawal.
+    run("A2 branch supply",{{9,18,2},{26,13,1},{26,24,1},{41,13,-2},{41,24,-2}},{17},
+        {{0,0,~0,0,2},{~0,0,1,0,1},{1,0,3,0,2},{~0,1,2,0,1},{2,0,4,0,2}},true);
+    run("A1 four sockets",{{11,13,1},{11,24,1},{41,13,-1},{41,24,-1}},{25},
+        {{0,0,~0,0,1},{1,0,~0,1,1},{~0,0,2,0,1},{~0,1,3,0,1}},true);
+    run("A3 shared suffix",{{9,18,4},{26,13,-1},{26,24,-1},{44,18,-2}},{17,35},
+        {{0,0,~0,0,4},{~0,0,1,0,2},{~0,1,2,0,2},{1,0,~1,0,1},{2,0,~1,1,1},{~1,0,3,0,2}});
+    run("A5 parallel",{{10,18,10},{43,18,-10}},{18,34},
+        {{0,0,~0,0,10,2},{~0,0,~1,0,5,1},{~0,1,~1,1,5,1},{~1,0,1,0,10,2}});
+    run("A6 shared lanes",{{11,13,1},{11,24,1,"other"},{42,13,-1},{42,24,-1,"other"}},{20,33},
+        {{0,0,~0,0,1},{1,0,~0,1,1},{~0,0,~1,0,1},{~1,0,2,0,1},{~1,1,3,0,1}});
+    run("local contact speed",{{10,18,5},{25,18,5},{43,18,-10}},{},
+        {{0,0,1,0,5,1},{1,0,2,0,10,2}});
+    run("metered merge",{{11,13,1},{11,24,1},{32,18,-1},{43,18,-1}},{21},
+        {{0,0,~0,0,1},{1,0,~0,1,1},{~0,0,2,0,2},{2,0,3,0,1}},true);
+    cout<<"junction search parents="<<opened<<" attempted="<<attempted<<" reviewed="<<reviewed<<'\n';
+    ensure(opened&&attempted&&reviewed,"no port proposal reached real physical review");
+}

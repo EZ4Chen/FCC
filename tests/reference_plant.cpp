@@ -1627,6 +1627,7 @@ void wholeWitness(const J& hardware){
     ensure(checked==120&&proposed==checked&&byGoal==checked,"whole-station plant coverage regressed");
     freePlacement("mid free",ir);
 }
+#include "junction_plant.hpp"
 }
 void referencePlant(){
     // Even an unending sequence of fresh poses and different station
@@ -1655,6 +1656,7 @@ void referencePlant(){
     residualOutlets(hw);
     jointTransfer(hw);
     transferUpgrades(hw);
+    junctionPlant(hw);
     simultaneousBranches(hw);
     ordinarySupply(hw);
 }

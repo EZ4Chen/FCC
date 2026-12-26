@@ -324,12 +324,12 @@ struct Hardware {
                 grades[a.tunnel]=i;
             }
             if(v.contains("wire"))circuitReach[a.name]=v.at("wire");
-            if(!a.splitter.empty()){
-                auto [it,fresh]=splitters.emplace(a.splitter,i);
-                if(fresh)require(prices.emplace(a.splitter,8*prices.at(a.name)).second,
-                                 "splitter duplicates another device "+a.splitter);
+            for(auto& name:a.distributors){
+                auto [it,fresh]=splitters.emplace(name,i);
+                if(fresh)require(prices.emplace(name,8*prices.at(a.name)).second,
+                                 "splitter duplicates another device "+name);
                 else require(abs(belts[it->second].speed-a.speed)<=1e-6&&
-                             prices.at(a.splitter)==8*prices.at(a.name),"ambiguous splitter "+a.splitter);
+                              prices.at(name)==8*prices.at(a.name),"ambiguous splitter "+name);
             }
             channels.span[i]=a.span;
             channels.reach=max(channels.reach,a.span);

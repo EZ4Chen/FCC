@@ -237,6 +237,21 @@ inline J transportMetrics(const Problem& p,const FactoryState& s){
     };
     for(auto& c:s.circuits)if(!c.fluid){
         internal+=!c.input&&!c.output;
+        if(c.network){
+            auto& part=s.installed->passages.at(c.key);
+            bool trunk=false;
+            for(auto [tile,id]:part.devices)if(s.network->nodes.at(id).outputs()==2&&!visited[tile]){
+                ++takeoffs;trunk=true;visited[tile]=true;
+            }
+            trunks+=trunk;
+            for(auto& e:part.segments){
+                auto& a=s.assets[e.from];auto& b=s.assets[e.to];
+                steps+=distance(e.out?a.other():a.p,e.in&&b.branchSide?b.other():b.p);
+                turns+=a.dir!=b.dir;
+                tunnels+=a.kind==1;
+            }
+            continue;
+        }
         measure(c.path);
         if(!c.branches.empty())++trunks;
         for(auto& b:c.branches){
@@ -488,6 +503,7 @@ struct Arrangement : LayoutDecision {
         if(partition.directSink>=0)row["direct_focus"]={partition.directSink,partition.directKey};
         if(!partition.inlets.empty())row["inlet_counts"]=partition.inlets;
         if(!partition.feedOrder.empty())row["inlet_order"]={partition.feedKey,partition.feedOrder};
+        if(!network.empty())row["network"]=network.encode();
         if(supplyForks.size()==1)row["supply_fork"]=supplyForks.begin()->second;
         if(supplyForks.size()>1)for(auto& [_,site]:supplyForks)row["supply_bus"].push_back(site);
         if(!forks.empty())row["forks"]=forks;
@@ -498,7 +514,9 @@ struct Arrangement : LayoutDecision {
         return row;
     }
 
-    FactoryState bind(const Mapping& map,SupplyChoices* choices=nullptr,InternalStations* resolved=nullptr) const{
+    // Bind the physical contacts before allocating any serial circuit. A
+    // failed single-lane order must not prevent another topology from opening.
+    FactoryState stations(const Mapping& map)const{
         FactoryState s;
         s.powerPrototype=partition.powerPrototype;
         s.width=floor.width;
@@ -533,7 +551,11 @@ struct Arrangement : LayoutDecision {
         }
         bindBeacons(map.p,s);
         map.feeds.sizeHands(map.p,s);
-        allocate(map.p,s,variant,map.feeds.counts,external,choices,chains,internal,resolved);
+        return s;
+    }
+    FactoryState bind(const Mapping& map,SupplyChoices* choices=nullptr,InternalStations* resolved=nullptr) const{
+        auto s=stations(map);
+        allocate(map.p,s,variant,map.feeds.counts,external,choices,chains,internal,resolved,network);
         return s;
     }
 
@@ -546,7 +568,7 @@ struct Arrangement : LayoutDecision {
     }
     // Keep boundary allocation and the per-circuit sequence as independent
     // choices. Reversing a row must not move its demand to a different inlet.
-    void plan(const Mapping& map,mt19937& rng,int noise,SupplyChoices* choices=nullptr,
+    FactoryState plan(const Mapping& map,mt19937& rng,int noise,SupplyChoices* choices=nullptr,
               const Arrangement* sameSite=nullptr){
         clearTraversal();
         InternalStations resolved;
@@ -581,6 +603,7 @@ struct Arrangement : LayoutDecision {
             s=bind(map);
         }
         assignPorts(map.p,s,expedited);
+        return s;
     }
 
     void prepare(const Mapping& map,Trial& trial,int version,const fcc::logistics::Transport* pinned=nullptr)const{
@@ -830,6 +853,7 @@ struct Arrangement : LayoutDecision {
         try{
             if(!supplyForks.empty())reserveBranches(p,s,b,supplyForks,exits);
             else b.reserve(p,s,&exits);
+            if(s.network&&!exits.pendingOutlets())reserveNetwork(s,b);
         }catch(const OccupiedTile& e){
             exits.tile=e.clash;
             throw;
@@ -909,7 +933,7 @@ struct Arrangement : LayoutDecision {
             return true;
         }
         optional<Trial> raw;
-        if(inherited||!trial.forks.sites.empty()||(supplyForks.empty()&&explore&&!p.hw.splitters.empty()&&
+        if(inherited||!trial.forks.sites.empty()||(network.empty()&&supplyForks.empty()&&explore&&!p.hw.splitters.empty()&&
            ranges::any_of(s.circuits,[&](auto& c){
                return !c.fluid&&c.tracks.size()+int(c.continues())>(c.input?1u:2u)&&
                    (!c.output||ranges::any_of(c.tracks,[&](int id){return s.tracks[id].rate()<0;}));
@@ -1064,6 +1088,8 @@ J replayFit(const Problem& p,const J& placement,const fcc::logistics::Transport*
         f.poses.push_back({{v.at(0),v.at(1)},v.at(2),v.at(3).get<set<int>>()});
     Trial t;
     if(placement.contains("forks"))t.forks.sites=placement.at("forks").get<vector<ForkSite>>();
+    if(placement.contains("network"))d.network=PortPlan::read(placement.at("network"),f.area());
+    require(d.network.empty()||t.forks.sites.empty(),"inconsistent post-route edits");
     auto exact=d.decisions(t.forks.sites);
     if(placement.contains("power_entry"))exact["power_entry"]=placement.at("power_entry");
     require(exact==placement,"unknown physical decisions");

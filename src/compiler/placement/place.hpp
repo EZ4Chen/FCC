@@ -500,7 +500,11 @@ struct Board {
             claim(link.end(s.assets.at(link.to)),linkEnd);
         }
         set<int> starts;
-        if(conflicts)for(auto& c:s.circuits)if(!c.fluid&&!c.input)starts.insert(c.tracks.at(0));
+        if(conflicts)for(auto& c:s.circuits)if(!c.fluid&&!c.input){
+            if(c.network){
+                for(int id:c.tracks)if(!s.tracks[id].enterOnTap)starts.insert(id);
+            }else starts.insert(c.tracks.at(0));
+        }
         for(int i=0;i<int(s.tracks.size());i++){
             auto& t=s.tracks[i];
             Reservation track{Reservation::Track,i};

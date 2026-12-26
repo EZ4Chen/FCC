@@ -2,6 +2,7 @@
 #include <span>
 #include "placement/place.hpp"
 #include "routing/flow.hpp"
+#include "routing/network_routes.hpp"
 #include "routing/conflicts.hpp"
 #include "routing/fluids.hpp"
 #include "cuda/guide.hpp"
@@ -498,8 +499,9 @@ inline void installPaths(const Problem& p,FactoryState& s,const Board& b,
         if(end-begin>report.length){report.worst=t.group;report.length=end-begin;report.net=t.key;}
         ++job;
     }
+    if(s.network)installNetwork(p,s,b,openings,steps,report,job);
     map<int,vector<int>> shared;
-    for(auto& c:s.circuits)if(!c.fluid){
+    for(auto& c:s.circuits)if(!c.fluid&&!c.network){
         auto* path=&c.path;
         auto put=[&](Point q,int d,int kind,int tier){
             path->push_back(s.add(q,p.hw.belts.at(tier).type(kind),d,kind,c.key));
@@ -585,7 +587,9 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
                         link.tier,p.hw.count(),-1,0,0});
         feedback.links.emplace_back(link.src,link.dst);
     }
-    for(auto& c:s.circuits)if(!c.fluid){
+    const auto firstPortJob=jobs.size();
+    if(s.network)requestNetwork(p,s,b,jobs,feedback.links);
+    for(auto& c:s.circuits)if(!c.fluid&&!c.network){
         Point last=c.inlet();int prev=c.inward;
         int prior=-1;
         bool connected=c.input>0;
@@ -799,7 +803,11 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
         auto& occupied=feedback.failure.contention;
         for(size_t i=0;i<occupied.size();++i)if(occupied[i]){
             auto [a,z]=feedback.links.at(i);
-            report.contention[s.tracks.at(a>=0?a:z).key]+=occupied[i];
+            // A device-to-device corridor occupies one routing job. Its
+            // material is known, but it has no movable machine endpoint.
+            auto& key=a>=0||z>=0?s.tracks.at(a>=0?a:z).key:
+                      s.network->streams.at(i-firstPortJob).begin()->first;
+            report.contention[key]+=occupied[i];
         }
     }
     auto tiles=[&](int job){

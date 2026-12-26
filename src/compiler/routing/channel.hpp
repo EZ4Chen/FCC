@@ -24,10 +24,10 @@ struct ChannelRules {
 };
 struct Request {
     int a,h,b,end,minLevel,maxLevel,axis,line,band;
-    bool operator==(const Request& r)const{
-        return a==r.a&&h==r.h&&b==r.b&&end==r.end&&minLevel==r.minLevel&&maxLevel==r.maxLevel&&
-               axis==r.axis&&line==r.line&&band==r.band;
-    }
+    // An endpoint shared with a pickup or deposit belongs to the station.
+    // Its local load need not be the load of the intervening route.
+    int firstLevel=0,lastLevel=0;
+    bool operator==(const Request&)const=default;
 };
 struct Step { int cell,dir,kind,level; };
 // A row owns both pickup tiles. It may give up the surface between them by

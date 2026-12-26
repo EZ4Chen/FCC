@@ -1,4 +1,5 @@
 #include "logistics_reference.hpp"
+#include "junction_reference.hpp"
 #include "placement/transport_bound.hpp"
 #include "search/domain.hpp"
 #include "routing/ordered_bus.hpp"
@@ -615,6 +616,7 @@ int main(){
         outletCuts();
         transportBounds();
         alternatingMoves();
+        junctionReference();
         wholeStations();
         branches();
         referencePlant();

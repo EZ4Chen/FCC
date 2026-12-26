@@ -8,8 +8,8 @@
 #include "placement/transport.hpp"
 
 namespace physical {
-// One directed material passage. The belt topology has one incoming
-// transport edge per stop, with independent local injections. A side
+// One directed material passage. Each additional inlet is an edge,
+// never a second copy of the receiving stop or its inventory. A side
 // load starts a separate passage for each material on the common belt.
 // Only taps and junctions need vertices. Between them keep minimum
 // capacity, absolute flight time, and the originating physical entity.
@@ -22,10 +22,18 @@ struct DirectedSupply {
         double service=capacity;
         bool overflow=false;
         double slots=0,contactSeconds=0;
+        struct Inlet {int parent;double seconds,capacity;};
+        std::vector<Inlet> extra;
     };
     struct Port {int node,source,arm;double rate;bool both=false;int relay=-1;};
     std::vector<Stop> stops;
     std::vector<Port> deposits,draws;
+    bool joined=false;
+    void join(int id,int parent,double seconds,double capacity){
+        if(parent<0||parent>=id||seconds<0||capacity<=0)throw std::logic_error("invalid supply inlet");
+        stops.at(id).extra.push_back({parent,seconds,capacity});
+        joined=true;
+    }
     int add(int parent,int asset,double capacity,double seconds){
         stops.push_back({parent,asset,capacity,seconds});
         return int(stops.size())-1;
@@ -34,8 +42,10 @@ struct DirectedSupply {
     // (and possibly a producer), never a fictitious edge between them.
     void append(const DirectedSupply& leg){
         int offset=int(stops.size());
+        joined|=leg.joined;
         for(auto stop:leg.stops){
             if(stop.parent>=0)stop.parent+=offset;
+            for(auto& v:stop.extra)v.parent+=offset;
             stops.push_back(stop);
         }
         for(auto u:leg.draws){u.node+=offset;draws.push_back(u);}
@@ -44,6 +54,21 @@ struct DirectedSupply {
     // A negative distance is a directed cut, never zero delivery time.
     double travel(int from,int to)const{
         if(from<0||to<from)return -1.;
+        if(joined){
+            std::vector<double> arrival(to+1,-1.);
+            arrival[from]=0;
+            for(int i=from+1;i<=to;++i){
+                const auto& stop=stops.at(i);
+                auto visit=[&](int u,double t){
+                    if(arrival[u]<0)return;
+                    double q=arrival[u]+t;
+                    if(arrival[i]<0||q<arrival[i])arrival[i]=q;
+                };
+                if(stop.parent>=0)visit(stop.parent,stop.seconds-stops[stop.parent].seconds);
+                for(auto& e:stop.extra)visit(e.parent,e.seconds);
+            }
+            return arrival[to];
+        }
         double arrival=stops.at(to).seconds;
         while(to>from)to=stops.at(to).parent;
         return to==from?arrival-stops.at(from).seconds:-1.;
@@ -60,6 +85,8 @@ struct DirectedSupply {
             if(sensors.contains(s.asset))flight[i]=0;
             if(s.parent>=0&&flight[s.parent]>=0)
                 flight[i]=flight[s.parent]+s.seconds-stops[s.parent].seconds;
+            for(auto& e:s.extra)if(flight[e.parent]>=0)
+                flight[i]=std::max(flight[i],flight[e.parent]+e.seconds);
         }
         double count=0;
         for(auto& p:draws)if(arms.contains(p.arm)&&flight[p.node]>0)count+=p.rate*flight[p.node];
@@ -77,6 +104,24 @@ struct DirectedSupply {
     // its outstanding amount from its single parent. Unused supply
     // below that cut has no edge back to its siblings or ancestors.
     double unmet(double scale,int missing,std::vector<double>& need,bool open=false)const{
+        if(joined){
+            // A reverse tree sweep would charge a shared deficit twice.
+            // Split a vertex to bound the service of all its inputs jointly.
+            CapacityFlow flow(2*int(stops.size()));
+            double total=0;
+            for(int i=0;i<int(stops.size());++i){
+                auto& u=stops[i];
+                flow.link(2*i,2*i+1,u.service);
+                if(open&&u.overflow)continue;
+                if(u.parent>=0)flow.link(2*u.parent+1,2*i,u.capacity);
+                for(auto& e:u.extra)flow.link(2*e.parent+1,2*i,e.capacity);
+            }
+            for(auto& src:deposits)if(src.source!=missing)flow.link(flow.source,2*src.node,src.rate);
+            for(auto& d:draws){
+                total+=d.rate*scale;flow.link(2*d.node+1,flow.sink,d.rate*scale);
+            }
+            return std::max(0.,total-flow.solve(0.));
+        }
         need.assign(stops.size(),0.);
         for(auto& sink:draws)need.at(sink.node)+=sink.rate*scale;
         for(auto& src:deposits)if(src.source!=missing)need.at(src.node)-=src.rate;

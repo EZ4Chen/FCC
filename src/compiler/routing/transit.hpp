@@ -34,7 +34,7 @@ struct DepositPriority {
     }
     static DepositPriority prefix(const Problem& p,const FactoryState& s,const Circuit& c){
         DepositPriority result;
-        if(c.fluid||c.input>0||c.tracks.size()<2||p.retention.contains(c.key))return {};
+        if(c.network||c.fluid||c.input>0||c.tracks.size()<2||p.retention.contains(c.key))return {};
         set<int> seen;
         for(int id:c.tracks){
             auto& t=s.tracks[id];
@@ -121,7 +121,96 @@ struct BeltSpan {
     Position end;
     double speed=numeric_limits<double>::infinity();
     double slots=0;
+    // A common suffix owns a single set of slots. Incoming links carry
+    // their own propagation delays even if their origins are unrelated.
+    DirectedSupply networkGraph(const Problem& p,const FactoryState& s,const Circuit& c)const{
+        DirectedSupply net;
+        using Segment=InstalledNetwork::Segment;
+        auto& path=s.installed->passages.at(c.key);
+        map<int,vector<const Segment*>> incoming;
+        for(auto& e:path.segments)incoming[e.to].push_back(&e);
+        map<int,int> node;
+        int tile=LaneUse::stock(1,p.hw.layers(c.key),true);
+        for(int id:c.path){
+            auto& asset=s.assets.at(id);
+            int grade=asset.branchSide?p.hw.splitters.at(asset.name):p.hw.grades.at(asset.name);
+            double cap=p.hw.capacity(c.key,grade);
+            int copies=1,ports=1;
+            if(auto at=path.devices.find(id);at!=path.devices.end()&&asset.branchSide){
+                auto& site=s.network->nodes.at(at->second);
+                if(site.items.size()==1){
+                    copies=2;
+                    ports=min(site.inputs(),site.outputs());
+                }
+            }
+            int index=int(net.stops.size());
+            node.emplace(id,index);
+            auto& u=net.stops.emplace_back(DirectedSupply::Stop{-1,id,cap,0});
+            u.contactSeconds=tile/cap;u.slots=copies*tile;u.service=ports*cap;
+            for(auto* e:incoming[id]){
+                int prev=node.at(e->from);
+                auto& a=s.assets.at(e->from);
+                int length=a.kind==1?distance(a.p,asset.p):1;
+                double delay=length*net.stops[prev].contactSeconds;
+                double capacity=min(cap,double(tile)/net.stops[prev].contactSeconds);
+                if(u.parent<0){
+                    u.parent=prev;u.seconds=net.stops[prev].seconds+delay;u.capacity=capacity;
+                }else net.join(index,prev,delay,capacity);
+                u.slots+=(length-1)*tile;
+            }
+        }
+        map<Point,int> locations;
+        for(auto [id,i]:node)locations[s.assets[id].p]=i;
+        for(int t:c.tracks)for(auto& tap:s.tracks[t].taps)
+            (tap.amount>0?net.deposits:net.draws).push_back(
+                {locations.at(tap.p),tap.machine,tap.arm,abs(tap.amount)});
+        return net;
+    }
+    // Carry remaining mass and its first moment down each real edge.
+    // Local supply affects only the downstream paths it can reach.
+    template<class Receive>
+    void deliveries(const Problem& p,const FactoryState& s,const Circuit& c,Receive receive)const{
+        struct Moment {double rate=0,items=0;};
+        map<int,Moment> arrivals;
+        map<Point,vector<const Tap*>> taps;
+        for(int t:c.tracks)for(auto& tap:s.tracks[t].taps)taps[tap.p].push_back(&tap);
+        map<int,vector<const InstalledNetwork::Segment*>> outgoing;
+        for(auto& edge:s.installed->passages.at(c.key).segments)outgoing[edge.from].push_back(&edge);
+        for(int id:c.path){
+            auto& a=s.assets.at(id);
+            auto live=arrivals[id];
+            for(auto* tap:taps[a.p]){
+                double hand=halfSwing(p,s,tap->arm);
+                if(tap->amount>0)live.items+=tap->amount*hand;
+                else{
+                    double mean=live.rate>0?live.items/live.rate:0;
+                    receive(tap->machine,-tap->amount,mean+hand);
+                    live.items+=tap->amount*mean;
+                }
+                live.rate+=tap->amount;
+            }
+            for(auto* step:outgoing[id]){
+                auto& edge=*step;
+                int tiles=a.kind==1?distance(a.p,s.assets[edge.to].p):1;
+                auto& pos=positions.at(a.p);
+                double delay=tiles*pos.tile(p.hw.layers(c.key))/p.hw.capacity(c.key,pos.tier);
+                auto& arrival=arrivals[edge.to];
+                arrival.rate+=edge.rate;
+                arrival.items+=edge.rate*(delay+(live.rate>0?live.items/live.rate:0));
+            }
+        }
+    }
     BeltSpan(const Problem& p,const FactoryState& s,const Circuit& c){
+        if(c.network){
+            for(auto& stop:networkGraph(p,s,c).stops){
+                auto& a=s.assets[stop.asset];
+                int tier=a.branchSide?p.hw.splitters.at(a.name):p.hw.grades.at(a.name);
+                positions.emplace(a.p,Position{stop.seconds,0,tier,false});
+                speed=min(speed,stop.service);
+                slots+=stop.slots;
+            }
+            return;
+        }
         set<Point> joins;
         for(int id:c.tracks){
             auto& t=s.tracks.at(id);
@@ -162,6 +251,11 @@ struct BeltSpan {
     // Integrate travel over the amount actually carried on each segment.
     // Summing source and sink times also handles many-to-many belts.
     J describe(const Problem& p,const FactoryState& s,const Circuit& c)const{
+        if(c.network){
+            double total=0,items=0;
+            deliveries(p,s,c,[&](int,double q,double t){total+=q;items+=q*t;});
+            return {{"seconds",total>0?items/total:0.},{"rate",total},{"slots",slots},{"input",0},{"output",0}};
+        }
         double time=c.output*end.seconds,flow=c.output;
         for(int track:c.tracks){
             auto& t=s.tracks.at(track);
@@ -175,6 +269,7 @@ struct BeltSpan {
                 {"input",s.inletRate(p,c)},{"output",c.output}};
     }
     DirectedSupply graph(const Problem& p,const FactoryState& s,const Circuit& c,const set<int>& readers={})const{
+        if(c.network)return networkGraph(p,s,c);
         DirectedSupply net;
         map<Point,vector<pair<const Tap*,bool>>> at;
         for(int id:c.tracks){
@@ -304,6 +399,7 @@ struct ProductionTiming {
         for(auto& node:net.stops){
             double delay=node.parent<0?0:node.seconds-net.stops[node.parent].seconds;
             int id=plant.add(key,node.parent<0?-1:first+node.parent,delay,node.service,node.slots);
+            for(auto& e:node.extra)plant.join(id,first+e.parent,e.seconds);
             plant.stops[id].layers=p.hw.layers(key);
             plant.stops[id].overflow=node.overflow;
             // Storage is partitioned far edge to far edge. Charge every
@@ -383,12 +479,20 @@ struct TransitCost {
         g.rate+=rate;g.items+=items;
     }
     void measure(const Problem& p,const FactoryState& s,const Circuit& c){
-        auto order=DepositPriority::prefix(p,s,c);
-        if(order.stations.size()>1)priorityPressure[c.key]+=order.pressure();
+        if(!c.network){
+            auto order=DepositPriority::prefix(p,s,c);
+            if(order.stations.size()>1)priorityPressure[c.key]+=order.pressure();
+        }
         BeltSpan span(p,s,c);
         auto passage=span.graph(p,s,c,timing.readers);
         timing.passage(p,s,c.key,passage);
         if(p.feeds.contains(c.key)&&!p.retention.contains(c.key))supply[c.key].append(passage);
+        if(c.network){
+            span.deliveries(p,s,c,[&](int machine,double rate,double seconds){
+                receive(p,s,c.key,machine,rate,seconds);
+            });
+            return;
+        }
         double level=s.inletRate(p,c),origin=0;
         for(int id:c.tracks)for(auto& t:s.tracks[id].taps){
             double q=s.researchRate(p,c.key,t.machine,t.amount);

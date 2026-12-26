@@ -1,6 +1,7 @@
 #pragma once
 #include "search/state.hpp"
 #include "routing/controls.hpp"
+#include "routing/network.hpp"
 
 namespace physical {
 
@@ -158,6 +159,9 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
     struct Span {int input,output,length,grade;bool transit;};
     vector<Span> spans;
     for(auto& c:s.circuits)if(!c.fluid){
+        // The link solver already sized its independent cuts. A serial
+        // prefix would price a merge as two copies of the common path.
+        if(c.network)continue;
         bool timed=expedited.contains(c.key);
         map<Point,double> taps;
         map<Point,int> injections;
@@ -397,12 +401,21 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
     set<tuple<int,int,Point>> occupied;
     vector<TunnelRun> runs;
     vector<int> endpoint(s.assets.size(),-1);
-    s.collection.tunnels(s.assets,[&](int id,int out,int length){
+    auto fixedTunnel=[&](int id,int out,int length){
         auto& a=s.assets[id];
         int grade=beltGrade(p,a);
         runs.emplace_back(a,s.assets[out],grade,grade,false);
         for(int k=0;k<=length;++k)occupied.emplace(grade,a.dir%2,a.p+delta[a.dir]*k);
-    });
+    };
+    s.collection.tunnels(s.assets,fixedTunnel);
+    if(s.installed){
+        set<int> registered;
+        for(auto& [_,pass]:s.installed->passages)for(auto& edge:pass.segments){
+            auto& a=s.assets.at(edge.from);
+            if(a.kind==1&&registered.insert(edge.from).second)
+                fixedTunnel(edge.from,edge.to,distance(a.p,s.assets.at(edge.to).p));
+        }
+    }
     for(auto span:spans){
         auto& a=s.assets[span.input];
         auto& b=s.assets[span.output];

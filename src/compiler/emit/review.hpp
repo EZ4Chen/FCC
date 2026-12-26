@@ -11,6 +11,7 @@
 #include "routing/heat.hpp"
 #include "search/startup.hpp"
 #include "emit/collection.hpp"
+#include "emit/network.hpp"
 namespace physical {
 using Wires=vector<array<int,2>>;
 struct Evidence {
@@ -187,6 +188,7 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
     b.protectGaps(p,s);
     set<int> onward;
     SharedBelts occupiedLanes;
+    reviewNetwork(p,s,b,used,occupiedLanes,demand,traffic);
     map<int,int> sharedArms;
     if(p.centralized){
         map<pair<string,int>,vector<double>> groups;
@@ -294,7 +296,10 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
                 self(self,branch->path,id);
             }
         };
-        visit(visit,c.path,-1);
+        if(c.network){
+            require(c.branches.empty()&&!c.input&&!c.output&&!c.through&&!c.fluid,"invalid network boundary");
+            for(int id:c.path)index.emplace(id,int(index.size()));
+        }else visit(visit,c.path,-1);
         require(connected==c.branches.size(),"disconnected supply branch");
         require(common==(partner>=0),"missing mixed belt");
         if(c.input||c.output)require(index.contains(at(c.boundary)),"missing boundary");
@@ -317,7 +322,7 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
                         throw Blocked("outlet bypass",-1,c.key);
                 }
             }
-        }else{
+        }else if(!c.network){
             if(c.opposedOutput){
                 require(c.output>0&&!c.input&&partner<0,"invalid two-lane output");
                 double lanes[2]{};
@@ -567,6 +572,8 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
     set<int> balanced;
     for(auto& c:s.circuits)if(equalTakeoffs(p,s,c))
         for(auto& b:c.branches)balanced.insert(b.splitter);
+    if(s.network)for(int id:s.network->order)if(id<0&&s.network->device(id).priority<0)
+        balanced.insert(s.installed->nodes.at(id).front());
     for(auto& a:s.assets){
         auto& e=add(a.p,p.hw.prototype(a.name),a.dir,p.hw.side(a.name)/2.);
         if(p.hw.variants.contains(a.name))e["quality"]=p.hw.quality(a.name);
@@ -594,6 +601,12 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         if(a.stack)e["override_stack_size"]=a.stack;
         if(a.kind)e["type"]=a.kind==1?"input":"output";
         if(a.name==p.hw.chest&&int(&a-s.assets.data())!=s.provider)e["bar"]=1;
+    }
+    if(s.network)for(int id:s.network->order)if(id<0){
+        auto& key=s.network->device(id).filter;
+        if(key.empty())continue;
+        auto& e=entities.at(first-1+s.installed->nodes.at(id).front());
+        e["filter"]={{"name",p.prototype(key)},{"quality",p.itemQuality(key)},{"comparator","="}};
     }
     for(auto& [id,key]:s.collection.filters){
         auto& filter=entities.at(first-1+id)["filter"];
@@ -733,6 +746,7 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             }else taps.push_back({t.machine+1,ids.at(t.p),t.arm<0?0:t.arm+first,s.researchRate(p,c.key,t.machine,t.amount)});
         }
         paths.push_back({{"key",c.key},{"tier",c.tier},{"assets",move(path)},{"taps",move(taps)}});
+        if(c.network)exportNetwork(s,c,paths.back(),first);
         if(p.retention.contains(c.key)&&releasedSupply(s,c))paths.back()["released"]=true;
         if(!c.fluid&&p.hw.layers(c.key)>1)paths.back()["stack_height"]=p.hw.layers(c.key);
         bool measured=!readers.empty()&&p.feeds.contains(c.key);
@@ -742,8 +756,16 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             if(measured){
                 auto network=span.graph(p,s,c,readers);
                 auto& stops=paths.back()["passage"]=J::array();
-                for(auto& stop:network.stops)stops.push_back({stop.asset+first,
-                    stop.parent<0?0:network.stops.at(stop.parent).asset+first,stop.seconds,stop.capacity});
+                for(auto& stop:network.stops){
+                    stops.push_back({stop.asset+first,stop.parent<0?0:network.stops.at(stop.parent).asset+first,
+                                     stop.seconds,stop.capacity});
+                    if(!stop.extra.empty()){
+                        J joins=J::array();
+                        for(auto& edge:stop.extra)
+                            joins.push_back({network.stops.at(edge.parent).asset+first,edge.seconds,edge.capacity});
+                        stops.back().push_back(move(joins));
+                    }
+                }
             }
         }
         if(!branches.empty())paths.back()["branches"]=move(branches);

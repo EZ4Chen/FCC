@@ -36,7 +36,7 @@ inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
     vector<SupplyCut> cuts;
     for(int ci=0;ci<int(s.circuits.size());++ci){
         auto& c=s.circuits[ci];
-        if(c.fluid||c.opposedOutput||c.laneSupply||p.retention.contains(c.key)||c.tracks.size()+int(c.continues())<2||
+        if(c.network||c.fluid||c.opposedOutput||c.laneSupply||p.retention.contains(c.key)||c.tracks.size()+int(c.continues())<2||
            p.hw.belts.at(c.tier).splitter.empty())continue;
         if(ranges::any_of(c.tracks,[&](int id){
             auto& t=s.tracks[id];
@@ -123,7 +123,7 @@ inline vector<MovableLeg> obstructing(const FactoryState& s,const Routing& routi
         if(!pressure)continue;
         for(int i=0;i<int(s.circuits.size());++i){
             auto& c=s.circuits[i];
-            if(i==v.circuit||c.fluid||!c.branches.empty()||c.opposedOutput)continue;
+            if(i==v.circuit||c.network||c.fluid||!c.branches.empty()||c.opposedOutput)continue;
             auto it=ranges::find(c.path,r.begin);
             if(it==c.path.end())continue;
             int begin=int(it-c.path.begin()),end=begin+r.end-r.begin;

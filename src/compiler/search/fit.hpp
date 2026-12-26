@@ -208,6 +208,15 @@ int shortenTransit(Arrangement& d,const Mapping& m,const FactoryState& s,const s
         if(to>=0)links[to].emplace_back(b,a);
     };
     for(auto& c:s.circuits)if(!c.fluid&&keys.contains(c.key)&&!c.tracks.empty()){
+        if(c.network){
+            for(int i=0;i<int(s.network->plan.links.size());++i)if(s.network->streams[i].contains(c.key)){
+                auto& e=s.network->plan.links[i];
+                if(e.from<0&&e.to<0)continue;
+                connect(linkEnd(s,e.from,e.out,true).first,linkEnd(s,e.to,e.in,false).first,
+                        e.from<0?-1:s.tracks[e.from].group,e.to<0?-1:s.tracks[e.to].group);
+            }
+            continue;
+        }
         auto& head=s.tracks[c.tracks.front()];
         if(c.input)connect(c.inlet(),head.start(),-1,head.group);
         for(size_t j=1;j<c.tracks.size();++j){
@@ -346,7 +355,7 @@ struct FitResult {
     RoutePressure pressure;
     vector<ForkSite> forks;
     optional<Point> powerEntry;
-    bool fixedJunctions()const{return !forks.empty()||!plan.supplyForks.empty();}
+    bool fixedJunctions()const{return !forks.empty()||!plan.supplyForks.empty()||!plan.network.devices.empty();}
 };
 // Rank a closed batch with the same area, cost and shape comparison used for delivery.
 const FitResult& recommend(const vector<FitResult>& points,const Settings& cfg,const FitResult* anchor=nullptr){
@@ -594,6 +603,7 @@ bool trim(Arrangement& d,const Mapping& m,int edge){
         if(pose.pos.x<0||pose.pos.y<0||pose.pos.x+b.x>w||pose.pos.y+b.y>h)return false;
     }
     for(auto& [_,v]:d.supplyForks)v.trunk=v.trunk-Point{edge==3,edge==0};
+    for(auto& v:d.network.devices)v.p=v.p-Point{edge==3,edge==0};
     f.width=w;f.height=h;
     return true;
 }
@@ -1035,6 +1045,10 @@ struct Neighborhood {
         };
         for(auto& site:center->forks)reserve(site);
         for(auto& [_,site]:center->plan.supplyForks)reserve(site);
+        for(auto& device:center->plan.network.devices)for(int face:{0,1}){
+            Point q=device.cell(face);
+            owners.at(q.y*f.width+q.x)=int(m.banks.size());
+        }
         vector<bool> port(f.area());
         for(auto q:center->pressure.ports)port.at(q.y*f.width+q.x)=true;
         for(int step:{1,2,3,0,5,4,6})for(int i=0;i<int(m.banks.size());++i){
@@ -1805,6 +1819,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         optional<RegionMove> region;
         optional<StationMove> station;
         optional<OutletProbe> outlet;
+        optional<PortMove> ports;
         StationSearch* walkOrigin=nullptr;
         Arrangement d;
         Start start=Start::None;
@@ -1960,14 +1975,19 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         if(!independentStart&&!probeControl&&!yieldTree&&!cuts.empty()&&!(exploreOrder&&junctionTried)&&
            (scanning?(!alternateMove||neighborhood.complete):!regroup&&repairs.empty())){
             nextCut=ranges::min_element(cuts,{},[&](const SupplyDomain& c){
-                return tuple{c.visits,!junctionTried&&(!c.bus||c.descendant),c.plan.floor.area(),-c.origin};
+                return tuple{c.visits,!junctionTried&&(!c.bus||c.descendant),!c.networks.empty(),
+                             c.plan.floor.area(),-c.origin};
             });
             // A new assignment has had a turn. Its descendants compete
             // in the geometry scan, not in the initial bus slot ahead of
             // every unvisited sibling. A blocked root can use them now.
+            // An untried port topology can provide an opening sample. Do
+            // not borrow the last slots needed to close a measured parent.
+            bool spare=!nextCut->networks.empty()&&!nextCut->visits&&
+                       stop-version>cfg.samples-int(feasible.size());
             if((nextCut->descendant&&exploreOrder)||
                (!scanning&&leader&&(junctionTried||nextCut->descendant||!nextCut->bus||
-                                    feasible.size()<size_t(cfg.samples))))nextCut=cuts.end();
+                                    (!spare&&feasible.size()<size_t(cfg.samples)))))nextCut=cuts.end();
         }
         bool tree=nextCut!=cuts.end();
         bool exploreBus=tree&&!junctionTried&&nextCut->bus;
@@ -1994,13 +2014,22 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             takeBoundary();
             starts=cfg.samples;
         }else if(tree){
-            d=move(nextCut->plan);
             supplyOrigin=nextCut->origin;
             rebuild=nextCut->aisle;
-            junctions=move(nextCut->choices);
             visits=nextCut->visits;
-            cuts.erase(nextCut);
-            pending="route supply tree";
+            if(!nextCut->networks.empty()){
+                ports=move(nextCut->networks.back());
+                nextCut->networks.pop_back();
+            }
+            if(nextCut->networks.empty()){
+                d=move(nextCut->plan);
+                junctions=move(nextCut->choices);
+                cuts.erase(nextCut);
+            }else{
+                d=nextCut->plan;
+                ++nextCut->visits;
+            }
+            pending=ports?"route port network":"route supply tree";
             probing=scanning;
         }else if(exploreOrder||(scanning&&!alternateMove&&moving&&externalRepairs.back().reconnect)){
             // Give a new supply decision a turn during a long geometric
@@ -2418,7 +2447,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         // A cut is only an opportunity. Establish the actual junction on
         // the current board before assigning it a trial and sample number.
         // Opening an aisle changes the schedule, so test that geometry here.
-        if(tree){
+        if(tree&&!ports){
             auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
             try{
                 if(rebuild){
@@ -2441,6 +2470,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 ++cache.skippedChoices;
                 continue;
             }
+        }
+        if(tree){
             // One early probe; later proposals share the neighborhood
             // with rigid moves. A trial is not an infeasibility proof.
             if(!joint)junctionTried=true;
@@ -2483,6 +2514,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         if(tree){
             event["topology_of"]=supplyOrigin;
             event["takeoffs"]=d.supplyForks.size();
+            if(ports)event["junction_key"]=ports->key;
             if(d.supplyForks.size()>1)for(auto& [_,site]:d.supplyForks)event["supply_bus"].push_back(site);
         }else if(poleMove){
             event["excluded_poles"]=d.avoidPoles;
@@ -2625,6 +2657,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             if(init){
                 d.external.clear();
                 d.internal.clear();
+                d.network={};
                 int cells=0;
                 for(auto& b:m.banks)cells+=b.size.x*b.size.y;
                 if(cells>gridLimit)throw Blocked("routing grid size");
@@ -2700,10 +2733,28 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             }
             event["area"]=d.floor.area();
             if(d.floor.area()>gridLimit)throw Blocked("routing grid size");
+            // Keep the station-level decision even if allocation of the
+            // original serial circuits fails below. The candidate spends
+            // a normal trial and shares the existing topology cursor.
+            if(cfg.feedback&&init&&version<stop&&!m.p.hw.splitters.empty()){
+                auto alternatives=PortMove::offers(m,unsigned(generation+island+starts-1));
+                if(!alternatives.empty()){
+                    event["junction_proposals"]=alternatives.size();
+                    ranges::reverse(alternatives);
+                    cuts.push_back({d,version,true,false,{},0,false,move(alternatives)});
+                }
+            }
             // Even at zero remaining trials the station cursor describes
             // pending work. Extending the run must not change this prefix.
             auto* collect=cfg.feedback?&options:nullptr;
-            if(rebuild&&!tree)d.plan(m,rng,0,collect,station&&station->regrouped()?
+            // Port proposals can require a complete capacity solve and
+            // a placement pass. Charge that work even when admission fails.
+            if(ports){
+                PortSketch::apply(d,m,*ports,rng);
+                event["junction_devices"]=d.network.devices.size();
+                event["junction_links"]=d.network.links.size();
+                event["takeoffs"]=ranges::count_if(d.network.links,[](auto& e){return e.out==1;});
+            }else if(rebuild&&!tree)d.plan(m,rng,0,collect,station&&station->regrouped()?
                                     &station->state.context->parent:nullptr);
             else if(init)d.plan(m,rng,6,collect);
             if(fromPressure)d.plan(m,guided->schedule,6,collect);
@@ -2847,7 +2898,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             if(pending=="reroute from simulation")metrics["runtime_of"]=repairOrigin;
             metrics["island"]=island;metrics["generation"]=generation;metrics["version"]=version;
             metrics["direct"]=trial.s.direct.size();metrics["groups"]=m.banks.size();
-            if(!d.supplyForks.empty())metrics["takeoffs"]=d.supplyForks.size();
+            if(!d.supplyForks.empty()||!d.network.empty())
+                metrics["takeoffs"]=d.supplyForks.size()+ranges::count_if(d.network.links,[](auto& e){return e.out==1;});
             if(d.grid!=GridPolicy::Local)
                 metrics["power"]["policy"]=d.grid==GridPolicy::Reserve?"reserve":"cover";
             if(previousBill&&(controlProbe||probing||pending=="cover loads"||pending=="reserve grid"||pending=="prune grid"))

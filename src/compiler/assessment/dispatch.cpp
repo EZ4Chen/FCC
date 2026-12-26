@@ -81,6 +81,7 @@ struct Passage {
     deque<pair<double,double>> crossing;
     double present=0,flying=0,reserved=0,limit=0,next=0,wake=inf,travel=0;
     size_t turn=0;
+    int lastInlet=-1,deferred=-1;
 };
 // A dense set of stop ids. Preserve the ordering of simultaneous moves,
 // including newly awakened lower ids, without allocating a tree node per item.
@@ -315,6 +316,14 @@ struct Run {
     // Reserve only material already in reach. Later stacks remain on the
     // belt and occupy their positions until the hand actually grips them.
     // Emit a separate pickup pulse then, not one speculative aggregate.
+    void spaceAvailable(int id){
+        auto& stop=p.stops[id];
+        auto notify=[&](int u){
+            if(u>=0&&lines[u].present>eps)wake(u,now);
+        };
+        notify(stop.parent);
+        for(auto& e:stop.extra)notify(e.parent);
+    }
     void grip(int id,int i,bool delayed){
         auto& pin=p.stops[id].take[i];
         auto& l=lines[id];
@@ -327,8 +336,7 @@ struct Run {
             l.reserved-=q;
             sense(id);
             if(!l.put.empty())wake(id,now);
-            int parent=p.stops[id].parent;
-            if(parent>=0&&lines[parent].present>eps)wake(parent,now);
+            spaceAvailable(id);
         }else l.reserved+=remaining-q;
         bin.booked-=q;
         hand.gripped+=q;
@@ -452,6 +460,9 @@ struct Run {
         auto& l=lines[id];auto& s=p.stops[id];
         if(l.wake>now)return;
         l.wake=inf;
+        // The other inlet yielded this opening. Let it retry in the same
+        // event if our pickup takes the packet or we cannot advance.
+        if(l.deferred>=0){wake(l.deferred,now);l.deferred=-1;}
         // Give a packet already on the belt precedence over a new deposit.
         if(l.present>eps&&l.next>now)wake(id,l.next);
         else if(l.present>eps){
@@ -466,8 +477,26 @@ struct Run {
                     int child=priority?s.next[s.next.size()-k-1]:s.next[j];
                     double packet=min(double(s.layers),l.crossing.empty()?l.present:l.crossing.front().second);
                     if(room(child)+eps<packet)continue;
+                    auto& dest=p.stops[child];
+                    double flight=lines[child].travel;
+                    if(!dest.extra.empty()){
+                        // Distribute a shared opening between ready inlets.
+                        // Never reserve stock for a parent that is idle.
+                        auto& target=lines[child];
+                        if(target.lastInlet==id){
+                            int peer=dest.parent==id?dest.extra.front().parent:dest.parent;
+                            if(room(child)+eps<2*packet&&p.stops[peer].next.size()==1&&
+                               lines[peer].present>=packet&&lines[peer].wake<=now&&lines[peer].next<=now&&
+                               (lines[peer].crossing.empty()||lines[peer].crossing.front().first<=now)){
+                                lines[peer].deferred=id;
+                                continue;
+                            }
+                        }
+                        target.lastInlet=id;
+                        flight=max(0.,dest.delay(id)-s.access);
+                    }
                     q=packet;
-                    launch(child,q,lines[child].travel);
+                    launch(child,q,flight);
                     l.turn=(j+1)%s.next.size();
                     break;
                 }
@@ -487,7 +516,7 @@ struct Run {
                 l.present-=q;
                 sense(id);
                 l.next=now+q/s.capacity;
-                if(s.parent>=0&&lines[s.parent].present>eps)wake(s.parent,now);
+                spaceAvailable(id);
                 if(l.present>eps)wake(id,l.next);
             }
         }

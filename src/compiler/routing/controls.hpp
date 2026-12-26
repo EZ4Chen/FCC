@@ -70,7 +70,8 @@ inline set<Point> controlSpace(const Problem& p,const FactoryState& s,Board& occ
             auto& t=s.assets.at(id);
             occupied.wall[occupied.index(t.p+delta[t.dir])]=1;
         };
-        keep(c.path.back());
+        if(c.network){for(int id:c.terminals)keep(id);}
+        else keep(c.path.back());
         for(auto& b:c.branches)keep(b.path.back());
     }
     set<Point> powered;

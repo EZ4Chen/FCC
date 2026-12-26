@@ -1,6 +1,7 @@
 #include "assessment/signals.hpp"
 #include "assessment/program.hpp"
 #include "routing/directed_supply.hpp"
+#include "routing/service.hpp"
 #include <fcc/model/rates.hpp>
 #include <fcc/model/sharing.hpp>
 #include <cstdint>
@@ -374,6 +375,20 @@ struct Audit {
         int i=0;
         for(auto& m:ir.at("modules"))index[str(m.at("id"))]=i++;
         using Goal=sharing::Claim;
+        auto networkOf=[&](const J& path){
+            sharing::Passage graph;
+            auto order=path.at("assets").get<IDs>();
+            map<int,size_t> rank;
+            for(int id:order)rank.emplace(id,rank.size());
+            for(auto& e:path.at("segments")){
+                int a=e.at(0),b=e.at(1);
+                check(rank.at(a)<rank.at(b)&&e.at(4)>=0,a,"invalid network arc");
+                graph.connect(a,b,e.at(4));
+            }
+            for(auto& t:path.at("taps"))if(t.at(3)>0)graph.inject(t.at(1),t.at(2));
+            graph.propagate(order);
+            return graph;
+        };
         // Reconstruct the physical consumer sets from exported contacts.
         // A meter cannot validate itself by declaring its own customers.
         sharing::Consumers bound;
@@ -390,6 +405,16 @@ struct Audit {
             for(auto& path:layout.at("paths")){
                 auto key=str(path.at("key"));
                 if(stock.contains(key)||ir.at("nets").at(key).at("kind")=="fluid")continue;
+                if(path.contains("segments")){
+                    auto graph=networkOf(path);
+                    map<int,int> ownersByArm;
+                    for(auto& t:path.at("taps"))if(t.at(3)>0)ownersByArm[t.at(2)]=t.at(0);
+                    for(auto& t:path.at("taps"))if(t.at(3)<0){
+                        auto& leg=legs.emplace_back(sharing::Destinations::Leg{key,{},{t.at(0).get<int>()}});
+                        for(int arm:graph.origins.at(t.at(1)))leg.from.insert(ownersByArm.at(arm));
+                    }
+                    continue;
+                }
                 sharing::Destinations::Stream stream{legs,key};
                 if(path.contains("direct")){
                     stream.put(path.at("direct").at(0));
@@ -450,6 +475,10 @@ struct Audit {
             set<int> deposits;
             int lastSource=-1,firstPickup=int(rank.size());
             sharing::SupplyCuts cuts;
+            bool routed=path.contains("segments");
+            sharing::Passage graph;
+            map<int,set<Goal>> servedByArm;
+            if(routed)graph=networkOf(path);
             for(auto& t:path.at("taps")){
                 int id=t.at(0),arm=t.at(2),pos=t.at(1);
                 double q=t.at(3);
@@ -466,7 +495,9 @@ struct Audit {
                 if(id>0){
                     auto it=feeds.at(key).find(index.at(str(machines.at(id)->at("id"))));
                     if(it==feeds.at(key).end())continue;
-                    goal=cuts.draw(Goal(it->second,bound,id));
+                    goal=Goal(it->second,bound,id);
+                    goal=routed?graph.claim(goal,pos,mode=="strong"):cuts.draw(goal);
+                    if(routed)for(int source:graph.origins.at(pos))servedByArm[source].insert(goal.work());
                 }
                 auto& d=demand[goal];
                 if(d.arms.empty())order.push_back(goal);
@@ -476,9 +507,29 @@ struct Audit {
             }
             for(auto& tap:path.at("taps"))if(tap.at(3)>0&&tap.at(0)>0){
                 auto& goals=served[{key,tap.at(0)}];
-                for(auto& [goal,_]:demand)goals.insert(goal.work());
+                if(routed){
+                    auto& traced=servedByArm[tap.at(2)];
+                    goals.insert(traced.begin(),traced.end());
+                }else for(auto& [goal,_]:demand)goals.insert(goal.work());
             }
             if(demand.size()<2)continue;
+            int common=0;
+            if(routed){
+                auto ids=path.at("assets").get<IDs>();
+                if(graph.separated(ids)){
+                    for(int id:graph.forks){
+                        auto& e=*actual.at(id);
+                        auto& expected=layout.at("entities").at(id-1);
+                        check(e.at("name")==expected.at("name")&&!e.contains("input_priority")&&
+                              !e.contains("output_priority")&&!e.contains("filter")&&
+                              e.value("direction",0)==expected.value("direction",0),id,"junction policy");
+                        ++balanced;
+                    }
+                    for(auto& [_,d]:demand)for(int id:d.arms)check(!meters.contains(id),id,"duplicate allocation");
+                    continue;
+                }
+                common=max(graph.commonSuffix(ids),lastSource+1);
+            }
             auto& branches=rows(path,"branches");
             if(ranges::any_of(branches,[](auto& b){return b.value("balanced",false);})){
                 // A boundary withdrawal has no pickup arm. It owns the
@@ -536,6 +587,7 @@ struct Audit {
                 int gate=m.at("gate"),incoming=m.at("arrivals");
                 check(m.at("pickups").get<set<int>>()==d.arms,gate,"delivery membership");
                 check(rank.at(m.at("stock"))<=firstPickup,gate,"downstream stock bypasses upstream quota");
+                if(routed)check(rank.at(m.at("stock"))>=common,gate,"stock outside common suffix");
                 double fraction=d.rate/total;
                 check(abs(m.at("part").get<double>()/m.at("total").get<double>()-fraction)<=1.e-10,gate,"delivery share");
                 IDs sensors=rows(m,local?"withdrawals":"deposits");
@@ -543,7 +595,8 @@ struct Audit {
                     check(withdrawals==set<int>(sensors.begin(),sensors.end())&&withdrawals.contains(incoming),
                           gate,"local withdrawal cut");
                 else if(sensors.empty())
-                    check(lastSource<rank.at(incoming)&&rank.at(incoming)<=firstPickup,gate,"common input cut");
+                    check(lastSource<rank.at(incoming)&&rank.at(incoming)<=firstPickup&&
+                          rank.at(incoming)>=common,gate,"common input cut");
                 else check(set<int>(sensors.begin(),sensors.end())==deposits&&
                            (inlet?rank.contains(incoming):deposits.contains(incoming)),gate,"complete deposit cut");
                 if(!local&&!deposits.contains(incoming))sensors.push_back(incoming);
@@ -563,7 +616,7 @@ struct Audit {
                 probe.fractions.push_back(left);
             }
             if(probe.fractions.size()<2)continue;
-            // Reconstruct a directed tree over the observed belt cut,
+            // Reconstruct a directed graph over the observed belt cut,
             // deposits, junctions and taps. Entity order alone would
             // incorrectly connect sibling branches to one another.
             physical::DirectedSupply network;
@@ -580,6 +633,12 @@ struct Audit {
                 // takeoff is open, so this pulse cannot also visit onward.
                 if(priority.contains(parent)&&priority.at(parent)!=asset)before=-1;
                 node[asset]=network.add(before,asset,row.at(3),row.at(2));
+                if(row.size()>4)for(auto& edge:row.at(4)){
+                    int other=edge.at(0);
+                    check(routed&&node.contains(other)&&other!=parent&&edge.at(1)>=0&&edge.at(2)>0,
+                          asset,"invalid additional inlet");
+                    network.join(node.at(asset),node.at(other),edge.at(1),edge.at(2));
+                }
             }
             map<int,pair<int,double>> injections;
             double unmeasured=total;

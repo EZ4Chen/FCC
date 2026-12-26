@@ -40,6 +40,7 @@ struct ParentOrders {
 inline void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter,SupplyChoices* choices,
                        const ParentOrders& parent={}){
     for(auto& c:s.circuits)if(!c.fluid){
+        if(c.network)continue; // its precedence is the explicit port graph
         int n=int(c.tracks.size());
         // A single free-edge feed is already facing its chosen inlet.
         // Reversing just the pickup would turn the terminal into its own
@@ -228,6 +229,13 @@ inline void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
 }
 inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expedited={}){
     for(auto& c:s.circuits)if(!c.fluid){
+        if(c.network){
+            for(int id:c.tracks){
+                auto& node=s.network->nodes.at(id);
+                s.tracks[id].endpoints(node.inputs()!=0,node.outputs()!=0);
+            }
+            continue;
+        }
         if(c.laneSupply){
             LaneSupply load;
             double combined=0;

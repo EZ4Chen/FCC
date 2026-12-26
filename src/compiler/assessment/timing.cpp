@@ -26,7 +26,7 @@ struct Outflows {
         for(int i=0;i<int(stops.size());++i){
             const auto& s=stops[i];
             int parent=s.parent;
-            section[i]=parent>=0&&stops[parent].take.empty()&&stops[parent].next.size()==1?section[parent]:i;
+            section[i]=parent>=0&&s.extra.empty()&&stops[parent].take.empty()&&stops[parent].next.size()==1?section[parent]:i;
             for(auto& source:s.put)if(source.machine>=0){
                 pair<Kind,int> path{Passage,section[i]};
                 if(s.direct){
@@ -68,6 +68,7 @@ struct Outflows {
                 if(wait(c)>wait(b)&&wait(b)>wait(a))waiting[i]=true;
             }
             if(waiting[i]&&s.parent>=0)waiting[s.parent]=true;
+            if(waiting[i])for(auto& e:s.extra)waiting[e.parent]=true;
         }
         map<string,double> drift;
         double largest=0;
@@ -171,7 +172,7 @@ J Plant::forecast()const{
         auto wave=flow[node];
         for(int child:s.next){
             auto x=wave;
-            x.at+=stops[child].transit;
+            x.at+=stops[child].delay(node);
             send(child,x);
         }
         for(auto& p:s.take){

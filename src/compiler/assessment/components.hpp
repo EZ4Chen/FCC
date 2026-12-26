@@ -92,6 +92,7 @@ inline vector<Component> separate(const Plant& p){
         arms.clear();
         for(auto& s:part.plant.stops){
             if(s.parent>=0)s.parent=index[s.parent];
+            for(auto& e:s.extra)e.parent=index[e.parent];
             for(int& j:s.next)j=index[j];
             for(auto* readers:{&s.readers,&s.stock})for(int& j:*readers)j=index[meter+j];
             for(auto* ports:{&s.put,&s.take})for(auto& q:*ports){

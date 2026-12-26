@@ -1,0 +1,67 @@
+#pragma once
+#include <fcc/model/rates.hpp>
+#include <fcc/model/sharing.hpp>
+
+namespace fcc::sharing {
+// A topological order gives a traversal, never a connection. Both the
+// installer and the independent signal check supply their own arcs.
+struct Passage {
+    using IDs=std::set<int>;
+    struct Edge {int to;double rate;};
+    std::map<int,std::vector<Edge>> next;
+    std::map<int,IDs> origins;
+    std::map<IDs,int> cuts;
+    std::map<int,std::set<Claim>> draws;
+    std::set<int> forks;
+
+    void connect(int from,int to,double rate){next[from].push_back({to,rate});}
+    void inject(int at,int source){origins[at].insert(source);}
+    void propagate(const std::vector<int>& order){
+        for(int id:order){
+            auto& src=origins[id];
+            for(auto& edge:next[id])origins[edge.to].insert(src.begin(),src.end());
+        }
+    }
+    Claim claim(Claim q,int at,bool strict){
+        if(strict)q.cut=cuts.try_emplace(origins.at(at),int(cuts.size())).first->second;
+        draws[at].insert(q);
+        return q;
+    }
+    // A pickup in front of another goal is contested. At a fork the two
+    // disjoint sets of goals receive the two physical shares of *that*
+    // fork. Injections further down a leg do not contribute at this cut.
+    // Rejoining arms with the same users require no separate entitlement.
+    bool separated(const std::vector<int>& order){
+        auto users=draws;
+        for(auto i=order.rbegin();i!=order.rend();++i){
+            int id=*i;
+            auto& out=next[id];
+            auto& local=users[id];
+            bool pickup=!local.empty();
+            for(auto& e:out)local.insert(users[e.to].begin(),users[e.to].end());
+            if(pickup&&local.size()>1)return false;
+            if(out.size()!=2)continue;
+            auto& a=users[out[0].to];auto& b=users[out[1].to];
+            if(a==b)continue;
+            if(a.empty()||b.empty()||a.size()+b.size()!=local.size()||
+               !rates::atMost(out[0].rate,out[1].rate)||!rates::atMost(out[1].rate,out[0].rate))return false;
+            forks.insert(id);
+        }
+        return true;
+    }
+    // The serial meter is valid on a shared suffix. Every producer must
+    // cross its stock sensor, with no other cut or pickup bypassing it.
+    // Return the first eligible position in that suffix.
+    int commonSuffix(const std::vector<int>& order)const{
+        std::map<int,int> inputs;
+        for(auto& [_,arcs]:next)for(auto& e:arcs)++inputs[e.to];
+        int begin=0;
+        for(int i=0;i<int(order.size());++i){
+            int id=order[i];
+            if(inputs[id]!=1)begin=i;
+            if(next.at(id).size()!=1&&i+1<int(order.size()))begin=i+1;
+        }
+        return begin;
+    }
+};
+} // namespace fcc::sharing

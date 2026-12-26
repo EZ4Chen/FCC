@@ -31,6 +31,17 @@ struct Stop {
     // Residence inside this stop's tile, included in each outgoing
     // near-edge transit time. Terminal items wait until collected.
     double access=0;
+    struct Inlet {
+        int parent;
+        double transit;
+        bool operator==(const Inlet&)const=default;
+    };
+    vector<Inlet> extra;
+    double delay(int from)const{
+        if(parent==from)return transit;
+        for(auto& e:extra)if(e.parent==from)return e.transit;
+        throw logic_error("unconnected timing edge");
+    }
     bool operator==(const Stop&)const=default;
 };
 struct Task {
@@ -102,6 +113,12 @@ struct Plant {
         if(parent>=0)stops.at(parent).next.push_back(id);
         stops.push_back({move(key),parent,transit,capacity,slots});
         return id;
+    }
+    void join(int id,int parent,double transit){
+        if(parent<0||parent>=id||stops.at(parent).key!=stops.at(id).key||
+           transit+1.e-8<stops[parent].access)throw logic_error("invalid timing inlet");
+        stops[id].extra.push_back({parent,transit});
+        stops[parent].next.push_back(id);
     }
     J forecast()const;
     // Cumulative sample times, with one input multiplier per interval.

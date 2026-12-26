@@ -2,6 +2,7 @@
 #include "search/state.hpp"
 #include "routing/supply_plan.hpp"
 #include "routing/lane_use.hpp"
+#include "routing/network.hpp"
 #include <fcc/model/logistics.hpp>
 
 namespace physical {
@@ -140,11 +141,76 @@ struct SupplyGraph {
         }
     }
 
+    // All active sockets on a material channel are connected through
+    // its own junction. Other materials share the entity, not the flow.
+    map<int,int> proposed;
+    void portGraph(const Circuit& c){
+        auto& net=*s.network;
+        int material=p.production.index.at(c.key);
+        map<int,pair<int,int>> ends;
+        for(int id:net.order){
+            auto& v=net.nodes.at(id);
+            if(!v.items.contains(c.key))continue;
+            int first=-1,last=-1;
+            if(id>=0){
+                auto& track=s.tracks.at(id);
+                for(auto& tap:track.taps){
+                    int site=installed?device(tiles.at(tap.p),Function::Conveyor):-1;
+                    int at=graph.junction(material,site);
+                    if(first<0){
+                        first=at;
+                        if(installed)graph.service.back().push_back({at,stationAddress(p,track)});
+                    }else graph.connect(last,at,{Medium::Belt});
+                    last=at;
+                    transfer(at,tap);
+                }
+            }else{
+                auto& d=net.device(id);
+                auto kind=d.join()?Function::Conveyor:d.filter.empty()?Function::Distributor:Function::Selector;
+                int resource;
+                if(installed)resource=device(s.installed->nodes.at(id).front(),kind);
+                else{
+                    auto [i,inserted]=proposed.try_emplace(id,int(graph.resources.size()));
+                    if(inserted)graph.resource({kind});
+                    resource=i->second;
+                }
+                auto& mode=graph.resources.at(resource);
+                if(kind==Function::Distributor){mode.inputs=v.inputs();mode.outputs=v.outputs();}
+                mode.priority=d.priority;
+                mode.filter=d.filter;
+                if(!d.filter.empty())mode.quality=p.itemQuality(d.filter);
+                first=last=graph.junction(material,resource);
+            }
+            ends[id]={first,last};
+        }
+        for(int i=0;i<int(net.plan.links.size());++i)if(net.streams[i].contains(c.key)){
+            auto& e=net.plan.links[i];
+            auto socket=[&](int id,int slot){return id>=0||net.device(id).join()?-1:slot;};
+            int last=ends.at(e.from).second;
+            int out=socket(e.from,e.out),in=socket(e.to,e.in);
+            int lane=net.streams[i].at(c.key).lane;
+            Channel edge{Medium::Belt,-1,Lane::Unbound,out,-1};
+            if(lane>=0){
+                edge.lane=lane?Lane::B:Lane::A;
+                edge.resource=graph.nodes.at(last).device;
+            }
+            if(installed)for(int tile:s.installed->links.at(i)){
+                int asset=device(tile,Function::Conveyor);
+                int next=graph.junction(material,asset);
+                graph.connect(last,next,edge);
+                edge.outlet=-1;edge.resource=asset;
+                last=next;
+            }
+            edge.inlet=in;
+            graph.connect(last,ends.at(e.to).first,edge);
+        }
+    }
     // A branch owns [begin,end). Its first exit is the continuing trunk,
     // its second exit the takeoff. An interval may end on the last station
     // when a real outlet or an onward conveyor follows it.
     template<class Sorted>
     void belt(const Circuit& c,bool balanced,Sorted sorted){
+        if(c.network){portGraph(c);return;}
         int material=p.production.index.at(c.key);
         struct Exit {int node,socket=-1;};
         Exit head{graph.junction(material)};

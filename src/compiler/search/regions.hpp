@@ -1,5 +1,6 @@
 #pragma once
 #include "search/arrangement.hpp"
+#include "search/port_moves.hpp"
 #include "search/combinations.hpp"
 #include "search/displacements.hpp"
 #include "assessment/wires.hpp"
@@ -792,6 +793,7 @@ struct SupplyDomain {
     BranchProduct choices;
     size_t visits=0;
     bool descendant=false; // a pending topology of an alternative interface
+    vector<PortMove> networks;
 };
 
 // Stored per grouping within a single plant and island. The context on a

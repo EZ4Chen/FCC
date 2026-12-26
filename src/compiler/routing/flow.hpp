@@ -5,6 +5,7 @@
 #include "routing/supply_order.hpp"
 #include "routing/supply_groups.hpp"
 #include "routing/supply_plan.hpp"
+#include "routing/service.hpp"
 #include "routing/topology.hpp"
 #include "routing/transfer.hpp"
 #include <deque>
@@ -34,13 +35,23 @@ inline void bindDestinations(const Problem& p,FactoryState& s){
     });
     s.destinations=p.destinations.refine(p.owner,links);
 }
-inline SupplyPlan withdrawalPlan(const Problem& p,const FactoryState& s,const Circuit& c){
+inline SupplyPlan withdrawalPlan(const Problem& p,const FactoryState& s,const Circuit& c,
+                                 fcc::sharing::Passage* graph=nullptr){
     SupplyPlan plan;
     auto spec=p.feeds.find(c.key);
     if(spec==p.feeds.end()||c.fluid||(p.retention.contains(c.key)&&!releasedSupply(s,c)))return plan;
     if(c.input>0)plan.sources.push_back({-1,-1,-1,c.input});
     if(c.output>0)plan.add({c.key},{-1,-1,-1,-1,c.output,c.output});
     fcc::sharing::SupplyCuts cuts;
+    map<Point,int> site;
+    if(graph){
+        for(int id:c.path)site.emplace(s.assets.at(id).p,id);
+        for(auto& edge:s.installed->passages.at(c.key).segments)
+            graph->connect(edge.from,edge.to,edge.rate);
+        for(int id:c.tracks)for(auto& t:s.tracks[id].taps)
+            if(t.amount>0)graph->inject(site.at(t.p),t.arm);
+        graph->propagate(c.path);
+    }
     for(int id:c.tracks){
         auto& t=s.tracks[id];
         for(auto& tap:t.taps)if(tap.amount<0){
@@ -50,11 +61,14 @@ inline SupplyPlan withdrawalPlan(const Problem& p,const FactoryState& s,const Ci
                 plan.add({c.key},w);
             }else if(tap.machine>=0){
                 auto goal=spec->second.find(p.owner.at(tap.machine));
-                if(goal!=spec->second.end())plan.add(cuts.draw(s.serving(tap.machine,goal->second)),w);
+                if(goal!=spec->second.end()){
+                    auto q=s.serving(tap.machine,goal->second);
+                    plan.add(graph?graph->claim(q,site.at(tap.p),p.signalMode=="strong"):cuts.draw(q),w);
+                }
                 else plan.total+=w.rate;
             }else plan.total+=w.rate;
         }else if(tap.amount>0){
-            if(p.signalMode=="strong"&&!p.retention.contains(c.key))cuts.inject();
+            if(!c.network&&p.signalMode=="strong"&&!p.retention.contains(c.key))cuts.inject();
             plan.sources.push_back({tap.machine,id,tap.arm,tap.amount});
         }
     }
@@ -81,7 +95,9 @@ inline void checkDirectSharing(const Problem& p,const FactoryState& s){
     for(auto& c:s.circuits){
         auto plan=withdrawalPlan(p,s,c);
         for(auto& src:plan.sources)if(src.machine>=0)
-            for(auto& [goal,_]:plan.demands)goals[{c.key,src.machine}].insert(goal.work());
+            for(auto& [goal,group]:plan.demands)if(!c.network||ranges::any_of(group.withdrawals,
+                [&](auto& w){return s.network->reaches(src.station,w.station);}))
+                goals[{c.key,src.machine}].insert(goal.work());
     }
     for(auto& hand:s.direct){
         auto& f=hand.flow;
@@ -224,6 +240,28 @@ inline Balance solve_static(ProductionView v){
     }
     for(auto& c:s.circuits){
         boundary.at(c.key)-=c.input-c.output;
+        if(c.network){
+            auto& net=*s.network;
+            for(int id:c.tracks){
+                auto& t=s.tracks.at(id);
+                require(!seen[id]&&t.key==c.key,"duplicate network station");
+                seen[id]=true;
+                auto& node=net.nodes.at(id);
+                result.peak=max(result.peak,node.items.at(c.key).rate/p.hw.capacity(c.key,t.tier));
+                for(auto& tap:t.taps){
+                    auto& arm=s.assets.at(tap.arm);
+                    double need=s.machines.at(tap.machine).hits>=0?peakRate(p,s,tap):abs(tap.amount);
+                    if(arm.movingRate(p.hw,c.key,t.tier,false)+eps<need)
+                        throw Blocked(Conflict::Capacity,"network arm capacity",t.group,c.key);
+                    required.at(tap.machine).at(t.key)-=tap.amount;
+                    if(tap.amount<0&&p.module(tap.machine).draw.contains(t.key))
+                        returns.at(tap.machine).at(t.key)+=tap.amount;
+                }
+            }
+            auto& witness=net.shipments.at(c.key);
+            result.shipments.insert(result.shipments.end(),witness.begin(),witness.end());
+            continue;
+        }
         double cap=p.hw.capacity(c.key,c.tier,(c.input>0&&!sharedInlet(s,c))||c.opposedOutput||c.laneSupply);
         LaneSupply lanes;
         if(c.fluid){
@@ -866,8 +904,9 @@ inline SupplyGroups outletProposal(const FactoryState& s,const vector<int>& orde
 
 inline void allocate(const Problem& p,FactoryState& s,int variant,const map<string,int>& inletCounts={},
               const ExternalStations& selected={},SupplyChoices* choices=nullptr,const vector<vector<int>>& chains={},
-              const InternalStations& internal={},InternalStations* resolved=nullptr){
+              const InternalStations& internal={},InternalStations* resolved=nullptr,const PortPlan& network={}){
     stackDeposits(p,s);
+    if(!network.empty())s.network=make_shared<const BeltNetwork>(p,s,network);
     size_t applied=0,assigned=0;
     map<string,vector<int>> nets;
     for(int j=0;j<int(s.tracks.size());++j)nets[s.tracks[j].key].push_back(j);
@@ -875,6 +914,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
     // Open every eligible dimension before *any* material is traversed.
     // Failure of the first serial interleaving must not hide a joint cut.
     if(choices)for(auto& [key,ids]:nets){
+        if(s.network&&s.network->stations.contains(key))continue;
         bool exporting=p.outgoing(key)>0;
         if(ids.size()<(exporting?2u:4u)||!plainStations(p,s,key,ids))continue;
         auto sources=size_t(ranges::count_if(ids,[&](int id){return s.tracks[id].rate()>0;}));
@@ -893,6 +933,9 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
     }
     for(auto& [k,ids]:nets){
         auto chosen=internal.find(k);
+        bool explicitPorts=s.network&&s.network->stations.contains(k);
+        if(explicitPorts&&(chosen!=internal.end()||selected.contains(k)))
+            throw Blocked("duplicate station ownership",-1,k);
         bool variable=variablePins(p,s,k,ids);
         if(chosen!=internal.end()&&(selected.contains(k)||!plainStations(p,s,k,ids)||
            !independentGroups(s,ids,chosen->second,p.outgoing(k)>0?p.hw.lane(k):0.,variable)))
@@ -920,6 +963,20 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             }
             return grade;
         };
+        if(explicitPorts){
+            auto& stops=s.network->stations.at(k);
+            if(!ranges::is_permutation(ids,stops))throw Blocked("missing network station",-1,k);
+            int grade=1;
+            for(int id:stops){
+                int tier=max(s.network->nodes.at(id).tier,tapGrade(id,false,p.hw.count()));
+                if(tier>p.hw.count())throw Blocked(Conflict::Capacity,"network station capacity",-1,k);
+                s.tracks[id].tier=tier;
+                grade=max(grade,tier);
+            }
+            auto& c=s.circuits.emplace_back(Circuit{k,false,grade,stops,0.,0.,{},{}});
+            c.network=true;
+            continue;
+        }
         vector<int> src,dst;
         for(int id:ids){
             auto& t=s.tracks[id];

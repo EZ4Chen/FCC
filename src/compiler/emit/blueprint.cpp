@@ -9,6 +9,7 @@
 
 #include <fcc/economy.hpp>
 #include <fcc/model/beacons.hpp>
+#include <fcc/model/rates.hpp>
 namespace fcc {
 namespace {
 J realized(const J& ir,const J& reply){
@@ -424,6 +425,25 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         row["balanced"]=b.value("balanced",false);
         branches.push_back(move(row));
     }
+    set<int> joins,shared;
+    for(auto& path:layout.at("paths"))if(path.contains("segments")){
+        map<int,int> indegree;
+        map<int,map<int,double>> outgoing;
+        for(auto& e:path.at("segments")){
+            int from=e.at(0),to=e.at(1);
+            if(++indegree[to]>1)joins.insert(to);
+            outgoing[from][e.at(2)]=e.at(4);
+        }
+        for(auto& [id,ports]:outgoing)if(ports.size()==2){
+            double a=ports.at(0),b=ports.at(1);
+            branches.push_back({{"key",path.at("key")},{"splitter",id},{"incoming",a+b},
+                                {"rate",b},{"onward",a},{"balanced",rates::atMost(a,b)&&rates::atMost(b,a)}});
+        }
+        for(auto& e:path.at("connections"))if(e.at("lane")>=0)
+            for(int id:e.at("assets"))shared.insert(id);
+    }
+    if(!joins.empty())result.summary["junction_merges"]=joins.size();
+    if(!shared.empty())result.summary["shared_passage_assets"]=shared.size();
     result.summary["branches"]=branches.size();
     result.summary["branch_flows"]=move(branches);
     map<pair<string,string>,vector<double>> groups;

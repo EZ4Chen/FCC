@@ -39,7 +39,8 @@ inline void routeCleanup(const Problem& p,FactoryState& s,Board& b,bool powered)
     set<Point> mouths;
     for(auto& c:s.circuits)if(!c.fluid){
         auto clear=[&](int id){auto& a=s.assets[id];mouths.insert(a.p+delta[a.dir]);};
-        clear(c.path.back());
+        if(c.network){for(int id:c.terminals)clear(id);}
+        else clear(c.path.back());
         for(auto& branch:c.branches)clear(branch.path.back());
     }
     auto inside=[&](Point q){return q.x>=0&&q.y>=0&&q.x<s.width&&q.y<s.height;};
