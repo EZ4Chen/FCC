@@ -569,6 +569,30 @@ void inventoryDestinations(const J& hw){
     try{signals::assess(contract,layout,J::array(),J::array());}
     catch(const invalid_argument& e){blocked=string(e.what()).find("uncontrolled shared inventory")!=string::npos;}
     ensure(blocked,"export audit skipped unmetered strong control");
+    // Split only the source inventory. The two outlet rates, routes and
+    // distinct customers are identical. Neither producer now has a choice.
+    {
+        auto separate=ir;
+        auto& source=separate["modules"][0];
+        source["ports"][0]["amount"]=.5;
+        source["ports"][1]["amount"]=1.;
+        auto second=source;
+        second["id"]="e";
+        separate["modules"].push_back(second);
+        separate["regulation"]="off";
+        Physical independent(separate);
+        Problem next(independent.ir,kit);
+        auto paired=s;
+        paired.machines.push_back({{},0,1.});
+        paired.tracks[2].group=paired.tracks[2].taps[0].machine=paired.shipments[1].from=5;
+        paired.network=make_shared<const BeltNetwork>(next,paired,disconnected);
+        bindDestinations(next,paired);
+        checkInventorySharing(next,paired);
+        auto exported=layout;
+        exported.at("machines").push_back(J::array({"e"}));
+        exported.at("paths")[0]["taps"][2][0]=6;
+        signals::assess(independent.ir,exported,J::array(),J::array());
+    }
     // Put both outputs into one connected supply. Each side of x now
     // serves the same two end customers. Recompute, do not reuse the cut.
     s.circuits.pop_back();
@@ -841,6 +865,49 @@ void pooledJunction(const J& hw){
         Problem chain(downstream.ir,kit);
         ensure(chain.feeds.contains("x")&&ContactFlow(chain,state,"x").movableReceiver(3),
                "two downstream goals duplicated a single receiving inventory");
+        // The same distinction must survive the earlier partition gate.
+        // Two suppliers provide 2 and 4. The single recipient starts at
+        // 3+3 and has spare speed. It subsequently serves two final goals.
+        receipt["modules"].erase(2);
+        receipt["modules"][1]["ports"][1]["amount"]=4.;
+        receipt["modules"][2]["cycle"]=.75/1.1;
+        receipt["nets"]["feed"]=item(2);
+        Physical linear(receipt);
+        Problem serial(linear.ir,kit);
+        auto paths=original;
+        paths.machines.resize(5,Machine{{},0,1.});
+        paths.tracks.erase(paths.tracks.begin()+2);
+        paths.tracks[1].taps[0].amount=4;
+        for(int i:{2,3}){
+            auto& tap=paths.tracks[i].taps[0];
+            tap.amount=-3;
+            paths.tracks[i].group=tap.machine=2;
+        }
+        const SupplyGroups groups{{0,2},{1,3}};
+        auto projected=paths;
+        ensure(projectPaths(serial,projected,"x",groups,kit.lane("x"))&&
+               projected.tracks[2].rate()==-2&&projected.tracks[3].rate()==-4,"no 2+4 projection");
+        ensure(serial.feeds.contains("x")&&!serial.competingDraw("x")&&
+               variablePins(serial,paths,"x",{0,1,2,3}),"downstream goals froze the preceding partition");
+        SupplyChoices choices{receipt.at("optimization").at("passes").get<size_t>()-1};
+        allocate(serial,paths,0,{},{},&choices,groups,{{"x",groups}});
+        ensure(choices.partitions.at("x").variable&&paths.circuits.size()==2&&
+               paths.tracks[2].rate()==-2&&paths.tracks[3].rate()==-4,"missing two independent lines");
+        checkInventorySharing(serial,paths);
+        // Keep the recipe and total consumption. Two copies of the
+        // same step may now feed different customers and compete.
+        receipt["modules"][2]["count"]=2;
+        Physical doubled(receipt);
+        Problem two(doubled.ir,kit);
+        auto rivals=original;
+        rivals.machines.resize(6,Machine{{},0,1.});
+        rivals.machines[2].load=rivals.machines[3].load=.5;
+        rivals.tracks.erase(rivals.tracks.begin()+2);
+        rivals.tracks[1].taps[0].amount=4;
+        for(int i:{2,3})rivals.tracks[i].taps[0].amount=-3;
+        ensure(two.competingDraw("x")&&!variablePins(two,rivals,"x",{0,1,2,3})&&
+               !projectPaths(two,rivals,"x",groups,kit.lane("x")),
+               "separate receivers inherited a shared withdrawal");
     }
     {
         // Reprice only a full-hand deposit preserving the chosen two

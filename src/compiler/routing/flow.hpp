@@ -838,13 +838,13 @@ inline bool plainStations(const Problem& p,const FactoryState& s,const string& k
 }
 inline bool variablePins(const Problem& p,const FactoryState& s,const string& key,const vector<int>& ids){
     InventoryUse use;
-    return p.boundary.at(key)==0&&!p.retention.contains(key)&&!p.competingDraw(key)&&
+    return p.boundary.at(key)==0&&!p.retention.contains(key)&&
         (ranges::any_of(s.direct,[&](auto& hand){return hand.flow.key==key;})||
          ranges::any_of(ids,[&](int id){return use.repeated(s.tracks.at(id));}))&&
         ranges::all_of(ids,[&](int id){
             auto& t=s.tracks[id];
             return plainStation(t)&&t.mate<0&&ranges::all_of(t.taps,[](auto& tap){return tap.arm>=0;});
-        });
+        })&&!(p.competingDraw(key)&&ContactFlow::multipleReceivers(p,s,key));
 }
 inline bool independentGroups(const FactoryState& s,const vector<int>& ids,const SupplyGroups& groups,
                               double outlet=0,bool variable=false){

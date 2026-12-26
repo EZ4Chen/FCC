@@ -48,22 +48,24 @@ struct ContactFlow {
     TransferFlow transport;
     struct Slot {int arm,machine;double scale;bool direct;};
     vector<Slot> slots;
-    bool contested=false;
-    ContactFlow(const Problem& problem,FactoryState& state,const string& material):
-        p(problem),s(state),key(material){
-        if(!p.feeds.contains(key))return;
+    bool contested;
+    static bool multipleReceivers(const Problem& p,const FactoryState& s,const string& key){
+        if(p.boundary.at(key)<0)return true;
         // Several final goals can be downstream of the *same* input bin.
         // Count this material's receiving inventories, not reachable goals.
         int receiver=-1;
-        auto include=[&](int machine){
-            if(machine<0||(receiver>=0&&receiver!=machine))contested=true;
+        auto different=[&](int machine){
+            if(machine<0||(receiver>=0&&receiver!=machine))return true;
             receiver=machine;
+            return false;
         };
-        contested=p.boundary.at(key)<0;
-        for(auto& hand:s.direct)if(hand.flow.key==key)include(hand.flow.to);
+        for(auto& hand:s.direct)if(hand.flow.key==key&&different(hand.flow.to))return true;
         for(auto& track:s.tracks)if(track.key==key)
-            for(auto& tap:track.taps)if(tap.amount<0)include(tap.machine);
+            for(auto& tap:track.taps)if(tap.amount<0&&different(tap.machine))return true;
+        return false;
     }
+    ContactFlow(const Problem& problem,FactoryState& state,const string& material):
+        p(problem),s(state),key(material),contested(p.contestedSupply(key)&&multipleReceivers(p,s,key)){}
     bool movableReceiver(int machine)const{
         // Spare speed is a risk only at a contested withdrawal. A single
         // customer's hands still share the same fixed gross consumption.

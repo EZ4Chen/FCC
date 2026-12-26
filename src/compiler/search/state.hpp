@@ -781,14 +781,25 @@ struct Problem {
     bool directMaterial(const string& key)const{
         return boundary.at(key)<=0&&!retention.contains(key)&&!localFuel.contains(key);
     }
+    // A downstream fork can keep a claim in feeds even when there is
+    // only one physical receiver. Count the gross input ports after the
+    // machine counts have been resolved, before selecting any contacts.
+    bool contestedSupply(const string& key)const{
+        if(boundary.at(key)<0)return true;
+        if(!feeds.contains(key))return false;
+        const auto& sinks=production.material(key).sinks;
+        if(sinks.size()!=1)return sinks.size()>1;
+        const auto& sink=production.ports.at(sinks.front());
+        return sink.external()||production.steps.at(sink.step).count>1;
+    }
     // A direct arm and a belt cannot apportion the same output inventory
     // when a competing consumer can draw above its planned rate.
     bool competingDraw(const string& key)const{
         // An external belt or delivery chest can drain an entire source.
         // A direct arm may still dedicate a producer to a local consumer.
+        if(!contestedSupply(key))return false;
         if(boundary.at(key)<0)return true;
-        auto users=feeds.find(key);
-        return users!=feeds.end()&&ranges::any_of(users->second,[&](const auto& user){
+        return ranges::any_of(feeds.at(key),[&](const auto& user){
             auto& m=modules.at(user.first);
             return !fcc::rates::atMost(m.cap*m.count,m.crafts);
         });
