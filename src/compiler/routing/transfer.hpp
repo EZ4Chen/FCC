@@ -10,9 +10,12 @@ inline vector<pair<double,Asset>> strokeArms(const Problem& p,const Module& m,co
                                              Service service){
     auto& old=p.hw.at(a.name);
     vector<pair<double,Asset>> choices{{service(a),a}};
-    if(old.full)return choices;
+    // A full-hand deposit must still wait for exactly the selected layer
+    // count. A faster swing is legal only with the same physical action.
+    if(old.full&&(a.stack<=1||a.stack!=p.hw.layers(key)))return choices;
     for(auto& spec:p.hw.arms){
-        if(spec.full||spec.name==a.name||spec.hand<a.stack||(m.filtered.contains(key)&&!spec.filters))continue;
+        if(spec.full!=old.full||(spec.full&&!p.hw.stacks(spec,key))||spec.name==a.name||
+           spec.hand<a.stack||(m.filtered.contains(key)&&!spec.filters))continue;
         auto action=a.stroke.on(old,spec,a.dir);
         if(!action)continue;
         Asset alt=a;
@@ -47,20 +50,25 @@ struct ContactFlow {
     vector<Slot> slots;
     ContactFlow(const Problem& problem,FactoryState& state,const string& material):
         p(problem),s(state),key(material){}
+    bool movableReceiver(int machine)const{
+        // Spare speed is a risk only at a contested withdrawal. A single
+        // customer's hands still share the same fixed gross consumption.
+        auto& target=s.machines.at(machine);
+        return !p.feeds.contains(key)||fcc::rates::atMost(target.capacity(p.module(machine)),target.load);
+    }
     void directHands(){
         for(auto& hand:s.direct)if(hand.flow.key==key){
             auto& f=hand.flow;
             // An unregulated competing receiver could consume another user's
             // share. Hold its hand fixed instead of allocating that capacity.
-            auto& to=s.machines.at(f.to);
-            if(!fcc::rates::atMost(to.capacity(p.module(f.to)),to.load))continue;
+            if(!movableReceiver(f.to))continue;
             transport.hand(f.from,f.to,f.rate,s.assets.at(hand.arm).armRate(p.hw,key));
             slots.push_back({hand.arm,f.from,1.,true});
         }
     }
     bool attach(int at,Tap& u){
         auto& device=s.machines.at(u.machine);
-        if(u.amount<0&&!fcc::rates::atMost(device.capacity(p.module(u.machine)),device.load))return false;
+        if(u.amount<0&&!movableReceiver(u.machine))return false;
         double scale=device.hits>=0?device.load/device.capacity(p.module(u.machine)):1.;
         double rate=s.assets.at(u.arm).movingRate(p.hw,key,p.hw.count(),false)*scale;
         transport.attach(at,u.machine,u.amount,rate);

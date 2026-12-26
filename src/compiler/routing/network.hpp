@@ -197,8 +197,8 @@ struct BeltNetwork {
             int at=point.at(id);
             if(!shared)model.fixed(at,station.rate());
             else for(auto& tap:station.taps){
-                // Consumers with spare production capacity keep their
-                // original rate; they may not claim another goal's share.
+                // Keep a contested receiver's original withdrawal when
+                // its spare speed could consume a different goal's share.
                 if(!contacts.attach(at,tap))model.fixed(at,tap.amount);
             }
         }

@@ -727,6 +727,59 @@ void pooledJunction(const J& hw){
     blocked=false;
     try{BeltNetwork unknown(p,s,bad);}catch(const Blocked& e){blocked=e.conflict==Conflict::Interface;}
     ensure(blocked,"foreign inventory accepted");
+    {
+        // One customer, two receiving hands and 10% spare machine speed.
+        // The fixed 3/3 split would leave the first branch at zero.
+        auto receipt=ir;
+        auto h=smallRow("h","feed","x"),n=smallRow("n","feed","x");
+        h["ports"][1]["amount"]=3;
+        receipt["modules"]={g,h,n,smallRow("c","x","out",6)};
+        receipt["nets"]["feed"]=item(3);
+        receipt["nets"]["out"]=item(0,1);
+        Physical single(receipt);
+        Problem one(single.ir,kit);
+        auto state=original;
+        state.tracks[1].taps.front().amount=3;
+        state.tracks[2].taps.front().machine=2;
+        state.tracks[2].taps.front().amount=1;
+        for(int i:{3,4}){
+            state.tracks[i].taps.front().machine=3;
+            state.tracks[i].taps.front().amount=-3;
+        }
+        state.machines[3].hits=0;
+        state.machines[3].actual=Module::Reading{1.1,155000};
+        BeltNetwork net(one,state,plan);
+        ensure(!one.feeds.contains("x")&&abs(state.tracks[3].rate()+4)<eps&&
+               abs(state.tracks[4].rate()+2)<eps,"spare speed froze a single user's gross consumption");
+        one.feeds["x"][3]={"different"};
+        ensure(!ContactFlow(one,state,"x").movableReceiver(3),"spare contested withdrawal became movable");
+    }
+    {
+        // Reprice only a full-hand deposit preserving the chosen two
+        // layers. An unstacked fast hand is not a witness for that cut.
+        auto stacked=kit;
+        stacked.beltStacks["x"]=2;
+        auto state=original;
+        auto arm=kit.at(state.assets[1].name);
+        arm.full=true;arm.hand=2;arm.beltStack=2;arm.swings=1.25;arm.name="slow-full";
+        stacked.arms.push_back(arm);
+        for(int id:{0,1,2}){
+            state.assets[id].name=arm.name;
+            state.assets[id].stack=2;
+        }
+        state.tracks[0].taps.front().amount=1;
+        state.tracks[4].taps.front().amount=-1;
+        Problem limited(fixture.ir,stacked);
+        bool shortfall=false;
+        try{BeltNetwork denied(limited,state,plan);}catch(const Blocked& e){shortfall=e.conflict==Conflict::Capacity;}
+        ensure(shortfall,"non-stacking arm replaced a full-hand deposit");
+        arm.swings=1.875;arm.name="fast-full";
+        stacked.arms.push_back(arm);
+        BeltNetwork net(limited,state,plan);
+        ensure(state.assets[1].name==arm.name&&state.assets[1].stack==2&&
+               state.assets[2].name=="slow-full"&&state.tracks[1].rate()>3.,
+               "a compatible faster full-hand deposit was not considered");
+    }
     cout<<"junction ledger frozen=blocked pooled=3/1 delivered=4/2 replayed\n";
 }
 void inventoryCircuits(const J& hw){
