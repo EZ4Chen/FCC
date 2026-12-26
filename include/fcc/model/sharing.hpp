@@ -21,7 +21,7 @@ struct Claim {
     Claim(std::initializer_list<std::string> d):declared(d){}
     Claim(const Delivery& d):declared(d){}
     Claim(const Claim& d,const Consumers& bound,int id):Claim(d){
-        if(auto i=bound.find(id);i!=bound.end()&&i->second!=declared)region=i->second;
+        if(auto i=bound.find(id);i!=bound.end())region=i->second;
     }
     auto operator<=>(const Claim&)const=default;
     Claim work()const{auto q=*this;q.cut=0;return q;}
@@ -40,6 +40,8 @@ using Feeds=std::map<std::string,std::map<int,Claim>>;
 // machine. Independent routes can narrow it, but a common belt or an
 // output inventory shared by several routes can still reach their union.
 struct Destinations {
+    // A real delivery on this passage, distinct from all machine ids.
+    static constexpr int outlet=-1;
     struct Leg {std::string key;std::set<int> from,to;};
     // Visit the taps in supply order. An injection can reach all later
     // consumers (including takeoff leaves), never a previous withdrawal.
@@ -59,14 +61,18 @@ struct Destinations {
     std::vector<Delivery> rows;
     struct Outputs {Delivery fixed;std::map<std::string,Delivery> via;};
     std::map<int,Outputs> split;
+    using Links=std::map<int,std::map<std::string,std::set<int>>>;
     Consumers bind(const std::vector<int>& owner,const std::vector<Leg>& legs)const{
-        Consumers result;
-        if(split.empty())return result;
-        std::map<int,std::map<std::string,std::set<int>>> links;
+        if(split.empty())return {};
+        Links links;
         for(auto& leg:legs)for(int src:leg.from)if(split.contains(owner.at(src))){
             auto& users=links[src][leg.key];
             users.insert(leg.to.begin(),leg.to.end());
         }
+        return refine(owner,links);
+    }
+    Consumers refine(const std::vector<int>& owner,const Links& links)const{
+        Consumers result;
         // Descend from the declared sets. The union operation is monotone
         // even around cycles. Each change removes at least one destination.
         bool changed=true;
@@ -82,6 +88,10 @@ struct Destinations {
                         continue;
                     }
                     for(int dst:it->second){
+                        if(dst==outlet){
+                            if(all.contains(key))next.insert(key);
+                            continue;
+                        }
                         const auto& goals=result.contains(dst)?result.at(dst):rows.at(owner.at(dst));
                         next.insert(goals.begin(),goals.end());
                     }
@@ -105,13 +115,15 @@ inline Feeds feeds(const nlohmann::json& ir,const retention::Rules& stock,Destin
     auto exported=[&](const std::string& k){
         return nets.at(k).at("demand")>0&&!stock.contains(k);
     };
-    // In strong mode a competing branch can be several recipes away
-    // from its delivery. Propagate demand identities back through the
-    // recipe graph. Sets also make cycles and co-products converge.
+    // Customers and control policy are different. An operation making
+    // a final product may also supply another product through several
+    // intermediate steps. Compute the reachability envelope first.
+    const auto mode=ir.value("signals","auto");
+    const bool strong=mode=="strong",trace=strong||mode=="auto";
     std::map<std::string,Delivery> targets;
     for(auto& [key,net]:nets.items())
         if(net.at("demand")>net.value("surplus",0.))targets[key].insert(key);
-    if(ir.value("signals","auto")=="strong"){
+    if(trace){
         bool changed=true;
         while(changed){
             changed=false;
@@ -142,23 +154,27 @@ inline Feeds feeds(const nlohmann::json& ir,const retention::Rules& stock,Destin
     int index=-1;
     for(const auto& row:ir.at("modules")){
         ++index;
-        Delivery outputs;
+        Delivery outputs,immediate;
         if(row.contains("service"))outputs.insert(row.at("service").at("key").get<std::string>());
+        immediate=outputs;
         for(const auto& pin:row.at("ports"))if(pin.at("side")=="out"){
             auto key=pin.at("net").get<std::string>();
             const auto& keys=targets[key];
+            if(keys.contains(key))immediate.insert(key);
             outputs.insert(keys.begin(),keys.end());
         }
         routes.rows.push_back(outputs);
-        if(ir.value("signals","auto")=="strong"&&outputs.size()>1){
+        if(trace&&outputs.size()>1){
             Destinations::Outputs out;
             if(row.contains("service"))out.fixed.insert(row.at("service").at("key").get<std::string>());
             for(auto& pin:row.at("ports"))if(pin.at("side")=="out"){
                 auto key=pin.at("net").get<std::string>();
                 const auto& all=targets[key];
-                // Only a closed solid circuit defines a complete set of
-                // consumers here. Reservoirs and fluid contacts are separate.
-                if(stock.contains(key)||exported(key)||nets.at(key).value("kind","item")=="fluid")
+                // Export is an endpoint on a particular path, not a fixed
+                // destination of every producer. Reservoirs, storage and
+                // hydraulic components have separate contact semantics.
+                if(stock.contains(key)||nets.at(key).value("kind","item")=="fluid"||
+                   (exported(key)&&(all.size()==1||ir.value("delivery","belt")=="chest")))
                     out.fixed.insert(all.begin(),all.end());
                 else if(!all.empty())out.via[key]=all;
             }
@@ -167,8 +183,8 @@ inline Feeds feeds(const nlohmann::json& ir,const retention::Rules& stock,Destin
         // A delivery clock constrains completions, not upstream withdrawals.
         // Keep every user's delivery set until the installed routes and peak
         // rates can establish which withdrawals actually compete.
-        Claim claim(outputs);
-        if(ir.value("signals","auto")=="strong"){
+        Claim claim(strong?outputs:immediate);
+        if(strong){
             Conversion c;
             auto add=[&](const std::string& side,const nlohmann::json& pin){
                 c[{side,pin.at("net").get<std::string>()}]+=pin.value("amount",1.);
@@ -184,11 +200,11 @@ inline Feeds feeds(const nlohmann::json& ir,const retention::Rules& stock,Destin
         }
         for(const auto& pin:row.at("ports"))if(pin.at("side")=="in"){
             auto key=pin.at("net").get<std::string>();
-            if(!outputs.empty()||exported(key))result[key][index]=claim;
+            if(!claim.declared.empty()||exported(key))result[key][index]=claim;
         }
         if(row.contains("fuel")){
             auto key=row.at("fuel").at("net").get<std::string>();
-            if(!outputs.empty()||exported(key))result[key][index]=claim;
+            if(!claim.declared.empty()||exported(key))result[key][index]=claim;
         }
     }
     std::erase_if(result,[&](const auto& entry){

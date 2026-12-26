@@ -69,7 +69,8 @@ inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
         // only when backpressure reaches the common side of the first cut.
         int stock=first;
         while(stock>=0&&!readable(stock))--stock;
-        if(stock<0)throw controlObstruction("no shared belt stock sensor",line.key,{s.assets.at(path.at(first)).p});
+        if(stock<0)throw controlObstruction("no shared belt stock sensor",line.key,
+                                           {s.assets.at(path.at(first)).p},Blocked::ControlSite::Path);
         // Count as close as possible to the first contested pickup.
         // Prefer a complete belt tile of lead for the two logic stages.
         int sensor=-1;
@@ -114,7 +115,7 @@ inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
                    ranges::any_of(track.taps,[&](auto& tap){return tap.arm==arm;}))
                     throw Blocked("pickup also serves another material",-1,line.key);
                 auto& a=s.assets.at(arm);
-                hands+=p.hw.hand(p.hw.at(a.name),line.key);
+                hands+=a.handSize(p.hw,line.key);
             }
             auto [part,all]=shareRatio(g.rate/plan.total,hands);
             bool shared=ranges::any_of(line.tracks,[&](int id){

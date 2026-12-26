@@ -1,5 +1,6 @@
 #pragma once
 #include <fcc/language.hpp>
+#include <fcc/model/production.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
@@ -19,33 +20,18 @@ struct Loop {
     std::set<std::string> producers;
 };
 using Loops=std::map<std::string,Loop>;
-inline Loops circulation(const nlohmann::json& ir){
+inline Loops circulation(const fcc::production::Graph& graph){
     using namespace std;
-    map<string,int> id;
-    for(auto& [k,_]:ir.at("nets").items())id.emplace(k,int(id.size()));
-    struct Step {string id;map<int,double> in;vector<int> out;int count;double crafts;};
-    vector<Step> rows;
-    int n=int(id.size());
+    // u -> step -> v replaces the input/output Cartesian product. A step
+    // and a material are in the same SCC exactly when the step can return
+    // that material along a directed path. Boundary vertices are one-way.
+    int materials=int(graph.materials.size()),n=materials+int(graph.steps.size());
     vector<vector<int>> succ(n),pred(n);
-    for(auto& m:ir.at("modules")){
-        auto& row=rows.emplace_back();
-        row.id=m.at("id");
-        row.count=m.at("count");
-        row.crafts=m.at("crafts");
-        if(row.count<=0||!(row.crafts>0))throw invalid_argument(fcc::tr("回路缺少有效的生产负载","The loop has no effective production load"));
-        for(auto& p:m.at("ports")){
-            int k=id.at(p.at("net").get<string>());
-            if(p.at("side")=="out")row.out.push_back(k);
-            else row.in[k]+=p.at("amount").get<double>();
-        }
-        if(m.contains("fuel")){
-            auto& f=m.at("fuel");
-            row.in[id.at(f.at("net").get<string>())]+=f.at("amount").get<double>();
-        }
-        for(auto [u,_]:row.in)for(int v:row.out){
-            succ[u].push_back(v);
-            pred[v].push_back(u);
-        }
+    for(auto& port:graph.ports)if(!port.external()){
+        int u=materials+port.step,v=port.material;
+        if(!port.source())swap(u,v);
+        succ[u].push_back(v);
+        pred[v].push_back(u);
     }
     // Iterative SCC decomposition. A large imported factory must not
     // consume one native stack frame per recipe.
@@ -71,19 +57,24 @@ inline Loops circulation(const nlohmann::json& ir){
             for(int v:pred[u])if(component[v]<0){component[v]=i;stack.push_back(v);}
         }
     }
-    vector<Loop> loops(n);
-    vector<double> seconds(n),wave(n),lot(n);
+    vector<Loop> loops(materials);
+    vector<double> seconds(n),wave(materials),lot(materials);
     vector<int> count(n);
-    for(auto& row:rows){
-        set<int> visited;
-        for(auto [u,batch]:row.in){
-            int c=component[u];
-            if(none_of(row.out.begin(),row.out.end(),[&](int v){return component[v]==c;}))continue;
-            if(visited.insert(c).second){
-                for(int v:row.out)if(component[v]==c)loops[v].producers.insert(row.id);
-                seconds[c]+=row.count/row.crafts;
-                ++count[c];
-            }
+    for(int i=0;i<int(graph.steps.size());++i){
+        auto& row=graph.steps[i];
+        if(row.count<=0||!(row.crafts>0))throw invalid_argument(fcc::tr("回路缺少有效的生产负载","The loop has no effective production load"));
+        int c=component[materials+i];
+        map<int,double> draws;
+        for(int id:row.ports){
+            auto& p=graph.ports[id];
+            if(component[p.material]!=c)continue;
+            if(p.source())loops[p.material].producers.insert(row.id);
+            else draws[p.material]+=p.batch;
+        }
+        if(draws.empty())continue;
+        seconds[c]+=row.count/row.crafts;
+        ++count[c];
+        for(auto [u,batch]:draws){
             if(!(batch>0&&batch<=1.e9))throw invalid_argument(fcc::tr("回路单批用量超出范围 ","Batch size out of range for loop material ")+row.id);
             loops[u].withdrawals.emplace(row.id,max(1,int(ceil(batch-1.e-9))));
             loops[u].rate+=row.crafts*batch;
@@ -96,15 +87,16 @@ inline Loops circulation(const nlohmann::json& ir){
         if(!(x>0&&x<=1.e9))throw invalid_argument(fcc::tr("回路库存超出可计量范围","Loop inventory exceeds the supported range"));
         return max(1,int(ceil(x-1.e-9)));
     };
-    for(auto& [key,u]:id)if(loops[u].rate>0){
+    for(int u=0;u<materials;++u)if(loops[u].rate>0){
         auto& v=loops[u];
         v.component=component[u];
         v.steps=count[v.component];
         v.wave=rounded(wave[u]);
         v.lot=rounded(lot[u]);
         v.working=max(v.wave,rounded(v.rate*seconds[v.component]));
-        result.emplace(key,v);
+        result.emplace(graph.materials[u].key,std::move(v));
     }
     return result;
 }
+inline Loops circulation(const nlohmann::json& ir){return circulation(fcc::production::Graph(ir));}
 } // namespace retention

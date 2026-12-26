@@ -46,9 +46,46 @@ struct Partition : Topology {
     bool poleGeometry()const{return !spaced.empty()||fluidRows||beaconRows;}
     auto operator<=>(const Partition&) const = default;
 };
+// For a fixed set of direct commitments, redistribute only the work
+// left over for a common output. Each variable is measured in crafts/s.
+// At a vertex of sum x=R, 0<=x_i<=room_i at most one x_i is interior
+// (otherwise perturb two in opposite directions). Filling in different
+// orders reaches every vertex. Belt-only suppliers can take more work
+// without exposing another inventory. Fill them first, then the largest
+// remaining rooms to minimize the number of nonzero shared residuals.
+struct ResidualLoads {
+    struct Part {int id;double lower,room;bool shared;};
+    vector<Part> parts;
+    double total=0,space=0,least=numeric_limits<double>::infinity();
+    void add(int id,double lower,double load,double cap){
+        if(lower<=0||load<=lower||load>cap)return;
+        parts.push_back({id,lower,cap-lower,true});
+        total+=load-lower;
+        space+=cap-lower;
+        least=min(least,cap-lower);
+    }
+    void spare(int id,double load,double cap){
+        if(load>=cap)return;
+        parts.push_back({id,load,cap-load,false});
+        space+=cap-load;
+    }
+    bool adjustable()const{return parts.size()>1&&total>eps&&space-total>eps;}
+    bool reduces()const{return adjustable()&&space-least>=total;}
+    void fill(const string& key,int first,SiteDomain& sites,vector<double>& load){
+        ranges::stable_sort(parts,{},[](auto& v){return pair{v.shared,-v.room};});
+        sites.order("residual-order:"+key,first,parts);
+        double remaining=total;
+        for(auto& v:parts){
+            double extra=min(remaining,v.room);
+            load[v.id]=v.lower+extra;
+            remaining-=extra;
+        }
+    }
+};
 struct Netlist {
     vector<double> load;
-    map<pair<int,string>,double> byHand;
+    fcc::logistics::Margins byHand;
+    SiteChoices compact,dedicated;
     vector<HandComponent> components;
     vector<Row> rows;
     map<string,int> consumers;
@@ -82,13 +119,7 @@ struct Netlist {
     }
     double rate(const Problem& p,int id,const string& key)const{
         double q=pin(p,id,key).amount*load[id];
-        if(byHand.empty())return q;
-        auto found=byHand.find({id,key});
-        if(found==byHand.end())return q;
-        // Only cancel rounding error from subtracting an actual direct
-        // shipment. A small non-zero contract still determines arm direction.
-        double residual=q-found->second;
-        return abs(residual)<=eps*abs(q)?0.:residual;
+        return byHand.residual(id,key,q,eps);
     }
     static bool plainItemFlow(const Problem& p,const Module& m){
         // A net amount alone does not describe a primed loop, a fluid
@@ -100,6 +131,88 @@ struct Netlist {
     }
     static bool transferable(const Problem& p,const Module& m){
         return plainItemFlow(p,m)&&m.squareRow()&&!p.moves.options.empty();
+    }
+    static bool variable(const Problem& p,const Module& m,const string& key){
+        return m.count>=2&&m.beacon<0&&m.stochastic.empty()&&plainItemFlow(p,m)&&
+               p.boundary.at(key)==0&&p.directMaterial(key);
+    }
+    // A count can admit a whole-row interval witness even when uniform
+    // loading needs a supplementary belt at each recipient. Compare the
+    // residual vector componentwise, never add rates of unrelated items.
+    // This orders the two proposals; it cannot establish layout dominance.
+    static bool preferWhole(const Problem& p,const Partition& rows){
+        if(!rows.partial||rows.handoffs)return false;
+        auto other=rows;
+        other.partial=false;
+        try{
+            Netlist whole(p,other);
+            if(whole.byHand.totals.empty())return false;
+            Netlist uniform(p,rows);
+            bool lower=false;
+            for(auto& [key,q]:uniform.carried){
+                double residual=whole.carried.at(key);
+                if(residual>q+eps)return false;
+                lower|=residual+eps<q;
+            }
+            return lower;
+        }catch(const Blocked&){
+            return false;
+        }
+    }
+    // Paired contacts have their final rates here. Graph contacts can
+    // still be projected onto different strokes. Unpairing returns the
+    // same volume to both belt pins before station and inlet allocation.
+    void residualLoads(const Problem& p,SiteDomain& sites,vector<bool>& mapped){
+        set<int> isolate,adjustable;
+        for(auto& m:p.modules){
+            for(auto& x:m.pins)if(x.amount>0&&variable(p,m,x.key)){
+                ResidualLoads work;
+                for(int i=m.first;i<m.first+m.count;++i){
+                    if(!mapped[i]){work.spare(i,load[i],m.cap);continue;}
+                    auto it=byHand.totals.find({i,x.key});
+                    if(it==byHand.totals.end()||it->second.sent<=0||rate(p,i,x.key)<=0)continue;
+                    work.add(i,it->second.sent/x.amount,load[i],m.cap);
+                }
+                if(work.total>eps)adjustable.insert(m.first);
+                SiteKey site{"residual:"+x.key,m.first,0};
+                if(p.competingDraw(x.key)){
+                    // A provisional assignment must end with zero shared
+                    // sources, even if the work cannot be redistributed.
+                    if(!sites.used.contains(site))continue;
+                    isolate.insert(m.first);
+                }else{
+                    if(!work.adjustable())continue;
+                    int mode=sites.choose(site,3);
+                    if(!mode){
+                        if(work.reduces()){compact[site]=1;dedicated[site]=2;}
+                        continue;
+                    }
+                    if(mode==2)isolate.insert(m.first);
+                }
+                if(work.adjustable())work.fill(x.key,m.first,sites,load);
+            }
+        }
+        if(isolate.empty()&&adjustable.empty())return;
+        for(auto& row:rows)if(!row.coupled()){
+            size_t keep=0;
+            for(auto& f:row.edges){
+                int first=p.module(f.from).first;
+                // A greedy contraction is just a proposal. Any subset
+                // of the remaining pairs can independently be released.
+                if((isolate.contains(first)&&rate(p,f.from,f.key)>0)||
+                   (adjustable.contains(first)&&sites.choose({"unpair:"+f.key,f.from,f.to},2))){
+                    byHand.adjust(f,-f.rate);
+                    carried.at(f.key)+=f.rate;
+                    mapped[f.from]=mapped[f.to]=false;
+                    continue;
+                }
+                row.suppliers[keep]=f.from;row.devices[keep]=f.to;
+                if(&f!=&row.edges[keep])row.edges[keep]=move(f);
+                ++keep;
+            }
+            row.edges.resize(keep);row.devices.resize(keep);row.suppliers.resize(keep);
+        }
+        erase_if(rows,[](auto& row){return row.edges.empty();});
     }
     // A catalyst appears on two sockets of the same machine. The net
     // identifies the shared pipe, the socket identifies the signed flow.
@@ -164,10 +277,16 @@ struct Netlist {
                 struct Source {const Module* m; double unit; int n; double lo,hi;};
                 vector<Source> src;
                 int total=0;
-                for(auto& a:p.modules)if(a.first!=sink.first&&transferable(p,a)&&(choice.partial||!mapped[a.first]))
-                    for(auto& o:a.pins)if(o.key==x.key&&o.amount>0){
-                        src.push_back({&a,o.amount,0,0,0});total+=a.count;
-                    }
+                // A material gives the complete source domain, not a chosen
+                // pairing. Only this particular direct proposal needs a
+                // plain single-product source with no return withdrawal.
+                for(int id:p.production.material(x.key).sources){
+                    const auto& port=p.production.ports[id];
+                    if(port.external()||port.batch<=0)continue;
+                    const auto& a=p.modules[port.step];
+                    if(a.first==sink.first||!transferable(p,a)||(!choice.partial&&mapped[a.first]))continue;
+                    src.push_back({&a,port.batch,0,0,0});total+=a.count;
+                }
                 if(src.empty())continue;
                 if(src.size()==1&&!mapped[src.front().m->first]&&
                    (!choice.partial||min(total,sink.count)==1)&&connectRows(p,*src.front().m,sink,x.key)){
@@ -203,7 +322,16 @@ struct Netlist {
                                 n-=sites.choose({"parallel:"+x.key,i,j},n);
                                 amount=min(matched,n*peak);
                             }
-                            if(amount<=eps||(competing&&!fcc::rates::atMost(a.unit*load[i],amount)))continue;
+                            if(amount<=eps)continue;
+                            if(competing&&!fcc::rates::atMost(supply,amount)){
+                                if(!variable(p,*a.m,x.key))continue;
+                                SiteKey site{"residual:"+x.key,a.m->first,0};
+                                if(!sites.choose(site,2)){
+                                    if(a.m->cap-amount/a.unit<=a.m->cap*a.m->count-a.m->crafts)
+                                        dedicated[site]=1;
+                                    continue;
+                                }
+                            }
                             r.edges.push_back({x.key,i,j,amount});
                             r.suppliers.push_back(i);r.devices.push_back(j);
                             mapped[i]=true;mapped[j++]=true;
@@ -275,29 +403,26 @@ struct Netlist {
             }
         }
         vector<bool> mapped(p.owner.size());
-        auto record=[&](const Shipment& edge){
-            byHand[{edge.from,edge.key}]+=edge.rate;
-            byHand[{edge.to,edge.key}]-=edge.rate;
-        };
         SiteDomain local;
         if(!sites){local.requested=choice.sites;sites=&local;}
         if(choice.handoffs){
             require(choice.directSink<0&&!choice.partial&&choice.released.empty(),"conflicting direct decisions");
             SiteDomain order{choice.directOrder};
-            auto flows=handoffFlows(p,transferable,order);
+            auto flows=handoffFlows(p,transferable,order,&*choice.handoffs);
             require(order.used==choice.directOrder,"invalid direct endpoint order");
             components=handoffComponents(p,flows,*choice.handoffs,mapped);
             for(auto& group:components){
                 group.extend(*sites,[&](int id,const string& key){return abs(pin(p,id,key).amount)*load[id];});
                 for(auto& edge:group.flows){
                     carried[edge.key]-=edge.rate;
-                    record(edge);
+                    byHand.adjust(edge,edge.rate);
                 }
             }
         }else{
             require(choice.directOrder.empty(),"missing direct edges");
             pairRows(p,choice,mapped,*sites);
-            for(auto& row:rows)for(auto& edge:row.edges)record(edge);
+            for(auto& row:rows)for(auto& edge:row.edges)byHand.adjust(edge,edge.rate);
+            if(choice.partial&&!byHand.totals.empty())residualLoads(p,*sites,mapped);
         }
         // If only the last machine needs a fractional load, one meter can
         // enforce the whole delivery rate. Direct pairs already have per-arm
@@ -812,6 +937,18 @@ struct Mapping {
         portChoices(prob);
         try{
             buildRows(depth,opposed,gap,choice);
+            // Only a routed contact can expose the cost/tracking trade.
+            // Rebind an explicit choice by material and physical receiver.
+            if(!choice.sites.empty())for(auto& b:banks)for(auto& t:b.tracks)for(auto& tap:t.taps){
+                if(tap.amount<0&&tap.machine>=0)for(int slot:{0,1}){
+                    SiteKey k{"pickup:"+t.key,tap.machine,slot};
+                    if(choice.sites.contains(k))siteDomain.choose(move(k),2);
+                }
+                if(tap.amount>0&&tap.machine>=0){
+                    SiteKey k{"merge:"+t.key,tap.machine,0};
+                    if(choice.sites.contains(k))siteDomain.choose(move(k),2);
+                }
+            }
         }catch(Blocked& e){
             e.alternatives=move(alternatives);
             e.boundaries=graph.boundaries();
@@ -874,11 +1011,10 @@ struct Mapping {
                 // A column has one exterior face. A shorter segment can
                 // also use its ends. Choose by remaining physical pins.
                 if(p.module(row.suppliers.front()).size!=m.size)length=1;
-                for(auto& group:{cref(row.devices),cref(row.suppliers)}){
-                    int id=group.get().front();
+                for(auto& group:{cref(row.devices),cref(row.suppliers)})for(int id:group.get()){
                     int ports=0;
                     for(auto& pin:p.module(id).pins)ports+=abs(graph.rate(p,id,pin.key))>eps;
-                    if(ports>1+(p.hw.limit(2)>0))length=1;
+                    if(ports>1+(p.hw.limit(2)>0)){length=1;break;}
                 }
             }
             // Two continuous headers enclose the spaces between adjacent
@@ -1936,21 +2072,17 @@ struct Mapping {
         return b;
     }
     Bank connect(HandComponent& group){
-        set<Handoff> mixed;
-        // Reprojection must preserve the dedicated source established by
-        // handoffFlows. A second pickup could otherwise drain its output.
-        for(auto& f:group.flows)
-            if(!p.competingDraw(f.key)&&siteDomain.choose({"belt:"+f.key,f.from,f.to},2))
-                mixed.emplace(f.key,f.from,f.to);
-        auto origins=direct.embed(group,siteDomain,mixed);
-        auto assigned=direct.project(group,origins,mixed,&siteDomain);
+        auto ports=group.ports(p,siteDomain,[&](int id,const string& key){
+            return abs(Netlist::pin(p,id,key).amount)*graph.load[id];
+        });
+        auto origins=direct.embed(group,siteDomain,ports);
+        auto assigned=direct.project(group,origins,ports,&siteDomain);
         if(!assigned)throw Blocked(Conflict::Interface,"direct contact capacity",-1,group.flows.front().key);
         // Update both ledgers before constructing even the first belt tap.
         for(size_t i=0;i<group.flows.size();++i){
             auto& f=group.flows[i];
             double change=(*assigned)[i].rate-f.rate;
-            graph.byHand[{f.from,f.key}]+=change;
-            graph.byHand[{f.to,f.key}]-=change;
+            graph.byHand.adjust(f,change);
             graph.carried[f.key]-=change;
             f.rate=(*assigned)[i].rate;
         }
@@ -2198,13 +2330,13 @@ struct Mapping {
         };
         auto keys=[&](const vector<int>& devices){
             vector<string> pins;
-            for(auto& x:p.module(devices[first]).pins)
-                if(!x.fluid&&(x.key!=row.via||graph.rate(p,devices[first],x.key)!=0))pins.push_back(x.key);
             auto load=[&](const string& key){
                 double peak=0;
                 for(int i=first;i<first+count(devices);i++)peak=max(peak,abs(graph.rate(p,devices[i],key)));
                 return peak;
             };
+            for(auto& x:p.module(devices[first]).pins)
+                if(!x.fluid&&(x.key!=row.via||load(x.key)>0))pins.push_back(x.key);
             stable_sort(pins.begin(),pins.end(),[&](auto& a,auto& other){return load(a)>load(other);});
             return pins;
         };
@@ -2239,6 +2371,7 @@ struct Mapping {
                 int id=devices[first+i];
                 int y=yAt(devices,i)+(offset==2?(z==3&&i==0&&(count(devices)>1||top==0)?2:0):1)+shift;
                 double q=graph.rate(p,id,key);
+                if(q==0)continue; // a neighbor, not this machine, needs the residual belt
                 int d=sign<0?3:1;
                 // Split a high-rate transfer over distinct adjacent taps.
                 // Each arm owns its own pickup/drop tile and share of the cut.

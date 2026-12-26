@@ -3,6 +3,7 @@
 #include <fcc/bench.hpp>
 #include "physical_fixture.hpp"
 #include <iostream>
+#include <limits>
 #include <numeric>
 
 namespace {
@@ -19,9 +20,18 @@ Result run(const J& ir){
         auto& full=result.summary.at("delivery_timing").at("nominal").at("minimum_fulfillment");
         ensure(baseline==comparison.at("baseline_nominal")&&full>=baseline,
                "a supply perturbation displaced a better nominal delivery");
-        for(auto& row:comparison.at("compared"))
+        bool selected=false;
+        double reference=numeric_limits<double>::infinity();
+        for(auto& row:comparison.at("compared")){
             ensure(row.at("preserves_nominal")==bool(row.at("nominal")>=baseline),
                    "reported nominal qualification disagrees with the observation");
+            if(!row.at("competitive").get<bool>())continue;
+            ensure(row.at("preserves_nominal").get<bool>(),"ineligible candidate set the startup reference");
+            reference=min(reference,row.at("last_first_seconds").get<double>());
+            selected|=row.at("sig")==result.summary.at("sig")&&row.at("nominal")==full;
+        }
+        ensure(selected&&comparison.at("startup_reference_seconds")==reference,
+               "delivery selection or reference came from a dominated observation");
     }
     for(auto key:{"attempts","feasible_seen","unique_layouts","valid","paired_attempts","paired_valid","local_variants",
                   "branches","equipment_limited","route_splits","route_cut_checks","route_cut_expansions","diagnostics"})
@@ -370,13 +380,22 @@ void boundedSites(const J& example){
             try{towers.replay(plan);}catch(const invalid_argument&){invalid=true;}
             ensure(invalid,"replay accepted an unknown beacon receiver");
         }
-        limited.replay(free.design.at("placement").at("physical"));
+        auto& witness=free.design.at("placement").at("physical");
+        const int required=free.summary.at("body_area");
+        ensure(required<=area&&limited.replay(witness).summary.at("body_area")==required,
+               "limiting the site changed a saved layout");
         if(area==323){
-            ir["optimization"]["max_area"]=322;
-            bool rejected=false;
-            try{Physical(ir).replay(free.design.at("placement").at("physical"));}
-            catch(const invalid_argument&){rejected=true;}
-            ensure(rejected,"replay did not apply the body limit");
+            // The winning layout can change. Test both sides of its actual
+            // limit as well as the fixed historical bound.
+            for(int bound:set<int>{322,required-1,required}){
+                ir["optimization"]["max_area"]=bound;
+                bool rejected=false;
+                try{
+                    auto result=Physical(ir).replay(witness);
+                    ensure(result.summary.at("body_area")==required,"replay silently resized a saved layout");
+                }catch(const invalid_argument&){rejected=true;}
+                ensure(rejected==(bound<required),"replay did not apply the body limit");
+            }
         }
     }
     auto ir=inserters(example.at("hardware"));
@@ -476,24 +495,37 @@ void pricedMoves(J ir){
     ensure(area<=286&&labor<=1449147863&&result.profile.at("attempts")<=128,
            "did not explore the competitive grouping within its original budget");
     Physical p(ir);
-    auto original=result.design.at("placement").at("physical");
     // Independent one-step replay. Keep the recorded supply tree,
     // power entry, circuits and shape identical in every neighbor.
-    ensure(original.at("poses").size()==3,"lost the three-bank fixture");
-    int legal=0;
-    for(size_t i=0;i<3;++i)for(int step=0;step<7;++step){
-        auto plan=original;
-        auto& pose=plan.at("poses").at(i);
-        if(step<4)pose[step/2]=pose[step/2].get<int>()+(step%2?1:-1);
-        else pose[2]=(pose[2].get<int>()+step-3)%4;
-        J metrics;
-        try{metrics=invokePhysical(p.ir,p.hardware,plan,true).at("metrics");}
-        catch(const invalid_argument&){continue;}
-        ++legal;
-        auto size=metrics.at("body_area"),cost=metrics.at("variable_us");
-        ensure(size>area||cost>labor||(size==area&&cost==labor),"strictly better one-step neighbor");
-    }
-    ensure(legal>0,"every independent move was rejected");
+    auto inspect=[&](const J& original,const J& size0,const J& cost0){
+        int legal=0;
+        for(size_t i=0;i<original.at("poses").size();++i)for(int step=0;step<7;++step){
+            auto plan=original;
+            auto& pose=plan.at("poses").at(i);
+            if(step<4)pose[step/2]=pose[step/2].get<int>()+(step%2?1:-1);
+            else pose[2]=(pose[2].get<int>()+step-3)%4;
+            J metrics;
+            try{metrics=invokePhysical(p.ir,p.hardware,plan,true).at("metrics");}
+            catch(const invalid_argument&){continue;}
+            ++legal;
+            auto size=metrics.at("body_area"),cost=metrics.at("variable_us");
+            ensure(size>size0||cost>cost0||(size==size0&&cost==cost0),"strictly better one-step neighbor");
+        }
+        ensure(legal>0,"every independent move was rejected");
+    };
+    // Capture the three-bank case from 0.2.9-fac60e instead of assuming
+    // the optimizer always picks it. Also inspect every current winner.
+    auto saved=J::parse(R"({"balanced":true,"chains":[[0],[2,6],[8],[4,7],[1,5,3]],
+        "depth":11,"effort":5,"exchange":true,"forks":[{"dir":2,"release":1,"reverse":false,
+        "side":1,"track":1,"x":14,"y":2}],"gap":1,"height":12,"opposed":true,
+        "poses":[[3,1,0,[]],[21,3,1,[0]],[15,2,1,[0,1,3]]],"power_entry":[4,4],
+        "released":[7],"variant":0,"width":28})");
+    auto prior=p.replay(saved);
+    ensure(prior.summary.at("body_area")==250&&prior.summary.at("construction").at("variable_us")==1012000000,
+           "the three-bank reference changed");
+    inspect(saved,250,1012000000);
+    auto& winner=result.design.at("placement").at("physical");
+    if(winner!=saved)inspect(winner,area,labor);
 }
 void neighborhoods(const J& example){
     auto ir=inserters(example.at("hardware"));
@@ -887,6 +919,26 @@ void sharedIntermediate(const J& hw){
             ensure(!search.at("archive").empty()&&ranges::all_of(search.at("archive"),[](const J& v){
                 return v.at("topology").at("holding_items")>0;
             }),"missing operating objective on a contested flow");
+            Physical plan(bounded);
+            auto& archive=search.at("archive");
+            auto id=[](const J& row){
+                return array<int,4>{row.at("generation"),row.at("island"),row.at("branch"),row.at("version")};
+            };
+            map<array<int,4>,const J*> owners;
+            for(auto& row:archive)if(!row.contains("local_variant"))owners[id(row)]=&row;
+            bool distinct=false;
+            for(auto& row:archive)if(row.contains("local_variant")){
+                auto& from=*owners.at(id(row));
+                auto installed=plan.replay(row.at("placement"));
+                for(auto key:{"body_area","bill","variable_us","topology"})
+                    ensure(installed.metrics.at(key)==row.at(key),"local service decision changed during replay");
+                // Static area and inventory do not bound delivery times.
+                distinct|=row.value("eligible",false)&&row.at("body_area")>=from.at("body_area")&&
+                    row.at("topology").at("holding_items")>=from.at("topology").at("holding_items")&&
+                    row.at("topology").at("timing")!=from.at("topology").at("timing");
+            }
+            ensure(distinct&&owners.size()==search.at("valid")&&search.at("attempts")<=128,
+                   "a static local frontier hid a distinct service process or inflated the sample count");
             continue;
         }
         Physical plan(bounded);
@@ -921,16 +973,27 @@ void sharedIntermediate(const J& hw){
         ensure(winner!=archive.end(),"no checked joint placement");
         controlled.replay(winner->at("placement"));
     }
-    auto& counters=internal.layout.at("feed_shares");
-    ensure(counters.size()==1&&counters[0].at("watermark")==4&&counters[0].at("item")=="mid"&&
-           counters[0].at("part")==1&&counters[0].at("total")==2,"missing internal belt share");
-    auto signals=ir;
-    signals["signals"]="minimal";
-    auto lean=run(signals);
     auto balanced=[](const Result& r){
         return !r.layout.contains("feed_shares")&&r.summary.at("signals").at("links")==0&&
                r.summary.at("signals").at("audit").at("balanced_forks")==1;
     };
+    auto metered=[](const Result& r){
+        auto& counters=r.layout.at("feed_shares");
+        return counters.size()==1&&counters[0].at("watermark")==4&&counters[0].at("item")=="mid"&&
+               counters[0].at("part")==1&&counters[0].at("total")==2;
+    };
+    ensure(balanced(internal)||metered(internal),"missing internal distribution proof");
+    // Exercise the meter and both invalid replays even when an equal
+    // physical fork wins with the complete equipment catalogue.
+    auto serial=ir;
+    auto& items=serial["hardware"]["items"];
+    for(auto i=items.begin();i!=items.end();)
+        if(i->value("kind","")=="splitter")i=items.erase(i);else ++i;
+    auto controlled=run(serial);
+    ensure(metered(controlled),"missing internal belt share");
+    auto signals=ir;
+    signals["signals"]="minimal";
+    auto lean=run(signals);
     ensure(lean.summary.at("signals").at("links")<=internal.summary.at("signals").at("links")&&
            (balanced(lean)||lean.layout.at("feed_shares").size()==1),"minimum wiring lost essential flow control");
     signals["signals"]="strong";
@@ -939,7 +1002,7 @@ void sharedIntermediate(const J& hw){
            "strong sharing must include both branches without imposing a quota");
     signals["signals"]="none";
     bool stopped=false;
-    try{Physical(signals).replay(internal.design.at("placement").at("physical"));}
+    try{Physical(signals).replay(controlled.design.at("placement").at("physical"));}
     catch(const invalid_argument& e){stopped=string_view(e.what())=="shared feed requires signals";}
     ensure(stopped,"no-wire plan accepted an uncontrolled competing branch");
     for(int i:{1,2})signals["modules"][i]["cycle"]=1.25;
@@ -952,7 +1015,7 @@ void sharedIntermediate(const J& hw){
     bare["hardware"]["items"].erase("decider-combinator");
     bare["hardware"].erase("circuit_reach");
     bool missing=false;
-    try{Physical(bare).replay(internal.design.at("placement").at("physical"));}
+    try{Physical(bare).replay(controlled.design.at("placement").at("physical"));}
     catch(const invalid_argument& e){missing=string_view(e.what())=="missing pickup control";}
     ensure(missing,"accepted a competing branch without its measured decider");
     for(int i:{1,2})bare["modules"][i]["cycle"]=1.25;
@@ -1663,7 +1726,17 @@ void transferChoices(const J& hw){
             }else ++outputs;
         }
         if(separate)parallel=!boxes&&!relays&&outputs==3;
-        else sorter=boxes==2&&relays==1&&outputs==3;
+        else{
+            sorter=boxes==2&&relays==1&&outputs==3;
+            production::Graph graph(problem.ir);
+            auto topology=logistics::Decision::read(graph,replay.design.at("placement").at("transport"),true);
+            map<int,set<int>> storage;
+            for(auto& n:topology.nodes)if(n.inventory>=0)storage[n.inventory].insert(n.material);
+            ensure(storage.size()==2&&ranges::any_of(storage,[](auto& entry){return entry.second.size()==3;}),
+                   "sorting bins lost the common upstream inventory");
+            ensure(ranges::count_if(topology.resources,[](auto& r){return r.excluded.size()==2;})==1,
+                   "lost reserved products on the sorting relay");
+        }
     }
     ensure(sorter&&parallel,"automatic furnace discharge alternatives did not both survive replay");
     // Two unrelated processes must be able to change their transfer modes

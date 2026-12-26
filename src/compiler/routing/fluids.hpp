@@ -33,7 +33,7 @@ struct PipelineExtent {
 // contacts are free passages for the router. Valves remain directed edges.
 struct FluidGraph {
     struct Contact {int node;const Socket* socket;};
-    struct Terminal {int node,machine;double rate;};
+    struct Terminal {int node,machine;double rate;int socket=-1;bool emitting=false;};
     vector<int> parent;
     vector<pair<int,int>> valves,joins;
     vector<Terminal> terminals;
@@ -109,7 +109,7 @@ struct FluidGraph {
             }
             for(auto& pin:mod.pins)if(pin.fluid){
                 int box=boxes.at(mod.socket(pin.slot).box);
-                terminals.push_back({box,i,pin.amount*m.load});
+                terminals.push_back({box,i,pin.amount*m.load,pin.slot,pin.amount>0});
             }
         }
         for(auto& c:s.circuits)if(c.fluid&&(c.input||c.output)){

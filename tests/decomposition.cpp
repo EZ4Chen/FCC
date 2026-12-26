@@ -138,6 +138,47 @@ void complementaryWork(){
     ir["signals"]="auto";
     check(!feeds(ir,{},routes).contains("ore"),"strong-only obligation escaped control mode");
 }
+void localAndExported(){
+    using namespace fcc::sharing;
+    using J=nlohmann::json;
+    J ir;
+    for(auto [input,output]:{std::pair{"raw","part"},{"part","work"},{"work","final"}}){
+        ir["modules"].push_back({{"ports",J::array({{{"side","in"},{"net",input}},{{"side","out"},{"net",output}}})}});
+        ir["nets"][input]["demand"]=0;
+        ir["nets"][output]["demand"]=1;
+    }
+    ir["nets"]["part"]["demand"]=1;
+    // Same operation, same nominal input. Only the actual customer
+    // partitions change: external, internal and a common outlet.
+    std::vector<int> owner{0,0,0,1,2};
+    for(auto mode:{"auto","strong"}){
+        ir["signals"]=mode;
+        Destinations routes;
+        auto claims=feeds(ir,{},routes);
+        auto& raw=claims.at("raw").at(0);
+        for(int mask=0;mask<8;++mask){
+            std::vector<Destinations::Leg> legs{{"work",{3},{4}}};
+            for(int i=0;i<3;++i){
+                Destinations::Stream path{legs,"part"};
+                path.put(i);
+                if(i!=1||(mask&2))path.take(Destinations::outlet);
+                if(i!=0||(mask&1))path.take(3);
+            }
+            if(mask&4)std::ranges::reverse(legs);
+            auto bound=routes.bind(owner,legs);
+            Consumers expected;
+            if(!(mask&1))expected[0]={"part"};
+            if(!(mask&2))expected[1]={"final"};
+            check(bound==expected,"an outlet reached an unrelated producer");
+            check((Claim(raw,bound,0)==Claim(raw,bound,1))==((mask&3)==3),
+                  "common work and dedicated deliveries used the same account");
+        }
+        check(routes.bind(owner,{}).empty(),"an unbound path lost potential assignments");
+    }
+    ir["signals"]="minimal";
+    Destinations routes;
+    check(!feeds(ir,{},routes).contains("raw"),"upstream control changed minimum wiring");
+}
 void demandGroups(){
     SupplyPlan p;
     p.add({"a"},{7,0,2,3,.25,.5});
@@ -158,6 +199,19 @@ void supplyTopology(){
     auto cut=p.independent();
     check(cut.size()==2&&cut[0].from==std::vector<int>{0}&&cut[0].to==std::vector<int>({10,11})&&
           cut[1].from==std::vector<int>{1}&&cut[1].rate==1,"independent delivery support");
+    check(p.supports(2).size()==2,"identical rates collapsed distinct physical choices");
+    size_t work=0;
+    WholeLots hidden{{3,2,2},{4,3}};
+    check(hidden.choices(1,work).empty(),"exhausted page searched additional assignments");
+    constexpr size_t page=1u<<exactStops;
+    work=page;
+    auto allowed=hidden.choices(1,work);
+    check(allowed==std::vector<WholeLots::Labels>{{1,0,0}},"missed a nonconsecutive cut");
+    work=page-work;
+    check(hidden.choices(1,work)==allowed&&!work,"lost a cut at the work boundary");
+    p.sources[2].machine=p.sources[0].machine;
+    check(p.supports(2).empty(),"two stations on one inventory were split across deliveries");
+    p.sources[2].machine=2;
     p.sources[1].station=1;
     check(p.independent().empty()&&p.legs().size()==2,"rounded a fractional source or lost the trunk");
     const std::vector<int> order{0,1,10,11,12};
@@ -176,13 +230,15 @@ void supplyTopology(){
     cascade.add({"z"},{1,0,5,0,.4,.4});
     cascade.add({"y"},{2,0,6,1,.2,.2});
     cascade.add({"x"},{3,1,7,2,.2,.2});
-    auto tree=cascade.binary({6,7,5});
+    auto walks=cascade.binaryOrders({6,7,5});
+    check(walks.size()==2&&walks[1].front().to.front()==6,"placement traversal was discarded");
+    auto& tree=walks.front();
     check(tree.size()==3&&tree.front().to.front()==5&&cascade.balanced({5,6,7},{{5},{6}}),
           "lost multi-stage split");
     SupplyPlan multi;
     std::vector<int> order4{10,11,12,13};
     for(int id:order4)multi.add({std::to_string(id)},{id,0,id,id,.25,.25});
-    auto split=SupplyPlan::regions(multi.binary(order4));
+    auto split=SupplyPlan::regions(multi.binaryOrders(order4).at(0));
     check(split==SupplyPlan::Regions{{10,11},{10},{12}}&&multi.balanced(order4,split),
           "both children must be free to split");
     check(!multi.balanced(order4,{{10,11},{11,12},{12}})&&
@@ -193,7 +249,7 @@ void supplyTopology(){
         serial.push_back(i);
         many.add({std::to_string(i)},{i,0,i,i,.05,.05});
     }
-    auto groups=many.binary(serial);
+    auto groups=many.binaryOrders(serial).at(0);
     auto coarse=SupplyPlan::regions(groups,1),fine=SupplyPlan::regions(groups);
     serial.clear();
     for(auto& g:groups)serial.insert(serial.end(),g.to.begin(),g.to.end());
@@ -587,6 +643,7 @@ int main(){
     creditInTransit();
     directedMedia();
     physicalDeliveries();
+    localAndExported();
     complementaryWork();
     demandGroups();
     supplyTopology();

@@ -8,6 +8,7 @@
 #include "search/capacity.hpp"
 #include "placement/paired_rows.hpp"
 #include "search/budget.hpp"
+#include "emit/transport.hpp"
 namespace physical {
 // Read the stored poses of explicit designs created before physical row mapping.
 // Search never constructs these legacy groups or inherits saved placements.
@@ -36,9 +37,26 @@ Trial evaluate(const Problem& p,Draft& d,int variant,int version,SearchWork* wor
     trial.value=score(p,s);
     return trial;
 }
-J replay(const Problem& p,const J& placement,fcc::assessment::timing::Observations* observe=nullptr){
-    if(placement.contains("paired_rows"))return replayPaired(p,placement,observe);
-    if(placement.contains("chains"))return replayFit(p,placement,observe);
+J replay(const Problem& p,const J& placement,fcc::assessment::timing::Observations* observe=nullptr,
+         bool record=false,const J* transport=nullptr){
+    optional<fcc::logistics::Transport> pinned;
+    if(transport)pinned.emplace(fcc::logistics::Decision::read(p.production,*transport,true));
+    auto emit=[&](const Problem& installed,Trial& t){
+        J result={{"metrics",check(installed,t,nullptr,nullptr,nullptr,observe)},
+                  {"layout",materialize(installed,t.s,t.wires)}};
+        if(record||transport){
+            auto bound=installedTransport(installed,t.s);
+            auto graph=fcc::logistics::Decision::write(bound,true);
+            if(transport)require(graph==*transport,"reconstructed transport does not match the signed decision");
+            result["transport"]=move(graph);
+        }
+        return result;
+    };
+    if(placement.contains("paired_rows")){
+        auto t=replayPaired(p,placement);
+        return emit(p,t);
+    }
+    if(placement.contains("chains"))return replayFit(p,placement,pinned?&*pinned:nullptr,emit);
     require(!p.inventory,"stock delivery needs a bounded site");
     Draft d;
     d.aspect=placement.at("aspect");d.gap=placement.at("gap");
@@ -55,7 +73,7 @@ J replay(const Problem& p,const J& placement,fcc::assessment::timing::Observatio
     }
     require(covered.size()==p.owner.size()&&decisions(d,variant)==placement,"incomplete placement");
     auto trial=evaluate(p,d,variant,0);
-    return {{"metrics",check(p,trial,nullptr,nullptr,nullptr,observe)},{"layout",materialize(p,trial.s,trial.wires)}};
+    return emit(p,trial);
 }
 struct SearchProfile {
     Duration search{},paired{},replay{};
@@ -349,9 +367,10 @@ J searchDiagnostics(const J& report){
     int extended=0,stalled=0,limited=0,roundLimited=0,fixed=0,branches=0,congested=0;
     map<string,int> scopes;
     int regions=0,largest=0,orderLimited=0,areaParents=0;
+    int jointLayouts=0,jointBranches=0,jointGroups=0,jointReviewed=0,jointRevisits=0;
     int footprintSplits=0,gapClosures=0;
     int stationTrials=0,externalTrials=0,internalTrials=0,combinedTrials=0,resumed=0;
-    int learned=0,reused=0,backtracks=0,pageLimited=0;
+    int learned=0,reused=0,backtracks=0,pageLimited=0,channelCuts=0;
     long long stationProposals=0,jointProposals=0;
     for(auto& e:report.at("trace")){
         pageLimited+=e.value("order_page_limited",false);
@@ -366,6 +385,13 @@ J searchDiagnostics(const J& report){
         backtracks+=e.value("conflict_backtrack",false);
         stationProposals+=e.value("station_proposals",0LL);
         if(e.contains("joint_proposals"))jointProposals+=e.at("joint_proposals").size();
+        if(e.contains("joint_layout")){
+            ++jointLayouts;
+            jointRevisits+=e.at("joint_layout").value("revisit",false);
+            jointBranches+=!e.at("joint_layout").at("branches").empty();
+            jointGroups+=!e.at("joint_layout").at("groups").empty();
+            jointReviewed+=e.value("reviewed",false);
+        }
         if(e.contains("station_choice")){
             ++stationTrials;
             if(e.at("station_choice").contains("groups"))++internalTrials;
@@ -390,6 +416,7 @@ J searchDiagnostics(const J& report){
         limited+=e.value("routing_work_limited",false);
         roundLimited+=e.value("routing_round_limited",false);
         fixed+=e.value("routing_fixed_conflict",false);
+        channelCuts+=e.contains("channel_cut");
         if(e.at("request")=="route supply tree"&&e.value("takeoffs",0)>1){
             ++branches;
             congested+=e.value("error","")=="routing congestion";
@@ -416,9 +443,12 @@ J searchDiagnostics(const J& report){
             {"learned_conflicts",learned},{"reused_conflicts",reused},
             {"conflict_backtracks",backtracks},{"order_page_limited",pageLimited},
             {"joint_proposals",jointProposals},
+            {"joint_layouts",jointLayouts},{"joint_branches",jointBranches},{"joint_groups",jointGroups},
+            {"joint_reviewed",jointReviewed},{"joint_revisits",jointRevisits},
             {"joint_moves",regions},{"largest_region",largest},{"area_parents",areaParents},
             {"footprint_splits",footprintSplits},{"interior_compactions",gapClosures},
-            {"routing_round_limited",roundLimited},{"routing_fixed_conflicts",fixed},{"bus_attempts",branches},
+            {"routing_round_limited",roundLimited},{"routing_fixed_conflicts",fixed},{"channel_capacity_cuts",channelCuts},
+            {"bus_attempts",branches},
             {"bus_congested",congested},{"rejections",move(reasons)},{"inlet_plans",move(inlets)}};
 }
 J search(const J& production,const Hardware& hardware,Guidance guide,bool compare,
@@ -629,13 +659,14 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
         total["equivalent_buffers_skipped"]=equivalentBoxes;
         total["diagnostics"]=searchDiagnostics(report);
         size_t pending=0,incomplete=0,partitions=0,remaps=0,supplies=0,grids=0,proposals=0;
-        size_t openings=0,motions=0,outlets=0,areaParents=0;
+        size_t openings=0,motions=0,outlets=0,areaParents=0,joint=0;
         for(auto& workspace:cache){
             openings+=workspace.unfinished.size();
             areaParents+=workspace.areaRepairs.size();
             auto countPending=[&](const BoundaryQueue& q){
                 pending+=q.orders.size();
                 motions+=q.motions.size();
+                joint+=q.pendingJoint();
                 outlets+=q.outlets.size();
                 supplies+=q.cuts.size();
                 grids+=q.grids.size();
@@ -656,7 +687,8 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
         total["diagnostics"]["candidate_domains"]={{"mapping_proposals",proposals},
             {"pending_mapping_domains",partitions},{"pending_remaps",remaps},
             {"pending_supply_parents",supplies},{"pending_power_parents",grids},{"pending_sample_parents",openings},
-            {"pending_motion_domains",motions},{"pending_outlet_plans",outlets},{"pending_area_parents",areaParents}};
+            {"pending_motion_domains",motions},{"pending_joint_poses",joint},
+            {"pending_outlet_plans",outlets},{"pending_area_parents",areaParents}};
         total["paired_wall_us"]=micros(elapsed.paired);
         total["replay_wall_us"]=micros(elapsed.replay);
         for(auto key:{"attempts","feasible_seen","unique_layouts","branches","paired_attempts","paired_valid","local_variants","equipment_limited","allocation"})
@@ -710,7 +742,8 @@ J dispatch(J request,SearchObserver observer,fcc::assessment::timing::Observatio
     placement.erase("buffer");
     p.guidance=guide;
     fcc::assessment::timing::Observations single{observer.progress?observer.progress->stop:stop_token{},{}};
-    auto response=replay(p,placement,observations?observations:&single);
+    auto response=replay(p,placement,observations?observations:&single,request.value("record_transport",false),
+                         request.contains("transport")?&request.at("transport"):nullptr);
     if(resize){
         response["machines"]=move(production.at("modules"));
         response["nets"]=move(production.at("nets"));

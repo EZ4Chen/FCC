@@ -36,7 +36,7 @@ inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
     vector<SupplyCut> cuts;
     for(int ci=0;ci<int(s.circuits.size());++ci){
         auto& c=s.circuits[ci];
-        if(c.fluid||c.output||c.laneSupply||p.retention.contains(c.key)||c.tracks.size()+int(c.through)<2||
+        if(c.fluid||c.opposedOutput||c.laneSupply||p.retention.contains(c.key)||c.tracks.size()+int(c.continues())<2||
            p.hw.belts.at(c.tier).splitter.empty())continue;
         if(ranges::any_of(c.tracks,[&](int id){
             auto& t=s.tracks[id];
@@ -51,7 +51,7 @@ inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
         }
         map<int,const Asset*> takeoffs;
         for(auto& b:c.branches)for(int id:c.stations(b))takeoffs[id]=&s.assets[b.splitter];
-        for(int j=0;j+1<int(c.tracks.size())+int(c.through);++j){
+        for(int j=0;j+1<int(c.tracks.size())+int(c.continues());++j){
             int id=c.tracks[j];
             if(takeoffs.contains(id))continue;
             auto& t=s.tracks[id];
@@ -321,7 +321,7 @@ inline void reserveBranches(const Problem& p,FactoryState& s,Board& b,const Supp
             s.tracks.at(span.back()).leaveOnTap=false;
             spans.push_back(move(span));
         }
-        if(!spans.empty()&&SupplyPlan::intervals(c.tracks,spans,c.through).size()!=spans.size())
+        if(!spans.empty()&&SupplyPlan::intervals(c.tracks,spans,c.continues()).size()!=spans.size())
             throw Blocked("crossing supply branches");
         assigned+=spans.size();
     }
@@ -418,6 +418,66 @@ struct BranchWindow:FrozenWindow {
         }
         next.shipments=solve_static({p,next}).shipments;
         routing.record(stats,feedback);
+    }
+};
+
+// A different withdrawal, released obstacle or approach direction is
+// a different routing problem. Offer one site per live problem before
+// a second site on any. Never retain a board per candidate.
+struct ForkQueue {
+    const SupplyCut& cut;
+    vector<MovableLeg> legs;
+    struct Bid {int estimate;size_t leg;ForkSite site;};
+    vector<Bid> bids;
+    int probes=0;
+    // After the first round, prefer more potential saving per probe.
+    // Neither the old route's cost nor the guide is a feasibility test.
+    bool ahead(const ForkQueue& other)const{
+        return 1LL*cut.potential*(other.probes+1)>1LL*other.cut.potential*(probes+1);
+    }
+    template<class Visit>
+    static void visit(const Problem& p,const FactoryState& s,const Routing& routing,
+                      const vector<SupplyCut>& cuts,int budget,const ForkSite* fixed,Visit attempt){
+        if(fixed){
+            for(auto& cut:cuts)if(cut.track==fixed->track)
+                for(auto& leg:obstructing(s,routing,cut))if(leg.job==fixed->release){
+                    attempt(BranchWindow(p,s,cut,leg,fixed->reverse),*fixed);
+                    return;
+                }
+            throw Blocked("unavailable splitter decision");
+        }
+        vector<ForkQueue> queues;
+        size_t contexts=0;
+        for(auto& cut:cuts){
+            if(cut.potential<=0||int(queues.size())>=budget)break;
+            auto& q=queues.emplace_back(cut,obstructing(s,routing,cut));
+            contexts=max(contexts,2*q.legs.size());
+        }
+        for(size_t row=0;row<contexts;++row)for(auto& q:queues)if(row/2<q.legs.size()){
+            try{
+                BranchWindow window(p,s,q.cut,q.legs[row/2],row%2!=0);
+                auto sites=window.proposals();
+                if(sites.empty())continue;
+                for(size_t i=1;i<sites.size();++i)
+                    q.bids.push_back({sites[i].first,row/2,sites[i].second});
+                ++q.probes;
+                --budget;
+                attempt(window,sites.front().second);
+            }catch(const Blocked&){}
+            if(!budget)return;
+        }
+        for(auto& q:queues)ranges::stable_sort(q.bids,greater<>(),&Bid::estimate);
+        while(budget--){
+            ForkQueue* best=nullptr;
+            for(auto& q:queues)if(!q.bids.empty()&&(!best||q.ahead(*best)))best=&q;
+            if(!best)break;
+            auto& q=*best;
+            auto bid=q.bids.back();
+            q.bids.pop_back();
+            ++q.probes;
+            try{attempt(BranchWindow(p,s,q.cut,q.legs[bid.leg],bid.site.reverse),bid.site);}
+            catch(const Blocked&){}
+        }
     }
 };
 }

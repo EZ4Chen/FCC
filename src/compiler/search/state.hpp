@@ -5,6 +5,7 @@
 #include <fcc/economy.hpp>
 #include <fcc/model/beacons.hpp>
 #include <fcc/model/probability.hpp>
+#include <fcc/model/logistics.hpp>
 #include <fcc/model/rates.hpp>
 #include <fcc/model/retention.hpp>
 #include <fcc/model/sharing.hpp>
@@ -42,8 +43,10 @@ struct Point {
     Point operator*(int k) const {return {x*k,y*k};}
 };
 constexpr Point delta[]={{0,-1},{1,0},{0,1},{-1,0}};
-inline Blocked controlObstruction(string message,string key,initializer_list<Point> sites){
+inline Blocked controlObstruction(string message,string key,initializer_list<Point> sites,
+                                  Blocked::ControlSite dependency=Blocked::ControlSite::Equipment){
     Blocked e(Conflict::Controls,move(message),-1,move(key));
+    e.controlSite=dependency;
     for(auto q:sites)e.controlSites.emplace_back(q.x,q.y);
     return e;
 }
@@ -313,6 +316,7 @@ struct Problem {
     string starterBox()const{return requester?hw.requester:buffer.name;}
     int maxArea=gridLimit;
     DirectMoves moves;
+    fcc::production::Graph production;
     Guidance guidance=Guidance::Off;
     bool compareGuides=false;
     vector<Module> modules;
@@ -388,7 +392,9 @@ struct Problem {
         return it==entries.end()?Entry{productDir(),false}:it->second;
     }
     double fixtureRating=0;
-    Problem(const J& ir,const Hardware& profile,const string& boxKey={}):hw(profile),moves(profile),loops(retention::circulation(ir)),retention(retention::derive(ir,loops)),feeds(fcc::sharing::feeds(ir,retention,destinations)){
+    Problem(const J& ir,const Hardware& profile,const string& boxKey={}):
+        hw(profile),moves(profile),production(ir),loops(retention::circulation(production)),
+        retention(retention::derive(ir,loops)),feeds(fcc::sharing::feeds(ir,retention,destinations)){
         if(!hw.buffers.empty()){
             auto selected=boxKey.empty()?hw.buffers.begin():ranges::find(hw.buffers,boxKey,&Hardware::Chest::name);
             require(selected!=hw.buffers.end(),"unavailable transfer chest");
@@ -468,12 +474,13 @@ struct Problem {
                 require(rule.through||rule.dir%2!=repeatAxis,"ordinary supply blocked by adjacent copy");
         }
         for(auto& v:ir.at("modules")){
+            const auto& step=production.steps.at(modules.size());
             Module m{};
             m.bonus=v.at("bonus");
-            m.key=v.at("id");m.name=v.at("machine");m.recipe=v.at("recipe");
+            m.key=step.id;m.name=v.at("machine");m.recipe=v.at("recipe");
             m.quality=v.value("quality","normal");
             m.recipeQuality=v.value("recipe_quality","normal");
-            m.count=v.at("count");m.first=int(owner.size());
+            m.count=step.count;m.first=step.first;
             m.dimensions={v.at("size").at(0),v.at("size").at(1)};
             m.size=max(m.dimensions.x,m.dimensions.y);
             auto kind=v.value("machine_type","assembling-machine");
@@ -490,7 +497,7 @@ struct Problem {
             m.landing=kind=="cargo-landing-pad";
             if(v.contains("ejection"))m.ejection=Point{v.at("ejection")[0],v.at("ejection")[1]};
             if(m.maturation||m.ejection||kind=="rocket-silo"||m.landing)m.single=true;
-            m.crafts=v.at("crafts");m.cap=v.at("speed").get<double>()/v.at("cycle").get<double>();
+            m.crafts=step.crafts;m.cap=v.at("speed").get<double>()/v.at("cycle").get<double>();
             require(m.count>0&&m.count<=4096-int(owner.size()),"machine budget exceeded");
             require(fcc::geometry::fits(m.dimensions.x,m.dimensions.y),
                     "unsupported footprint "+m.name+" "+m.key);
@@ -524,9 +531,9 @@ struct Problem {
             }
             vector<Pin> inputs,outputs;
             m.laboratory=v.value("machine_type","")=="lab";
-            auto ports=v.at("ports");
+            const auto& ports=v.at("ports");
             if(v.contains("fuel")){
-                auto fuel=v.at("fuel");fuel["side"]="in";ports.push_back(fuel);
+                const auto& fuel=v.at("fuel");
                 m.fuel=fuel.at("net");
                 // Even a single residue outlet may also be able to pick up
                 // unburnt fuel. Treat the two inventories as distinct sources.
@@ -554,8 +561,12 @@ struct Problem {
                 m.ports.push_back({slot,filter,box,flow!="output",flow!="input",hw.acceptsPipe(f),
                                    f.value("categories",vector<string>{"default"}),pipeline});
             }
-            for(auto& p:ports){
-                string k=p.at("net"); bool out=p.at("side")=="out";
+            for(int id:step.ports){
+                const auto& end=production.ports[id];
+                const auto& p=production.definition(ir,end);
+                const auto& material=production.materials[end.material];
+                const string& k=material.key;
+                bool out=end.source();
                 if(p.contains("qualities")){
                     if(sortQualities)stochastic=true;
                     m.grades.emplace(k,int(p.at("qualities").size()));
@@ -564,7 +575,7 @@ struct Problem {
                 if(out&&(p.contains("probability")||p.value("variable_amount",false))){
                     m.stochastic.insert(k);stochastic=true;
                 }
-                double qty=p.at("amount").get<double>()*(out?1:-1);
+                double qty=out?end.batch:-end.batch;
                 if(perish.contains(k)){
                     m.filtered.insert(k);
                     if(out){
@@ -576,7 +587,7 @@ struct Problem {
                         qty+=extra;boundary.at(k)-=extra*m.crafts;
                     }
                 }
-                if(ir.at("nets").at(k).at("kind")=="fluid"){
+                if(material.fluid){
                     auto& options=m.candidates.emplace_back();
                     double temp=ir.at("nets").at(k).value("temperature",25.);
                     for(int j=0;j<int(m.ports.size());++j){
@@ -840,10 +851,13 @@ struct Asset {
     Point drop(const Hardware& hw)const{
         return p+(stroke.active()?stroke.to:delta[dir]*(-hw.at(name).reach));
     }
+    int handSize(const Hardware& hw,const string& material)const{
+        return hw.hand(hw.at(name),material,stack);
+    }
     double armRate(const Hardware& hw,const string& material={})const{
         auto& a=hw.at(name);
         require(stroke.legal(a,dir)&&stack>=0&&stack<=min(255,a.hand),"invalid inserter stroke or hand");
-        return stroke.rate(a,min(stack?stack:a.hand,hw.stackCap(material.empty()?net:material)));
+        return stroke.rate(a,handSize(hw,material.empty()?net:material));
     }
     double movingRate(const Hardware& hw,const string& key,int grade,bool intake)const{
         const auto& arm=hw.at(name);
@@ -854,24 +868,34 @@ struct Asset {
         while(grade<ceiling&&peak>movingRate(hw,key,grade,intake)+eps)++grade;
         return grade;
     }
-    // Both ingredients occupy the same arm. Use the same time budget in
-    // candidate selection and in the final check of the installed arm.
-    double sharedLoad(const Hardware& hw,const string& a,double qa,const string& b,double qb)const{
-        return abs(qa)/armRate(hw,a)+abs(qb)/armRate(hw,b);
+    // One physical hand, two one-lane contacts. Without a belt assignment
+    // count only unavoidable strokes. With a tier, estimate saturated
+    // service for ranking. Never add both lane bottlenecks to hand time.
+    double sharedLoad(const Hardware& hw,const string& a,double qa,const string& b,double qb,int grade=0)const{
+        double swings=stroke.swings(hw.at(name));
+        auto seconds=[&](const string& k,double rate){
+            int n=handSize(hw,k);
+            double cycle=grade?hw.contact(k,grade,false).cycle(n,swings):1./swings;
+            return abs(rate)*cycle/n;
+        };
+        return seconds(a,qa)+seconds(b,qb);
     }
     static Hardware::Pick sharedPickup(const Hardware& hw,int reach,const string& a,double qa,
                                        const string& b,double qb,int grade=0){
         Hardware::Pick best{};
         double utilization=0;
+        auto rank=[](const Hardware::Arm& arm,double service){
+            return tuple{max(0.,service-1.-eps),arm.cost(),service,arm.name};
+        };
         for(auto& arm:hw.arms){
             if(arm.full||!arm.covers(reach))continue;
             Hardware::Pick choice{&arm,reach,hw.beltRate(arm,a)};
             auto installed=straight({},choice,1,a);
             if(grade&&(abs(qa)>installed.movingRate(hw,a,grade,false)+eps||
                        abs(qb)>installed.movingRate(hw,b,grade,false)+eps))continue;
-            double load=installed.sharedLoad(hw,a,qa,b,qb);
-            if(load>1+eps)continue;
-            if(!best.arm||tuple{arm.cost(),load,arm.name}<tuple{best.arm->cost(),utilization,best.arm->name}){
+            if(installed.sharedLoad(hw,a,qa,b,qb)>1+eps)continue;
+            double load=installed.sharedLoad(hw,a,qa,b,qb,grade?grade:hw.count());
+            if(!best.arm||rank(arm,load)<rank(*best.arm,utilization)){
                 best=choice;utilization=load;
             }
         }
@@ -956,6 +980,15 @@ struct Track {
     bool tunnel(Point a,Point z)const{return underArms&&distance(a,z)>=4;}
     double rate()const{double v=0;for(auto& t:taps)v+=t.amount;return v;}
     bool sortedStart()const{return separateOutlet&&!taps.empty()&&taps.front().sorted>=0;}
+    // Ownership in a serial traversal. Only an installed leaf can replace
+    // the outgoing routing request with terminal clearance.
+    void endpoints(bool in,bool out){
+        if(mate>=0)return;
+        bool free=!ordered&&taps.front().sorted<0;
+        enterOnTap=free&&in;
+        // A single stop cannot belong to two independent route searches.
+        leaveOnTap=free&&out&&(!in||taps.size()>1);
+    }
     Point start()const{return mate>=0?feed:enterOnTap||sortedStart()?taps.front().p:taps.front().p-delta[dir];}
     int heading()const{return mate<0?dir:entry;}
     // Different arms can be staggered on a common pair of lanes. Both
@@ -992,6 +1025,9 @@ struct Circuit {
     bool laneSupply=false; // upstream deposits with bounded load on each lane
     int inward=1; // direction of travel at the boundary
     bool through=false; // carry unused capacity to the next copy, not a product
+    // Both kinds of outlet give a splitter after the last withdrawal an
+    // onward destination. Only an actual order contributes demand.
+    bool continues()const{return through||output>0;}
     // A leaf serves a contiguous run of whole withdrawal stations.
     vector<Branch> branches;
     vector<int> stations(const Branch& b)const{
@@ -1019,7 +1055,7 @@ struct Circuit {
     }
     Point inlet()const{return boundary+delta[inward]*(span+1);}
 };
-struct Shipment {string key; int from,to; double rate;};
+using fcc::logistics::Shipment;
 // A mixed leg joins two independently placed terminals. In the mapping
 // src/dst identify banks and from/to are local asset indices. Once bound,
 // they refer to the adjacent tracks and the installed assets.
@@ -1206,6 +1242,8 @@ inline double peakRate(const Problem& p,const FactoryState& s,const Tap& u){
 struct Group {int first,n; Point pos{}; int turn=0,variant=0;};
 struct EquipmentChange {
     int belts=0,pairs=0,arms=0,poles=0,saving=0,stacks=0;
+    SiteChoices siteOptions;
+    int tracking=0,limited=0,merges=0;
     map<pair<string,string>,int> replacements;
     void record(const Hardware& hw,const string& from,const string& to,int n=1){
         replacements[{from,to}]+=n;
@@ -1217,7 +1255,8 @@ struct EquipmentChange {
         for(auto& [pair,n]:replacements)
             changes.push_back({{"from",part(pair.first)},{"to",part(pair.second)},{"count",n}});
         return {{"belts",belts},{"underground_pairs",pairs},{"arms",arms},{"poles",poles},
-                {"stacks",stacks},{"saving",saving},{"changes",move(changes)}};
+                {"stacks",stacks},{"saving",saving},{"changes",move(changes)},
+                {"tracking_upgrades",tracking},{"tracking_unconfirmed",limited},{"merge_margin_segments",merges}};
     }
 };
 struct Draft {

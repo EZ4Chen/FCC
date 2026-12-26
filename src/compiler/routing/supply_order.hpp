@@ -1,5 +1,6 @@
 #pragma once
 #include "routing/lanes.hpp"
+#include "routing/station_partitions.hpp"
 #include <climits>
 #include <map>
 #include <set>
@@ -19,6 +20,14 @@ struct CutCursor {
     double target=0,tolerance=0;
     size_t pos=0;
     bool done=false,witness=false;
+    CutCursor()=default;
+    template<class Amount>
+    CutCursor(const std::vector<int>& ids,double need,double margin,Amount amount):
+        suffix(ids.size()+1),target(need),tolerance(margin){
+        for(int id:ids)order.push_back({id,amount(id)});
+        std::ranges::stable_sort(order,std::greater<>(),&Entry::flow);
+        for(size_t i=ids.size();i>0;--i)suffix[i-1]=suffix[i]+order[i-1].flow;
+    }
     std::optional<std::vector<int>> next(size_t& work){
         while(!done){
             if(target<=tolerance){
@@ -52,12 +61,7 @@ template<class Amount>
 inline std::optional<std::vector<int>> balancedStations(const std::vector<int>& ids,double target,
         double tolerance,Amount amount,size_t limit=0,std::vector<std::vector<int>>* others=nullptr,
         CutCursor* continuation=nullptr){
-    CutCursor cursor;
-    cursor.target=target;cursor.tolerance=tolerance;
-    for(int id:ids)cursor.order.push_back({id,amount(id)});
-    std::ranges::stable_sort(cursor.order,std::greater<>(),&CutCursor::Entry::flow);
-    cursor.suffix.resize(ids.size()+1);
-    for(size_t i=ids.size();i>0;--i)cursor.suffix[i-1]=cursor.suffix[i]+cursor.order[i-1].flow;
+    CutCursor cursor(ids,target,tolerance,amount);
     size_t work=(1u<<exactStops)-1;
     auto first=cursor.next(work);
     if(first&&others)while(others->size()<limit){
@@ -70,7 +74,8 @@ inline std::optional<std::vector<int>> balancedStations(const std::vector<int>& 
     return first;
 }
 
-using SupplyGroups=std::vector<std::vector<int>>;
+// The grouping covers all local stations exactly once. A group with a
+// positive remainder also owns an outlet. Rates are never read from here.
 using InternalStations=std::map<std::string,SupplyGroups>;
 struct SupplyOrder {
     int cost=INT_MAX;
@@ -151,7 +156,7 @@ struct OrderCursor {
     std::vector<Stop> stops;
     std::map<int,double> planned;
     double inlet=0,residual=0,cap=0,tolerance=0;
-    bool depositPrefix=false;
+    bool depositPrefix=false,variable=false;
     struct Frame {size_t next;double level;int sources;};
     std::vector<Frame> stack;
     std::vector<unsigned char> used;
@@ -182,8 +187,13 @@ struct OrderCursor {
             auto& s=stops[i];
             if(used[i]||(digit>=n&&!s.reversible))continue;
             if(depositPrefix&&frame.sources&&!s.flow.source)continue;
-            if(!s.flow.fits(frame.level,cap,tolerance,path.size()+1==n,digit>=n))continue;
-            if(s.flow.source&&frame.sources==1&&!planned.empty()&&
+            // A seed flow cannot rule out an order after the direct shares
+            // change. An empty, closed path of strictly signed stations
+            // still has to start with a deposit and end with a withdrawal.
+            if(variable){
+                if((path.empty()&&!s.flow.source)||(path.size()+1==n&&s.flow.source))continue;
+            }else if(!s.flow.fits(frame.level,cap,tolerance,path.size()+1==n,digit>=n))continue;
+            if(!variable&&s.flow.source&&frame.sources==1&&!planned.empty()&&
                !tailFits(int(n),[&](int k)->const SupplyStop&{return stops[k].flow;},
                    [&](int k){return !used[k]&&size_t(k)!=i;},planned,residual,cap,tolerance))continue;
             if(path.size()+1==n){
@@ -264,6 +274,8 @@ struct SupplyChoices {
     CapacitySearch* capacity=nullptr;
     size_t* work=nullptr;
     std::map<std::string,std::vector<SupplyOrder>> internal;
+    std::map<std::string,StationPartitions> partitions;
+    std::set<std::string> pendingOrders;
 };
 
 // A digit counts the visited members of one capacity class. Keep individual

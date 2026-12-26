@@ -36,7 +36,7 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     });
     struct Observation {
         size_t id;
-        double first,full,limited,recovery;
+        assessment::timing::DeliveryScore delivery;
         Result sample;
     };
     vector<Observation> examined;
@@ -45,11 +45,11 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
     // Stress and recovery are hypothetical. A change to the economic
     // recommendation must preserve its worst output under actual demand.
     const double nominal=observation.at("nominal").at("minimum_fulfillment");
+    const auto& full=observation.at("nominal");
+    string repeatedShortage;
+    if(full.contains("adjacent")&&full.at("adjacent").at("status")=="below_both")
+        repeatedShortage=full.at("adjacent").value("split_wait_material",full.value("limiting_input",string{}));
     const double horizon=observation.at("warmup_seconds").get<double>()+observation.at("window_seconds").get<double>();
-    auto score=[&](const Observation& row,double reference){
-        return economy::withDelivery(cost(row.id),(row.first-reference)/horizon,
-                                     min({row.full,row.limited,row.recovery}));
-    };
     optional<economy::Rank> upper;
     size_t bounded=0,deferred=0,duplicates=0,truncated=0;
     J nominalCuts=J::array();
@@ -76,40 +76,50 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
         double first=0,end=t.at("warmup_seconds").get<double>()+t.at("window_seconds").get<double>();
         for(auto& [_,d]:t.at("nominal").at("deliveries").items())first=max(first,d.value("first_seconds",end));
         fastest=min(fastest,first);
-        order.record(id);
-        examined.push_back({id,first,t.at("nominal").at("minimum_fulfillment"),
-                             t.at("limited").at("minimum_fulfillment"),t.at("recovery").back().at("minimum_fulfillment"),
+        examined.push_back({id,{cost(id),first,t.at("nominal").at("minimum_fulfillment"),
+                             t.at("limited").at("minimum_fulfillment"),t.at("recovery").back().at("minimum_fulfillment")},
                              move(candidate)});
         // An ineligible challenger cannot establish a bound for later ones.
-        if(examined.back().full<nominal)continue;
-        auto limit=score(examined.back(),0.);
+        auto& delivery=examined.back().delivery;
+        order.record(id,delivery.recoveryBinds(),repeatedShortage,
+                     full.contains("adjacent")&&full.at("adjacent").contains("split_wait_material"));
+        if(delivery.full<nominal)continue;
+        auto limit=delivery.rank(0.,horizon);
         if(!upper||limit<*upper)upper=limit;
     }
-    if(examined.empty())return;
+    if(!upper)return;
     // Same minimax regret as the economic choice. A slowest delivery
     // is measured against its own order, never compensated by extra output
     // elsewhere. Recovery is measured against the original order too.
     // A startup delay of dt with order rate q represents q*dt units
     // missed out of q*horizon. Dividing by the fastest arrival instead
     // can make a short delay cost more than losing the entire order.
-    auto rank=[&](const Observation& row){return score(row,fastest);};
+    // Reapply the final upper bound to earlier observations as well.
+    // A layout pruned for cost or nominal loss could never set this clock.
+    auto contends=[&](const Observation& row){return row.delivery.contends(nominal,*upper);};
+    double reference=numeric_limits<double>::infinity();
+    for(auto& row:examined)if(contends(row))reference=min(reference,row.delivery.first);
+    auto rank=[&](const Observation& row){return row.delivery.rank(reference,horizon);};
     auto best=ranges::min_element(examined,{},[&](const Observation& row){
-        return pair{row.full<nominal,rank(row)};
+        return pair{!contends(row),rank(row)};
     });
     J report={{"changed",best->id!=chosen},{"bounded",bounded},{"deferred",deferred},{"duplicates",duplicates},
-              {"fastest_observed_seconds",fastest},{"baseline_nominal",nominal},
+              {"fastest_observed_seconds",fastest},{"startup_reference_seconds",reference},{"baseline_nominal",nominal},
               {"nominal_cuts",move(nominalCuts)},{"truncated",truncated},{"event_budget",budget.limit},{"events",budget.used}};
     if(!balance.priced())report["baseline_placements"]=initial.installations();
     for(auto& row:examined){
         auto& summary=row.id==chosen?next.summary:row.sample.summary;
         auto& topo=rows[row.id]->at("topology");
+        auto& d=row.delivery;
         report["compared"].push_back({{"sig",summary.at("sig")},{"area",options[row.id].body},
             {"takeoffs",topo.at("takeoffs")},{"internal_belts",topo.at("internal_belts")},
             {"max_join_wait_seconds",topo.contains("timing")?topo.at("timing").at("max_join_wait_seconds"):J(nullptr)},
             {"from_feedback",rows[row.id]->contains("runtime_of")},
-            {"last_first_seconds",row.first},{"nominal",row.full},{"preserves_nominal",row.full>=nominal},
-            {"limited",row.limited},
-            {"recovered",row.recovery},{"max_loss",get<0>(rank(row))}});
+            {"recovery_probe",order.recoveryProbe(row.id)},
+            {"last_first_seconds",d.first},{"nominal",d.full},{"preserves_nominal",d.full>=nominal},
+            {"competitive",contends(row)},{"limited",d.limited},
+            {"recovered",d.recovery},{"max_loss",get<0>(rank(row))}});
+        if(auto key=order.outputProbe(row.id);!key.empty())report["compared"].back()["shared_output_probe"]=key;
         if(!balance.priced())report["compared"].back()["placements"]=options[row.id].installations();
     }
     if(best->id!=chosen){next=move(best->sample);chosen=best->id;}
@@ -117,10 +127,17 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
 }
 }
 J invokePhysical(const J& ir,const J& devices,const J& opt,bool placement,const Progress* progress,
-                 assessment::timing::Observations* observations){
+                 assessment::timing::Observations* observations,const J* signedPlacement){
     if(progress)checkStop(progress->stop);
     J request={{"production",ir},{"hardware",devices},{"locale",tr("zh","en")}};
-    if(placement)request["placement"]=opt;
+    if(placement){
+        request["placement"]=opt;
+        // New decisions include the bound transport graph. Verify exactly
+        // the fields signed by the author of an existing synthesis document.
+        request["record_transport"]=!signedPlacement||signedPlacement->contains("transport");
+        if(signedPlacement&&signedPlacement->contains("transport"))
+            request["transport"]=signedPlacement->at("transport");
+    }
     else{request["config"]=opt;request["profile"]=true;}
     auto result=J::parse(runPhysical(request.dump(),progress,observations));
     if(progress)checkStop(progress->stop);
@@ -210,7 +227,7 @@ Result Compiler::verify(const J& design,const string& mode,const Progress& progr
     progress.stage(fcc::tr("重放物理决策","Replaying physical decisions"));
     auto hw=catalog.resolve(ir,catalog.describe(ir).at("options"));
     const J& placement=decision.at("physical");
-    auto result=materialize(ir,hw,placement,invokePhysical(ir,hw,placement,true,&progress));
+    auto result=materialize(ir,hw,placement,invokePhysical(ir,hw,placement,true,&progress,nullptr,&decision));
     screen(result,progress);
     // The author belongs to the document. The assessment always identifies
     // the running verifier. Neither is part of the physical signature.
@@ -558,7 +575,9 @@ Result Compiler::compile(const Plan& plan,const J& settings,const string& mode,c
     result.profile=search.at("profile");
     if(contacts.runs){
         result.profile["contact_work"]={{"events",contacts.work.used},{"budget",contacts.work.limit},
-            {"runs",contacts.runs},{"hits",contacts.hits},{"ms",contacts.milliseconds}};
+            {"runs",contacts.runs},{"hits",contacts.hits},{"ms",contacts.milliseconds},
+            {"component_lookups",contacts.components.lookups},{"component_hits",contacts.components.hits},
+            {"component_events_reused",contacts.components.saved}};
         result.summary["profile"]["contact_work"]=result.profile.at("contact_work");
     }
     result.profile.update(J{{"native_ms",nativeMs},{"total_ms",elapsed(start)},{"valid",search.at("valid")},

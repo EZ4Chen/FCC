@@ -281,7 +281,7 @@ struct PairedRows {
     }
 };
 
-J replayPaired(const Problem& p,const J& placement,fcc::assessment::timing::Observations* observe=nullptr){
+inline Trial replayPaired(const Problem& p,const J& placement){
     PairedRows rows(p);
     int tier=placement.at("tier"),phase=placement.at("phase");
     bool spaced=placement.value("service_strips",false);
@@ -300,7 +300,7 @@ J replayPaired(const Problem& p,const J& placement,fcc::assessment::timing::Obse
     RouteFeedback feedback;
     rows.build(tier,phase,0,spaced,prune,t,feedback);
     compactEntry(p,t,&placement);
-    return {{"metrics",check(p,t,nullptr,nullptr,nullptr,observe)},{"layout",materialize(p,t.s,t.wires)}};
+    return t;
 }
 
 // A belt grade and arm phase are independent trials. Visit the smallest
@@ -361,7 +361,7 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
                     if(spaced)metrics["power"]["policy"]="spaced";
                     auto plan=rows.decisions(tier,phase,spaced,cfg.feedback,{},prototype);
                     vector<Solution> variants;
-                    choices.collect(p,plan,origin,variants);
+                    choices.collect(p,t,plan,origin,variants);
                     if(t.routeLeg)plan["route_leg"]=*t.routeLeg;
                     if(!t.forks.sites.empty())plan["forks"]=t.forks.sites;
                     if(t.powerEntry)plan["power_entry"]=*t.powerEntry;

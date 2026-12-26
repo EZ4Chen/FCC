@@ -59,7 +59,7 @@ struct Combinations {
     }
     // The caller distinguishes an exhausted axis from an interrupted
     // lookup. Interruptions leave the entire prefix open for resumption.
-    void expand(std::set<Step>::const_iterator pos,bool present,bool more,bool combine){
+    void expand(std::set<Step>::const_iterator pos,bool present,bool more,bool combine,size_t end=SIZE_MAX){
         preferred.reset();
         auto step=pending.extract(pos);
         if(!present)return;
@@ -67,7 +67,7 @@ struct Combinations {
         ++rank;
         if(combine){
             const size_t first=key.back().first+1;
-            for(size_t i=first;i<count;++i){
+            for(size_t i=first;i<std::min(count,end);++i){
                 key.emplace_back(i,1);
                 pending.insert(step.value());
                 key.pop_back();

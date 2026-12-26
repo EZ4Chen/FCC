@@ -1,7 +1,6 @@
 #pragma once
+#include "routing/whole_lots.hpp"
 #include <fcc/model/sharing.hpp>
-#include <fcc/model/rates.hpp>
-#include <queue>
 #include <vector>
 
 namespace physical {
@@ -38,15 +37,17 @@ struct SupplyPlan {
     struct Leg {
         std::vector<int> from,to;
         double rate=0;
+        bool operator==(const Leg&)const=default;
     };
     using Routes=std::vector<Leg>;
-    using Assignment=std::map<int,int>;
-    Assignment assignedMachines()const{
-        auto routes=independent();
-        Assignment assigned;
-        for(size_t k=0;k<routes.size();++k)for(auto* ends:{&routes[k].from,&routes[k].to})
-            for(int id:*ends)if(!assigned.emplace(id,int(k)).second)return {};
-        return assigned;
+    using Regions=std::vector<std::vector<int>>;
+    static Regions groups(const Routes& routes){
+        Regions result;
+        for(auto& leg:routes){
+            auto& ids=result.emplace_back(leg.from);
+            ids.insert(ids.end(),leg.to.begin(),leg.to.end());
+        }
+        return result;
     }
     std::vector<Deposit> sources;
     std::map<Goal,DemandGroup> demands;
@@ -55,13 +56,11 @@ struct SupplyPlan {
         demands[goal].add(w);
         total+=w.rate;
     }
-    static bool same(double a,double b){
-        return fcc::rates::atMost(a,b)&&fcc::rates::atMost(b,a);
-    }
+    static bool same(double a,double b){return WholeLots::same(a,b);}
     // A common trunk feeds complete delivery groups. If two goals share a
     // station the cut is not representable at this resolution. The serial
     // and metered alternatives still own their original withdrawals.
-    Routes legs()const{
+    Routes legs(bool includeOutlet=false)const{
         if(demands.size()<2)return {};
         std::set<int> used;
         Routes result;
@@ -69,7 +68,7 @@ struct SupplyPlan {
         for(auto& [_,g]:demands){
             std::set<int> ids;
             for(auto& w:g.withdrawals){
-                if(w.station<0)return {};
+                if(w.station<0&&!(includeOutlet&&w.station==-1&&w.machine<0&&w.arm<0))return {};
                 ids.insert(w.station);
             }
             for(int i:ids)if(!used.insert(i).second)return {};
@@ -79,59 +78,84 @@ struct SupplyPlan {
         if(!same(sum,total))return {};
         return result;
     }
-    // Prefer contiguous cuts within existing rows. If one would split a
-    // station, allocate whole lots to the largest residual demand instead.
-    // This is exact for identical full lots plus a single partial lot:
-    // while a full lot remains at least one residual must accommodate it.
-    // For heterogeneous sources a miss is not a proof of infeasibility.
-    Routes independent()const{
-        auto routes=legs();
-        if(routes.empty())return {};
-        std::map<int,double> supplied;
+    // Keep inventory equivalence separate from any choice of supplier.
+    // Labels can be recomputed after moving or turning the banks.
+    struct Allocation {
+        WholeLots lots;
+        Regions stations;
+        Routes routes;
+        size_t width=0;
+        Routes bind(const WholeLots::Labels& labels)const{
+            auto choice=routes;
+            for(size_t i=0;i<labels.size();++i){
+                auto& ids=choice.at(labels[i]).from;
+                ids.insert(ids.end(),stations[i].begin(),stations[i].end());
+            }
+            return choice;
+        }
+    };
+    // A receiving region may be a delivery claim or an ordinary whole
+    // withdrawal station. Both compete for the same producer inventories.
+    Allocation allocation(const Routes& routes,size_t limit)const{
+        if(routes.size()<2||!limit)return {};
+        // A machine with two output arms still has one inventory. Contract
+        // those stations before searching, including transitive ties.
+        std::map<int,int> parent,first;
+        auto root=[&](int id){
+            while(parent.at(id)!=id){
+                parent.at(id)=parent.at(parent.at(id));
+                id=parent.at(id);
+            }
+            return id;
+        };
         for(auto& w:sources){
             if(w.station<0)return {};
-            supplied[w.station]+=w.rate;
-        }
-        auto it=supplied.begin();
-        for(auto& leg:routes){
-            double sum=0;
-            while(it!=supplied.end()&&!fcc::rates::atMost(leg.rate,sum)){
-                sum+=it->second;
-                leg.from.push_back(it++->first);
-            }
-            if(!same(sum,leg.rate)){
-                std::priority_queue<std::pair<double,size_t>> demand;
-                for(size_t j=0;j<routes.size();++j){
-                    routes[j].from.clear();
-                    demand.emplace(routes[j].rate,j);
-                }
-                std::vector<std::pair<int,double>> lots(supplied.begin(),supplied.end());
-                std::stable_sort(lots.begin(),lots.end(),[](auto a,auto b){return a.second>b.second;});
-                for(auto [id,q]:lots){
-                    if(demand.empty())return {};
-                    auto [left,j]=demand.top();
-                    demand.pop();
-                    if(!fcc::rates::atMost(q,left))return {};
-                    routes[j].from.push_back(id);
-                    if(!same(q,left))demand.emplace(left-q,j);
-                }
-                if(!demand.empty())return {};
-                return routes;
+            parent.emplace(w.station,w.station);
+            if(w.machine<0)continue;
+            auto [it,added]=first.emplace(w.machine,w.station);
+            if(!added){
+                int a=root(it->second),b=root(w.station);
+                parent.at(std::max(a,b))=std::min(a,b);
             }
         }
-        if(it!=supplied.end())return {};
-        return routes;
+        Allocation out;
+        auto& lots=out.lots;
+        auto& stations=out.stations;
+        std::map<int,size_t> index;
+        for(auto [id,_]:parent){
+            auto [it,added]=index.emplace(root(id),stations.size());
+            if(added)stations.emplace_back();
+            stations[it->second].push_back(id);
+        }
+        lots.amounts.resize(stations.size());
+        for(auto& w:sources)lots.amounts[index.at(root(w.station))]+=w.rate;
+        for(auto& leg:routes)lots.targets.push_back(leg.rate);
+        size_t entries=sources.size()+routes.size();
+        for(auto& leg:routes)entries+=leg.to.size();
+        out.width=std::min(limit,std::max<size_t>(1,(1u<<exactStops)/entries));
+        out.routes=routes;
+        return out;
+    }
+    std::vector<Routes> supports(size_t limit)const{
+        auto a=allocation(legs(),limit);
+        size_t work=1u<<exactStops;
+        std::vector<Routes> result;
+        for(auto& labels:a.lots.choices(a.width,work))result.push_back(a.bind(labels));
+        return result;
+    }
+    Routes independent()const{
+        auto choices=supports(1);
+        return choices.empty()?Routes{}:std::move(choices.front());
     }
     // Each takeoff owns a contiguous interval in a depth-first traversal.
     // Nested intervals describe sub-trees. Disjoint intervals are siblings.
     // A crossing, a repeated cut or two cuts with the same end would leave
     // at least one splitter without a distinct onward destination.
-    using Regions=std::vector<std::vector<int>>;
     struct Interval {
         size_t begin,end;
         int parent;
     };
-    static std::vector<Interval> intervals(const std::vector<int>& order,const Regions& spans,bool through=false){
+    static std::vector<Interval> intervals(const std::vector<int>& order,const Regions& spans,bool onward=false){
         std::map<int,size_t> position;
         for(int id:order)if(!position.emplace(id,position.size()).second)return {};
         std::vector<Interval> tree;
@@ -139,7 +163,7 @@ struct SupplyPlan {
         for(auto& ids:spans){
             if(ids.empty()||!position.contains(ids.front()))return {};
             size_t lo=position.at(ids.front()),hi=lo+ids.size();
-            if(hi>order.size()||(!through&&hi==order.size())||
+            if(hi>order.size()||(!onward&&hi==order.size())||
                (!tree.empty()&&tree.back().begin>lo)||!std::equal(ids.begin(),ids.end(),order.begin()+lo))return {};
             while(!open.empty()&&tree[open.back()].end<=lo)open.pop_back();
             if(!open.empty()&&tree[open.back()].end<=hi)return {};
@@ -154,8 +178,13 @@ struct SupplyPlan {
     // counted as material arriving at a later fork on the same leg.
     bool equalCuts(const std::vector<int>& order,const Regions& spans)const{
         if(spans.empty()||demands.size()<spans.size()+1)return false;
-        auto routes=legs();
-        auto tree=intervals(order,spans);
+        // An explicit residual order is the final demand on the trunk.
+        // It cannot be moved onto a branch or passed to a station binder.
+        auto routes=legs(true);
+        bool outlet=std::ranges::any_of(routes,[](auto& leg){
+            return std::ranges::find(leg.to,-1)!=leg.to.end();
+        });
+        auto tree=intervals(order,spans,outlet);
         if(routes.size()!=demands.size()||tree.size()!=spans.size())return false;
         std::map<int,size_t> position;
         for(int id:order)position.emplace(id,position.size());
@@ -165,6 +194,7 @@ struct SupplyPlan {
         target[0]=total;
         std::map<int,size_t> owner;
         for(size_t j=first;j<order.size();++j)owner[order[j]]=0;
+        if(outlet){position[-1]=order.size();owner[-1]=0;}
         std::vector<size_t> start(target.size(),first);
         for(size_t i=0;i<tree.size();++i){
             auto& node=tree[i];
@@ -186,37 +216,100 @@ struct SupplyPlan {
     bool balanced(const std::vector<int>& order,const Regions& spans)const{
         return demands.size()==spans.size()+1&&equalCuts(order,spans);
     }
-    // Sweep equal-flow cuts at complete delivery boundaries. Preserve
-    // nearby stations on a serial leg when a finer cut is not warranted.
-    static Regions regions(const Routes& groups,size_t levels=SIZE_MAX){
+    // Both the takeoff and the onward stream can split again. Their
+    // common parent is a flow decision, even when the two intervals are
+    // disjoint in the traversal. Stopping a split stops all descendants.
+    struct Tree {
         Regions spans;
+        std::vector<int> parent;
+        bool operator==(const Tree&)const=default;
+        using Mask=std::vector<bool>;
+        // Preorder makes every parent precede its children. Clear the
+        // last live non-root bit, then restore the maximal legal suffix.
+        // Each nonempty ancestor-closed subtree appears exactly once.
+        bool next(Mask& active)const{
+            for(size_t i=active.size();i>1;){
+                if(!active[--i])continue;
+                active[i]=false;
+                for(size_t j=i+1;j<active.size();++j)active[j]=active[parent[j]];
+                return true;
+            }
+            return false;
+        }
+    };
+    // Sweep equal-flow cuts at complete delivery boundaries.
+    static Tree tree(const Routes& groups,size_t levels=SIZE_MAX){
+        Tree result;
         std::vector<double> prefix{0};
         for(auto& leg:groups)prefix.push_back(prefix.back()+leg.rate);
-        auto divide=[&](auto& self,size_t first,size_t end,size_t depth)->void{
+        auto divide=[&](auto& self,size_t first,size_t end,size_t depth,int parent)->void{
             if(end-first<2||depth>=levels)return;
             size_t middle=first+1;
             const double flow=prefix[end]-prefix[first];
             while(middle<end&&!fcc::rates::atMost(flow,2*(prefix[middle]-prefix[first])))++middle;
             if(middle>=end||!same(flow,2*(prefix[middle]-prefix[first])))return;
-            auto& left=spans.emplace_back();
+            int node=int(result.spans.size());
+            result.parent.push_back(parent);
+            auto& left=result.spans.emplace_back();
             for(size_t i=first;i<middle;++i)left.insert(left.end(),groups[i].to.begin(),groups[i].to.end());
-            self(self,first,middle,depth+1);
-            self(self,middle,end,depth+1);
+            self(self,first,middle,depth+1,node);
+            self(self,middle,end,depth+1,node);
         };
-        divide(divide,0,groups.size(),0);
-        return spans;
+        divide(divide,0,groups.size(),0,-1);
+        return result;
     }
-    Routes binary(const std::vector<int>& order)const{
+    static Regions regions(const Routes& groups,size_t levels=SIZE_MAX){
+        return tree(groups,levels).spans;
+    }
+    std::vector<Routes> binaryOrders(const std::vector<int>& order)const{
         auto result=legs();
         if(result.empty())return {};
         std::map<int,size_t> rank;
         for(int id:order)rank.emplace(id,rank.size());
         for(auto& leg:result)std::ranges::sort(leg.to,{},[&](int i){return rank.at(i);});
+        // The station scheduler already chose an order using the installed
+        // ports. Keep that order whenever it admits a whole-delivery cut.
+        auto spatial=result;
+        std::ranges::sort(spatial,{},[&](auto& leg){return rank.at(leg.to.front());});
         std::ranges::stable_sort(result,{},[&](auto& leg){
             return std::pair{-leg.rate,rank.at(leg.to.front())};
         });
-        if(regions(result).empty())return {};
-        return result;
+        // A prefix is only one encoding of a cut. Partition complete
+        // withdrawals before committing a traversal or a splitter site.
+        // Already balanced prefixes have first priority at every level.
+        size_t work=1u<<exactStops;
+        auto divide=[&](auto& self,size_t begin,size_t end)->bool{
+            if(end-begin<2)return false;
+            WholeLots lots;
+            double totalRate=0;
+            for(size_t i=begin;i<end;++i){
+                lots.amounts.push_back(result[i].rate);
+                totalRate+=result[i].rate;
+            }
+            lots.targets={totalRate/2,totalRate/2};
+            auto cuts=lots.choices(1,work);
+            if(cuts.empty())return false;
+            auto& labels=cuts.front();
+            // Keep the highest-ranked stop on the takeoff. The two
+            // children have equal targets, and each retains its ordering.
+            size_t middle=begin+std::ranges::count(labels,labels.front());
+            if(!std::is_partitioned(labels.begin(),labels.end(),[&](int label){return label==labels.front();})){
+                Routes ordered;
+                ordered.reserve(end-begin);
+                for(int side:{labels.front(),1-labels.front()})
+                    for(size_t i=begin;i<end;++i)if(labels[i-begin]==side)
+                        ordered.push_back(std::move(result[i]));
+                std::move(ordered.begin(),ordered.end(),result.begin()+begin);
+            }
+            self(self,begin,middle);
+            self(self,middle,end);
+            return true;
+        };
+        std::vector<Routes> options;
+        if(divide(divide,0,result.size())&&!regions(result,1).empty())options.push_back(std::move(result));
+        if((options.empty()||spatial!=options.front())&&!regions(spatial,1).empty())
+            options.push_back(std::move(spatial));
+        return options;
     }
     Distribution control(const std::vector<int>& order,const std::vector<std::vector<int>>& leaves,
                          const std::string& mode)const{

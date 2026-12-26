@@ -9,6 +9,14 @@ inline int beltGrade(const Problem& p,const Asset& a){
     require(p.hw.belts[grade].type(a.kind)==a.name,"physical layer does not match belt type");
     return grade;
 }
+// At equality a missed slot can never be recovered on this cut at full
+// supply. Keep the first strictly faster installed grade at a merge if
+// one is available. This is an alternative, not a feasibility condition.
+inline int mergeGrade(const Hardware& hw,const string& key,double load,double addition,int grade,int upper){
+    if(addition<=0||load<=addition+eps||grade>=upper||abs(load-hw.capacity(key,grade))>eps)return grade;
+    for(int g=grade+1;g<=upper;++g)if(hw.capacity(key,g)>load+eps)return g;
+    return grade;
+}
 
 // A dedicated intake sees discrete swings. Align the hand with
 // whole crafts or equal subdivisions, near one second of peak intake.
@@ -53,7 +61,7 @@ inline int exportStack(const Problem& p,const FactoryState& s,const Track& t,con
         if(&before==&u)break;
         if(before.machine==u.machine)continue;
         auto& prior=s.assets.at(before.arm);
-        burst=max(burst,prior.stack?prior.stack:p.hw.hand(p.hw.at(prior.name),t.key));
+        burst=max(burst,prior.handSize(p.hw,t.key));
     }
     int hand=p.hw.hand(a,t.key);
     for(int n=1;n<=hand&&n<=255;++n){
@@ -62,15 +70,98 @@ inline int exportStack(const Problem& p,const FactoryState& s,const Track& t,con
     }
     return 0;
 }
+inline fcc::transfer::Tracking pickupMotion(const Hardware& hw,const Asset& arm,const Asset& belt,int grade){
+    auto relative=belt.p-arm.p,axis=delta[belt.dir];
+    double speed=hw.belts.at(grade).speed/(60.*LaneUse::stock(2,1,true));
+    return fcc::transfer::Tracking::tile(relative.x*axis.x+relative.y*axis.y,
+                                         relative.x*axis.y-relative.y*axis.x,speed);
+}
+// Saturated throughput alone cannot describe picking up a moving item.
+// Use the actual tile after span and lane sizing. Keep the same stroke,
+// effective hand, filtering and circuit capabilities. Where both options
+// exist the economical installation remains a replayable local choice.
+inline const Hardware::Arm* trackingChoice(const Hardware& hw,const Asset& arm,const Asset& belt,
+                                           const string& key,EquipmentChange& changes,int receiver,
+                                           const SiteChoices& choices){
+    const auto& old=hw.at(arm.name);
+    auto motion=pickupMotion(hw,arm,belt,hw.grades.at(belt.name));
+    if(motion.fits(old.rotation,old.extension))return nullptr;
+    const Hardware::Arm* best=nullptr;
+    for(auto& a:hw.arms){
+        if(!motion.fits(a.rotation,a.extension)||a.full!=old.full||a.filters<old.filters||
+           a.wire<old.wire||a.beltStack<old.beltStack||arm.stack>a.hand||
+           (!arm.stroke.active()&&a.reach!=old.reach)||!arm.stroke.legal(a,arm.dir)||
+           arm.stroke.swings(a)<arm.stroke.swings(old)||hw.hand(a,key,arm.stack)!=arm.handSize(hw,key))continue;
+        if(!best||a.cost()<best->cost())best=&a;
+    }
+    if(best){
+        SiteKey site{"pickup:"+key,receiver,0};
+        changes.siteOptions[site]=1;
+        if(!choices.contains(site)){++changes.tracking;return best;}
+    }
+    ++changes.limited;
+    return nullptr;
+}
+// On a given axis and line, tunnels of the same grade must have
+// disjoint closed intervals. Swapping two grades on an entire connected
+// component preserves that invariant, even when their directions differ.
+struct TunnelRun {
+    int axis,line,first,last,grade,minimum;
+    bool transit;
+    int follows=0,contact=-1;
+    TunnelRun(const Asset& a,const Asset& b,int layer,int floor,bool free):
+        axis(a.dir%2),line(axis?a.p.y:a.p.x),first(axis?min(a.p.x,b.p.x):min(a.p.y,b.p.y)),
+        last(first+distance(a.p,b.p)),grade(layer),minimum(floor),transit(free){}
+};
+inline vector<int> exchangeLayers(vector<TunnelRun>& runs,const Hardware& hw){
+    set<pair<int,int>> pairs;
+    for(auto& r:runs)if(r.contact>=0)
+        for(int g=r.minimum;g<=r.follows;++g)if(hw.belts[g].span>=r.last-r.first)pairs.emplace(g,r.grade);
+    vector<int> changed,order;
+    for(auto [low,high]:pairs){
+        order.clear();
+        for(int i=0;i<int(runs.size());++i)if(runs[i].grade==low||runs[i].grade==high)order.push_back(i);
+        ranges::sort(order,{},[&](int i){auto& r=runs[i];return tuple{r.axis,r.line,r.first,i};});
+        for(size_t i=0,j;i<order.size();i=j){
+            auto& start=runs[order[i]];
+            int end=start.last,balance=0,witness=-1;
+            bool valid=true;
+            for(j=i;j<order.size();++j){
+                auto& r=runs[order[j]];
+                if(r.axis!=start.axis||r.line!=start.line||r.first>end)break;
+                end=max(end,r.last);
+                int next=r.grade==low?high:low;
+                // Accelerate only plain transit. Keep locked spans, peak
+                // loads, contacts and the reach of both grades intact.
+                valid&=next>=r.minimum&&r.last-r.first<=hw.belts[next].span&&(next==low||r.transit);
+                balance+=r.grade==high?1:-1;
+                if(r.grade==high&&r.contact>=0&&low<=r.follows&&r.follows<high)witness=r.contact;
+            }
+            if(!valid||witness<0||balance<0||
+               (balance>0&&hw.prices.at(hw.belts[low].tunnel)>hw.prices.at(hw.belts[high].tunnel)))continue;
+            for(size_t k=i;k<j;++k){
+                auto& grade=runs[order[k]].grade;
+                grade=grade==low?high:low;
+            }
+            changed.push_back(witness);
+        }
+    }
+    return changed;
+}
 inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=false,
-                              const set<string>& expedited={}){
+                              const set<string>& expedited={},const SiteChoices& choices={}){
     EquipmentChange changes;
     vector<int> demand(s.assets.size());
-    struct Span {int input,output,length,grade;};
+    map<int,string> original;
+    struct Pickup {int arm,belt,receiver;const string* key;};
+    vector<Pickup> movingPickups;
+    struct Span {int input,output,length,grade;bool transit;};
     vector<Span> spans;
     for(auto& c:s.circuits)if(!c.fluid){
         bool timed=expedited.contains(c.key);
         map<Point,double> taps;
+        map<Point,int> injections;
+        multimap<Point,const Tap*> draws;
         map<Point,int> requiredGrade;
         bool stagedOutput=false;
         double downstream=c.output;
@@ -117,12 +208,15 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
             }else{
                 pureInlet=false;
                 taps[u.p]=-peakRate(p,s,u);
+                if(u.machine>=0&&u.relay<0&&u.buffer<0)injections.emplace(u.p,u.machine);
             }
             if(u.sorted>=0)continue;
             auto& arm=s.assets[u.arm];
             // Coverage and stroke are now known. A replacement has to clear
             // the peak load on this belt and preserve the exact pickup/drop.
             const auto& track=s.tracks[id];
+            if(u.amount<0&&u.machine>=0&&u.arm>=0&&track.mate<0&&arm.pickup(p.hw)==u.p)
+                draws.emplace(u.p,&u);
             int tier=u.routedTier?min(u.routedTier,c.tier):c.tier;
             bool align=dedicated&&(!timed||!p.perish.contains(c.key))&&
                        (intakes.size()==1||intakes.at(u.machine)>1)&&!track.intakeOrder&&!p.hw.at(arm.name).full;
@@ -163,8 +257,8 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
                     }
                 }
                 if(best!=&old){
-                    changes.record(p.hw,old.name,best->name);
-                    ++changes.arms;arm.name=best->name;
+                    original.try_emplace(u.arm,old.name);
+                    arm.name=best->name;
                 }
             }
             int before=arm.stack;
@@ -187,6 +281,14 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
                 }
                 double peak=peakRate(p,s,u);
                 grade=max(grade,arm.requiredGrade(p.hw,c.key,peak,intake,tier));
+                if(track.mate>=0){
+                    auto& peer=s.tracks.at(track.mate);
+                    auto tap=ranges::find(peer.taps,u.arm,&Tap::arm);
+                    if(tap!=peer.taps.end()){
+                        double other=peakRate(p,s,*tap);
+                        while(grade<tier&&arm.sharedLoad(p.hw,c.key,peak,peer.key,other,grade)>1+eps)++grade;
+                    }
+                }
             }
         }
         // Keep headroom at every drop. A separate final belt can release
@@ -207,17 +309,51 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
         auto& tail=s.tracks.at(c.tracks.back());
         auto sizePath=[&](const vector<int>& path,BeltCut cut,bool through){
             bool single=!pureInlet;
+            int margin=0;
             for(int i=0;i<int(path.size());i++){
                 int id=path[i];auto& a=s.assets[id];
-                if(a.branchSide){cut.demand-=taps.at(a.p);continue;}
+                if(a.branchSide){cut.demand-=taps.at(a.p);margin=0;continue;}
                 if(tail.mate>=0&&a.p==tail.feed+delta[tail.entry])single=true;
                 auto stop=taps.find(a.p);
+                // On an ending tile the load can stop and wait for the
+                // hand. Free-running contacts also compete with a successor.
+                if(stop!=taps.end()&&(i+1<int(path.size())||through)){
+                    auto [begin,end]=draws.equal_range(a.p);
+                    for(;begin!=end;++begin){
+                        auto& tap=*begin->second;
+                        movingPickups.push_back({tap.arm,id,tap.machine,&c.key});
+                    }
+                }
                 double change=stop==taps.end()?0.:stop->second;
                 // A deposit loads its own tile. A withdrawal frees capacity
                 // only beyond that tile. Until the last parallel pickup a
                 // machine may still need its entire share on the belt.
                 if(change<0)cut.supply-=change;
                 int grade=c.laneSupply?p.hw.tier(c.key,laneLoads.at(a.p)):cut.grade(p,c,!single);
+                if(stop!=taps.end())margin=0;
+                if(change<0&&single&&!through&&!stagedOutput&&!c.opposedOutput&&!timed&&
+                   cut.demand>cut.supply+eps&&injections.contains(a.p)){
+                    double load=c.laneSupply?laneLoads.at(a.p):cut.supply;
+                    int target=mergeGrade(p.hw,c.key,load,-change,grade,c.tier);
+                    if(target>grade){
+                        // A single faster tile followed by the same bottleneck
+                        // cannot supply the extra service. Retain it through
+                        // the whole segment to the next deposit, or not at all.
+                        int j=i;
+                        while(j<int(path.size())){
+                            auto& tile=s.assets[path[j]];
+                            if(j>i&&taps.contains(tile.p))break;
+                            if(tile.branchSide||beltGrade(p,tile)<target)break;
+                            ++j;
+                        }
+                        if(j>i&&j<int(path.size())&&injections.contains(s.assets[path[j]].p)){
+                            SiteKey site{"merge:"+c.key,injections.at(a.p),0};
+                            changes.siteOptions[site]=1;
+                            if(!choices.contains(site)){margin=target;++changes.merges;}
+                        }
+                    }
+                }
+                grade=max(grade,margin);
                 if(change>0)cut.demand-=change;
                 // Reserve the installed inlet speed all the way to the next site.
                 // A slower belt just after a chest backs a whole grab
@@ -228,7 +364,11 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
                 demand[id]=max(demand[id],grade);
                 if(a.kind==1){
                     int out=path.at(i+1);
-                    spans.push_back({id,out,distance(a.p,s.assets.at(out).p),beltGrade(p,a)});
+                    auto& b=s.assets.at(out);
+                    bool transit=!through&&!timed&&!stagedOutput&&!c.opposedOutput&&
+                        !taps.contains(a.p)&&!taps.contains(b.p)&&
+                        (!(c.input||c.output)||(a.p!=c.boundary&&b.p!=c.boundary));
+                    spans.push_back({id,out,distance(a.p,b.p),beltGrade(p,a),transit});
                 }
             }
         };
@@ -255,16 +395,19 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
     // span is free. Visit the lowest layers first to account for every pair.
     stable_sort(spans.begin(),spans.end(),[](auto a,auto b){return a.grade<b.grade;});
     set<tuple<int,int,Point>> occupied;
-    s.collection.tunnels(s.assets,[&](int id,int,int length){
+    vector<TunnelRun> runs;
+    vector<int> endpoint(s.assets.size(),-1);
+    s.collection.tunnels(s.assets,[&](int id,int out,int length){
         auto& a=s.assets[id];
-        for(int k=0;k<=length;++k)occupied.emplace(beltGrade(p,a),a.dir%2,a.p+delta[a.dir]*k);
+        int grade=beltGrade(p,a);
+        runs.emplace_back(a,s.assets[out],grade,grade,false);
+        for(int k=0;k<=length;++k)occupied.emplace(grade,a.dir%2,a.p+delta[a.dir]*k);
     });
     for(auto span:spans){
         auto& a=s.assets[span.input];
         auto& b=s.assets[span.output];
-        // Only a downgrade can move a pair. Otherwise reserve the actual
-        // routed layer, just as surface tiles keep their installed speed.
-        int grade=min(span.grade,max(demand[span.input],demand[span.output]));
+        int minimum=max(demand[span.input],demand[span.output]);
+        int grade=min(span.grade,minimum);
         auto resource=[&](int j){return tuple{grade,a.dir%2,a.p+delta[a.dir]*j};};
         for(;grade<span.grade;grade++){
             if(span.length>p.hw.belts[grade].span)continue;
@@ -274,11 +417,47 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
         }
         for(int j=0;j<=span.length;j++)
             require(occupied.insert(resource(j)).second,"overlapping underground span");
-        if(grade<span.grade){
+        endpoint[span.input]=endpoint[span.output]=int(runs.size());
+        runs.emplace_back(a,b,grade,minimum,span.transit);
+    }
+    // First try to resolve the motion deficit without a more expensive
+    // arm. Slot 1 replays the original layers, independently of slot 0
+    // which selects the hand at the resulting belt speed.
+    auto layerSite=[](const Pickup& u){return SiteKey{"pickup:"+*u.key,u.receiver,1};};
+    for(int i=0;i<int(movingPickups.size());++i){
+        auto& u=movingPickups[i];
+        if(endpoint[u.belt]<0)continue;
+        auto& r=runs[endpoint[u.belt]];
+        if(choices.contains(layerSite(u))){r.minimum=r.grade;continue;}
+        auto& arm=s.assets[u.arm];
+        auto& a=p.hw.at(arm.name);
+        for(int g=r.grade;g>=r.minimum;--g){
+            if(!pickupMotion(p.hw,arm,s.assets[u.belt],g).fits(a.rotation,a.extension))continue;
+            if(g<r.grade&&g>r.follows){r.follows=g;r.contact=i;}
+            break;
+        }
+    }
+    for(int i:exchangeLayers(runs,p.hw))changes.siteOptions[layerSite(movingPickups[i])]=1;
+    for(auto span:spans){
+        int grade=runs[endpoint[span.input]].grade;
+        if(grade!=span.grade){
+            auto& a=s.assets[span.input];
+            auto& b=s.assets[span.output];
             a.name=b.name=p.hw.belts[grade].tunnel;
             ++changes.pairs;
             changes.record(p.hw,p.hw.belts[span.grade].tunnel,a.name,2);
         }
+    }
+    for(auto& u:movingPickups){
+        auto& arm=s.assets[u.arm];
+        if(auto best=trackingChoice(p.hw,arm,s.assets[u.belt],*u.key,changes,u.receiver,choices)){
+            original.try_emplace(u.arm,arm.name);
+            arm.name=best->name;
+        }
+    }
+    for(auto& [id,name]:original)if(name!=s.assets[id].name){
+        changes.record(p.hw,name,s.assets[id].name);
+        ++changes.arms;
     }
     return changes;
 }

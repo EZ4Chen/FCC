@@ -77,7 +77,7 @@ inline map<string,Inventory> inventories(const Problem& p,const FactoryState& s)
                 int simultaneous=0;
                 for(int k:pickups.at(id)){
                     auto& arm=s.assets.at(k);
-                    simultaneous+=arm.stack?arm.stack:p.hw.hand(p.hw.at(arm.name),c.key);
+                    simultaneous+=arm.handSize(p.hw,c.key);
                 }
                 for(int k:pickups.at(id))v.stages.emplace(first+k,reserved+simultaneous-1);
             }
@@ -98,7 +98,7 @@ inline map<string,Inventory> inventories(const Problem& p,const FactoryState& s)
         int count=0;
         for(int id:arms){
             auto& a=s.assets.at(id-first);
-            count+=a.stack?a.stack:p.hw.hand(p.hw.at(a.name),a.net);
+            count+=a.handSize(p.hw,a.net);
         }
         return count;
     };

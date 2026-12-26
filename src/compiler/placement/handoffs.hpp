@@ -6,6 +6,9 @@ namespace physical {
 // Stable IDs are sufficient for replay. Derive amounts from the untouched
 // process rates, never from a quantity supplied by a saved placement.
 using Handoff=tuple<string,int,int>;
+struct HandPort {double margin=0;bool belt=false;};
+// A production pin and a consumption pin are distinct even on one machine.
+using HandPorts=map<string,map<pair<int,bool>,HandPort>>;
 struct HandComponent {
     vector<int> devices;
     vector<Shipment> flows;
@@ -50,12 +53,37 @@ struct HandComponent {
         }
     }
 
-    // With no open taps the direct margins are fixed. When a pin can
-    // exchange with the belt, connect it to the material balance node.
-    // This is a relaxation until the belt order and bases are installed.
-    // Outside shares and other materials remain unchanged.
+    // Select the belt incidences, not an amount per direct edge. The
+    // paired move releases a share of the current direct margins. For a
+    // multi-contact component the two ends can instead move independently
+    // against the original gross margins, closing any unselected taps.
+    template<class Gross>
+    HandPorts ports(const Problem& p,SiteDomain& sites,Gross gross)const{
+        HandPorts result;
+        for(auto& f:flows)if(!p.competingDraw(f.key)){
+            auto& pins=result[f.key];
+            auto& send=pins[{f.from,true}];auto& take=pins[{f.to,false}];
+            send.margin+=f.rate;take.margin+=f.rate;
+            if(sites.choose({"belt:"+f.key,f.from,f.to},2))send.belt=take.belt=true;
+        }
+        for(auto& [key,pins]:result){
+            if(pins.size()<=2||ranges::any_of(pins,[](auto& v){return v.second.belt;}))continue;
+            for(auto& [pin,port]:pins){
+                auto [id,send]=pin;
+                port.belt=sites.choose({"belt-pin:"+key,id,int(send)},2)!=0;
+                port.margin=gross(id,key);
+            }
+        }
+        erase_if(result,[](auto& item){
+            return ranges::none_of(item.second,[](auto& v){return v.second.belt;});
+        });
+        return result;
+    }
+
+    // The balance vertex is a relaxation until actual belt paths and
+    // inserters are installed. Its net flow is fixed, never its fanout.
     template<class Capacity>
-    optional<vector<Shipment>> project(Capacity capacity,const set<Handoff>& mixed={})const{
+    optional<vector<Shipment>> project(Capacity capacity,const HandPorts& ports={})const{
         auto result=flows;
         map<string,vector<size_t>> affected;
         vector<double> upper;
@@ -63,44 +91,49 @@ struct HandComponent {
             double cap=capacity(f);
             if(cap<=eps)return {};
             upper.push_back(cap);
-            if(f.rate>cap+eps||mixed.contains({f.key,f.from,f.to}))affected.try_emplace(f.key);
+            if(f.rate>cap+eps||ports.contains(f.key))affected.try_emplace(f.key);
         }
         for(size_t i=0;i<flows.size();++i)
             if(auto it=affected.find(flows[i].key);it!=affected.end())it->second.push_back(i);
-        for(auto& [_,edges]:affected){
+        for(auto& [key,edges]:affected){
             map<int,int> rows,cols;
-            double total=0;
             for(auto i:edges){
                 auto& f=flows[i];
                 rows.try_emplace(f.from,int(rows.size()));
                 cols.try_emplace(f.to,int(cols.size()));
-                total+=f.rate;
             }
             Transport network(int(rows.size()),int(cols.size()));
+            vector<CapacityFlow::Edge> taps;
+            auto selected=ports.find(key);
+            if(selected!=ports.end()){
+                int belt=network.node();
+                double balance=0;
+                for(auto& [pin,port]:selected->second){
+                    auto [id,send]=pin;
+                    if(send){
+                        int row=rows.at(id);
+                        network.supply(row,port.margin);
+                        balance+=port.margin;
+                        if(port.belt)taps.push_back(network.link(row,belt,port.margin));
+                    }else{
+                        int col=cols.at(id);
+                        network.demand(col,port.margin);
+                        balance-=port.margin;
+                        if(port.belt)taps.push_back(network.link(belt,network.rows+col,port.margin));
+                    }
+                }
+                if(balance>0)network.link(belt,network.sink,balance);
+                if(balance<0)network.link(network.source,belt,-balance);
+            }
             for(auto i:edges){
                 auto& f=flows[i];
                 int a=rows.at(f.from),b=cols.at(f.to);
-                network.supply(a,f.rate);network.demand(b,f.rate);
-                network.contact(a,b,min(upper[i],total));
+                if(selected==ports.end()){
+                    network.supply(a,f.rate);network.demand(b,f.rate);
+                }
+                network.contact(a,b,upper[i]);
             }
-            set<int> deposits,withdrawals;
-            for(auto i:edges){
-                auto& f=flows[i];
-                if(!mixed.contains({f.key,f.from,f.to}))continue;
-                deposits.insert(rows.at(f.from));withdrawals.insert(cols.at(f.to));
-            }
-            vector<CapacityFlow::Edge> taps;
-            if(!deposits.empty()){
-                int belt=network.node();
-                for(int id:deposits)taps.push_back(network.link(id,belt,total));
-                for(int id:withdrawals)taps.push_back(network.link(belt,network.rows+id,total));
-            }
-            if(!fcc::rates::atMost(total,network.solve(0)))return {};
-            for(auto e:taps)if(!network.open(e))return {};
-            for(auto i:edges){
-                auto& f=flows[i];
-                if(!network.activate(rows.at(f.from),cols.at(f.to)))return {};
-            }
+            if(!network.realize(taps))return {};
             for(auto i:edges){
                 auto& f=result[i];
                 f.rate=network.flow(rows.at(f.from),cols.at(f.to));
@@ -110,11 +143,44 @@ struct HandComponent {
     }
 };
 
+// A group need not contain the same ratio of suppliers to receivers as
+// its neighbor. Order both lists by connected component, then mark the
+// end of each component on each list. Unused endpoints go at the end.
+// Pairing the resulting intervals can expose any bounded component
+// without building a whole-plant Cartesian product of contacts.
+struct ContactBlocks {
+    vector<int> sources,sinks;
+    bool open(SiteDomain& order,const string& key,int a,int b,int n,int m,int limit){
+        if(limit<2||n+m<=2)return false;
+        if(n+m<=limit){
+            if(!order.choose({"window-support:"+key,a,b},2))return false;
+        }else{
+            for(int i=1;i<n;++i)
+                if(order.choose({"window-source:"+key,a,i},2))sources.push_back(i);
+            for(int j=1;j<m;++j)
+                if(order.choose({"window-demand:"+key,b,j},2))sinks.push_back(j);
+            if(sources.empty()&&sinks.empty())return false;
+        }
+        sources.push_back(n);sinks.push_back(m);
+        return true;
+    }
+    template<class Visit>
+    void each(int limit,Visit visit)const{
+        int a=0,b=0;
+        for(size_t k=0;k<min(sources.size(),sinks.size());++k){
+            if((sources[k]-a)+(sinks[k]-b)<=limit)
+                for(int i=a;i<sources[k];++i)for(int j=b;j<sinks[k];++j)visit(i,j);
+            a=sources[k];b=sinks[k];
+        }
+    }
+};
+
 // Orders choose a contact window. The sparse interval intersection, a
 // capacitated transport and an interior (proportional) flow are distinct
 // proposals. The last exposes cycles even when no arc is saturated.
 template<class Eligible>
-inline map<Handoff,double> handoffFlows(const Problem& p,Eligible eligible,SiteDomain& order){
+inline map<Handoff,double> handoffFlows(const Problem& p,Eligible eligible,SiteDomain& order,
+                                       const set<Handoff>* selected=nullptr){
     struct PinRate {int id;double amount;double peak;};
     struct Flow {vector<PinRate> sources,sinks;};
     map<string,Flow> streams;
@@ -147,6 +213,33 @@ inline map<Handoff,double> handoffFlows(const Problem& p,Eligible eligible,SiteD
         auto& sources=stream.sources;
         auto& sinks=stream.sinks;
         int n=int(sources.size()),m=int(sinks.size());
+        ContactBlocks blocks;
+        if(blocks.open(order,key,supplier,consumer,n,m,p.limit)){
+            // Discovery exposes possible edges. Bind rates only after
+            // the subset is known. Dividing each margin by its selected
+            // degree leaves a positive share at both ends of every edge.
+            // The unassigned difference remains available to the belt.
+            vector<int> send(n),take(m);
+            vector<double> reserved(m);
+            auto contains=[&](int i,int j){
+                return !selected||selected->contains({key,sources[i].id,sinks[j].id});
+            };
+            if(selected)blocks.each(p.limit,[&](int i,int j){
+                if(!contains(i,j))return;
+                ++send[i];++take[j];reserved[j]+=sources[i].amount;
+                if(competing&&(send[i]>1||!fcc::rates::atMost(reserved[j],sinks[j].amount)))
+                    throw Blocked(Conflict::Controls,"incompatible dedicated sources",-1,key);
+            });
+            blocks.each(p.limit,[&](int i,int j){
+                if(!contains(i,j))return;
+                auto& a=sources[i];auto& b=sinks[j];
+                if(competing&&!fcc::rates::atMost(a.amount,b.amount))return;
+                double amount=competing?a.amount:min({a.amount/max(1,send[i]),b.amount/max(1,take[j]),a.peak});
+                if(selected&&amount<=eps)throw Blocked(Conflict::Capacity,"direct share below resolution",-1,key);
+                propose(a,b,amount);
+            });
+            continue;
+        }
         // One group bounds the dense subproblem. Endpoint permutations let
         // any devices enter the window. Outside it the belt residual is
         // conserved, including a partially satisfied source or sink.
@@ -215,32 +308,48 @@ inline map<Handoff,double> handoffFlows(const Problem& p,Eligible eligible,SiteD
     return contacts;
 }
 
+// A component is a single bank in this embedding. Test that particular
+// opening before spending a layout trial. Subsets have their own domains.
+struct HandGroups {
+    vector<int> parent;
+    int largest=0;
+    explicit HandGroups(size_t machines):parent(machines,-1){}
+    int root(int id){
+        while(parent[id]>=0){
+            if(parent[parent[id]]>=0)parent[id]=parent[parent[id]];
+            id=parent[id];
+        }
+        return id;
+    }
+    void join(const Handoff& edge){
+        int a=root(get<1>(edge)),b=root(get<2>(edge));
+        if(a==b)return;
+        if(parent[a]>parent[b])swap(a,b);
+        parent[a]+=parent[b];parent[b]=a;
+        largest=max(largest,-parent[a]);
+    }
+};
 inline vector<HandComponent> handoffComponents(const Problem& p,const map<Handoff,double>& flows,
                                         const set<Handoff>& chosen,vector<bool>& mapped){
-    vector<int> parent(mapped.size());
-    iota(parent.begin(),parent.end(),0);
-    auto root=[&](int id){
-        while(parent[id]!=id){parent[id]=parent[parent[id]];id=parent[id];}
-        return id;
-    };
+    HandGroups groups(mapped.size());
     for(auto& edge:chosen){
         require(flows.contains(edge),"invalid direct edge");
         auto& [key,a,b]=edge;
-        parent[root(a)]=root(b);
+        groups.join(edge);
+        if(groups.largest>p.limit)throw Blocked(Conflict::Interface,"direct component exceeds group limit");
         mapped[a]=mapped[b]=true;
     }
     map<int,size_t> ids;
     vector<HandComponent> components;
     for(int i=0;i<int(mapped.size());++i)if(mapped[i]){
-        auto [it,added]=ids.try_emplace(root(i),ids.size());
+        auto [it,added]=ids.try_emplace(groups.root(i),ids.size());
         if(added)components.emplace_back();
         auto& group=components[it->second];
         group.devices.push_back(i);
-        if(group.devices.size()>size_t(p.limit))throw Blocked(Conflict::Interface,"direct component exceeds group limit");
     }
     for(auto& edge:chosen){
         auto& [key,a,b]=edge;
-        components[ids.at(root(a))].flows.push_back({key,a,b,flows.at(edge)});
+        components[ids.at(groups.root(a))].flows.push_back({key,a,b,flows.at(edge)});
     }
     return components;
 }

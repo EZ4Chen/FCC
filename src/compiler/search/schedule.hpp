@@ -65,6 +65,7 @@ inline void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter,
         OrderCursor domain;
         domain.inlet=c.input;domain.residual=c.output;domain.cap=cap;domain.tolerance=eps;
         domain.depositPrefix=c.laneSupply;
+        domain.variable=mixed&&!c.input&&!c.output&&variablePins(p,s,c.key,c.tracks);
         if(mixed)domain.planned=demand.planned;
         for(int id:c.tracks){
             auto& t=s.tracks[id];
@@ -75,7 +76,7 @@ inline void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter,
         };
         // Keep the other circuits as the first witness only. Their full
         // oriented cursors stay open under the new allocation.
-        if(parent.reuse(s,c)){defer();continue;}
+        if((choices&&choices->pendingOrders.contains(c.key))||parent.reuse(s,c)){defer();continue;}
         auto savings=freePickups(p,s,c);
         // A common cut saves deposit readers. Strong control meters both
         // ends, so it gets no bonus for putting the biggest bank last.
@@ -246,16 +247,10 @@ inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expe
             for(int id:c.tracks)s.tracks[id].tier=c.tier;
         }
         for(int i=0;i<int(c.tracks.size());i++){
-            auto& segment=s.tracks[c.tracks[i]];
-            if(segment.mate>=0)continue;
-            bool in=i>0||c.input>0,out=i+1<int(c.tracks.size())||c.output>0||c.through;
             // Catalyst return depends on the short path between these
             // pickups. An underground mouth may be much faster than the
             // row, leaving a slow arm no opportunity to recover its seed.
-            bool sideFed=segment.taps.front().sorted>=0;
-            segment.enterOnTap=in&&!segment.ordered&&!sideFed;
-            // A single stop cannot be owned by two independent searches.
-            segment.leaveOnTap=!sideFed&&!segment.ordered&&out&&(!in||segment.taps.size()>1);
+            s.tracks[c.tracks[i]].endpoints(i>0||c.input>0,i+1<int(c.tracks.size())||c.continues());
         }
         auto& t=s.tracks[c.tracks.back()];
         if(t.mate<0)continue;
@@ -272,14 +267,20 @@ inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expe
 // chain, branch and bus choices remain available to the physical search.
 inline void proposeGroups(const Problem& p,const FactoryState& s,const InternalStations& selected,SupplyChoices& choices){
     InternalStations paths;
-    for(auto& c:s.circuits)if(!c.fluid&&!c.input&&!c.output)
+    for(auto& c:s.circuits)if(!c.fluid&&!c.input&&choices.partitions.contains(c.key))
         paths[c.key].push_back(c.tracks);
     for(auto& [key,current]:paths){
         auto parent=membership(current);
         vector<int> ids;
         for(auto& g:parent)ids.insert(ids.end(),g.begin(),g.end());
         ranges::sort(ids);
-        if(ids.size()<4||!plainStations(p,s,key,ids))continue;
+        auto open=choices.partitions.find(key);
+        if(open==choices.partitions.end())continue;
+        open->second.skip.insert(parent);
+        if(open->second.outlet){
+            erase_if(choices.internal[key],[&](auto& proposal){return proposal.groups==parent;});
+            continue;
+        }
         auto rate=[&](int id){return s.tracks[id].rate();};
         auto reach=[&](int i,int j){
             auto& a=s.tracks[i].taps;
@@ -300,25 +301,21 @@ inline void proposeGroups(const Problem& p,const FactoryState& s,const InternalS
         constexpr size_t page=1u<<exactStops;
         size_t sources=ranges::count_if(ids,[&](int id){return rate(id)>0;});
         size_t sinks=ids.size()-sources;
-        if(sources<2||sinks<2)continue;
+        if(p.feeds.contains(key)){
+            auto plan=withdrawalPlan(p,s,Circuit{key,false,0,ids,0.,0.});
+            for(auto& routes:plan.supports(max<size_t>(1,choices.limit)))
+                offer(SupplyPlan::groups(routes));
+        }
         if(selected.contains(key)){
-            // A dedicated partition fixes the claims, not the positions
-            // of interchangeable whole sources. Keep its parent intact.
+            // Give substitutions preserving the current claims priority.
+            // A different partition will be rebound and checked as a whole.
             if(sources<=page/sinks)offer(nearbySuppliers(parent,rate,reach));
             continue;
         }
-        if(p.feeds.contains(key)){
-            auto plan=withdrawalPlan(p,s,Circuit{key,false,0,ids,0.,0.});
-            SupplyGroups byGoal;
-            for(auto& leg:plan.independent()){
-                leg.from.insert(leg.from.end(),leg.to.begin(),leg.to.end());
-                byGoal.push_back(move(leg.from));
-            }
-            offer(move(byGoal));
-        }
-        SupplyGroups nearby;
-        if(sources<=page/sinks)nearby=deliveryGroups(ids,rate,reach,eps);
+        SupplyGroups nearby,rotated;
+        if(sources<=page/sinks)nearby=deliveryGroups(ids,rate,reach,eps,&rotated);
         offer(nearby);
+        offer(rotated);
         if(ids.size()>page/ids.size())continue;
         // A serial parent has no pair of circuits to exchange yet. Project
         // its actual traversal onto the proposed components, so even that

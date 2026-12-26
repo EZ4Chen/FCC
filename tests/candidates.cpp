@@ -2,7 +2,7 @@
 #include <deque>
 #include <memory>
 #include <iostream>
-#include "physical_fixture.hpp"
+#include "small_plant.hpp"
 #include "search/partition_domain.hpp"
 #include "search/packing.hpp"
 #include "search/regions.hpp"
@@ -10,35 +10,260 @@
 namespace {
 using namespace fcc;
 using test::Physical;
-J item(double in=0.,double out=0.){
-    return {{"kind","item"},{"supply",in},{"demand",out},{"stack_size",100}};
+using namespace test::small;
+void contactGroups(){
+    // Compare every subset of a five-machine contact graph with the
+    // transitive closure. Different materials can share one component.
+    for(int subset=0;subset<(1<<10);++subset){
+        bool edge[5][5]{};
+        physical::HandGroups groups(5);
+        int arc=0,largest=0;
+        for(int i=0;i<5;++i)for(int j=i+1;j<5;++j)if(subset&(1<<arc++)){
+            edge[i][j]=edge[j][i]=true;
+            groups.join({i%2?"a":"b",j,i});
+        }
+        for(int k=0;k<5;++k)for(int i=0;i<5;++i)for(int j=0;j<5;++j)
+            edge[i][j]|=edge[i][k]&&edge[k][j];
+        for(int i=0;i<5;++i){
+            largest=max(largest,int(ranges::count(edge[i],true)));
+            for(int j=i+1;j<5;++j)
+                ensure(edge[i][j]==(groups.root(i)==groups.root(j)),"invalid direct component");
+        }
+        ensure(largest==groups.largest,"incorrect minimum size of a connected bank");
+    }
 }
-J pin(const char* key,double amount){
-    return {{"net",key},{"amount",abs(amount)},{"side",amount>0?"out":"in"}};
+void movingContacts(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["modules"]=J::array({smallRow("assembly","feed","out")});
+    ir["nets"]={{"feed",item(1)},{"out",item(0,1)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    auto weak=kit.arms.front();
+    weak.reach=1;weak.rotation=.01;weak.extension=.03;weak.swings=.6;
+    auto strong=weak;
+    strong.name="alternate";strong.extension=.2;strong.rotation=.05;strong.swings=3.;
+    kit.arms={weak,strong};
+    Asset belt{{0,-1},kit.belts.at(1).name,1,0,"feed"},arm{{0,0},weak.name,0,0,"feed"};
+    auto pick=[&](double speed,EquipmentChange& changes,const SiteChoices& choices={}){
+        kit.belts.at(1).speed=speed;
+        return trackingChoice(kit,arm,belt,"feed",changes,0,choices);
+    };
+    EquipmentChange low,high,cheap,sole;
+    ensure(!pick(9.,low)&&low.limited==0&&low.siteOptions.empty(),"promoted a capable pickup");
+    auto a=pick(50.,high);
+    ensure(a&&a->name==strong.name&&high.tracking==1&&high.siteOptions.size()==1,
+           "ignored pickup velocity on final grade");
+    ensure(!pick(50.,cheap,high.siteOptions)&&cheap.limited==1,"lost the capacity-only alternative");
+    kit.arms.pop_back();
+    ensure(!pick(50.,sole)&&sole.limited==1&&sole.siteOptions.empty(),"ruled out the only available hand");
+    Partition alt;
+    alt.sites=high.siteOptions;
+    alt.sites[{"pickup:feed",0,1}]=1;
+    alt.sites[{"merge:out",0,0}]=1;
+    Problem p(fixture.ir,kit);
+    Mapping m(p,1,false,2,alt);
+    ensure(m.siteDomain.used==alt.sites,"local arm choice did not survive regrouping");
+    kit.belts.resize(4);
+    kit.belts[1].speed=kit.belts[2].speed=21.;
+    kit.belts[3].speed=33.;
+    auto q=kit.capacity("out",1);
+    ensure(mergeGrade(kit,"out",q,q/3,1,3)==3&&mergeGrade(kit,"out",q,q/3,1,2)==1&&
+           mergeGrade(kit,"out",q,q,1,3)==1&&mergeGrade(kit,"out",.8*q,q/3,1,3)==1,
+           "ignored a saturated merge, promoted a single source or invented a faster grade");
 }
-J plant(const J& hw){
-    return {{"schema","factorycc.production.v1"},{"hardware",hw},{"mods",hw.at("mods")},{"name","test"},
-            {"planet","nauvis"},{"delivery","belt"},{"fixed_machines",false},
-            {"optimization",{{"seed",0},{"islands",2},{"rounds",1},{"samples",2},{"workers",2},{"passes",32},{"guide","off"}}}};
+void tunnelContacts(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["modules"]=J::array({smallRow("assembly","feed","out")});
+    ir["nets"]={{"feed",item(1)},{"out",item(0,1)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    kit.belts.resize(3);
+    kit.belts[1].span=kit.belts[2].span=6;
+    kit.belts[2].tunnel="outer";
+    kit.prices["outer"]=2*kit.prices.at(kit.belts[1].tunnel);
+    for(int axis:{0,1})for(int side:{-1,1}){
+        auto run=[&](int from,int to,int grade,int line=0){
+            auto at=[&](int k){return delta[axis]*(side*k)+delta[axis+1]*line;};
+            int dir=axis+((to-from)*side<0?2:0);
+            return TunnelRun({at(from),"",dir,1,""}, {at(to),"",dir,2,""},grade,1,grade==1);
+        };
+        // One transit interval intersects two opposite-flow pickups.
+        // A locked interval on the neighboring line must stay independent.
+        vector<TunnelRun> original{run(0,5,1),run(1,-2,2),run(8,4,2),run(0,5,1,1)};
+        original[1].contact=7;original[1].follows=1;
+        original[3].transit=false;
+        auto accept=original;
+        ensure(exchangeLayers(accept,kit)==vector<int>{7}&&accept[0].grade==2&&
+               accept[1].grade==1&&accept[2].grade==1&&accept[3].grade==1,
+               "did not exchange the whole alternating component");
+        auto reject=[&](vector<TunnelRun> trial){
+            ensure(exchangeLayers(trial,kit).empty()&&trial[0].grade==1&&trial[1].grade==2&&trial[2].grade==2,
+                   "partially exchanged an infeasible component");
+        };
+        auto bound=original;
+        bound[2].minimum=2;reject(bound);
+        auto locked=original;
+        locked[0].transit=false;reject(locked);
+        kit.belts[1].span=3;reject(original);kit.belts[1].span=6;
+        kit.belts[2].span=4;reject(original);kit.belts[2].span=6;
+    }
 }
-J device(int tier,double speed,double bonus,int watts,J upgrades=J::array()){
-    return {{"machine","assembling-machine-"+to_string(tier)},{"speed",speed},{"bonus",bonus},
-            {"watts",watts},{"electric",true},{"recipe_finished",true},{"inventory",4},{"size",{3,3}},{"module_slots",tier==3?4:2},
-            {"machine_type","assembling-machine"},{"fluid_ports",J::array()},{"upgrades",move(upgrades)}};
+void depositOrders(){
+    using physical::DepositPriority;
+    // The continuous relaxation is fractional allocation. Check the
+    // optimal value against all orders, including partial final stations.
+    for(int load=1;load<=12;++load){
+        DepositPriority base{{{0,4,3},{1,3,1},{2,2,0},{3,3,2}},double(load)};
+        auto trial=base;
+        double best=base.pressure();
+        do{
+            best=min(best,trial.pressure());
+        }while(ranges::next_permutation(trial.stations,{},&DepositPriority::Station::id).found);
+        vector<int> order{0,1,2,3,8,9};
+        bool changed=base.reorder(order);
+        ensure(abs(base.pressure()-best)<physical::eps&&order[4]==8&&order[5]==9,
+               "deposit exchange missed the fractional optimum or reordered recipients");
+        ensure(changed==(load<12)&&!base.reorder(order),"replayed a non-improving priority order");
+    }
+    // Compare the two-state recurrence to all endpoints, including fixed
+    // stations and tied optima. A direction edit must preserve the order.
+    using namespace physical;
+    vector<Track> rows(4);
+    for(int i=0;i<4;++i){
+        rows[i].dir=i;
+        rows[i].taps={{0,{i*2,2+i},1,0},{1,{i*2+3*delta[i].x,2+i+3*delta[i].y},1,1}};
+    }
+    vector<int> path{0,1,2,3};
+    do{
+        for(int locked=0;locked<16;++locked){
+            for(int i=0;i<4;++i)rows[i].ordered=(locked>>i)&1;
+            auto cost=[&](const set<int>& flips){
+                int total=0;
+                for(int i=1;i<4;++i){
+                    int u=path[i-1],v=path[i];
+                    total+=distance(rows[u].taps[!flips.contains(u)].p,rows[v].taps[flips.contains(v)].p);
+                }
+                return pair{total,flips.size()};
+            };
+            auto best=cost({});
+            for(int mask=1;mask<16;++mask)if(!(locked&mask)){
+                set<int> flips;
+                for(int i=0;i<4;++i)if(mask&(1<<i))flips.insert(i);
+                best=min(best,cost(flips));
+            }
+            auto actual=shortTraversal(rows,path);
+            ensure(cost(actual)==best&&ranges::none_of(actual,[&](int i){return rows[i].ordered;}),
+                   "orientation walk missed a shorter traversal or reversed a fixed row");
+        }
+    }while(ranges::next_permutation(path).found);
 }
-J smallPlant(const J& hw){
-    auto ir=plant(hw);
-    ir["fixed_machines"]=true;
-    ir["input_layout"]="centralized";
-    ir["allowed_devices"]={{"belts",{"transport-belt"}}};
-    ir["optimization"].update(J{{"islands",1},{"workers",1},{"rounds",0},{"passes",8}});
-    return ir;
+void groupedLoads(const J& hw){
+    using namespace physical;
+    Partition partial;
+    partial.partial=true;
+    for(int n:{3,4,5})for(int spare:{0,1}){
+        auto ir=smallPlant(hw);
+        auto a=smallRow("s","in","mid"),b=smallRow("r","mid","x",4);
+        double rate=(4*n+1)/5.;
+        a.update(J{{"count",n+spare},{"crafts",rate}});
+        a["ports"][1]["amount"]=5;
+        b.update(J{{"count",n},{"crafts",double(n)}});
+        ir["modules"]={a,b,smallRow("t","mid","y")};
+        ir["nets"]={{"in",item(rate)},{"mid",item()},{"x",item(0,n)},{"y",item(0,1)}};
+        Physical fixture(ir);
+        Hardware kit(fixture.hardware,fixture.ir);
+        Problem p(fixture.ir,kit);
+        Netlist whole(p),uniform(p,partial);
+        ensure(Netlist::preferWhole(p,partial)==bool(spare),"lost the allocation behind a count choice");
+        if(spare){
+            ensure(abs(whole.carried.at("mid")-1.)<eps&&uniform.carried.at("mid")>1.,
+                   "whole-row and uniform loads collapsed");
+            for(int i=0;i<n;++i)
+                ensure(abs(whole.load[i]-.8)<eps&&abs(uniform.load[i]-rate/(n+1))<eps,
+                       "a grouping changed the other proposal's loads");
+        }
+    }
 }
-J smallRow(string id,const char* input,const char* output,double amount=1){
-    auto m=device(2,.75,0,155000);
-    m.update(J{{"id",id},{"recipe",id},{"cycle",.75},{"crafts",1.},{"count",1},
-               {"ports",{pin(input,-amount),pin(output,1)}}});
-    return m;
+void contactSupports(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    auto a=smallRow("s","feed","mid"),b=smallRow("t","mid","out");
+    ir["limit"]=3;
+    for(auto row:{&a,&b})row->update(J{{"count",3},{"crafts",3.}});
+    ir["modules"]={a,b};ir["nets"]={{"feed",item(3)},{"mid",item()},{"out",item(0,3)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    // Independent closure of all 3 x 3 adjacency matrices. An isolated
+    // station is not required to belong to a direct component.
+    int count=0;
+    for(int limit=2;limit<=6;++limit){
+        p.limit=limit;
+        set<int> expected,found{0};
+        for(int mask=0;mask<512;++mask){
+            int reach[6]{};
+            for(int i=0;i<3;++i)for(int j=0;j<3;++j)if(mask&(1<<(3*i+j))){
+                reach[i]|=1<<(3+j);reach[3+j]|=1<<i;
+            }
+            for(int k=0;k<6;++k)for(auto& row:reach)if(row&(1<<k))row|=reach[k];
+            if(ranges::all_of(reach,[&](int row){return popcount(unsigned(row))<=limit;}))expected.insert(mask);
+        }
+        SiteDomain scope;
+        handoffFlows(p,Netlist::transferable,scope);
+        // Check the new proposal in isolation, without help from the
+        // ordinary prefix, constant-width and maximum flow generators.
+        erase_if(scope.last,[](auto& axis){
+            auto& k=get<0>(axis.first);
+            return k=="transport:mid"||k=="window:mid";
+        });
+        auto orders=PartitionDomain::permutations(p,{},scope.last);
+        Arrangement order;
+        while(orders.next(order)){
+            if(!ranges::any_of(order.partition.directOrder,[](auto& x){
+                return get<0>(x.first).starts_with("window-");
+            }))continue;
+            auto subsets=PartitionDomain::reorderEdges(p,order);
+            Arrangement d;
+            while(subsets.next(d)){
+                int mask=0;
+                for(auto& [k,i,j]:*d.partition.handoffs)mask|=1<<(3*i+j-3);
+                if(!found.insert(mask).second)continue;
+                Netlist graph(p,d.partition);
+                double shipped=0;
+                for(auto& group:graph.components)for(auto& f:group.flows){
+                    ensure(f.rate>0,"a selected contact has no flow");
+                    shipped+=f.rate;
+                }
+                for(int i=0;i<3;++i)
+                    ensure(graph.rate(p,i,"mid")>=0&&graph.rate(p,i+3,"mid")<=0,"negative belt residual");
+                ensure(nearly(shipped+graph.carried.at("mid"),3.),"lost direct or belt flow");
+            }
+        }
+        ensure(found==expected,"independent component widths lost a contact graph");
+        count+=int(found.size());
+    }
+    cout<<"contact supports="<<count<<" across five group limits\n";
+    // A fixed three-slot window cannot simultaneously expose a 1:2
+    // and a 2:1 star. Replay both on one board with the residual belt.
+    p.limit=fixture.ir.at("limit");
+    Arrangement d;
+    d.depth=p.limit;d.effort=5;d.variant=0;
+    d.partition.directOrder[{"window-source:mid",0,1}]=1;
+    d.partition.directOrder[{"window-demand:mid",3,2}]=1;
+    PartitionDomain::reorderEdges(p,d);
+    ensure(p.limit==3&&d.partition.handoffs->size()==4,"lost an unequal contact block");
+    Mapping m(p,d.depth,d.opposed,d.gap,d.partition);
+    d.partition.sites=m.siteDomain.used;d.partition.faces=m.faces;
+    d.partition.transfers=m.transfers;d.partition.offsets=m.offsets;
+    d.floor={68,44,{}};
+    for(int i=0;i<int(m.banks.size());++i)d.floor.poses.push_back({{10+24*i,18},0});
+    mt19937 rng(0);
+    d.plan(m,rng,0);
+    auto out=fixture.replay(d.decisions());
+    ensure(out.metrics.at("verified")&&out.metrics.at("residual")==0&&
+           out.metrics.at("topology").at("direct")==4,"independent contact blocks lost their physical binding");
 }
 void partitionChoices(const J& hw){
     auto ir=smallPlant(hw);
@@ -178,6 +403,30 @@ void independentDeliveries(const J& hw){
         }
         auto regions=[&]{return physical::localSupply(p,s,"mid",{0,1},{2,3},8.);};
         ensure(regions().size()==2,"independent supplies were forced onto the same belt");
+        // One valid X for all four topologies. Only T determines which
+        // customers can actually compete for a given source.
+        s.shipments={{"mid",0,2,1},{"mid",1,3,1}};
+        s.circuits.push_back({"mid",false,1,{0,2,1,3},0,0});
+        physical::bindDestinations(p,s);
+        ensure(s.destinations==sharing::Consumers{{1,{"other"}}},"late deposit reached an upstream pickup");
+        s.circuits.front().tracks={0,1,2,3};
+        physical::bindDestinations(p,s);
+        ensure(s.destinations.empty(),"FIFO pairing narrowed a common supply");
+        s.circuits.front().branches={{2,4,{},1}};
+        auto fork=physical::supplyTopology(p,s,{"mid"});
+        ensure(ranges::count_if(fork.nodes,[&](const auto& n){
+            return ranges::count_if(n.exits,[&](int id){
+                return fork.arcs[id].channel.medium==logistics::Medium::Belt;
+            })==2;
+        })==1,"takeoff became a serial pickup");
+        physical::bindDestinations(p,s);
+        ensure(s.destinations.empty(),"a fork separated shared sources");
+        s.circuits.front().branches.clear();
+        s.circuits.front().tracks={1,3};
+        s.direct.push_back({s.shipments.front(),4});
+        physical::bindDestinations(p,s);
+        ensure(s.destinations==sharing::Consumers{{0,{"out"}},{1,{"other"}}},
+               "direct and belt supplies lost their distinct endpoints");
         s.tracks[1].taps.front().machine=0;
         ensure(regions().size()==1,"a shared producer was split without proving independence");
     };
@@ -349,6 +598,40 @@ void endpointOrders(const J& hw){
                "lost the residual belt load of a crossed direct assignment");
     }
     ensure(seen.size()==3,"a failed matching could hide an edge subset");
+    {
+        // The belt joins 0 to 3. That pair is NOT among the direct edges.
+        // Without the belt the middle contact would be forced to zero.
+        using namespace physical;
+        Arrangement open;
+        open.depth=p.limit;
+        open.partition.directOrder[{"window-support:mid",0,2}]=1;
+        auto sets=PartitionDomain::reorderEdges(p,open);
+        set<Handoff> wanted{{"mid",0,2},{"mid",1,2},{"mid",1,3}};
+        bool reached=false;
+        int masks=0;
+        while(sets.product.next()){
+            auto node=sets.at(sets.product.value);
+            ++masks;
+            if(*node.partition.handoffs!=wanted)continue;
+            reached=true;
+            auto& part=node.partition;
+            part.sites[{"belt-pin:mid",0,1}]=1;
+            part.sites[{"belt-pin:mid",3,0}]=1;
+            Mapping map(p,p.limit,false,2,part);
+            double q=map.graph.rate(p,0,"mid");
+            ensure(q>0&&q<1&&map.graph.rate(p,1,"mid")==0&&map.graph.rate(p,2,"mid")==0&&
+                   map.graph.rate(p,3,"mid")==-q&&map.graph.carried.at("mid")==q,
+                   "independent belt ends lost a physical residual");
+            auto& group=map.graph.components.front();
+            for(auto& f:group.flows)ensure(f.rate==((f.from==1&&f.to==2)?q:1.-q),
+                                          "the proposal fixed a direct flow");
+            auto pins=group.ports(p,map.siteDomain,[](int,const string&){return 1.;});
+            auto adjusted=group.project([](auto& f){return f.from==1&&f.to==2?.125:1.;},pins);
+            ensure(adjusted&&adjusted->at(1).rate>0&&adjusted->at(1).rate<=.125,
+                   "changing a physical cut did not reopen the direct shares");
+        }
+        ensure(masks==15&&reached,"the contact domain excluded a selected forest");
+    }
     auto report=fixture.search();
     auto& archive=report.at("archive");
     auto other=ranges::find_if(archive,[&](const J& row){
@@ -1111,16 +1394,9 @@ void selectDistribution(physical::Arrangement& d,const physical::Mapping& m,size
     Trial trial;
     d.prepare(m,trial,1);
     auto domain=proposeBranches(p,trial.s,0,true);
-    if(cuts)erase_if(domain.balanced,[&](auto& v){return v.preferred.size()!=cuts;});
+    if(cuts)erase_if(domain.balanced,[&](auto& v){return v.pattern->preferred.size()!=cuts;});
     ensure(!domain.balanced.empty(),"no regional candidates");
-    set<int> flipped;
-    d.supplyForks=domain.take(d.chains,rng,flipped);
-    int id=0;
-    for(size_t i=0;i<m.banks.size();++i){
-        auto& rev=d.floor.poses[i].reverse;
-        for(int j=0;j<int(m.banks[i].tracks.size());++j)
-            if(flipped.contains(id++)&&!rev.erase(j))rev.insert(j);
-    }
+    d=d.withBranch(m,domain,rng);
 }
 void mixedBranch(const J& hw){
     using namespace physical;
@@ -1146,6 +1422,35 @@ void mixedBranch(const J& hw){
         auto& entities=installed.layout.at("entities");
         auto n=ranges::count_if(entities,[](const J& e){return e.value("use_filters",false);});
         ensure(n==(rank==1?2:0),"incorrect filters on a paired pickup");
+        if(rank==1){
+            // The identity of a shared side is geometric, never the order
+            // in which the two station objects were appended to a bank.
+            auto state=d.bind(m);
+            auto view=[&]{return logistics::Decision::write(supplyTopology(p,state,{"left","right"}));};
+            auto before=view();
+            int last=int(state.tracks.size())-1;
+            ranges::reverse(state.tracks);
+            for(auto& t:state.tracks)if(t.mate>=0)t.mate=last-t.mate;
+            for(auto& c:state.circuits)for(int& id:c.tracks)id=last-id;
+            ensure(view()==before,"renumbering tracks flipped a belt side");
+            test::rejectTransport(installed,[](auto& t){
+                int sides=0;
+                for(auto& a:t.arcs){
+                    auto& lane=a.channel.lane;
+                    if(lane==logistics::Lane::Unbound)continue;
+                    lane=lane==logistics::Lane::A?logistics::Lane::B:logistics::Lane::A;
+                    ++sides;
+                }
+                ensure(sides>=2,"shared lanes missing from installed topology");
+            });
+            test::rejectTransport(installed,[](auto& t){
+                for(auto& v:t.resources)if(v.function==logistics::Function::Distributor)
+                    v.priority=v.priority<0?1:-1;
+            });
+            test::rejectTransport(installed,[](auto& t){
+                for(auto& row:t.service)if(row.size()>=2){swap(row[0],row[1]);return;}
+            },"inconsistent transport traversal");
+        }
     }
 }
 void fourRegions(const J& hw){
@@ -1180,6 +1485,27 @@ void fourRegions(const J& hw){
     ensure(local.layout.at("feed_shares").size()==4&&ranges::any_of(local.layout.at("paths"),[](const J& path){
         return path.contains("branches")&&path.at("branches").size()==1&&path.at("branches")[0].value("balanced",false);
     }),"regional split lost its equal outlets or metered pickups");
+    // One side can keep a serial tail while the other splits again.
+    // Ask the normal branch cursor for both asymmetric choices.
+    mt19937 rng(0);
+    partial.plan(m,rng,0);
+    Trial trial;
+    partial.prepare(m,trial,1);
+    BranchDomain domain;
+    proposeBalanced(p,trial.s,supplyCuts(p,trial.s),domain);
+    set<int> expanded;
+    int steps=ir.at("optimization").at("passes");
+    for(int i=0;i<steps&&!domain.empty()&&expanded.size()<2;++i){
+        auto child=partial.withBranch(m,domain,rng);
+        if(child.supplyForks.size()!=2)continue;
+        for(auto& [_,site]:child.supplyForks)if(site.count==1)expanded.insert(site.track);
+        auto out=fixture.replay(child.decisions());
+        ensure(ranges::any_of(out.layout.at("paths"),[](const J& path){
+            return path.contains("branches")&&path.at("branches").size()==2&&
+                   ranges::all_of(path.at("branches"),[](const J& b){return b.value("balanced",false);});
+        }),"partial subtree did not deliver its declared shares");
+    }
+    ensure(expanded.size()==2,"only one child can keep a serial tail");
 }
 void branches(const J& hw){
     auto ir=smallPlant(hw);
@@ -1239,11 +1565,8 @@ void branches(const J& hw){
         grouped.width=domain.width;grouped.height=domain.height;
         auto first=*expectedSites.rbegin();
         vector<int> stations{track,track+1,track+2};
-        physical::BranchDomain::Split split{{0,{first},0,-1,stations,{track+1}}};
-        split.route.sites.front().count=2;
-        split.preferred={{first}};
-        split.locations.axis(count);
-        grouped.balanced.push_back(move(split));
+        physical::BranchDomain::Pattern split{{0,stations,{{{track,track+1}},{-1}},{track+1}},{{first}}};
+        grouped.balanced.emplace_back(std::make_shared<const physical::BranchDomain::Pattern>(move(split)),count);
         set<physical::ForkSite> reached;
         std::mt19937 rng(0);
         for(size_t test=0;test<=count;++test){
@@ -1301,6 +1624,12 @@ void branches(const J& hw){
 int main(){
     try{
         auto hw=fcc::J::parse(fcc::resource("FCC_EXAMPLE_JSON")).at("hardware");
+        contactGroups();
+        movingContacts(hw);
+        tunnelContacts(hw);
+        depositOrders();
+        groupedLoads(hw);
+        contactSupports(hw);
         partitionChoices(hw);
         independentDeliveries(hw);
         fractionalSupply(hw);

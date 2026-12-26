@@ -5,6 +5,104 @@
 #include "assessment/timing.hpp"
 
 namespace physical {
+// A saturated, priority-fed prefix is one possible regime of a common
+// belt. A station can inject C items/s, of which B are promised elsewhere.
+// For a draw x in [0,C], max(0,x-(C-B)) <= x*B/C. Filling the prefix in
+// ascending B/C minimizes this linear surrogate by pairwise exchange.
+// It does not predict the actual arbiter or rule out the shorter traversal.
+struct DepositPriority {
+    struct Station {int id;double capacity=0,reserved=0;};
+    vector<Station> stations;
+    double load=0;
+    double pressure()const{
+        double left=load,cost=0;
+        for(auto& t:stations){
+            double x=min(t.capacity,left);
+            cost+=x*(t.reserved/t.capacity);
+            left-=x;
+        }
+        return cost;
+    }
+    bool reorder(vector<int>& path){
+        if(stations.size()<2||path.size()<stations.size())return false;
+        for(size_t i=0;i<stations.size();++i)if(path[i]!=stations[i].id)return false;
+        double before=pressure();
+        ranges::stable_sort(stations,{},[](auto& t){return t.reserved/t.capacity;});
+        if(pressure()+eps>=before)return false;
+        for(size_t i=0;i<stations.size();++i)path[i]=stations[i].id;
+        return true;
+    }
+    static DepositPriority prefix(const Problem& p,const FactoryState& s,const Circuit& c){
+        DepositPriority result;
+        if(c.fluid||c.input>0||c.tracks.size()<2||p.retention.contains(c.key))return {};
+        set<int> seen;
+        for(int id:c.tracks){
+            auto& t=s.tracks[id];
+            if(t.rate()<=0)break;
+            if(t.ordered||t.intakeOrder||t.mate>=0||t.sortedStart())return {};
+            map<int,double> deposits;
+            for(auto& u:t.taps){
+                if(u.machine<0||u.amount<=0||u.buffer>=0||u.relay>=0)return {};
+                deposits[u.machine]+=u.amount;
+            }
+            Station site{id};
+            for(auto [machine,amount]:deposits){
+                // A split across stations would count the same capacity
+                // twice. Parallel arms within one station are one source.
+                if(!seen.insert(machine).second)return {};
+                auto& m=p.module(machine);
+                auto& installed=s.machines[machine];
+                double lot=0;
+                for(auto& pin:m.pins)if(pin.key==c.key&&pin.amount>0)lot+=pin.amount;
+                double rated=lot*(s.paced(machine)?installed.load:installed.capacity(m));
+                double other=lot*installed.load-amount;
+                if(rated<=0||other<-eps||other+amount>rated+eps||m.stochastic.contains(c.key))return {};
+                site.capacity+=rated;
+                site.reserved+=max(0.,other);
+                result.load+=amount;
+            }
+            result.stations.push_back(site);
+        }
+        return result;
+    }
+};
+
+// For a fixed station sequence there are at most two directions per row.
+// Adjacent endpoint distances are additive, so the best open traversal
+// through i needs only its last direction. This ignores obstacles, lane
+// loads and branches. It proposes a sibling, never rules out a direction.
+inline set<int> shortTraversal(const vector<Track>& tracks,const vector<int>& path){
+    if(path.size()<2)return {};
+    struct Label {
+        long long length=0;
+        int changes=0,prev=0;
+        auto operator<=>(const Label&)const=default;
+    };
+    vector<array<Label,2>> dp(path.size());
+    auto track=[&](size_t i)->const Track&{return tracks.at(path[i]);};
+    auto free=[&](size_t i){
+        auto& t=track(i);
+        return t.dir>=0&&!t.ordered&&t.mate<0&&!t.sortedStart()&&t.taps.size()>1;
+    };
+    dp[0][1].changes=1;
+    for(size_t i=1;i<path.size();++i){
+        auto& from=track(i-1).taps;
+        auto& to=track(i).taps;
+        for(int v=0;v<=int(free(i));++v)for(int u=0;u<=int(free(i-1));++u){
+            auto prior=dp[i-1][u];
+            auto gap=distance((u?from.front():from.back()).p,(v?to.back():to.front()).p);
+            Label next{prior.length+gap,prior.changes+v,u};
+            if(!u||next<dp[i][v])dp[i][v]=next;
+        }
+    }
+    set<int> flipped;
+    int v=free(path.size()-1)&&dp.back()[1]<dp.back()[0];
+    for(size_t i=path.size();i-->0;){
+        if(v)flipped.insert(path[i]);
+        v=dp[i][v].prev;
+    }
+    return flipped;
+}
 inline double halfSwing(const Problem& p,const FactoryState& s,int id){
     if(id<0)return 0.;
     auto& a=s.assets.at(id);
@@ -13,35 +111,49 @@ inline double halfSwing(const Problem& p,const FactoryState& s,int id){
 // The distance between paired underground endpoints belongs to this belt.
 // Splitter branches begin at their own origin on the measured trunk.
 struct BeltSpan {
-    struct Position {double seconds=0,slots=0;int tier=0;};
+    struct Position {
+        double seconds=0,slots=0;
+        int tier=0;
+        bool both=false;
+        int tile(int layers)const{return LaneUse::stock(both?2:1,layers,true);}
+    };
     map<Point,Position> positions;
     Position end;
     double speed=numeric_limits<double>::infinity();
     double slots=0;
     BeltSpan(const Problem& p,const FactoryState& s,const Circuit& c){
+        set<Point> joins;
+        for(int id:c.tracks){
+            auto& t=s.tracks.at(id);
+            if(t.mate>=0)joins.insert(t.feed+delta[t.entry]);
+        }
+        int layers=p.hw.layers(c.key);
         auto measure=[&](const vector<int>& path,Position current){
             for(size_t i=0;i<path.size();++i){
                 auto& a=s.assets.at(path[i]);
                 int tier=a.branchSide?p.hw.splitters.at(a.name):p.hw.grades.at(a.name);
-                double rate=p.hw.capacity(c.key,tier,true);
+                if(joins.contains(a.p))current.both=false;
+                double rate=p.hw.capacity(c.key,tier,current.both);
                 speed=min(speed,rate);
                 current.tier=tier;
                 positions[a.p]=current;
                 int tiles=i+1==path.size()?1:max(1,distance(a.p,s.assets.at(path[i+1]).p));
-                double carried=tiles*2.*LaneUse::positions*p.hw.layers(c.key);
+                double carried=double(tiles)*current.tile(layers);
                 current.seconds+=carried/rate;
                 current.slots+=carried;
                 slots+=carried;
             }
             return current;
         };
-        end=measure(c.path,{});
+        Position mouth;
+        mouth.both=c.input>0||c.opposedOutput||c.laneSupply;
+        end=measure(c.path,mouth);
         for(auto& b:c.branches){
             // The first leaf belt follows the second tile of the
             // splitter. Both output lanes traverse one splitter tile.
             auto start=positions.at(s.assets[b.splitter].p);
-            double carried=2.*LaneUse::positions*p.hw.layers(c.key);
-            start.seconds+=carried/p.hw.capacity(c.key,start.tier,true);
+            double carried=start.tile(layers);
+            start.seconds+=carried/p.hw.capacity(c.key,start.tier,start.both);
             start.slots+=carried;
             slots+=carried;
             measure(b.path,start);
@@ -51,54 +163,66 @@ struct BeltSpan {
     // Summing source and sink times also handles many-to-many belts.
     J describe(const Problem& p,const FactoryState& s,const Circuit& c)const{
         double time=c.output*end.seconds,flow=c.output;
-        bool shared=false;
         for(int track:c.tracks){
             auto& t=s.tracks.at(track);
-            shared|=t.mate>=0;
             for(auto& tap:t.taps){
                 double amount=s.researchRate(p,c.key,tap.machine,tap.amount);
-                time+=abs(amount)*halfSwing(p,s,tap.arm)-amount*positions.at(tap.p).seconds;
+                time+=abs(amount)*(halfSwing(p,s,tap.arm)+halfSwing(p,s,tap.relay))-amount*positions.at(tap.p).seconds;
                 if(amount<0)flow-=amount;
             }
         }
-        return {{"seconds",flow>0?max(0.,time/flow):0.},{"rate",flow},{"slots",slots/(shared?2:1)},
+        return {{"seconds",flow>0?max(0.,time/flow):0.},{"rate",flow},{"slots",slots},
                 {"input",s.inletRate(p,c)},{"output",c.output}};
     }
     DirectedSupply graph(const Problem& p,const FactoryState& s,const Circuit& c,const set<int>& readers={})const{
         DirectedSupply net;
-        map<Point,vector<const Tap*>> at;
-        set<Point> joins;
+        map<Point,vector<pair<const Tap*,bool>>> at;
         for(int id:c.tracks){
             auto& t=s.tracks.at(id);
-            if(t.mate>=0)joins.insert(t.feed+delta[t.entry]);
-            for(auto& tap:t.taps)at[tap.p].push_back(&tap);
+            for(auto& tap:t.taps)at[tap.p].emplace_back(&tap,c.input>0&&t.mate<0&&tap.amount<0);
         }
         map<int,int> splits;
         bool priority=!equalTakeoffs(p,s,c);
         auto walk=[&](const vector<int>& path,int parent){
-            bool both=c.input>0||c.opposedOutput||c.laneSupply;
+            // Prefix differences partition the actual tiles. The trunk
+            // owns the first splitter tile, its branch owns the second.
+            double assigned=parent<0?0.:positions.at(s.assets.at(net.stops[parent].asset).p).slots;
             bool overflow=false;
-            double limit=numeric_limits<double>::infinity();
-            for(int id:path){
+            auto rate=[&](int id){
+                auto& pos=positions.at(s.assets[id].p);
+                return p.hw.capacity(c.key,pos.tier,pos.both);
+            };
+            for(size_t i=0;i<path.size();++i){
+                int id=path[i];
                 auto& a=s.assets[id];
-                if(joins.contains(a.p))both=false;
                 auto& pos=positions.at(a.p);
-                auto cap=p.hw.capacity(c.key,pos.tier,both);
-                limit=min(limit,cap);
+                auto cap=rate(id);
                 auto hit=at.find(a.p);
-                if(hit==at.end()&&!a.branchSide&&!readers.contains(id)&&id!=path.front()&&id!=path.back())continue;
-                parent=net.add(parent,id,limit,pos.seconds);
+                if(hit==at.end()&&!a.branchSide&&!readers.contains(id)&&i&&i+1<path.size()){
+                    // Preserve the last minimum before reacceleration.
+                    // Otherwise the minimum on this arc is attained at
+                    // an endpoint. A local deposit never crosses a bottleneck
+                    // behind it, and a branch queues on its own actual tiles.
+                    if(cap>=net.stops[parent].service||cap>=rate(path[i+1]))continue;
+                }
+                double cut=parent<0?cap:min(cap,net.stops[parent].service);
+                parent=net.add(parent,id,cut,pos.seconds);
+                net.stops.back().service=cap;
+                int tile=pos.tile(p.hw.layers(c.key));
+                double through=pos.slots+tile;
+                net.stops.back().slots=through-assigned;
+                net.stops.back().contactSeconds=tile/cap;
+                assigned=through;
                 net.stops.back().overflow=overflow;
                 overflow=priority&&a.branchSide;
-                limit=cap;
                 if(a.branchSide)splits.emplace(id,parent);
                 if(hit==at.end())continue;
-                for(auto* t:hit->second){
+                for(auto [t,intake]:hit->second){
                     auto q=s.researchRate(p,c.key,t->machine,t->amount);
                     if(q==0)continue;
                     // The inlet and inventory outlets do not alias real machines.
                     int src=t->machine>=0?t->machine:-2-id;
-                    (q>0?net.deposits:net.draws).push_back({parent,src,t->arm,abs(q)});
+                    (q>0?net.deposits:net.draws).push_back({parent,src,t->arm,abs(q),intake,t->relay});
                 }
             }
             return parent;
@@ -117,7 +241,7 @@ struct ProductionTiming {
     fcc::assessment::timing::Plant plant;
     bool covered=true;
     map<pair<string,int>,vector<int>> pulse,levels;
-    map<int,int> debit;
+    map<int,int> debit,relays;
     set<int> readers;
     ProductionTiming(const Problem& p,const FactoryState& s){
         for(int i=0;i<int(s.machines.size());++i){
@@ -147,39 +271,78 @@ struct ProductionTiming {
             for(int arm:q.pickups)debit[arm]=group;
         }
     }
+    int inventory(const Problem& p,const FactoryState& s,const string& key,int arm,int from,int to,double rate){
+        auto& a=s.assets.at(arm);
+        int id=plant.add(key,-1,0,a.armRate(p.hw,key),0);
+        auto& stop=plant.stops[id];
+        stop.direct=true;
+        stop.put.push_back({from,rate});
+        auto& type=p.hw.at(a.name);
+        stop.take.push_back({to,rate,halfSwing(p,s,arm),a.handSize(p.hw,key),arm});
+        stop.take.back().full=type.full;
+        return id;
+    }
+    // The inner arm identifies a single physical chest across passages.
+    // Its two outer taps must compete for that inventory and that stroke.
+    int staging(const Problem& p,const FactoryState& s,const string& key,const DirectedSupply::Port& u,bool deposit){
+        auto [at,fresh]=relays.try_emplace(u.relay);
+        if(fresh){
+            int store=int(plant.stores.size());
+            plant.stores.push_back({key,double(p.buffer.slots)*p.hw.slotSizes.at(key)});
+            at->second=inventory(p,s,key,u.relay,deposit?u.source:-1,deposit?-1:u.source,0);
+            auto& link=plant.stops.at(at->second);
+            (deposit?link.take:link.put).front().store=store;
+        }
+        auto& link=plant.stops.at(at->second);
+        require(link.key==key&&(deposit?link.put:link.take).front().machine==u.source,"inconsistent staging contact");
+        link.put.front().rate+=u.rate;
+        link.take.front().rate+=u.rate;
+        return (deposit?link.take:link.put).front().store;
+    }
     void passage(const Problem& p,const FactoryState& s,const string& key,const DirectedSupply& net){
         int first=int(plant.stops.size());
         for(auto& node:net.stops){
             double delay=node.parent<0?0:node.seconds-net.stops[node.parent].seconds;
-            int id=plant.add(key,node.parent<0?-1:first+node.parent,delay,node.capacity);
+            int id=plant.add(key,node.parent<0?-1:first+node.parent,delay,node.service,node.slots);
+            plant.stops[id].layers=p.hw.layers(key);
             plant.stops[id].overflow=node.overflow;
+            // Storage is partitioned far edge to far edge. Charge every
+            // stop for the same final tile, including deposits and forks.
+            // Arrival at its near edge still triggers sensors and pickups.
+            plant.stops[id].access=node.contactSeconds;
             if(auto it=pulse.find({key,node.asset});it!=pulse.end())plant.stops[id].readers=it->second;
             if(auto it=levels.find({key,node.asset});it!=levels.end())plant.stops[id].stock=it->second;
         }
         auto contact=[&](const DirectedSupply::Port& port,bool input){
             if(port.source<0&&port.arm>=0){covered=false;return;} // storage is not free supply
-            auto& node=plant.stops.at(first+port.node);
             if(port.source>=0&&!(input?plant.tasks.at(port.source).outputs:plant.tasks.at(port.source).inputs).contains(key)){
                 covered=false;return;
             }
-            int hand=port.arm<0?1:p.hw.hand(p.hw.at(s.assets.at(port.arm).name),key);
-            auto& link=(input?node.put:node.take).emplace_back(max(-1,port.source),port.rate,halfSwing(p,s,port.arm),hand,port.arm);
+            if(port.relay>=0&&(!p.hw.slotSizes.contains(key)||p.buffer.slots<=0)){covered=false;return;}
+            int store=port.relay<0?-1:staging(p,s,key,port,input);
+            auto& node=plant.stops.at(first+port.node);
+            auto& link=(input?node.put:node.take).emplace_back(store<0?max(-1,port.source):-1,port.rate,halfSwing(p,s,port.arm),1,port.arm);
+            link.store=store;
+            if(port.arm>=0){
+                auto& asset=s.assets.at(port.arm);
+                auto& arm=p.hw.at(asset.name);
+                auto& tile=s.assets.at(net.stops.at(port.node).asset);
+                int tier=tile.branchSide?p.hw.splitters.at(tile.name):p.hw.grades.at(tile.name);
+                link.hand=asset.handSize(p.hw,key);
+                link.full=arm.full;
+                link.contact=p.hw.contact(key,tier,port.both);
+            }
             if(auto it=debit.find(port.arm);it!=debit.end())link.debit=it->second;
             if(auto it=pulse.find({key,port.arm});it!=pulse.end())link.pulse=it->second;
         };
         for(auto& u:net.deposits)contact(u,true);
         for(auto& u:net.draws)contact(u,false);
     }
-    void direct(const Problem& p,const FactoryState& s,const Shipment& flow,int arm,double swing){
+    void direct(const Problem& p,const FactoryState& s,const Shipment& flow,int arm){
         if(!plant.tasks.at(flow.from).outputs.contains(flow.key)||!plant.tasks.at(flow.to).inputs.contains(flow.key)){
             covered=false;return;
         }
-        auto& a=s.assets.at(arm);
-        int id=plant.add(flow.key,-1,0,a.armRate(p.hw));
-        auto& stop=plant.stops[id];
-        stop.direct=true;
-        stop.put.push_back({flow.from,flow.rate});
-        stop.take.push_back({flow.to,flow.rate,swing,p.hw.hand(p.hw.at(a.name),flow.key),arm});
+        inventory(p,s,flow.key,arm,flow.from,flow.to,flow.rate);
     }
 };
 
@@ -192,11 +355,12 @@ struct TransitCost {
     TransitCost(const Problem& p,const FactoryState& s):timing(p,s){}
     struct Service {double rate=0,items=0;};
     map<string,map<fcc::sharing::Claim,Service>> groups;
+    map<string,double> priorityPressure;
     double moving=0;
     map<string,DirectedSupply> supply;
     void direct(const Problem& p,const FactoryState& s,const Shipment& flow,int arm){
         double seconds=halfSwing(p,s,arm);
-        timing.direct(p,s,flow,arm,seconds);
+        timing.direct(p,s,flow,arm);
         receive(p,s,flow.key,flow.to,flow.rate,seconds);
         if(!p.feeds.contains(flow.key)||p.retention.contains(flow.key))return;
         auto& net=supply[flow.key];
@@ -219,6 +383,8 @@ struct TransitCost {
         g.rate+=rate;g.items+=items;
     }
     void measure(const Problem& p,const FactoryState& s,const Circuit& c){
+        auto order=DepositPriority::prefix(p,s,c);
+        if(order.stations.size()>1)priorityPressure[c.key]+=order.pressure();
         BeltSpan span(p,s,c);
         auto passage=span.graph(p,s,c,timing.readers);
         timing.passage(p,s,c.key,passage);
@@ -226,7 +392,7 @@ struct TransitCost {
         double level=s.inletRate(p,c),origin=0;
         for(int id:c.tracks)for(auto& t:s.tracks[id].taps){
             double q=s.researchRate(p,c.key,t.machine,t.amount);
-            double at=span.positions.at(t.p).seconds,hand=halfSwing(p,s,t.arm);
+            double at=span.positions.at(t.p).seconds,hand=halfSwing(p,s,t.arm)+halfSwing(p,s,t.relay);
             if(q>0){
                 origin=(level*origin+q*(at-hand))/(level+q);
                 level+=q;
@@ -239,6 +405,7 @@ struct TransitCost {
     }
     void report(J& metrics)const{
         auto forecast=timing.plant.forecast();
+        if(!priorityPressure.empty())forecast["deposit_pressure_per_second"]=priorityPressure;
         if(!timing.covered)forecast["complete"]=false;
         if(forecast.contains("first_seconds"))metrics["timing"]=move(forecast);
         // Express differences in branch arrival time in equivalent items.

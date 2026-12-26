@@ -336,11 +336,34 @@ return Locale.view(function(tr,lang)
         label(parent,tr("从空线启动。第 %d 秒起观察 %d 秒，分别按满供和 %.1f%% 供料估算，实际产量以游戏为准。",
           "From empty, after %d s of warm-up, observed for %d s with full and %.1f%% supply. Actual output may vary.")
           :format(t.warmup_seconds,t.window_seconds,100*t.supply_fraction),DIM,w)
+        local pair=t.nominal.adjacent
+        if pair then
+          local state={
+            balanced=tr("两段均达标，库存收支平衡。","Both windows met their targets with balanced inventory."),
+            window_shift=tr("交付跨窗，合计达标，库存收支平衡。","Deliveries crossed the window boundary. Combined targets were met with balanced inventory."),
+            below_both=tr("同一产物连续两段未达标。","The same product missed its target in both windows."),
+            unsettled=tr("尚不能确认供需稳定。","Steady flow is still uncertain.")
+          }
+          label(parent,tr("满供最低交付率 %.2f%%，连同前一段共 %d 秒为 %.2f%%。",
+            "Lowest full-supply delivery %.2f%%. Including the preceding window, over %d s it was %.2f%%.")
+            :format(100*t.nominal.minimum_fulfillment,pair.duration_seconds,100*pair.minimum_fulfillment).." "..state[pair.status],DIM,w)
+          if pair.status=="below_both" and pair.split_wait_material then
+            label(parent,{"",title("item",pair.split_wait_material),tr(
+              "　两段都出现同一库存的一个出口多取、另一个少取。少取的一侧也有机器等料。",
+              "  In both windows, one outlet drew more than planned and another drew less from the same inventory. A machine on the latter route also waited for this item.")},GOLD,w)
+          end
+        end
         for key,v in pairs(t.nominal.deliveries) do
           local partial=t.limited.deliveries[key]
           label(parent,{"",title("item",key),tr("  首件 ","  First output "),v.first_seconds and number(v.first_seconds)..tr(" 秒"," s") or "—",
             tr(" · 满供 "," · Full "),number(v.delivered_per_second),tr("/秒 · 缺料 ","/s · Limited "),number(partial.delivered_per_second),
             tr("/秒 · 成品库存变化 ","/s · Finished stock change "),number(v.unshipped_change)},BLUE,w)
+          if v.hand_change and v.window_deficit>0 then
+            label(parent,tr("本段交付 %s 件，机械臂持有量变化 %s，带上 %s，机内 %s，箱内 %s。",
+              "Delivered %s this window. Stock changes in hands %s, on belts %s, in machines %s, in chests %s.")
+              :format(number(v.window_delivered),number(v.hand_change),number(v.belt_change),
+                      number(v.machine_change),number(v.store_change)),DIM,w)
+          end
         end
         label(parent,t.recovered_by_seconds and tr("恢复满供后 %d 秒内，所有出口至少有一个共同窗口达到目标。",
           "Within %d s of restoring supply all outlets met their targets in the same window."):format(t.recovered_by_seconds)

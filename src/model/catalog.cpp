@@ -145,11 +145,15 @@ J device(const J& items,const string& name,J v){
         v["weight"]=1;
         v.erase("loader");v.erase("loader_speed");
         v.erase("splitter");
+        v.erase("splitters");
         string loader;double maximum=1.e9;int fixtureLength=0;
         for(auto& [key,p]:items.items()){
             auto type=p.value("kind","");
-            if(type=="splitter"&&!v.contains("splitter")&&p.at("size")==J{2,1}&&
-               positive(p.at("speed"))&&abs(p.at("speed").get<double>()-speed)<=1.e-6)v["splitter"]=key;
+            // Keep every permitted prototype that fits this belt interface.
+            // Current tree routing still uses the same first installation.
+            if(type=="splitter"&&p.at("size")==J{2,1}&&
+               positive(p.at("speed"))&&abs(p.at("speed").get<double>()-speed)<=1.e-6)
+                v["splitters"].push_back(key);
             if(type=="loader"&&(p.at("size")==J{1,2}||p.at("size")==J{1,1})&&
                positive(p.at("speed"))&&p.at("speed")>=speed-1.e-6){
                 double candidate=p.at("speed");
@@ -159,6 +163,7 @@ J device(const J& items,const string& name,J v){
                 }
             }
         }
+        if(v.contains("splitters"))v["splitter"]=v.at("splitters").front();
         if(!loader.empty()){v["loader"]=loader;v["loader_speed"]=maximum;}
     }else if(kind=="arm"){
         const auto& a=v.at("pickup");const auto& b=v.at("drop");

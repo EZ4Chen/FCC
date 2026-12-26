@@ -21,9 +21,9 @@ inline int trimLowerBound(Bounds fixed,const Arrangement& d,const FactoryState& 
     return fixed.area();
 }
 
-// A hard area limit is independent of the objective and the proposed
-// route. Report the lower bound even at equality for independent checks.
-inline bool overArea(int limit,const Arrangement& d,const Mapping& m,const FactoryState& s,int& lower,J& event){
+// This part of the footprint is fixed before outlet reservation. It
+// remains a lower bound when a deferred reservation is resumed.
+inline int areaLowerBound(const Arrangement& d,const Mapping& m,const FactoryState& s){
     auto fixed=rigidBounds(d,m,s);
     for(auto& c:s.circuits)if(!c.fluid){
         if(c.output&&!c.input&&!c.through&&!c.opposedOutput){
@@ -40,7 +40,13 @@ inline bool overArea(int limit,const Arrangement& d,const Mapping& m,const Facto
         if(d.grid!=GridPolicy::Cover)for(int id:c.tracks)
             for(auto& tap:s.tracks.at(id).taps)fixed.include(tap.p,1);
     }
-    lower=fixed.area();
+    return fixed.area();
+}
+
+// A hard area limit is independent of the objective and the proposed
+// route. Report the lower bound even at equality for independent checks.
+inline bool overArea(int limit,const Arrangement& d,const Mapping& m,const FactoryState& s,int& lower,J& event){
+    lower=areaLowerBound(d,m,s);
     event["area_lower_bound"]=lower;
     if(lower>limit){event["limit"]=limit;return true;}
     return false;

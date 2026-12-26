@@ -103,6 +103,86 @@ void mandatoryEndpoints(){
     if(rc!=-2||feedback.resources!=vector<int>{a,b}||feedback.claims!=vector<vector<int>>{{0,2},{1,3}})
         throw runtime_error("independent conflicts lost their participants");
 }
+void collectiveCut(){
+    for(bool vertical:{false,true}){
+        auto cell=[&](int x,int y){return a+(vertical?x*width+y:y*width+x);};
+        array<unsigned char,n> wall;
+        wall.fill(1);
+        for(int x=-5;x<=5;++x)for(int y=-1;y<=1;++y)if(x||y)wall[cell(x,y)]=0;
+        int dir=vertical?2:1,back=(dir+2)%4;
+        Request jobs[]={{cell(-5,-1),dir,cell(5,-1),dir,1,1,-1,0,0},
+                        {cell(5,0),back,cell(-5,0),back,1,1,-1,0,0},
+                        {cell(-5,1),dir,cell(5,1),dir,1,1,-1,0,0}};
+        physical::RouteFacts facts{width,wall,jobs,{},{}};
+        ChannelRules surface(1);
+        Congestion failure;
+        auto run=[&](const ChannelRules& rules){
+            int stats[4]{},ends[3]{};
+            array<Step,128> steps;
+            return routeChannels(width,n,wall.data(),nullptr,0,jobs,3,52,45,steps.data(),
+                                 int(steps.size()),ends,stats,&failure,nullptr,nullptr,nullptr,rules);
+        };
+        auto& cut=failure.cut;
+        if(run(surface)!=-2||!cut.violated()||cut.axis!=int(vertical)||cut.required!=3||cut.available!=2||
+           cut.jobs!=vector<int>{0,1,2}||failure.forcedResource>=0||failure.rounds!=1||
+           failure.workLimited||failure.roundLimited||failure.resources.empty())
+            throw runtime_error("missing collective capacity proof");
+        physical::RouteConflicts learned;
+        if(learned.remember(surface,facts,failure,false))throw runtime_error("collective cut learned as a pair");
+        RouteAccess openings{{cell(0,0)},{}};
+        if(physical::channelCut(surface,facts,&openings).violated())throw runtime_error("ignored possible passage");
+        jobs[1]={cell(-5,0),dir,cell(-2,0),dir,1,1,-1,0,0};
+        if(physical::channelCut(surface,facts).violated()||run(surface)<0)
+            throw runtime_error("changed endpoints retained old deficit");
+        jobs[1]={cell(5,0),back,cell(-5,0),back,1,2,-1,0,0};
+        ChannelRules under(2);
+        under.span[2]=under.reach=2;
+        if(physical::channelCut(under,facts).violated()||run(under)<0||cut.violated())
+            throw runtime_error("a legal underground crossing was lost");
+        jobs[1].maxLevel=1;
+        if(!physical::channelCut(under,facts).violated())throw runtime_error("unavailable grade counted");
+        wall[cell(0,0)]=0;
+        if(physical::channelCut(surface,facts).violated()||run(surface)!=33||cut.violated())
+            throw runtime_error("capacity equality was pruned");
+    }
+}
+
+void stackedCrossings(){
+    // Generate legal combinations independently: surface edges or a
+    // complete underground interval. Their mouths may be wall terminals.
+    ChannelRules rules(2);
+    rules.reach=5;rules.span={0,5,3};
+    array<unsigned char,n> wall;
+    wall.fill(1);
+    vector<Request> jobs;
+    int checked=0;
+    auto enumerate=[&](auto& self,int origin,unsigned cells,array<unsigned,3> occupied)->void{
+        if(jobs.size()>=2){
+            if(physical::channelCut(rules,{width,wall,jobs,{},{}}).violated())
+                throw runtime_error("rejected an explicit disjoint crossing witness");
+            ++checked;
+        }
+        for(int from=origin;from<7;++from)for(int to=from+1;to<=7;++to){
+            unsigned mouths=(1u<<from)|(1u<<to);
+            if(cells&mouths)continue;
+            unsigned interval=(2u<<to)-(1u<<from);
+            for(int level=0;level<=2;++level){
+                if(level?(to-from<2||to-from>rules.span[level]):to-from!=1)continue;
+                if(occupied[level]&interval)continue;
+                int tier=max(1,level);
+                jobs.push_back({a+from,1,a+to,1,tier,tier,-1,0,0});
+                auto used=occupied;
+                used[level]|=interval;
+                self(self,from+1,cells|mouths,used);
+                jobs.pop_back();
+            }
+        }
+    };
+    enumerate(enumerate,0,0,{});
+    if(!checked)throw runtime_error("no disjoint crossings checked");
+    cout<<"channel cut disjoint witnesses="<<checked<<'\n';
+}
+
 void mandatoryInterior(){
     // Two straight aisles with distinct endpoints. Their sole shared
     // surface tile is internal to both routes. Removing the other belt
@@ -383,6 +463,8 @@ int main(){
         prefixResources();
         check({a,b},0,0,0,0);
         mandatoryEndpoints();
+        collectiveCut();
+        stackedCrossings();
         mandatoryInterior();
         disconnectedProof();
         lateDetour();

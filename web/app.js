@@ -832,6 +832,25 @@ function report(){
         node('p',t.recovered_by_seconds!=null?tr('恢复满供后 ','Within ')+fmt(t.recovered_by_seconds)+
           tr(' 秒内，所有出口至少有一个共同窗口达到目标。',' s of restoring supply all outlets met their targets in the same window.'):
           tr('恢复供料后的观察期内，未见所有出口同时达标。','No window met all targets after supply was restored.'),'note'))
+      const pair=t.nominal.adjacent
+      if(pair){
+        const status={
+          balanced:tr('两段均达标，库存收支平衡。','Both windows met their targets with balanced inventory.'),
+          window_shift:tr('交付跨窗，合计达标，库存收支平衡。','Deliveries crossed the window boundary. Combined targets were met with balanced inventory.'),
+          below_both:tr('同一产物连续两段未达标。','The same product missed its target in both windows.'),
+          unsettled:tr('尚不能确认供需稳定。','Steady flow is still uncertain.')
+        }
+        nodes.push(node('p',tr('满供最低交付率 ','Lowest full-supply delivery ')+fmt(100*t.nominal.minimum_fulfillment)+
+          tr('%，连同前一段共 ','%. Including the preceding window, over ')+fmt(pair.duration_seconds)+
+          tr(' 秒为 ',' s it was ')+fmt(100*pair.minimum_fulfillment)+tr('%。','%. ')+status[pair.status],'note'))
+        if(pair.status==='below_both'&&pair.split_wait_material)nodes.push(node('p',label(pair.split_wait_material)+
+          tr('　两段都出现同一库存的一个出口多取、另一个少取。少取的一侧也有机器等料。',
+            '  In both windows, one outlet drew more than planned and another drew less from the same inventory. A machine on the latter route also waited for this item.'),'note'))
+        const short=Object.entries(t.nominal.deliveries).filter(([,v])=>v.window_deficit>0)
+        if(short.length)nodes.push(table([tr('产物','Product'),tr('本段交付','Delivered'),tr('机械臂持有量变化','In hands Δ'),
+          tr('带上变化','On belts Δ'),tr('机内变化','In machines Δ'),tr('箱内变化','In chests Δ')],short.map(([k,v])=>
+          [label(k),fmt(v.window_delivered),fmt(v.hand_change),fmt(v.belt_change),fmt(v.machine_change),fmt(v.store_change)])))
+      }
     }
   }
   if(r.simulation){

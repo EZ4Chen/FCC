@@ -268,6 +268,16 @@ void exercise(const J& hw){
         }
         check(graded.summary.at("sorting").at("filters")==2&&exits==upgraded.summary.at("quality_rates").at("part"),
               "assembler output grades must reach distinct belts at their measured rates");
+        test::rejectTransport(graded,[](auto& graph){
+            using namespace fcc::logistics;
+            for(auto& arc:graph.arcs){
+                auto& c=arc.channel;
+                if(c.resource<0||graph.resources[c.resource].function!=Function::Selector)continue;
+                check(c.lane!=Lane::Unbound,"sorting lost the collection lane");
+                c.lane=c.lane==Lane::A?Lane::B:Lane::A;
+                return;
+            }
+        });
         auto invalidMix=high;
         invalidMix["modules"][0]["ports"][1]["qualities"]["normal"]=.5;
         bool rejected=false;
@@ -428,6 +438,13 @@ void exercise(const J& hw){
         for(auto& e:result.layout.at("entities"))boxes+=e.at("name")=="wooden-chest";
         check(boxes==8&&result.layout.at("startup").empty()&&result.layout.at("ports").size()==17,
               "high-rate inputs need independent feeders and empty staging boxes");
+        test::rejectTransport(result,[](auto& graph){
+            int first=-1;
+            for(auto& n:graph.nodes)if(n.inventory>=0){
+                if(first<0)first=n.inventory;
+                else if(first!=n.inventory){n.inventory=first;return;}
+            }
+        });
     }
     {
         auto early=ir;

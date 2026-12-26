@@ -3,8 +3,11 @@
 #include <cmath>
 #include <bit>
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <optional>
 #include <queue>
+#include <set>
 
 namespace fcc::assessment::timing {
 namespace {
@@ -12,7 +15,10 @@ constexpr double inf=numeric_limits<double>::infinity(),eps=1.e-8;
 // Contact-level event model. Time advances on real releases, arrivals
 // and actuator availability. Transit occupies capacity even before the
 // packet arrives. No free inventory connects independent belt passages.
-enum Kind { Finish, Drop, Land, Control, Begin, Move };
+// Calendar order and actuator readiness use the same strict clock. A
+// redundant retry just before a real event must never advance that event.
+// Quantity, geometric and observation tolerances do not grant service.
+enum Kind { Finish, Grip, Drop, Land, Control, Begin, Move };
 struct Event {
     double at;
     Kind kind;
@@ -20,11 +26,32 @@ struct Event {
     double count=0;
     int pin=0;
     bool operator>(const Event& b)const{
-        return tie(at,kind,id,pin)>tie(b.at,b.kind,b.id,b.pin);
+        return tie(at,kind,id,pin,count)>tie(b.at,b.kind,b.id,b.pin,b.count);
+    }
+};
+// Real transfers can coincide and each must be processed. A passage
+// retry only asks the stop to reconsider its entire state. An earlier
+// notification replaces that timer: move() will arm the next one.
+struct Calendar {
+    priority_queue<Event,vector<Event>,greater<>> events;
+    set<pair<double,int>> retries;
+    void push(Event e){events.push(e);}
+    double next()const{
+        return min(events.empty()?inf:events.top().at,retries.empty()?inf:retries.begin()->first);
+    }
+    Event pop(){
+        // Transfers and control at a given instant precede all moves.
+        if(!events.empty()&&(retries.empty()||events.top().at<=retries.begin()->first)){
+            auto e=events.top();events.pop();
+            return e;
+        }
+        auto [at,id]=*retries.begin();
+        retries.erase(retries.begin());
+        return {at,Move,id};
     }
 };
 struct Bin {
-    double here=0,incoming=0,room=0,lot=0;
+    double here=0,incoming=0,booked=0,room=0,lot=0;
     double waiting=-1;
     vector<int> contacts;
 };
@@ -33,10 +60,26 @@ struct Worker {
     bool busy=false;
     double available=0;
 };
+// The hand owns the whole load between pickup and the last successful
+// placement. A blocked belt cannot take it back or start the return trip.
+struct Load {
+    double ready=0,held=0,placed=0,withdrawn=0;
+};
+struct Pickup {
+    double ready=0,began=0,goal=0,gripped=0;
+    // A hand that must fill before moving stays at this contact even
+    // across a gap in supply. Its future load is not belt inventory.
+    pair<int,int> filling{-1,-1};
+    size_t turn=0;
+    vector<pair<int,int>> contacts;
+};
 struct Passage {
-    vector<double> put,take;
+    vector<Load> put;
+    vector<int> take;
     vector<Bin*> sources,sinks;
-    double present=0,flying=0,limit=0,next=0,wake=inf;
+    // (earliest onward time, remaining quantity), oldest first.
+    deque<pair<double,double>> crossing;
+    double present=0,flying=0,reserved=0,limit=0,next=0,wake=inf,travel=0;
     size_t turn=0;
 };
 // A dense set of stop ids. Preserve the ordering of simultaneous moves,
@@ -60,26 +103,36 @@ struct Ready {
     }
 };
 struct Balance {
+    struct Update {
+        double delta=0;
+        optional<bool> high;
+    };
     double x=0;
-    int sensor=-1;
+    bool sensed=false,high=false;
+    map<double,Update> updates;
     vector<int> stops;
 };
 struct Run {
     const Plant& p;
     vector<Worker> machines;
+    vector<Bin> stores;
     vector<Passage> lines;
+    vector<Pickup> hands;
     vector<Balance> meters;
-    priority_queue<Event,vector<Event>,greater<>> pending;
+    Calendar pending;
     // Zero-delay notifications are work at the current event, not a
     // separate trip through the future-event heap for every neighbour.
     Ready ready;
+    vector<int> restarts;
     Frame frame;
     double now=0,scale=0;
-    Run(const Plant& plant):p(plant),machines(p.tasks.size()),lines(p.stops.size()),meters(p.meters.size()),ready(lines.size()){
+    Run(const Plant& plant):p(plant),machines(p.tasks.size()),stores(p.stores.size()),
+        lines(p.stops.size()),meters(p.meters.size()),ready(lines.size()){
         frame.started.resize(machines.size());
         frame.finished.resize(machines.size());
         frame.taken.resize(machines.size());
         frame.starved.resize(machines.size());
+        for(size_t i=0;i<stores.size();++i)stores[i].room=p.stores[i].room;
         for(int id=0;id<int(machines.size());++id){
             auto& m=machines[id];
             auto& t=p.tasks[id];
@@ -87,16 +140,27 @@ struct Run {
             for(auto& [k,n]:t.outputs)m.outputs[k].room=m.outputs[k].lot=n;
             pending.push({0,Begin,id});
         }
+        map<int,int> installed;
         for(int id=0;id<int(lines.size());++id){
             auto& s=p.stops[id];auto& l=lines[id];
-            l.limit=max(1.,ceil(s.transit*s.capacity-eps));
-            l.put.resize(s.put.size());l.take.resize(s.take.size());
-            for(int i:s.stock)meters[i].sensor=id;
+            l.travel=s.transit-(s.parent<0?0.:p.stops[s.parent].access);
+            if(l.travel<-eps)throw logic_error("pickup tile exceeds measured travel");
+            if(l.travel<eps)l.travel=0; // adjacent tiles after prefix subtraction
+            // A slow cell bounds throughput but cannot shrink the number
+            // of physical positions on the faster part of this passage.
+            l.limit=s.slots;
+            l.put.resize(s.put.size());
             // Bins are allocated once for the run. A physical pin never
             // changes which machine inventory it addresses.
             auto bind=[&](const Port& pin,bool input)->Bin*{
                 if(pin.debit>=0)meters[pin.debit].stops.push_back(id);
-                if(pin.machine<0)return nullptr;
+                if(pin.external())return nullptr;
+                if(pin.store>=0){
+                    if(pin.machine>=0||p.stores.at(pin.store).key!=s.key)throw logic_error("invalid staging contact");
+                    auto& bin=stores.at(pin.store);
+                    bin.contacts.push_back(id);
+                    return &bin;
+                }
                 auto& w=machines[pin.machine];auto& t=p.tasks[pin.machine];
                 auto& bin=(input?w.inputs:w.outputs).at(s.key);
                 bin.contacts.push_back(id);
@@ -110,17 +174,27 @@ struct Run {
                 return &bin;
             };
             for(auto& pin:s.put)l.sources.push_back(bind(pin,false));
-            for(auto& pin:s.take)l.sinks.push_back(bind(pin,true));
+            for(auto& pin:s.take){
+                int hand=int(hands.size());
+                if(pin.arm>=0)hand=installed.emplace(pin.arm,hand).first->second;
+                if(hand==int(hands.size()))hands.emplace_back();
+                hands[hand].contacts.emplace_back(id,int(l.take.size()));
+                l.take.push_back(hand);
+                l.sinks.push_back(bind(pin,true));
+            }
         }
     }
     void wake(int id,double at){
         if(id<0||!isfinite(at))return;
         auto& l=lines[id];
-        at=max({now,at,l.next});
-        if(at+eps<l.wake){
+        at=max(now,at);
+        // A real transfer can itself reach the scheduled retry instant.
+        // That stop is now ready. There is no second action at this time.
+        if(at<l.wake||(at==now&&at==l.wake)){
+            if(isfinite(l.wake))pending.retries.erase({l.wake,id});
             l.wake=at;
             if(at==now)ready.insert(id);
-            else pending.push({at,Move,id});
+            else pending.retries.emplace(at,id);
         }
     }
     void notify(const Bin& bin){for(int id:bin.contacts)wake(id,now);}
@@ -128,17 +202,18 @@ struct Run {
         if(scale==factor)return;
         for(int id=0;id<int(lines.size());++id){
             auto& s=p.stops[id];auto& l=lines[id];
-            for(size_t i=0;i<s.put.size();++i)if(s.put[i].machine<0){
-                double remaining=scale>0?clamp((l.put[i]-now)*s.put[i].rate*scale,0.,1.):1;
-                l.put[i]=factor>0?now+remaining/(factor*s.put[i].rate):inf;
-                wake(id,l.put[i]);
+            for(size_t i=0;i<s.put.size();++i)if(s.put[i].external()){
+                double& readyAt=l.put[i].ready;
+                double remaining=scale>0?clamp((readyAt-now)*s.put[i].rate*scale,0.,double(s.layers)):s.layers;
+                readyAt=factor>0?now+remaining/(factor*s.put[i].rate):inf;
+                wake(id,readyAt);
             }
         }
         scale=factor;
     }
     void start(int id){
         auto& m=machines[id];auto& t=p.tasks[id];
-        if(m.busy||m.available>now+eps)return;
+        if(m.busy||m.available>now)return;
         for(auto& [k,bin]:m.outputs){
             if(bin.here+bin.lot>bin.room+eps)return;
         }
@@ -172,120 +247,296 @@ struct Run {
             bin.here+=bin.lot;
             notify(bin);
         }
-        pending.push({max(now,m.available),Begin,id});
+        // A delayed clock is a future event. An immediate restart belongs
+        // to this instant, after all concurrent drops and before any move.
+        if(m.available<=now)restarts.push_back(id);
+        else pending.push({m.available,Begin,id});
+    }
+    // The arithmetic units add on the same tick. Only then does the
+    // decider apply its threshold to the sum and the stock signal.
+    Balance::Update& signal(int id,int stages){
+        double at=(ceil(now*60.-eps)+stages)/60.;
+        auto [it,fresh]=meters[id].updates.try_emplace(at);
+        if(fresh)pending.push({at,Control,id});
+        return it->second;
     }
     void pulse(const vector<int>& readers,double amount){
-        for(int g:readers)pending.push({now+2./60,Control,g,amount*p.meters[g].part});
+        for(int g:readers)signal(g,2).delta+=amount*p.meters[g].part;
     }
-    void control(int g,double change){
+    void sense(int id){
+        for(int g:p.stops[id].stock){
+            bool high=lines[id].present+lines[id].reserved>=p.meters[g].watermark;
+            if(high==meters[g].sensed)continue;
+            meters[g].sensed=high;
+            signal(g,1).high=high;
+        }
+    }
+    void control(int g){
         auto& b=meters[g];auto& m=p.meters[g];
+        auto change=b.updates.at(now);
+        b.updates.erase(now);
         bool closed=b.x<0;
-        b.x+=change;
-        if(b.x>=m.ceiling||(b.sensor>=0&&lines[b.sensor].present>=m.watermark))b.x=0;
+        b.x+=change.delta;
+        if(change.high)b.high=*change.high;
+        if(b.x>=m.ceiling||b.high)b.x=0;
         if(closed&&b.x>=0)for(int id:b.stops)wake(id,now);
     }
     double room(int id)const{
         auto& l=lines[id];
-        return max(0.,l.limit-l.present-l.flying);
+        return max(0.,l.limit-l.present-l.flying-l.reserved);
     }
     void launch(int id,double quantity,double delay){
+        // A contiguous crossing has no in-flight state or intervening
+        // decision. land() only marks the next contact ready, so a long
+        // chain remains iterative and every crossing still pulses once.
+        if(delay==0){land(id,quantity);return;}
         lines[id].flying+=quantity;
         pending.push({now+delay,Land,id,quantity});
     }
-    double take(int id,int i,double available){
+    void land(int id,double quantity){
+        auto& l=lines[id];auto& s=p.stops[id];
+        l.present+=quantity;
+        if(s.access>0)l.crossing.emplace_back(now+s.access,quantity);
+        pulse(s.readers,quantity);
+        sense(id);
+        wake(id,now);
+    }
+    double reachable(int id,int i,double available)const{
+        auto& pin=p.stops[id].take[i];auto& l=lines[id];
+        auto& hand=hands[l.take[i]];
+        if(pin.debit>=0&&meters[pin.debit].x<0)return 0;
+        if(hand.filling.first>=0)
+            return hand.filling==pair{id,i}?min(available,pin.hand-hand.goal):0.;
+        auto& bin=*l.sinks[i];
+        double space=bin.room-bin.here-bin.incoming-bin.booked;
+        if(pin.full&&space+eps<pin.hand)return 0.;
+        return min({double(pin.hand),available,space});
+    }
+    // Reserve only material already in reach. Later stacks remain on the
+    // belt and occupy their positions until the hand actually grips them.
+    // Emit a separate pickup pulse then, not one speculative aggregate.
+    void grip(int id,int i,bool delayed){
+        auto& pin=p.stops[id].take[i];
+        auto& l=lines[id];
+        auto& hand=hands[l.take[i]];
+        auto& bin=*l.sinks[i];
+        double remaining=hand.goal-hand.gripped;
+        double q=pin.contact.rate>0?min(double(pin.contact.layers),remaining):remaining;
+        if(remaining-q<eps)q=remaining;
+        if(delayed){
+            l.reserved-=q;
+            sense(id);
+            if(!l.put.empty())wake(id,now);
+            int parent=p.stops[id].parent;
+            if(parent>=0&&lines[parent].present>eps)wake(parent,now);
+        }else l.reserved+=remaining-q;
+        bin.booked-=q;
+        hand.gripped+=q;
+        bin.incoming+=q;
+        if(pin.machine>=0)frame.taken[pin.machine][p.stops[id].key]+=q;
+        pulse(pin.pulse,q);
+        if(pin.debit>=0)signal(pin.debit,2).delta-=q*p.meters[pin.debit].total;
+        if(remaining>q+eps){
+            double next=min(hand.goal,hand.gripped+pin.contact.layers);
+            pending.push({hand.began+pin.contact.wait(next),Grip,id,0,i});
+        }
+    }
+    double take(int id,int i,double available,double& retry){
         auto& s=p.stops[id];auto& pin=s.take[i];
         auto& l=lines[id];
-        if(pin.machine<0){
-            frame.delivered[s.key]+=available;
+        if(pin.external()){
+            if(!l.crossing.empty()&&l.crossing.front().first>now)return 0;
+            double q=min(double(s.layers),l.crossing.empty()?available:l.crossing.front().second);
+            frame.delivered[s.key]+=q;
             frame.first.try_emplace(s.key,now);
-            return available;
+            return q;
         }
-        if(l.take[i]>now+eps){wake(id,l.take[i]);return 0;}
-        if(pin.debit>=0&&meters[pin.debit].x<0)return 0;
-        auto& bin=*l.sinks[i];
-        double q=min({double(pin.hand),available,bin.room-bin.here-bin.incoming});
+        auto& hand=hands[l.take[i]];
+        if(hand.ready>now){retry=min(retry,hand.ready);return 0;}
+        double q=reachable(id,i,available);
         if(q<=eps)return 0;
-        bin.incoming+=q;
-        l.take[i]=now+2*pin.delay;
-        pending.push({now+pin.delay,Drop,id,q,i});
-        frame.taken[pin.machine][s.key]+=q;
-        pulse(pin.pulse,q);
-        if(pin.debit>=0)pending.push({now+2./60,Control,pin.debit,-q*p.meters[pin.debit].total});
+        // Arbitrate on the physical hand. A continually ready contact
+        // waits at most one service per other ready contact.
+        bool filling=hand.filling.first>=0;
+        if(!filling&&hand.contacts.size()>1)for(size_t n=0;n<hand.contacts.size();++n){
+            size_t at=(hand.turn+n)%hand.contacts.size();
+            auto [peer,j]=hand.contacts[at];
+            if(peer==id&&j==i){hand.turn=(at+1)%hand.contacts.size();break;}
+            auto& other=lines[peer];
+            double stock=p.stops[peer].direct?other.sources.at(0)->here:other.present;
+            if(other.next>now||reachable(peer,j,stock)<=eps)continue;
+            wake(peer,now);
+            return 0;
+        }
+        if(!filling){
+            hand.goal=hand.gripped=0;
+            l.sinks[i]->booked+=pin.full?pin.hand:q;
+        }
+        // Reset the time origin after a supply gap. Charge only the
+        // remaining clearance, never the waiting already paid.
+        hand.began=now-pin.contact.wait(hand.goal+min(q,double(pin.contact.layers)));
+        hand.goal+=q;
+        grip(id,i,false);
+        if(pin.full&&hand.goal+eps<pin.hand){
+            hand.filling={id,i};
+            hand.ready=hand.began+pin.contact.wait(min(double(pin.hand),hand.goal+pin.contact.layers));
+            return q;
+        }
+        hand.filling={-1,-1};
+        double drop=hand.began+pin.contact.wait(hand.goal)+pin.delay;
+        hand.ready=drop+pin.delay;
+        pending.push({drop,Drop,id,hand.goal,i});
+        for(auto [peer,j]:hand.contacts)if(peer!=id&&lines[peer].present>eps)wake(peer,hand.ready);
         return q;
+    }
+    void put(int id,int i){
+        auto& s=p.stops[id];auto& pin=s.put[i];
+        auto& l=lines[id];auto& load=l.put[i];
+        if(load.ready>now){
+            // An empty source notifies its contacts on the next deposit.
+            if(pin.external()||load.held>eps||l.sources[i]->here>eps)wake(id,load.ready);
+            return;
+        }
+        if(pin.external()){
+            if(scale<=0||room(id)+eps<s.layers)return;
+            frame.supplied[s.key]+=s.layers;
+            load.ready=now+s.layers/(scale*pin.rate);
+            wake(id,load.ready);
+            launch(id,s.layers,pin.delay);
+            return;
+        }
+        auto& bin=*l.sources[i];
+        bool filling=pin.full&&load.placed==0&&load.held+eps<pin.hand;
+        if(load.held>eps&&!filling){
+            double q=min(load.held,double(s.layers));
+            if(room(id)+eps<q)return;
+            // An arm reaches only the last cell, not empty space farther
+            // back along the compressed passage. A queue behind this tile
+            // must drain before a new local stack can be inserted.
+            if(s.access>0&&l.present+l.reserved+q>s.capacity*s.access+eps)return;
+            // At contiguous cells a departure can wake a blocked upstream
+            // belt at this very instant. Settle its crossing before this
+            // deposit. Parents precede children in the ready set.
+            if(s.parent>=0&&l.travel==0&&lines[s.parent].wake<=now){
+                wake(id,now);
+                return;
+            }
+            land(id,q);
+            load.held-=q;load.placed+=q;
+            if(load.held>eps){
+                double after=load.placed+min(load.held,double(s.layers));
+                load.ready=now+pin.contact.wait(after)-pin.contact.wait(load.placed);
+            }else load.ready=now+pin.delay;
+            if(load.held>eps||bin.here>eps)wake(id,load.ready);
+            return;
+        }
+        if(bin.here<=eps)return;
+        double retry=inf;
+        double q=s.direct?take(id,0,bin.here,retry):min(bin.here,pin.hand-load.held);
+        if(q<=eps){wake(id,retry);return;}
+        bin.here-=q;
+        load.withdrawn+=q;
+        pulse(pin.pulse,q);
+        if(!s.direct){
+            load.held+=q;
+            load.placed=0;
+            if(!pin.full||load.held+eps>=pin.hand){
+                load.ready=now+pin.delay;
+                wake(id,load.ready);
+            }
+        }else if(bin.here>eps)wake(id,now);
+        if(pin.store>=0)notify(bin);
+        else start(pin.machine);
     }
     void move(int id){
         auto& l=lines[id];auto& s=p.stops[id];
-        if(l.wake>now+eps)return;
+        if(l.wake>now)return;
         l.wake=inf;
-        if(l.next>now+eps){wake(id,l.next);return;}
         // Give a packet already on the belt precedence over a new deposit.
-        if(l.present>eps){
-            double q=0;
-            for(int i=0;i<int(s.take.size())&&q<=eps;++i)q=take(id,i,l.present);
-            if(q<=eps&&!s.next.empty()){
+        if(l.present>eps&&l.next>now)wake(id,l.next);
+        else if(l.present>eps){
+            double q=0,retry=inf;
+            for(int i=0;i<int(s.take.size())&&q<=eps;++i)q=take(id,i,l.present,retry);
+            if(q<=eps&&!l.crossing.empty()&&l.crossing.front().first>now){
+                wake(id,l.crossing.front().first);
+            }else if(q<=eps&&!s.next.empty()){
                 bool priority=ranges::any_of(s.next,[&](int n){return p.stops[n].overflow;});
                 for(size_t k=0;k<s.next.size();++k){
                     size_t j=(l.turn+k)%s.next.size();
                     int child=priority?s.next[s.next.size()-k-1]:s.next[j];
-                    q=min({room(child),1.,l.present});
-                    if(q<=eps)continue;
-                    launch(child,q,p.stops[child].transit);
+                    double packet=min(double(s.layers),l.crossing.empty()?l.present:l.crossing.front().second);
+                    if(room(child)+eps<packet)continue;
+                    q=packet;
+                    launch(child,q,lines[child].travel);
                     l.turn=(j+1)%s.next.size();
                     break;
                 }
             }
+            // A busy arm only needs a wake-up if the packet stayed here.
+            // After any departure the next pickup is gated by l.next,
+            // or by a new arrival if this contact has just emptied.
+            if(q<=eps)wake(id,retry);
             if(q>eps){
+                double consumed=q;
+                while(consumed>eps&&!l.crossing.empty()){
+                    auto& head=l.crossing.front().second;
+                    double n=min(head,consumed);
+                    head-=n;consumed-=n;
+                    if(head<=eps)l.crossing.pop_front();
+                }
                 l.present-=q;
-                l.next=now+min(q,1.)/s.capacity;
+                sense(id);
+                l.next=now+q/s.capacity;
                 if(s.parent>=0&&lines[s.parent].present>eps)wake(s.parent,now);
                 if(l.present>eps)wake(id,l.next);
             }
         }
-        for(int i=0;i<int(s.put.size());++i){
-            auto& pin=s.put[i];
-            if(l.put[i]>now+eps){wake(id,l.put[i]);continue;}
-            double q=min(1.,room(id));
-            if(pin.machine>=0){
-                auto& bin=*l.sources[i];
-                if(bin.here<=eps)continue;
-                q=s.direct?take(id,0,bin.here):min({bin.here,double(pin.hand),room(id)});
-                if(q<=eps)continue;
-                bin.here-=q;
-                pulse(pin.pulse,q);
-                l.put[i]=now+2*pin.delay;
-                if(bin.here>eps)wake(id,l.put[i]);
-                start(pin.machine);
-            }else{
-                if(q<=eps||scale<=0)continue;
-                frame.supplied[s.key]+=q;
-                l.put[i]=now+q/(scale*pin.rate);
-                wake(id,l.put[i]);
+        for(int i=0;i<int(s.put.size());++i)put(id,i);
+    }
+    Frame snapshot()const{
+        Frame result=frame;
+        result.withdrawn.resize(machines.size());
+        for(auto& b:meters)result.credits.push_back(b.x);
+        for(size_t id=0;id<lines.size();++id){
+            auto& l=lines[id];auto& key=p.stops[id].key;
+            result.on_belt[key]+=l.present+l.flying+l.reserved;
+            for(size_t i=0;i<l.put.size();++i){
+                result.in_hand[key]+=l.put[i].held;
+                int machine=p.stops[id].put[i].machine;
+                if(machine>=0)result.withdrawn[machine].push_back(l.put[i].withdrawn);
             }
-            if(!s.direct)launch(id,q,pin.delay);
         }
+        for(auto& m:machines){
+            for(auto& [key,bin]:m.inputs){
+                result.in_machine[key]+=bin.here;
+                result.in_hand[key]+=bin.incoming;
+            }
+            for(auto& [key,bin]:m.outputs)result.in_machine[key]+=bin.here;
+        }
+        for(size_t i=0;i<stores.size();++i){
+            auto& key=p.stores[i].key;
+            result.stored[key]+=stores[i].here;
+            result.in_hand[key]+=stores[i].incoming;
+        }
+        return result;
     }
     void handle(Event e){
         now=e.at;
         int id=e.id;
         switch(e.kind){
         case Finish:finish(id);break;
+        case Grip:grip(id,e.pin,true);break;
         case Begin:start(id);break;
-        case Move:if(lines[id].wake<=now+eps)ready.insert(id);break;
-        case Control:control(id,e.count);break;
-        case Land:{
-            auto& l=lines[id];auto& s=p.stops[id];
-            l.flying-=e.count;l.present+=e.count;
-            pulse(s.readers,e.count);
-            for(int g:s.stock)if(l.present>=p.meters[g].watermark)control(g,0);
-            wake(id,now);
-            break;
-        }
+        case Move:if(lines[id].wake<=now)ready.insert(id);break;
+        case Control:control(id);break;
+        case Land:lines[id].flying-=e.count;land(id,e.count);break;
         case Drop:{
             auto& s=p.stops[id];
             int machine=s.take[e.pin].machine;
             auto& b=*lines[id].sinks[e.pin];
             b.incoming-=e.count;b.here+=e.count;
-            start(machine);
+            if(machine<0)notify(b);
+            else start(machine);
             break;
         }
         }
@@ -295,17 +546,31 @@ struct Run {
 Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_token cancel)const{
     Run state(*this);
     Trace result;
-    for(auto [end,scale]:phases){
+    for(size_t phase=0;phase<phases.size();++phase){
+        auto [end,scale]=phases[phase];
+        // A change of supply is a common clock edge for all components.
+        // Only passive observations may absorb a rounding error. Applying
+        // that tolerance to a control edge lets a late arrival in another
+        // component move the intervention time of an unrelated inlet.
+        bool change=phase+1<phases.size()&&phases[phase+1].second!=scale;
+        double horizon=change?end:end+eps;
         state.supply(scale);
-        while(!state.ready.empty()||(!state.pending.empty()&&state.pending.top().at<=end+eps)){
-            if(!state.ready.empty()&&(state.pending.empty()||state.pending.top().at>state.now)){
+        while(!state.restarts.empty()||!state.ready.empty()||state.pending.next()<=horizon){
+            if(!state.restarts.empty()&&state.pending.next()>state.now){
+                // Starts touch only their own machine until the move phase.
+                // Independent components must pay exactly the same work
+                // whether or not their finish times happen to coincide.
+                for(int id:state.restarts)state.start(id);
+                state.restarts.clear();
+                continue;
+            }
+            if(!state.ready.empty()&&state.pending.next()>state.now){
                 state.move(state.ready.pop());
                 continue;
             }
             if(result.events>=budget){result.truncated=true;return result;}
             if(!(result.events++%4096)&&cancel.stop_requested())throw runtime_error(fcc::tr("编译已取消","Compilation cancelled"));
-            auto e=state.pending.top();state.pending.pop();
-            state.handle(e);
+            state.handle(state.pending.pop());
         }
         state.now=end;state.frame.at=end;
         for(size_t i=0;i<state.machines.size();++i)
@@ -313,7 +578,7 @@ Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_to
                 state.frame.starved[i][key]+=max(0.,end-bin.waiting);
                 bin.waiting=end;
             }
-        result.samples.push_back(state.frame);
+        result.samples.push_back(state.snapshot());
     }
     return result;
 }

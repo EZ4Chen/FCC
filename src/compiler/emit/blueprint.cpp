@@ -235,6 +235,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     string sig=signal.empty()?digest(layout.at("entities")):digest(J::array({layout.at("entities"),signal}));
     J stamp={{"sig",sig},{"area",metrics.at("area")},{"bill",metrics.at("bill")}};
     J placement={{"physical",decision}};
+    if(compiled.contains("transport"))placement["transport"]=compiled.at("transport");
     result.design={{"schema","factorycc.synthesis.v1"},{"production",source},{"placement",placement},{"options",J::object()},
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;

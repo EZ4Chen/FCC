@@ -4,6 +4,7 @@
 #include <fcc/model/geometry.hpp>
 #include <fcc/model/pipeline.hpp>
 #include <fcc/model/probability.hpp>
+#include <fcc/model/production.hpp>
 #include "quality.hpp"
 #include <thread>
 #include <format>
@@ -614,47 +615,45 @@ void validate(const J& ir){
 // physical ports but no dependency on a different recipe row.
 static J graphSize(const J& ir){
     const auto& rows=ir.at("modules");
-    map<string,vector<int>> producers;
+    const production::Graph graph(ir);
     int machines=0,area=0,groupable=0,equipment=0,towers=0,fluids=0,maxInputs=0;
-    map<string,int> consumers;
+    vector<int> consumers(graph.materials.size()),input(graph.materials.size(),-1),seen(rows.size(),-1);
+    int edges=0;
     int64_t ports=0;
     for(int i=0;i<int(rows.size());++i){
         const auto& row=rows[i];
-        int n=row.at("count"),side=row.at("size").at(0);
+        const auto& step=graph.steps[i];
+        int n=step.count,side=row.at("size").at(0);
         machines+=n;
         area+=n*side*row.at("size").at(1).get<int>();
-        ports+=int64_t(n)*(row.at("ports").size()+row.contains("fuel"));
+        ports+=int64_t(n)*int64_t(step.ports.size());
         if(n>1)++groupable;
         if(row.contains("equipment")&&!ir.at("fixed_machines").get<bool>())equipment+=int(row.at("equipment").size());
         if(row.contains("beacon")&&ir.value("optimize_beacons",true))++towers;
-        set<string> inputs;
-        if(row.contains("fuel"))inputs.insert(str(row.at("fuel").at("net")));
-        for(auto& pin:row.at("ports")){
-            auto k=str(pin.at("net"));
-            if(ir.at("nets").at(k).at("kind")=="fluid")fluids+=n;
-            if(pin.at("side")=="out")producers[k].push_back(i);
-            else inputs.insert(k);
-        }
-        for(auto& k:inputs)++consumers[k];
-        maxInputs=max(maxInputs,int(inputs.size()));
-    }
-    int edges=0;
-    vector<int> seen(rows.size(),-1);
-    for(int i=0;i<int(rows.size());++i){
-        auto consume=[&](const J& pin){
-            for(int src:producers[str(pin.at("net"))])if(src!=i&&seen[src]!=i){
+        int inputs=0;
+        for(int id:step.ports){
+            auto& pin=graph.ports[id];
+            auto& net=graph.materials[pin.material];
+            if(net.fluid)fluids+=n;
+            // Only the size metric collapses parallel inputs and self edges.
+            if(pin.source()||input[pin.material]==i)continue;
+            input[pin.material]=i;
+            ++inputs;
+            ++consumers[pin.material];
+            for(int source:net.sources){
+                int src=graph.ports[source].step;
+                if(src<0||src==i||seen[src]==i)continue;
                 seen[src]=i;
                 ++edges;
             }
-        };
-        for(auto& pin:rows[i].at("ports"))if(pin.at("side")=="in")consume(pin);
-        if(rows[i].contains("fuel"))consume(rows[i].at("fuel"));
+        }
+        maxInputs=max(maxInputs,inputs);
     }
-    auto shared=ranges::count_if(consumers,[](auto& entry){return entry.second>1;});
+    auto shared=ranges::count_if(consumers,[](int users){return users>1;});
     return {{"steps",rows.size()},{"nets",ir.at("nets").size()},{"edges",edges},
             {"freedom",{{"groupable_rows",groupable},{"beacons",towers},{"equipment",equipment}}},
             {"constraints",{{"fluid_ports",fluids},{"max_inputs",maxInputs},{"shared_inputs",shared},
-                {"return_materials",retention::circulation(ir).size()},{"fixed_edges",ir.contains("input_rules")?ir.at("input_rules").size():0},
+                {"return_materials",retention::circulation(graph).size()},{"fixed_edges",ir.contains("input_rules")?ir.at("input_rules").size():0},
                 {"signal_mode",ir.value("signals","auto")}}},
             {"machines",machines},{"machine_limit",machineLimit},{"machine_ports",ports},{"machine_area",area}};
 }

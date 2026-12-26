@@ -1,4 +1,5 @@
 #pragma once
+#include "fcc/model/rates.hpp"
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -39,14 +40,26 @@ struct CapacityFlow {
         if(amount(e)>0)return true;
         auto& a=graph[e.from][e.index];
         if(a.room<=0)return false;
-        double q=augment(a.to,e.from,0.,a.room,true);
+        double q=augment(a.to,e.from,0.,a.room,Path::Preserve);
         a.room-=q;graph[a.to][a.back].room+=q;
         return q>0;
     }
+    // Increase e and close the change through residual contacts only.
+    // Exclude e's own reverse, even for a partly used contact. Reaching
+    // a bound is intentional here: the new support can drop old contacts.
+    double pivot(Edge e,double tolerance,double limit=std::numeric_limits<double>::infinity()){
+        auto& a=graph[e.from][e.index];
+        double room=std::min(a.room,limit);
+        if(room<=tolerance)return 0;
+        double q=augment(a.to,e.from,tolerance,room,Path::Exchange,a.back);
+        a.room-=q;graph[a.to][a.back].room+=q;
+        return q;
+    }
 private:
+    enum class Path { Send, Preserve, Exchange };
     std::vector<Edge> parent;
     std::vector<int> queue;
-    double augment(int start,int end,double tolerance,double amount,bool cycle=false){
+    double augment(int start,int end,double tolerance,double amount,Path path=Path::Send,int inverse=-1){
         parent.assign(graph.size(),{-1,-1});
         queue.clear();queue.push_back(start);parent[start].from=start;
         for(size_t k=0;k<queue.size()&&parent[end].from<0;++k){
@@ -54,7 +67,8 @@ private:
             for(int i=0;i<int(graph[u].size());++i){
                 auto& a=graph[u][i];
                 if(parent[a.to].from>=0||a.room<=tolerance)continue;
-                if(cycle&&(a.to==source||a.to==sink))continue;
+                if(path!=Path::Send&&(a.to==source||a.to==sink))continue;
+                if(u==start&&i==inverse)continue;
                 parent[a.to]={u,i};queue.push_back(a.to);
             }
         }
@@ -63,7 +77,7 @@ private:
             auto [u,i]=parent[v];
             amount=std::min(amount,graph[u][i].room);
         }
-        if(cycle)amount*=.5;
+        if(path==Path::Preserve)amount*=.5;
         for(int v=end;v!=start;v=parent[v].from){
             auto [u,i]=parent[v];
             auto& a=graph[u][i];
@@ -94,11 +108,17 @@ struct TransferFlow {
         int a=pin(from,rate),b=pin(to,-rate);
         loads.push_back({flow.link(a,b,cap),&rate});
     }
-    int tap(int previous,int machine,double& rate,double cap,double segment){
-        int at=flow.node(),id=pin(machine,rate);
-        if(previous>=0)flow.link(previous,at,segment);
+    // Before a traversal is selected, each independent belt has its own
+    // balance vertex. Refinement replaces it by one vertex per prefix.
+    void attach(int at,int machine,double& rate,double cap){
+        int id=pin(machine,rate);
         auto e=rate>0?flow.link(id,at,cap):flow.link(at,id,cap);
         loads.push_back({e,&rate});
+    }
+    int tap(int previous,int machine,double& rate,double cap,double segment){
+        int at=flow.node();
+        if(previous>=0)flow.link(previous,at,segment);
+        attach(at,machine,rate,cap);
         return at;
     }
     // Commit atomically. A zero-flow station changes the discrete topology,
@@ -143,25 +163,83 @@ struct Transport : CapacityFlow {
         auto e=find(i,j);
         return e.index>=0&&open(e);
     }
+    // Margins and an EXACT positive support, not a list of allowed arcs.
+    // A feasible table with one positive witness per requested edge also
+    // has a simultaneous witness (take their mean). Without edge bounds
+    // this is precisely the union closure of the feasible supply forests.
+    // Find that point by residual cycles, without enumerating the forests.
+    // With bounds keep the saturated edges and use actual residual room.
+    bool realize(const std::vector<Edge>& taps={}){
+        double out=0,in=0;
+        for(auto& e:graph[source])out+=e.room;
+        for(auto& e:graph[sink])in+=graph[e.to][e.back].room;
+        if(!fcc::rates::atMost(std::max(out,in),solve(0.)))return false;
+        for(auto e:taps)if(!open(e))return false;
+        for(int i=0;i<rows;++i)for(int k=0;k<int(graph[i].size());++k){
+            int j=graph[i][k].to;
+            if(j>=rows&&j<source&&!open({i,k}))return false;
+        }
+        return true;
+    }
 };
 
 // A transportation relaxation for ordering proposals only. Keep the
 // original residual graph and all installed pin balances untouched.
 // Rows and columns carry gross rates. Costs are nonnegative tile lengths.
 struct DeliveryArc {int source,sink;double amount;};
-template<class Distance>
+// Starting at a balanced table, admit one preferred new contact per
+// source. The resulting sparse residual graph can close a cycle of any
+// length. Failure to find one on this graph says nothing about other arcs.
+// The sole quantity changed at each vertex is the same on both incidences.
+template<class Distance,class Allowed>
+inline std::vector<DeliveryArc> exchangeDeliveries(const std::vector<double>& supply,
+        const std::vector<double>& demand,const std::vector<DeliveryArc>& current,
+        Distance distance,double tolerance,Allowed allowed){
+    int n=int(supply.size()),m=int(demand.size());
+    if(n<2||m<2||current.empty())return {};
+    Transport t(n,m);
+    std::vector<std::vector<int>> occupied(n);
+    for(auto [i,j,q]:current){
+        if(!allowed(i,j))return {};
+        t.contact(i,j,std::min(supply[i],demand[j]),q);
+        occupied[i].push_back(j);
+    }
+    std::vector<CapacityFlow::Edge> enter;
+    std::vector<int> used(m,-1);
+    for(int i=0;i<n;++i){
+        for(int j:occupied[i])used[j]=i;
+        int best=-1,price=0;
+        for(int j=0;j<m;++j)if(used[j]!=i&&allowed(i,j)){
+            int cost=distance(i,j);
+            if(best<0||cost<price){price=cost;best=j;}
+        }
+        if(best>=0)enter.push_back(t.link(i,n+best,std::min(supply[i],demand[best])));
+    }
+    for(auto edge:enter)if(t.pivot(edge,tolerance)>0){
+        std::vector<DeliveryArc> result;
+        t.eachContact([&](int i,int j,double q){if(q>0)result.push_back({i,j,q});});
+        return result;
+    }
+    return {};
+}
+
+template<class Distance,class Allowed>
 inline std::vector<DeliveryArc> nearbyDeliveries(const std::vector<double>& supply,
-        const std::vector<double>& demand,Distance distance,double tolerance){
+        const std::vector<double>& demand,Distance distance,double tolerance,Allowed allowed,
+        std::vector<long long>* sinkPrices=nullptr){
+    if(sinkPrices)sinkPrices->clear();
     int n=int(supply.size()),m=int(demand.size());
     Transport t(n,m);
-    std::vector<int> prices;
+    std::vector<int> prices(size_t(n)*m);
     double need=0,available=0;
     for(int j=0;j<m;++j){t.demand(j,demand[j]);need+=demand[j];}
     for(int i=0;i<n;++i){
         t.supply(i,supply[i]);available+=supply[i];
-        for(int j=0;j<m;++j){
-            t.contact(i,j,std::min(supply[i],demand[j]));
-            prices.push_back(distance(i,j));
+        for(int j=0;j<m;++j)if(allowed(i,j)){
+            // The margins already limit a contact. Leave it slack when
+            // extracting dual prices for an uncapacitated relaxation.
+            t.contact(i,j,sinkPrices?supply[i]+demand[j]:std::min(supply[i],demand[j]));
+            prices[i*m+j]=distance(i,j);
         }
     }
     if(std::abs(need-available)>tolerance)return {};
@@ -203,8 +281,14 @@ inline std::vector<DeliveryArc> nearbyDeliveries(const std::vector<double>& supp
         }
         need-=amount;
     }
+    if(sinkPrices)sinkPrices->assign(potential.begin()+n,potential.begin()+n+m);
     std::vector<DeliveryArc> delivered;
     t.eachContact([&](int i,int j,double q){if(q>0.)delivered.push_back({i,j,q});});
     return delivered;
+}
+template<class Distance>
+inline std::vector<DeliveryArc> nearbyDeliveries(const std::vector<double>& supply,
+        const std::vector<double>& demand,Distance distance,double tolerance){
+    return nearbyDeliveries(supply,demand,distance,tolerance,[](int,int){return true;});
 }
 }

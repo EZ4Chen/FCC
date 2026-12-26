@@ -11,8 +11,9 @@ inline SupplyGroups membership(SupplyGroups groups){
     return groups;
 }
 template<class Rate>
-inline bool closedGroups(const SupplyGroups& groups,const std::vector<int>& ids,Rate rate,double tolerance){
-    if(groups.size()<2)return false;
+inline bool closedGroups(const SupplyGroups& groups,const std::vector<int>& ids,Rate rate,double tolerance,
+                         double outlet=0,bool variable=false){
+    if(groups.empty())return false;
     std::vector<int> used;
     for(auto& g:groups)used.insert(used.end(),g.begin(),g.end());
     std::ranges::sort(used);
@@ -24,7 +25,8 @@ inline bool closedGroups(const SupplyGroups& groups,const std::vector<int>& ids,
             double q=rate(id);
             source|=q>0;sink|=q<0;net+=q;
         }
-        if(!source||!sink||std::abs(net)>tolerance)return false;
+        if(!source||(!outlet&&!sink))return false;
+        if(!variable&&(net< -tolerance||net>outlet+tolerance))return false;
     }
     return true;
 }
@@ -33,7 +35,9 @@ inline bool closedGroups(const SupplyGroups& groups,const std::vector<int>& ids,
 // indivisible station domain. A fractional shared station joins its two
 // components. A connected support offers no independent cut.
 template<class Rate,class Distance>
-inline SupplyGroups deliveryGroups(const std::vector<int>& ids,Rate rate,Distance distance,double tolerance){
+inline SupplyGroups deliveryGroups(const std::vector<int>& ids,Rate rate,Distance distance,double tolerance,
+                                    SupplyGroups* exchange=nullptr,double outlet=0){
+    if(exchange)exchange->clear();
     std::vector<double> supply,demand;
     std::vector<int> a,b;
     for(int i=0;i<int(ids.size());++i){
@@ -41,21 +45,36 @@ inline SupplyGroups deliveryGroups(const std::vector<int>& ids,Rate rate,Distanc
         (q>0?a:b).push_back(i);
         (q>0?supply:demand).push_back(std::abs(q));
     }
-    if(a.size()<2||b.size()<2)return {};
-    auto arcs=nearbyDeliveries(supply,demand,[&](int i,int j){return distance(ids[a[i]],ids[b[j]]);},tolerance);
-    std::vector<int> parent(ids.size());
-    std::iota(parent.begin(),parent.end(),0);
-    auto root=[&](int i){
-        while(i!=parent[i])i=parent[i]=parent[parent[i]];
-        return i;
+    // One logical demand balances the table. It is not a physical join:
+    // only positive contacts with real customers connect two stations.
+    int external=int(b.size());
+    if(outlet>0){
+        double net=std::accumulate(supply.begin(),supply.end(),0.)-
+                   std::accumulate(demand.begin(),demand.end(),0.);
+        if(net<=tolerance)return {};
+        demand.push_back(net);
+    }
+    if(a.size()<2||demand.size()<2)return {};
+    auto price=[&](int i,int j){return j==external?0:distance(ids[a[i]],ids[b[j]]);};
+    auto project=[&](const std::vector<DeliveryArc>& arcs)->SupplyGroups{
+        if(arcs.empty())return {};
+        std::vector<int> parent(ids.size());
+        std::iota(parent.begin(),parent.end(),0);
+        auto root=[&](int i){
+            while(i!=parent[i])i=parent[i]=parent[parent[i]];
+            return i;
+        };
+        for(auto [i,j,q]:arcs)if(j!=external&&q>tolerance)parent[root(a[i])]=root(b[j]);
+        std::map<int,std::vector<int>> parts;
+        for(int i=0;i<int(ids.size());++i)parts[root(i)].push_back(ids[i]);
+        SupplyGroups result;
+        for(auto& [_,g]:parts)result.push_back(std::move(g));
+        if(result.size()<2||!closedGroups(result,ids,rate,tolerance,outlet))return {};
+        return result;
     };
-    for(auto [i,j,q]:arcs)if(q>tolerance)parent[root(a[i])]=root(b[j]);
-    std::map<int,std::vector<int>> parts;
-    for(int i=0;i<int(ids.size());++i)parts[root(i)].push_back(ids[i]);
-    SupplyGroups result;
-    for(auto& [_,g]:parts)result.push_back(std::move(g));
-    if(!closedGroups(result,ids,rate,tolerance))return {};
-    return result;
+    auto arcs=nearbyDeliveries(supply,demand,price,tolerance);
+    if(exchange)*exchange=project(exchangeDeliveries(supply,demand,arcs,price,tolerance,[](int,int){return true;}));
+    return project(arcs);
 }
 
 // Match whole sources to the existing delivery areas. Each equal-rate

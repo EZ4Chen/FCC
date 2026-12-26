@@ -258,8 +258,13 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
         bool common=false;
         map<int,int> leaf;
         map<int,int> branches;
-        if(!c.branches.empty())require(!c.fluid&&!c.output&&!c.laneSupply&&
-                (c.input>0||s.tracks.at(c.tracks.front()).rate()>0),"invalid supply tree");
+        if(!c.branches.empty()){
+            require(!c.fluid&&!c.opposedOutput&&!c.laneSupply&&!p.retention.contains(c.key)&&
+                    (c.input>0||s.tracks.at(c.tracks.front()).rate()>0),"invalid supply tree");
+            if(c.output>0)require(!c.input&&!c.through&&!c.path.empty()&&
+                    s.assets.at(c.path.back()).p==s.outlet(c)&&s.assets.at(c.path.back()).dir==c.inward,
+                    "delivery outlet must terminate the continuing trunk");
+        }
         size_t connected=0;
         auto visit=[&](auto& self,const vector<int>& path,int parent)->void{
             for(int i=0;i<int(path.size());++i){
@@ -813,7 +818,7 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             vector<int> pickups;
             for(int i:share.pickups){
                 auto& arm=s.assets.at(i);
-                hands+=p.hw.hand(p.hw.at(arm.name),share.key);
+                hands+=arm.handSize(p.hw,share.key);
                 pickups.push_back(first+i);
             }
             inputs["picks"].push_back({{"pickups",pickups},{"hands",hands},{"arrivals",first+share.arrivals},

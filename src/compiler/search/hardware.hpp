@@ -5,6 +5,7 @@
 #include <fcc/model/geometry.hpp>
 #include <fcc/model/pipeline.hpp>
 #include <fcc/model/retention.hpp>
+#include <fcc/model/transfer.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -76,11 +77,15 @@ struct Blocked : runtime_error {
     enum class Orders { Unspecified, FixedStations, KnownConflict, Limited } orders=Orders::Unspecified;
     vector<int> stations;
     int first=-1, count=0;
-    int release=-1; // consumer module whose direct partition cannot be built
+    int release=-1; // receiver, or the first receiver on a whole failed row
+    int directSource=-1; // known only for a particular conflicting hand
     vector<Alternative> alternatives;
     vector<int> boundaries;
     SiteChoices sites;
     double requiredRate=0,availableRate=0;
+    // A reader on the transport path and a placeable circuit device
+    // depend on different decisions, even if both report the same tile.
+    enum class ControlSite { Equipment, Path } controlSite=ControlSite::Equipment;
     vector<pair<int,int>> controlSites;
     Blocked(string reason,int g=-1,string k=""):runtime_error(reason),group(g),net(k){}
     Blocked(Conflict type,string reason,int g=-1,string k=""):Blocked(move(reason),g,move(k)){conflict=type;}
@@ -96,6 +101,7 @@ struct Hardware {
         int span;
         string splitter;
         bool open=false;
+        vector<string> distributors;
         const string& type(int kind)const{return kind?tunnel:name;}
     };
     struct Arm {
@@ -168,7 +174,9 @@ struct Hardware {
         auto it=stackCaps.find(key);
         return it==stackCaps.end()?INT_MAX:it->second;
     }
-    int hand(const Arm& a,const string& key)const{return min(a.hand,stackCap(key));}
+    int hand(const Arm& a,const string& key,int overrideCount=0)const{
+        return min(overrideCount?min(overrideCount,a.hand):a.hand,stackCap(key));
+    }
     // Without a belt assignment only the mechanical cycle bounds the hand.
     // Never use the price or the prototype name to infer a transfer rate.
     double beltRate(const Arm& a,const string& key)const{return hand(a,key)*a.swings;}
@@ -185,16 +193,12 @@ struct Hardware {
             speed=max(speed,layers(key)*a.swings);
         return speed;
     }
-    // Cycles are measured in ticks. The belt must advance between stacks.
-    // A full inlet is replenished by both lanes. A single lane has one
-    // ready stack at the tap. Inventory transfers do not pay this wait.
+    fcc::transfer::Belt contact(const string& key,int grade,bool both,double upstream=0)const{
+        return {capacity(key,grade,both)-upstream,layers(key),both};
+    }
     double movingRate(const Arm& a,const string& key,int grade,bool both,int stack=0,double upstream=0,
                       double swings=0.)const{
-        int n=min(stack?stack:a.hand,stackCap(key));
-        double stream=capacity(key,grade,both)-upstream;
-        if(stream<=0)return 0;
-        double wait=n<=layers(key)?0.:ceil(60.*(both?n:n-layers(key))/stream-1.e-9);
-        return min(stream,60.*n/(60./(swings>0?swings:a.swings)+wait));
+        return contact(key,grade,both,upstream).throughput(hand(a,key,stack),swings>0?swings:a.swings);
     }
     bool adjustable=false;
     vector<Pole> poles;
@@ -307,7 +311,9 @@ struct Hardware {
         if(data.contains("circuit_reach"))circuitReach=data.at("circuit_reach");
         for(auto& v:data.at("belts")){
             Belt a{unit(v),v.value("tunnel",""),v.value("loader",""),v.at("speed"),v.value("loader_speed",0.),v.at("span"),
-                   v.value("splitter",string{}),v.value("open_inlet",false)};
+                   v.value("splitter",string{}),v.value("open_inlet",false),v.value("splitters",vector<string>{})};
+            require(a.distributors.empty()?a.splitter.empty():a.splitter==a.distributors.front(),
+                    "splitter outside measured belt interface");
             int i=int(belts.size());
             require(a.speed>0&&a.speed>=belts.back().speed&&(a.loader.empty()||a.loaderSpeed+1e-6>=a.speed)&&
                     (a.span>=2||(a.span==0&&a.open))&&a.span<=255,"invalid belt or tunnel "+a.name);

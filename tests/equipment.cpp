@@ -29,6 +29,11 @@ void equipmentEligibility(const J& example){
     items["local-belt"]["worlds"]={{"remote",true}};
     items.at("underground-belt")["worlds"]={{"remote",true}};
     items.at("splitter")["worlds"]={{"remote",true}};
+    items["second-splitter"]=items.at("splitter");
+    place["second-splitter"]=place.at("splitter");
+    items["wide-splitter"]=items.at("splitter");
+    items["wide-splitter"]["size"]={3,1};
+    place["wide-splitter"]=place.at("splitter");
     cost.at("processes").at("craft/transport-belt")["worlds"]={{"remote",true}};
     auto plan=compiler.prepare(doc);
     auto& rejected=plan.form.at("rejected");
@@ -40,6 +45,8 @@ void equipmentEligibility(const J& example){
     auto& other=plan.form.at("device_profiles").at(0).at("options").at("belts");
     check(other[0].contains("tunnel")&&other[0].contains("splitter")&&other.size()==belts.size()+2,
           "changing planets did not restore eligible devices");
+    check(!belts[0].contains("splitters")&&other[0].at("splitters")==J::array({"second-splitter","splitter"})&&
+          other[0].at("splitter")==other[0].at("splitters").front(),"lost eligible splitter identities or changed the selected one");
     check(plan.form.at("device_profiles").at(0).at("defaults").at("belts").size()==other.size()-1,
           "default belts selected the same underground layer twice");
     const auto profile=catalog.resolve(plan.source,plan.form.at("options"));

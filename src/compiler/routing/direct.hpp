@@ -76,7 +76,7 @@ struct DirectSites {
         return nullptr;
     }
     optional<vector<Shipment>> project(const HandComponent& group,const map<int,Point>& placed,
-                                       const set<Handoff>& mixed={},SiteDomain* sites=nullptr)const{
+                                       const HandPorts& ports={},SiteDomain* sites=nullptr)const{
         // Ignore unresolved neighbours and competing claims on a base
         // until matching. Failure of this relaxation proves a cut only
         // for the selected contacts and these relative coordinates.
@@ -86,7 +86,8 @@ struct DirectSites {
             auto free=f;free.rate=0;
             double maximum=0;
             vector<double> caps;
-            bool choose=sites&&mixed.contains({f.key,f.from,f.to});
+            bool choose=sites&&ports.contains(f.key)&&
+                (ports.at(f.key).at({f.from,true}).belt||ports.at(f.key).at({f.to,false}).belt);
             for(auto& v:options(p.module(f.from).size,p.module(f.to).size,d,free)){
                 auto q=origin+v.asset.p;
                 if(ranges::any_of(placed,[&](auto& item){
@@ -109,7 +110,7 @@ struct DirectSites {
                 maximum=accumulate(caps.begin(),caps.begin()+n,0.);
             }
             return maximum;
-        },mixed);
+        },ports);
     }
     // Choose the capacity profile of k distinct bases, not their locations.
     // With k fixed, the i-th largest capacity of any feasible k-subset
@@ -261,7 +262,7 @@ struct DirectSites {
     // measured pickup/drop displacements of all its placed neighbours.
     // Site ranks are conditional on earlier vertices, so a failed partial
     // embedding can expose a different position for any earlier vertex.
-    map<int,Point> embed(const HandComponent& group,SiteDomain& sites,const set<Handoff>& mixed={})const{
+    map<int,Point> embed(const HandComponent& group,SiteDomain& sites,const HandPorts& ports={})const{
         map<int,Point> placed{{group.devices.front(),{}}};
         using Links=vector<const Shipment*>;
         map<int,Links> incident;
@@ -315,7 +316,7 @@ struct DirectSites {
             auto positions=domain(id,links);
             auto viable=[&](const auto& candidate){
                 placed.emplace(id,candidate.second);
-                if(!project(group,placed,mixed)){
+                if(!project(group,placed,ports)){
                     placed.erase(id);
                     return false;
                 }
@@ -329,7 +330,7 @@ struct DirectSites {
                     if(fixed.size()<2)return true;
                     return ranges::any_of(domain(v,fixed),[&](const auto& pt){
                         placed.emplace(v,pt.second);
-                        bool ok=project(group,placed,mixed).has_value();
+                        bool ok=project(group,placed,ports).has_value();
                         placed.erase(v);
                         return ok;
                     });

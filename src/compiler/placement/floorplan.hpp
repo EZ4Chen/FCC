@@ -1,15 +1,8 @@
 #pragma once
 #include "search/permutation.hpp"
-#include "placement/mapping.hpp"
-#include "routing/supply_order.hpp"
+#include "placement/layout.hpp"
 
 namespace physical {
-
-struct Floorplan {
-    int width=0,height=0;
-    vector<Pose> poses;
-    int area()const{return width*height;}
-};
 
 // Open a continuous service aisle along a group of independent supply
 // belts. The two sides move as rigid sets, preserving their clearances.
@@ -76,9 +69,7 @@ class Floorplanner {
     struct Link {vector<int> terminals; int edge;};
     struct Pair {int a,b,x,y;};
     vector<Link> nets;
-    struct Pin {int bank;array<Point,4> offset;};
-    struct Service {vector<Pin> pins;int weight;};
-    vector<Service> deliveries;
+    const DeliverySpace& deliveries;
     vector<Pair> pairs;
     vector<pair<int,int>> linear;
     int eastWeight=0;
@@ -138,14 +129,11 @@ class Floorplanner {
             if(net.edge&8)r=width;
             wire+=(r-l+b-t)*(net.terminals.size()>3?3:2);
         }
-        for(auto& net:deliveries){
-            int l=INT_MAX,r=INT_MIN,t=INT_MAX,b=INT_MIN;
-            for(auto& pin:net.pins){
-                auto [x,y]=centers[pin.bank]+pin.offset[s.turn[pin.bank]];
-                l=min(l,x);r=max(r,x);t=min(t,y);b=max(b,y);
-            }
-            wire+=(r-l+b-t)*net.weight;
-        }
+        wire+=deliveries.evaluate([&](const DeliverySpace::Pin& pin){
+            int i=pin.bank,turn=s.turn[i];
+            auto size=boxes[i][turn&1];
+            return centers[i]-Point{size.x/2,size.y/2}+clearance[i][turn]+pin.offset[turn];
+        });
         // Score the actual two faces of each independently movable
         // junction. The shorter assignment is also the one used at bind.
         auto placed=[&](int i,Point q){
@@ -232,9 +220,8 @@ public:
         }
         return clamp(int(ceil(demand/sqrt(double(m.banks.size()))))-1,0,rules.reach);
     }
-    explicit Floorplanner(const Mapping& mapping,int gap=0,const InternalStations& internal={},bool byDelivery=false,
-                          bool priceTaps=false):
-        m(mapping),count(int(mapping.banks.size())),
+    Floorplanner(const Mapping& mapping,int gap,const DeliverySpace& spaceOfDeliveries,bool byDelivery,bool priceTaps):
+        m(mapping),deliveries(spaceOfDeliveries),count(int(mapping.banks.size())),
         xy(count),wh(count),latest(count),front(count),target(0),ratio(1.){
         vector<int> coefficient(count);
         centers.resize(count);
@@ -265,7 +252,6 @@ public:
         }
         map<string,set<int>> adj;
         map<pair<string,fcc::sharing::Claim>,set<int>> services;
-        vector<pair<int,const Track*>> stations;
         map<pair<string,int>,set<int>> withdrawals;
         map<string,int> inlets,outlets;
         set<string> fluids;
@@ -282,9 +268,9 @@ public:
             }
         }
         for(int i=0;i<count;i++)for(auto& t:m.banks[i].tracks){
-            if(!internal.empty())stations.emplace_back(i,&t);
-            if(!internal.contains(t.key))adj[t.key].insert(i);
-            if(byDelivery&&t.dir>=0&&m.p.feeds.contains(t.key)&&!internal.contains(t.key)){
+            if(!deliveries.supports.contains(t.key))adj[t.key].insert(i);
+            else if(priceTaps)oriented[i]=true;
+            if(byDelivery&&t.dir>=0&&m.p.feeds.contains(t.key)&&!deliveries.supports.contains(t.key)){
                 auto& users=m.p.feeds.at(t.key);
                 for(auto& u:t.taps)if(u.amount<0&&u.machine>=0){
                     auto it=users.find(m.p.owner.at(u.machine));
@@ -296,34 +282,6 @@ public:
             if(t.dir<0)fluids.insert(t.key);
             else if(t.separateInlet&&t.rate()<0)++inlets[t.key];
             else if(t.separateOutlet)++outlets[t.key];
-        }
-        // A separated delivery spans its own taps, not bank centers. Use
-        // the very same rotation and padding as materialize() and bind().
-        // Cache the offsets so the inner loop only translates the pins.
-        for(auto& [_,groups]:internal)for(auto& group:groups){
-            set<int> banks;
-            Service net;
-            for(int id:group){
-                auto [i,track]=stations.at(id);
-                banks.insert(i);
-                if(!priceTaps)continue;
-                for(auto& tap:track->taps){
-                    Pin pin{i,{}};
-                    for(int r=0;r<4;++r){
-                        auto size=boxes[i][r&1];
-                        Pose pose{clearance[i][r],r,{}};
-                        pin.offset[r]=m.banks[i].position(pose,tap.p)-Point{size.x/2,size.y/2};
-                    }
-                    net.pins.push_back(pin);
-                }
-            }
-            if(banks.size()>1&&net.pins.empty()){
-                nets.push_back({{banks.begin(),banks.end()},0});
-            }else if(banks.size()>1){
-                for(int i:banks)oriented[i]=true;
-                net.weight=banks.size()>3?3:2;
-                deliveries.push_back(move(net));
-            }
         }
         // A narrow envelope around the common trunk can still hide
         // long detours inside each delivery. Charge each distinct

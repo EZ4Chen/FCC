@@ -367,6 +367,76 @@ struct Maze {
     }
 };
 
+// Necessary capacity on a fixed routing board. These are physical legs,
+// after any shared trunks, side loading, handoffs and takeoffs were bound.
+// Opposite directions also contend for the same slots. Count one crossing
+// per separated request, even if the actual path has to cross repeatedly.
+ChannelCut physical::channelCut(const ChannelRules& rules,const RouteFacts& facts,const RouteAccess* access){
+    ChannelCut best;
+    int w=facts.width,n=int(facts.wall.size());
+    if(facts.jobs.size()<2||w<=0||!n||n%w)return best;
+    auto wall=facts.fixed();
+    // Any terminal may be an outlet even on a blocked cell. Give every
+    // request every optional opening and every grade allowed by any job.
+    if(access)for(int p:access->passages)wall[p]=0;
+    vector<int> eligible(rules.layers+2),spans;
+    for(auto& t:facts.jobs){
+        wall[t.a]=wall[t.b]=0;
+        int first=max(1,t.minLevel),last=min(t.maxLevel,rules.layers);
+        if(first<=last){++eligible[first];--eligible[last+1];}
+    }
+    for(int level=1,users=0;level<=rules.layers;++level){
+        users+=eligible[level];
+        int reach=min(rules.span[level],rules.reach);
+        if(users&&reach>=2)spans.push_back(reach);
+    }
+    ranges::sort(spans);
+    int reach=spans.empty()?1:spans.back();
+    auto at=[&](int axis,int cell){return axis?cell/w:cell%w;};
+    for(int axis:{0,1}){
+        int length=axis?n/w:w,lines=n/length;
+        vector<int> demand(length),capacity(length),open;
+        for(auto& job:facts.jobs){
+            int a=at(axis,job.a),b=at(axis,job.b);
+            ++demand[min(a,b)];--demand[max(a,b)];
+        }
+        int peak=0;
+        for(int k=0,load=0;k<length;++k){
+            load+=demand[k];demand[k]=load;peak=max(peak,load);
+        }
+        // Single-leg reachability already has its own certificate.
+        if(peak<2)continue;
+        for(int line=0;line<lines;++line){
+            open.clear();
+            for(int k=0;k<length;++k)if(!wall[axis?k*w+line:line*w+k])open.push_back(k);
+            // In a gap [a,b), the nearest possible mouths are a and b.
+            // A surface crossing needs adjacent cells. Each buried grade
+            // uses a distinct axis layer over the entire interval. Ignore
+            // its other locks, heading and cost: this is an upper bound.
+            for(int i=1,first=0,end=0;i<int(open.size());++i){
+                int a=open[i-1],b=open[i],gap=b-a;
+                if(gap>reach)continue;
+                int slots=(gap==1)+int(spans.end()-lower_bound(spans.begin(),spans.end(),gap));
+                // One distinct surface tile on EACH side is needed even
+                // for a tunnel. Allow every possible mouth in reach.
+                while(open[first]<b-reach)++first;
+                while(end<int(open.size())&&open[end]-a<=reach)++end;
+                slots=min({slots,i-first,end-i});
+                capacity[a]+=slots;capacity[b]-=slots;
+            }
+        }
+        for(int k=0,supply=0;k<length-1;++k){
+            supply+=capacity[k];
+            if(demand[k]-supply>best.required-best.available)best={axis,k,demand[k],supply,{}};
+        }
+    }
+    if(best.violated())for(int j=0;j<int(facts.jobs.size());++j){
+        auto& t=facts.jobs[j];
+        if((at(best.axis,t.a)<=best.seam)!=(at(best.axis,t.b)<=best.seam))best.jobs.push_back(j);
+    }
+    return best;
+}
+
 // A proof concerns this installation only. Remove every movable path,
 // retain immutable walls, locks and terminal claims. Reverse reachability
 // even permits self-intersections and free underground layers. If two jobs
@@ -1007,6 +1077,17 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
             if(detailed&&grid.spent()>=grid.allowance){
                 if(feedback)feedback->workLimited=true;
                 return -2;
+            }
+            // Let the first sweep supply actual congestion for repair. Do
+            // not confuse that measurement with the static capacity proof.
+            if(!epoch&&count>1){
+                physical::RouteFacts facts{w,{wall,size_t(n)},{jobs,size_t(count)},{locks,size_t(m)},
+                    crossings?span<const Crossing>(*crossings):span<const Crossing>{}};
+                auto cut=physical::channelCut(rules,facts,access);
+                if(cut.violated()){
+                    if(feedback)feedback->cut=move(cut);
+                    return -2;
+                }
             }
             int patience=detailed?(near?66:2*cycle):grid.refine>=4?30:grid.compact?18:10;
             if(feedback&&(stall>=patience||unchanged>=(near?2:1)*cycle))feedback->stalled=true;

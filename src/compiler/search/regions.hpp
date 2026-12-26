@@ -252,6 +252,9 @@ struct StationMove {
     BoundaryState state;
     vector<StationEdit> edits;
     bool reallocates()const{return edits.front().circuit<0;}
+    bool regrouped()const{
+        return ranges::any_of(edits,[](auto& e){return !e.order.groups.empty();});
+    }
     bool changesConnection()const{
         // Reversing one endpoint of a multi-stop connection moves that
         // connection even when the ordered station IDs stay the same.
@@ -262,9 +265,16 @@ struct StationMove {
         next.routeLeg.reset();
         next.supplyForks.clear();
         if(reallocates()){
-            auto& e=edits.front();
-            if(e.order.groups.empty())next.external[e.key]=e.order.tracks;
-            else next.internal[e.key]=e.order.groups;
+            for(auto& e:edits){
+                require(e.circuit<0,"station order belongs to an earlier allocation");
+                if(e.order.groups.empty()){
+                    next.internal.erase(e.key);
+                    next.external[e.key]=e.order.tracks;
+                }else{
+                    next.external.erase(e.key);
+                    next.internal[e.key]=e.order.groups;
+                }
+            }
             return next;
         }
         // Disjoint circuits in the same allocation share one immutable
@@ -274,22 +284,20 @@ struct StationMove {
             next.chains.at(e.circuit)=e.order.tracks;
             for(int id:e.order.tracks)reverse.emplace(id,e.order.reversed.contains(id));
         }
-        for(int i=0,id=0;i<int(m.banks.size());++i){
-            auto& reversed=next.floor.poses[i].reverse;
-            for(int j=0;j<int(m.banks[i].tracks.size());++j,++id){
-                auto it=reverse.find(id);
-                if(it==reverse.end())continue;
-                if(it->second)reversed.insert(j);
-                else reversed.erase(j);
-            }
-        }
+        next.orient(m,[&](int id,set<int>& reversed,int j){
+            auto it=reverse.find(id);
+            if(it==reverse.end())return;
+            if(it->second)reversed.insert(j);
+            else reversed.erase(j);
+        });
         return next;
     }
 };
 
-// A cut changes circuit membership. Select cuts in increasing material
-// order, then generate the order product on the actual new allocation.
-// Never apply an old circuit number across a cut or another mapping.
+// One product for material allocations and another for the orders of
+// the installed circuits. A joint allocation must be reachable even if
+// neither one-material prefix can be installed. Only the new binding
+// knows the circuit numbers on which to open the next order product.
 struct StationSearch {
     struct Axis {
         string key;
@@ -299,7 +307,9 @@ struct StationSearch {
         set<pair<vector<int>,set<int>>> known;
         optional<OrderCursor> orders;
         optional<CutCursor> cuts;
-        bool open()const{return (orders&&!orders->done)||(cuts&&!cuts->done);}
+        optional<StationPartitions> partitions;
+        bool groupTurn=false;
+        bool open()const{return (orders&&!orders->done)||(cuts&&!cuts->done)||(partitions&&!partitions->done);}
         void add(SupplyOrder order){
             if(known.emplace(order.tracks,order.reversed).second)values.push_back(move(order));
         }
@@ -307,15 +317,24 @@ struct StationSearch {
             while(values.size()<index&&open()&&work){
                 if(orders){
                     if(auto v=orders->next(work))add(move(*v));
-                }else if(auto v=cuts->next(work))add({0,move(*v)});
+                }else if(cuts&&!cuts->done&&(!partitions||partitions->done||!groupTurn)){
+                    groupTurn=true;
+                    if(auto v=cuts->next(work))add({0,move(*v)});
+                }else{
+                    groupTurn=false;
+                    if(auto v=partitions->next(work))values.push_back({0,{},{},move(*v)});
+                }
             }
             return values.size()>=index;
         }
     };
     shared_ptr<const BoundaryContext> base;
     vector<Axis> axes;
+    size_t cutCount=0;
+    set<string> allocations;
     Combinations search;
     Combinations::Values last;
+    optional<size_t> resume;
     bool directed=false;
     // Only within the parent that produced these station choices. Rebuild
     // current claims before applying a clause; a cell alone proves nothing.
@@ -323,7 +342,8 @@ struct StationSearch {
     optional<StationMove> ready;
     size_t proposals=0;
     StationSearch(const Mapping& m,shared_ptr<const BoundaryContext> context,SupplyChoices choices,
-                  const set<int>& affected,const string& failed):base(move(context)){
+                  const set<int>& affected,const string& failed,const set<string>& covered={}):
+        base(move(context)),allocations(covered){
         auto& parent=base->parent;
         vector<int> bank,chain;
         vector<const string*> keys;
@@ -337,20 +357,32 @@ struct StationSearch {
                 owners[track.key].insert(i);
             }
         }
-        auto later=[&](const string& key){
-            return (parent.external.empty()||key>parent.external.rbegin()->first)&&
-                   (parent.internal.empty()||key>parent.internal.rbegin()->first);
-        };
+        // Only a live parent product can own these alternatives. A support
+        // selected by placement is still open. An early bind failure may
+        // expose additional material axes when another choice is tried.
         for(auto& [key,cuts]:choices.external){
-            if(!later(key))continue;
             if(cuts.empty()&&!choices.cuts.contains(key))continue;
+            if(!allocations.insert(key).second)continue;
             auto& a=axes.emplace_back(key,-1,owners.at(key));
+            if(auto pos=parent.external.find(key);pos!=parent.external.end())a.known.emplace(pos->second,set<int>{});
             for(auto& cut:cuts)a.add({0,move(cut)});
             if(auto it=choices.cuts.find(key);it!=choices.cuts.end())a.cuts=move(it->second);
         }
-        for(auto& [key,values]:choices.internal)if(later(key)&&!values.empty())
-            axes.emplace_back(key,-1,owners.at(key)).values=move(values);
-        auto cutCount=axes.size();
+        for(auto& [key,values]:choices.internal){
+            auto it=choices.partitions.find(key);
+            if(values.empty()&&it==choices.partitions.end())continue;
+            if(covered.contains(key))continue;
+            // A whole external cut and a residual partition are alternatives
+            // on the same material, never two simultaneous assignments.
+            auto& a=allocations.insert(key).second?axes.emplace_back(key,-1,owners.at(key)):
+                *ranges::find(axes,key,&Axis::key);
+            for(auto& v:values)a.values.push_back(move(v));
+            if(it!=choices.partitions.end()){
+                a.partitions=move(it->second);
+                for(auto& known:a.values)if(!known.groups.empty())a.partitions->skip.insert(known.groups);
+            }
+        }
+        cutCount=axes.size();
         chain.resize(bank.size(),-1);
         for(int i=0;i<int(parent.chains.size());++i)for(int id:parent.chains[i])chain.at(id)=i;
         map<int,size_t> byCircuit;
@@ -391,16 +423,46 @@ struct StationSearch {
     }
     bool advance(size_t& work){
         if(ready)return true;
-        // The page allowance pays for new cursor steps. A materialized
-        // alternative is still available when another cursor uses it up.
+        set<size_t> paused;
+        // A prefix which has not produced a witness is still open. Rotate
+        // unfinished cursors even across one-credit pages. Loaded values
+        // and a proof that a cursor ended never require another credit.
+        auto known=[&](const Combinations::Step& step){
+            auto [i,k]=step.values.back();
+            return k<=axes[i].values.size()||!axes[i].open();
+        };
         while(!search.pending.empty()){
             auto pos=search.next();
+            if((resume||!work)&&!known(*pos)){
+                pos=search.pending.end();
+                size_t distance=axes.size();
+                for(auto it=search.pending.begin();it!=search.pending.end();++it){
+                    if(known(*it)){pos=it;break;}
+                    size_t j=it->values.back().first;
+                    if(!work||paused.contains(j))continue;
+                    size_t offset=(j+axes.size()-*resume)%axes.size();
+                    if(offset<distance){distance=offset;pos=it;}
+                }
+                if(pos==search.pending.end())return false;
+            }
             auto [i,index]=pos->values.back();
             auto& a=axes[i];
             size_t before=a.values.size();
-            if(!a.load(index,work)){
-                if(a.open())return false;
+            size_t allowance=work&&(a.partitions||axes.size()>1)?max<size_t>(1,work/(axes.size()+1)):work;
+            auto left=allowance;
+            bool loaded=a.load(index,left);
+            work-=allowance-left;
+            if(!loaded&&a.open()){
+                paused.insert(i);
+                resume=(i+1)%axes.size();
+                continue;
+            }
+            if(allowance!=left)resume.reset();
+            bool preferred=search.preferred&&pos==search.next();
+            auto suspended=preferred?nullopt:move(search.preferred);
+            if(!loaded){
                 search.expand(pos,false,false,false);
+                if(suspended)search.preferred=move(suspended);
                 continue;
             }
             proposals+=a.values.size()-before;
@@ -413,8 +475,9 @@ struct StationSearch {
             }
             ready.emplace(BoundaryState{base,move(banks)},move(edits));
             last=pos->values;
-            directed=search.preferred.has_value();
-            search.expand(pos,true,index<a.values.size()||a.open(),a.circuit>=0);
+            directed=preferred;
+            search.expand(pos,true,index<a.values.size()||a.open(),true,i<cutCount?cutCount:axes.size());
+            if(suspended)search.preferred=move(suspended);
             return true;
         }
         return false;
@@ -430,19 +493,40 @@ struct StationSearch {
     }
 };
 
+// Intent on one moved installation. There are no rates, fixed paths or
+// splitter coordinates here. Planning at the new poses supplies those.
+struct Reconnection {
+    set<string> keys;
+    InternalStations groups;
+    set<string> branches;
+    map<string,double> transportLower;
+    bool revisit=false;
+};
 struct RegionMove {
     BoundaryState state;
     Point step;
     int relief=0;
     bool displaces=false;
     map<int,Pose> targets;
+    optional<Reconnection> reconnect;
     auto rank()const{return tuple{relief<=0,displaces,-relief,state.section.crossing.size(),state.section.banks.size()};}
+    Pose at(int i)const{
+        auto pose=state.context->parent.floor.poses.at(i);
+        if(!state.section.banks.contains(i))return pose;
+        if(!targets.empty())return targets.at(i);
+        pose.pos=pose.pos+step;
+        return pose;
+    }
     Arrangement apply()const{
         auto next=state.context->parent;
-        for(int i:state.section.banks){
-            auto& pose=next.floor.poses.at(i);
-            if(targets.empty())pose.pos=pose.pos+step;
-            else pose=targets.at(i);
+        for(int i:state.section.banks)next.floor.poses.at(i)=at(i);
+        if(reconnect){
+            for(auto& key:reconnect->keys){
+                next.internal.erase(key);
+                next.external.erase(key);
+            }
+            next.internal.insert(reconnect->groups.begin(),reconnect->groups.end());
+            next.clearTraversal();
         }
         return next;
     }
@@ -515,7 +599,7 @@ struct MotionDomain {
         for(auto& axis:axes)walk.axis(int(axis.edits.size()),axis.radius);
     }
     bool done()const{return walk.done();}
-    optional<RegionMove> take(const Mapping& m,size_t& work){
+    optional<RegionMove> take(const Mapping& m,size_t& work,bool includeRigid=false){
         if(!work||done())return {};
         auto& f=base->parent.floor;
         if(!fixed){
@@ -569,7 +653,7 @@ struct MotionDomain {
         };
         while(walk.next(fixed->owners,visit,work,ring)){
             bool extended=ranges::any_of(walk.path,[&](auto v){return v.second>=walk.sizes[v.first];});
-            bool local=localized||m.banks.size()==1;
+            bool local=includeRigid||localized||m.banks.size()==1;
             if(!extended&&!local&&walk.path.size()<2)continue;
             map<int,Pose> moved;
             set<int> ids;
@@ -617,12 +701,97 @@ struct PoleDomain {
         return plan;
     }
 };
+// One axis per requested material, all relative to the same prepared
+// parent. Cache only visited choices. A collision is decided on the whole
+// installation by reserveBranches, never by routing a single axis first.
+struct BranchProduct {
+    struct Edit {
+        SupplyBranches sites;
+        map<int,vector<int>> traversal;
+        set<int> flips;
+    };
+    struct Axis {
+        BranchDomain domain;
+        vector<Edit> visited;
+        bool read(size_t rank,const vector<vector<int>>& parent,mt19937& rng){
+            if(rank<visited.size())return true;
+            require(rank==visited.size(),"skipped branch choice");
+            if(domain.empty())return false;
+            auto chains=parent;
+            Edit next;
+            next.sites=domain.take(chains,rng,next.flips);
+            if(next.sites.empty())return false;
+            for(int i=0;i<int(chains.size());++i)
+                if(chains[i]!=parent[i])next.traversal.emplace(i,move(chains[i]));
+            visited.push_back(move(next));
+            return true;
+        }
+    };
+    vector<Axis> axes;
+    Combinations pending;
+    bool first=true;
+    static BranchProduct propose(const Problem& p,const FactoryState& s,int offset,bool bus,
+                                 const set<string>& keys){
+        BranchProduct out;
+        if(keys.size()<2){
+            out.axes.push_back({proposeBranches(p,s,offset,bus,keys.empty()?string{}:*keys.begin())});
+            return out;
+        }
+        auto cuts=supplyCuts(p,s);
+        for(auto& key:keys){
+            // A second tree can free a serial outlet. Its old exit cannot
+            // be a mandatory reservation in this tree's proposal board.
+            set<int> reopened;
+            for(auto& cut:cuts){
+                auto& other=s.circuits[cut.circuit].key;
+                if(other!=key&&keys.contains(other))reopened.insert(cut.track);
+            }
+            auto domain=proposeBranches(p,s,offset,bus,key,reopened);
+            if(domain.empty())return {};
+            out.axes.push_back({move(domain)});
+            out.pending.addAxis();
+        }
+        return out;
+    }
+    bool empty()const{
+        if(axes.empty())return true;
+        if(axes.size()==1)return axes.front().domain.empty();
+        return !first&&pending.pending.empty();
+    }
+    SupplyBranches take(vector<vector<int>>& chains,mt19937& rng,set<int>& flipped){
+        if(axes.size()==1)return axes.front().domain.take(chains,rng,flipped);
+        vector<size_t> picks(axes.size());
+        if(exchange(first,false)){
+            for(auto& axis:axes)if(!axis.read(0,chains,rng)){
+                pending.pending.clear();
+                return {};
+            }
+        }else{
+            auto step=pending.next();
+            for(auto [i,k]:step->values)picks[i]=k;
+            auto [i,k]=step->values.back();
+            auto& axis=axes[i];
+            bool present=axis.read(k,chains,rng);
+            pending.expand(step,present,k+1<axis.visited.size()||!axis.domain.empty(),true);
+            if(!present)return {};
+        }
+        SupplyBranches result;
+        for(size_t i=0;i<axes.size();++i){
+            auto& edit=axes[i].visited.at(picks[i]);
+            for(auto& [ci,order]:edit.traversal)chains.at(ci)=order;
+            flipped.insert(edit.flips.begin(),edit.flips.end());
+            result.insert(edit.sites.begin(),edit.sites.end());
+        }
+        return result;
+    }
+};
 struct SupplyDomain {
     Arrangement plan;
     int origin;
     bool bus,aisle=false;
-    BranchDomain choices;
+    BranchProduct choices;
     size_t visits=0;
+    bool descendant=false; // a pending topology of an alternative interface
 };
 
 // Stored per grouping within a single plant and island. The context on a
@@ -633,17 +802,6 @@ struct OutletProbe {
     int origin,generation;
     bool trim;
 };
-struct BoundaryQueue {
-    deque<StationSearch> orders;
-    vector<OutletProbe> outlets;
-    vector<RegionMove> regions;
-    deque<MotionDomain> motions;
-    vector<SupplyDomain> cuts;
-    deque<PoleDomain> grids;
-    int lastVisit=-1;
-    bool empty()const{return orders.empty()&&outlets.empty()&&regions.empty()&&motions.empty()&&cuts.empty()&&grids.empty();}
-};
-
 // A soft factor proposes joint motion, a real collision forces closure for
 // that motion. The cut size orders equal relief only. It never stands in for
 // feasibility of the outside or licenses reuse of its old routing.

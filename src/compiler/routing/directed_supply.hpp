@@ -14,8 +14,16 @@ namespace physical {
 // Only taps and junctions need vertices. Between them keep minimum
 // capacity, absolute flight time, and the originating physical entity.
 struct DirectedSupply {
-    struct Stop {int parent,asset; double capacity,seconds;bool overflow=false;};
-    struct Port {int node,source,arm;double rate;};
+    struct Stop {
+        int parent,asset;
+        double capacity,seconds;
+        // capacity bounds the incoming cut. A tap on a faster tile can
+        // add material downstream of that cut.
+        double service=capacity;
+        bool overflow=false;
+        double slots=0,contactSeconds=0;
+    };
+    struct Port {int node,source,arm;double rate;bool both=false;int relay=-1;};
     std::vector<Stop> stops;
     std::vector<Port> deposits,draws;
     int add(int parent,int asset,double capacity,double seconds){

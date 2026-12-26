@@ -381,6 +381,12 @@ struct Audit {
             vector<int> owners(machines.size()+1);
             for(auto& [id,row]:machines)owners.at(id)=index.at(str(row->at("id")));
             vector<sharing::Destinations::Leg> legs;
+            map<int,string> outlets;
+            for(auto& port:layout.at("ports"))if(port.at("role")=="output"){
+                auto key=str(port.at("item"));
+                auto& net=ir.at("nets").at(key);
+                if(net.at("demand")>net.value("surplus",0.))outlets.emplace(stoi(str(port.at("entity_id"))),key);
+            }
             for(auto& path:layout.at("paths")){
                 auto key=str(path.at("key"));
                 if(stock.contains(key)||ir.at("nets").at(key).at("kind")=="fluid")continue;
@@ -391,6 +397,12 @@ struct Audit {
                 }else for(auto& t:path.at("taps"))if(int id=t.at(0);id>0){
                     if(t.at(3)>0)stream.put(id);
                     else stream.take(id);
+                }
+                // Branches only contain pickups. All preceding trunk
+                // injections can reach an outlet on that same trunk.
+                for(int id:path.at("assets"))if(auto it=outlets.find(id);it!=outlets.end()&&it->second==key){
+                    stream.take(sharing::Destinations::outlet);
+                    break;
                 }
             }
             bound=destinations.bind(owners,legs);
@@ -469,6 +481,12 @@ struct Audit {
             if(demand.size()<2)continue;
             auto& branches=rows(path,"branches");
             if(ranges::any_of(branches,[](auto& b){return b.value("balanced",false);})){
+                // A boundary withdrawal has no pickup arm. It owns the
+                // remaining trunk only if the exported path ends there.
+                if(outlet){
+                    check(!leaf.contains(outlet)&&path.at("assets").back()==outlet,outlet,"split outlet");
+                    demand.at(Goal{key}).outputs.insert(0);
+                }
                 map<int,double> loads;
                 for(auto& [_,d]:demand){
                     check(d.outputs.size()==1,0,"split delivery");

@@ -93,6 +93,13 @@ struct RouteExchange {
     int probes=0,quoted=0,blocked=0,accepted=0,concessions=0,saving=0;
     int before=-1,after=-1,rescued=0,rejectedCheaper=0;
 };
+// Every request in jobs must cross the seam after this column (axis 0)
+// or row (axis 1). A collective deficit has no mandatory tile or pair.
+struct ChannelCut {
+    int axis=-1,seam=0,required=0,available=0;
+    std::vector<int> jobs;
+    bool violated()const{return required>available;}
+};
 struct Congestion {
     // Best epoch, with one entry per overloaded physical resource.
     int job=-1,excess=-1,peak=0,initialExcess=-1;
@@ -113,6 +120,7 @@ struct Congestion {
     // deliberately do not stand in for the amount of excess occupation.
     int hits=0,overloaded=0,worst=0;
     std::vector<int> contention;
+    ChannelCut cut;
 };
 int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
         Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats,

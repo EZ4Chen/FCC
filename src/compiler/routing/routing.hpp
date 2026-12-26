@@ -369,12 +369,17 @@ struct RouteFeedback {
             event["routing_fixed_conflict"]=true;
             event["mandatory_resource"]=failure.forcedResource;
         }
+        if(auto& cut=failure.cut;cut.violated()){
+            event["routing_fixed_conflict"]=true;
+            event["channel_cut"]={{"axis",cut.axis?"y":"x"},{"after",cut.seam},
+                {"required",cut.required},{"available",cut.available},{"jobs",cut.jobs}};
+        }
         if(disconnected)event["unreachable_job"]=failure.job;
     }
     // This certificate belongs to the installed requests and obstacle map.
     // Replacing any of their endpoints, spans or locks reopens the decision.
     bool fixedConflict()const{
-        return disconnected||failure.forcedResource>=0;
+        return disconnected||failure.forcedResource>=0||failure.cut.violated();
     }
 };
 // Counters belong to one island. Even blocked attempts contribute to work
@@ -558,7 +563,7 @@ inline void installPaths(const Problem& p,FactoryState& s,const Board& b,
             }
             if(t.mate>=0)shared[id].assign(c.path.begin()+mark,c.path.end());
         }
-        if(c.output||c.through){
+        if(c.continues()){
             append(s.tracks[c.tracks.back()].group);
             put(s.outlet(c),c.inward,0,c.tier);
         }
@@ -649,7 +654,7 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
                 continuations.pop_back();
             }
         }
-        if(c.output||c.through){
+        if(c.continues()){
             jobs.push_back({b.index(last),prev,b.index(s.outlet(c)-delta[c.inward]),c.inward,c.tier,p.hw.count(),-1,0,0});
             feedback.links.emplace_back(prior,-1);
         }

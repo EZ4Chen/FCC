@@ -80,6 +80,9 @@ struct Allocation {
             if(b.refining)++refining[island];
             for(auto& e:b.events)if(e.contains("error")){
                 ++failures[e.at("error").get<string>()];
+                // A layout can still be repaired, but a certificate for
+                // this binding is not progress toward routing that binding.
+                if(e.value("proof_scope","none")!="none")continue;
                 int left=e.value("excess",-1);
                 if(left==0||(left>0&&left<=Congestion::repairable&&left<e.value("initial_excess",-1)))
                     ++routed[island];
