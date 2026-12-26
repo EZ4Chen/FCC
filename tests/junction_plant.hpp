@@ -430,8 +430,26 @@ void junctionPlant(const J& hardware){
         }
         auto reject=[&](PortPlan changed,const char* reason){
             auto bad=d;bad.network=move(changed);
-            try{fixture.replay(bad.decisions());}
-            catch(const invalid_argument&){return;}
+            J document=built.design;
+            auto& placement=document.at("placement");
+            placement.at("physical")=bad.decisions();
+            bool reconstructing=false;
+            Progress progress{[&](auto){reconstructing=true;},[](bool,int){},{}};
+            auto failure=[&](){
+                try{Compiler({}).verify(document,"static",progress);}
+                catch(const invalid_argument& ex){return string(ex.what());}
+                throw runtime_error(reason);
+            };
+            auto signature=failure();
+            ensure(!reconstructing,"unsigned edits reached reconstruction");
+            document["verification"]["design"]=digest(J::array({document.at("production"),placement}));
+            auto physical=failure();
+            ensure(reconstructing&&physical!=signature,"only the outer signature rejected an illegal decision");
+            try{invokePhysical(fixture.ir,fixture.hardware,bad.decisions(),true);}
+            catch(const invalid_argument& ex){
+                ensure(physical==ex.what(),"verification missed the physical constraint");
+                return;
+            }
             throw runtime_error(reason);
         };
         auto bad=d.network;
@@ -503,6 +521,14 @@ void junctionPlant(const J& hardware){
             bad=d.network;bad.links.push_back(bad.links[2]);
             reject(bad,"duplicated local producer");
         }else{
+            if(ranges::count(sites,1,&Station::rate)==2&&d.network.links[3].from<0){
+                auto pooled=d;
+                pooled.network.pooled.insert("mid");
+                pooled.network.devices.front().equalLoad=true;
+                auto again=fixture.replay(pooled.decisions());
+                ensure(again.code==built.code&&again.design!=built.design,
+                       "a pooled equal-flow witness changed the physical installation");
+            }
             swap(bad.links[0].from,bad.links[0].to);
             reject(bad,"reversed distributor input");
             bad=d.network;bad.links.push_back({tracks[0],0,~0,2});

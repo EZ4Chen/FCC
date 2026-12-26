@@ -45,6 +45,13 @@ void freePlacement(const char* label,const J& ir){
     auto& p=out.profile;
     ensure(p.at("attempts")<=ir.at("optimization").at("passes")&&p.at("valid")>0,"tiny planner regression");
     portCoverage(label,p);
+    for(auto& [key,v]:p.items())
+        if(key.starts_with("port_")||key.starts_with("joint_")||key=="tree_resumed"||key=="contact_work")
+            ensure(out.summary.at("profile").at(key)==v,"missing joint search accounting");
+    if(p.contains("contact_work")){
+        auto& contact=p.at("contact_work");
+        ensure(contact.at("events")<=contact.at("budget"),"contact evaluation exceeded its budget");
+    }
     auto checked=compiler.verify(out.design,"static",progress);
     ensure(out.layout==checked.layout&&out.code==checked.code,"free placement did not replay");
     measure(label,checked);
@@ -57,6 +64,13 @@ void freePlacement(const char* label,const J& ir){
     auto& selection=out.summary.at("delivery_selection");
     ensure(!timing.at("truncated").get<bool>()&&selection.at("events")<=selection.at("event_budget"),
            "reference observation exceeded its event budget");
+    auto& compared=selection.at("compared");
+    auto winner=ranges::find_if(compared,[&](const auto& row){return row.at("sig")==out.summary.at("sig");});
+    ensure(winner!=compared.end()&&winner->at("competitive")==true&&winner->at("preserves_nominal")==true&&
+           winner->at("nominal")==timing.at("nominal").at("minimum_fulfillment"),
+           "delivered a candidate other than the eligible recommendation");
+    for(auto& row:compared)if(row.at("competitive")==true)
+        ensure(row.at("max_loss")>=winner->at("max_loss"),"delivery choice increased worst loss");
     auto& nominal=timing.at("nominal");
     double latest=0;
     for(auto& [_,delivery]:nominal.at("deliveries").items()){
@@ -577,6 +591,68 @@ void residualOrder(const J& hardware){
     }
 }
 
+// D3 observes two installed decisions through the same clock and the
+// compiler's real timing graph. The interventions are outside selection.
+void serviceWindows(string label,const Result& result,const assessment::timing::Observations& observed){
+    using namespace assessment::timing;
+    ensure(observed.completed.size()==1,"no complete delivery observation");
+    const auto& [plant,evidence]=observed.completed.front();
+    ensure(evidence==result.summary.at("delivery_timing"),"independent replay changed the timing model");
+    auto& signals=result.summary.at("signals").at("audit");
+    ensure(signals.at("quota_targets")==plant.tasks.size()&&
+           signals.at("clocks")==ranges::count_if(plant.tasks,[](auto& t){return t.clocked;}),
+           "physical completion controls differ from the event model");
+    map<string,double> orders;
+    for(auto& s:plant.stops)for(auto& tap:s.take)if(tap.external())orders[s.key]+=tap.rate;
+    ensure(orders.size()==plant.tasks.size(),"D3 requires distinct final products");
+    auto blocked=orders.begin()->first;
+    vector<pair<double,double>> phases{{300,1},{420,1},{540,2./3},{840,1},{960,1},{1080,1}};
+    vector<set<string>> gates(phases.size());
+    gates[3].insert(blocked);
+    auto trace=plant.run(phases,Window{}.events,{},gates);
+    ensure(!trace.truncated&&trace.events<=Window{}.events,"D3 event window was cut short");
+    J log={{"layout",label},{"events",trace.events},{"blocked",blocked},{"signals",signals}};
+    Frame before;
+    before.started.resize(plant.tasks.size());
+    before.finished.resize(plant.tasks.size());
+    auto get=[](const auto& m,const string& k){return m.contains(k)?m.at(k):0.;};
+    auto stock=[&](const Frame& f,const string& k){
+        return get(f.in_machine,k)+get(f.on_belt,k)+get(f.in_hand,k)+get(f.stored,k);
+    };
+    for(size_t i=0;i<trace.samples.size();++i){
+        auto& after=trace.samples[i];
+        double dt=after.at-before.at;
+        map<string,double> produced,planned,net=after.supplied;
+        for(size_t j=0;j<plant.tasks.size();++j){
+            auto& task=plant.tasks[j];
+            for(auto& [k,q]:task.inputs)net[k]-=after.started[j]*q;
+            for(auto& [k,q]:task.outputs){
+                net[k]+=after.finished[j]*q;
+                produced[k]+=(after.finished[j]-before.finished[j])*q;
+                planned[k]+=task.rate*dt*q;
+            }
+        }
+        for(auto& [k,q]:after.delivered)net[k]-=q;
+        for(auto& [k,q]:net)ensure(abs(q-stock(after,k))<1.e-8,"inventory mismatch at D3 boundary");
+        J window={{"until",after.at},{"supply",phases[i].second}};
+        for(auto& [k,rate]:orders){
+            auto& service=trace.service.at(i).at(k);
+            double delivery=get(after.delivered,k)-get(before.delivered,k);
+            double error=produced[k]-planned[k];
+            ensure(error<=1+1.e-8,"completion limit exceeded by more than the boundary cycle");
+            if(i==3&&k==blocked)ensure(!delivery&&service.gap==dt&&produced[k]<planned[k],
+                                        "blocked outlet did not apply backpressure");
+            if(i==5)ensure(delivery>0,"target failed to restart");
+            window["goals"][k]={{"order",dt*rate},{"delivered",delivery},{"stock_delta",stock(after,k)-stock(before,k)},
+                {"first",service.first<0?J(nullptr):J(service.first-before.at)},{"longest_gap",service.gap},
+                {"completed",produced[k]},{"completion_minus_plan",error}};
+        }
+        log["windows"].push_back(move(window));
+        before=after;
+    }
+    cout<<"D3 "<<log.dump()<<'\n';
+}
+
 void branchWitness(const J& hardware){
     auto ir=smallPlant(hardware);
     ir["signals"]="strong";ir["regulation"]="quota";
@@ -619,10 +695,29 @@ void branchWitness(const J& hardware){
     ensure(!domain.balanced.empty(),"physical generator missed an admissible balanced root");
     size_t proposed=domain.balanced.size();
     auto parent=d.decisions();
-    measure("feed serial",fixture.replay(parent));
+    assessment::timing::Observations serialEvents,splitEvents;
+    auto serial=fixture.replay(parent,&serialEvents);
+    measure("feed serial",serial);
     auto child=d.withBranch(m,domain,rng);
     ensure(d.decisions()==parent&&child.supplyForks.size()==1,"branch edited the serial parent");
-    auto out=fixture.replay(child.decisions());
+    auto out=fixture.replay(child.decisions(),&splitEvents);
+    ensure(out.design.at("production")==serial.design.at("production")&&out.code!=serial.code&&
+           out.metrics.at("topology").at("takeoffs")>serial.metrics.at("topology").at("takeoffs"),
+           "service comparison changed the contract or lost its branch");
+    serviceWindows("serial",serial,serialEvents);
+    serviceWindows("split",out,splitEvents);
+    // An independent control pair has spare production capacity. Keep
+    // the original rate, layouts and the free search case unchanged.
+    auto active=ir;
+    for(auto& row:active.at("modules"))row["cycle"]=.6;
+    test::Physical paced(active);
+    for(auto& design:{parent,child.decisions()}){
+        assessment::timing::Observations events;
+        auto result=paced.replay(design,&events);
+        ensure(result.summary.at("signals").at("audit").at("clocks")==demand.size(),
+               "spare capacity escaped completion metering");
+        serviceWindows(design==parent?"metered serial":"metered split",result,events);
+    }
     ensure(ranges::any_of(out.layout.at("paths"),[](const J& path){
         if(path.at("key")!="feed"||!path.contains("branches")||path.at("branches").size()!=1)return false;
         auto& root=path.at("branches")[0];

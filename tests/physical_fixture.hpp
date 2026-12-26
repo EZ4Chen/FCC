@@ -36,8 +36,8 @@ struct Physical {
         hardware=Catalog{}.resolve(ir,plan.form.at("options"));
     }
     J search()const{return invokePhysical(ir,hardware,searchSettings(ir),false);}
-    Result replay(const J& placement)const{
-        auto report=invokePhysical(ir,hardware,placement,true);
+    Result replay(const J& placement,assessment::timing::Observations* observed=nullptr)const{
+        auto report=invokePhysical(ir,hardware,placement,true,nullptr,observed);
         auto result=materialize(ir,hardware,placement,report);
         Progress progress{[](auto){},[](bool,int){},{}};
         auto actual=Compiler({}).verify(result.design,"static",progress);
