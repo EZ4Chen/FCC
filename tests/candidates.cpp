@@ -6,6 +6,7 @@
 #include "search/partition_domain.hpp"
 #include "search/packing.hpp"
 #include "search/regions.hpp"
+#include "assessment/signals.hpp"
 
 namespace {
 using namespace fcc;
@@ -530,6 +531,44 @@ void inventoryDestinations(const J& hw){
     bool blocked=false;
     try{checkInventorySharing(p,s);}catch(const Blocked& e){blocked=e.conflict==Conflict::Controls&&e.net=="x";}
     ensure(blocked,"independent belts bypassed shared source control");
+    PortPlan disconnected;
+    disconnected.links={{0,0,1,0},{2,0,3,0}};
+    s.width=48;s.height=24;
+    s.network=make_shared<const BeltNetwork>(p,s,disconnected);
+    s.circuits.erase(s.circuits.begin()+1);
+    s.circuits.front().network=true;
+    s.circuits.front().tracks={0,1,2,3};
+    bindDestinations(p,s);
+    blocked=false;
+    try{checkInventorySharing(p,s);}catch(const Blocked& e){blocked=e.conflict==Conflict::Controls&&e.net=="x";}
+    ensure(blocked,"one network record hid disjoint uncontrolled outlets");
+    // A fork upstream of both extra deposits does not allocate either
+    // deposit. Weak connectivity alone would accept this counterexample.
+    auto connected=s;
+    connected.tracks[0].taps[0].amount=connected.tracks[2].taps[0].amount=.5;
+    connected.tracks.push_back({"x",0,1,1,{{0,{4,4},1.,8}}});
+    connected.circuits.front().tracks.insert(connected.circuits.front().tracks.begin(),8);
+    auto fork=disconnected;
+    fork.devices.push_back({{12,10},1,1,kit.belts.at(1).splitter});
+    fork.links.insert(fork.links.begin(),{{8,0,-1,0},{-1,0,0,0},{-1,1,2,0}});
+    connected.network=make_shared<const BeltNetwork>(p,connected,fork);
+    bindDestinations(p,connected);
+    blocked=false;
+    try{checkInventorySharing(p,connected);}catch(const Blocked& e){blocked=e.conflict==Conflict::Controls&&e.net=="x";}
+    ensure(blocked,"upstream fork claimed downstream injections");
+    // Independently reconstruct the ordered export. No quota or reader
+    // is required for a player to request strong distribution.
+    auto contract=fixture.ir;
+    contract["regulation"]="off";
+    J layout={{"entities",J::array()},{"ports",J::array()},{"machines",{{"a"},{"b"},{"b"},{"c"},{"d"}}}};
+    J x={{"key","x"},{"assets",{10,11,12,13}},{"segments",{{10,11,0,0,1},{12,13,0,0,1}}},
+         {"taps",{{1,10,1,1},{2,11,2,-1},{1,12,3,1},{3,13,4,-1}}}};
+    layout["paths"]=J::array({x,J{{"key","y"},{"assets",{14,15}},{"taps",{{2,14,5,1},{4,15,6,-1}}}},
+                                  J{{"key","y"},{"assets",{16,17}},{"taps",{{3,16,7,1},{5,17,8,-1}}}}});
+    blocked=false;
+    try{signals::assess(contract,layout,J::array(),J::array());}
+    catch(const invalid_argument& e){blocked=string(e.what()).find("uncontrolled shared inventory")!=string::npos;}
+    ensure(blocked,"export audit skipped unmetered strong control");
     // Put both outputs into one connected supply. Each side of x now
     // serves the same two end customers. Recompute, do not reuse the cut.
     s.circuits.pop_back();

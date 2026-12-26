@@ -94,26 +94,31 @@ inline void checkInventorySharing(const Problem& p,const FactoryState& s){
     if(p.feeds.empty())return;
     using Source=pair<string,int>;
     bool strict=p.signalMode=="strong";
-    map<Source,const Circuit*> first;
-    set<Source> shared;
+    // A circuit can contain disjoint legs, or two injections downstream
+    // of the same fork. A common circuit id does not control either draw.
+    // Compare the set of reachable service obligations per release point.
+    set<Source> first;
+    bool shared=false;
     for(auto& c:s.circuits){
         if(c.fluid||!p.feeds.contains(c.key)||(!strict&&!p.competingDraw(c.key)))continue;
-        for(int id:c.tracks)for(auto& t:s.tracks[id].taps)if(t.machine>=0&&t.amount>0){
-            Source src{c.key,t.machine};
-            if(first.try_emplace(src,&c).first->second!=&c)shared.insert(src);
-        }
+        for(int id:c.tracks)for(auto& t:s.tracks[id].taps)if(t.machine>=0&&t.amount>0)
+            shared|=!first.emplace(c.key,t.machine).second;
     }
-    if(shared.empty()&&(!strict||s.direct.empty()))return;
+    if(!shared&&(!strict||s.direct.empty()))return;
     map<Source,set<SupplyPlan::Goal>> goals;
     for(auto& c:s.circuits){
+        if(c.fluid||!p.feeds.contains(c.key)||(!strict&&!p.competingDraw(c.key)))continue;
         auto plan=withdrawalPlan(p,s,c);
-        for(auto& src:plan.sources)if(src.machine>=0)
+        for(auto& src:plan.sources)if(src.machine>=0){
+            set<SupplyPlan::Goal> reached;
             for(auto& [goal,group]:plan.demands)if(!c.network||ranges::any_of(group.withdrawals,
                 [&](auto& w){return s.network->reaches(src.station,w.station);}))
-                goals[{c.key,src.machine}].insert(goal.work());
+                reached.insert(goal.work());
+            auto [it,fresh]=goals.try_emplace({c.key,src.machine},reached);
+            if(!fresh&&it->second!=reached)
+                throw Blocked(Conflict::Controls,"shared inventory bypasses pickup control",-1,c.key);
+        }
     }
-    for(auto& src:shared)if(goals[src].size()>1)
-        throw Blocked(Conflict::Controls,"shared inventory bypasses pickup control",-1,src.first);
     if(!strict)return;
     for(auto& hand:s.direct){
         auto& f=hand.flow;

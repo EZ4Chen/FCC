@@ -390,8 +390,8 @@ struct Audit {
     // of the proposed control list. A correct circuit for the wrong set
     // of users, or a priority output on an equal fork, is not a proof.
     void distribution(const J& entities){
-        if(!layout.contains("signal_inputs"))return;
         auto mode=ir.value("signals","auto");
+        if(mode!="strong"&&!layout.contains("signal_inputs"))return;
         auto stock=retention::derive(ir);
         sharing::Destinations destinations;
         auto feeds=sharing::feeds(ir,stock,destinations);
@@ -465,8 +465,8 @@ struct Audit {
         // drawing on the same producer inventory can bypass one another.
         using Source=pair<string,int>;
         map<Source,set<Goal>> served;
-        set<Source> direct,multiple;
-        map<Source,const J*> outlets;
+        set<Source> direct;
+        map<Source,set<Goal>> outlets;
         for(auto& path:layout.at("paths")){
             auto key=str(path.at("key"));
             if(!feeds.contains(key)||(stock.contains(key)&&!path.value("released",false))||
@@ -536,12 +536,13 @@ struct Audit {
             }
             for(auto& tap:path.at("taps"))if(tap.at(3)>0&&tap.at(0)>0){
                 Source src{key,tap.at(0)};
-                if(outlets.try_emplace(src,&path).first->second!=&path)multiple.insert(src);
                 auto& goals=served[src];
-                if(routed){
-                    auto& traced=servedByArm[tap.at(2)];
-                    goals.insert(traced.begin(),traced.end());
-                }else for(auto& [goal,_]:demand)goals.insert(goal.work());
+                set<Goal> reached;
+                if(routed)reached=servedByArm[tap.at(2)];
+                else for(auto& [goal,_]:demand)reached.insert(goal.work());
+                goals.insert(reached.begin(),reached.end());
+                auto [it,fresh]=outlets.try_emplace(src,reached);
+                check(mode!="strong"||fresh||it->second==reached,src.second,"uncontrolled shared inventory");
             }
             if(demand.size()<2)continue;
             int common=0;
@@ -705,8 +706,6 @@ struct Audit {
             }
             p.feeds.push_back(move(probe));
         }
-        for(auto& src:multiple)if(served.at(src).size()>1)
-            check(mode!="strong",src.second,"uncontrolled shared inventory");
         for(auto& src:direct)if(served.at(src).size()>1){
             check(mode!="strong",src.second,"uncontrolled shared direct output");
             ++ratedDirect;
@@ -862,7 +861,8 @@ struct Audit {
 
 J assess(const J& ir,const J& layout,const J& entities,const J& links){
     junctionPolicies(layout,entities);
-    if(!layout.contains("signal_inputs")&&rows(ir,"reserves").empty()&&ir.value("regulation","off")!="quota"&&
+    if(ir.value("signals","auto")!="strong"&&!layout.contains("signal_inputs")&&
+       rows(ir,"reserves").empty()&&ir.value("regulation","off")!="quota"&&
        rows(layout,"startup").empty()&&rows(layout,"retention").empty()&&rows(layout,"reserves").empty()&&
        !layout.contains("feed_shares")&&!layout.contains("freshness")&&
        ranges::none_of(links,[](auto& w){return w.at(1)!=5||w.at(3)!=5;})&&
