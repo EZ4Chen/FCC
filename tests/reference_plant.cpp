@@ -1286,6 +1286,23 @@ void transferUpgrades(const J& hardware){
         }
         auto project=[&](FactoryState& s){return projectPaths(p,s,"mid",{{0,2},{1,3}},hw.lane("mid"));};
         if(fast&&q==1.){
+            auto adjustable=seed;
+            // An explicit standard stroke can be implicit on the new
+            // prototype even if the latter has no editable positions.
+            auto& old=*ranges::find(hw.arms,"inserter",&Hardware::Arm::name);
+            auto prior=old;
+            old.reach=2;old.rings={1};old.offset=true;
+            for(auto& a:adjustable.assets){
+                Point axis=delta[a.dir];
+                a.stroke={axis,axis*-1,axis*-1};
+            }
+            auto shifted=adjustable;
+            shifted.assets[0].stroke.bias={};
+            ensure(!project(shifted),"an upgrade changed the actual deposit offset");
+            ensure(project(adjustable)&&!adjustable.assets[0].stroke.active()&&
+                   adjustable.assets[0].name=="fast-inserter"&&adjustable.direct[0].flow.rate==3.,
+                   "same endpoints hidden by the old arm's explicit vector");
+            old=move(prior);
             auto metered=seed;
             metered.assets[0].stack=hw.at("inserter").hand;
             ensure(!project(metered)&&metered.assets[0].name=="inserter"&&metered.direct.front().flow.rate==2.,

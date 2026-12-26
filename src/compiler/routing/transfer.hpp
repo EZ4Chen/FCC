@@ -13,14 +13,16 @@ inline vector<pair<double,Asset>> strokeArms(const Problem& p,const Module& m,co
     for(auto& spec:p.hw.arms){
         if(spec.full||spec.name==a.name||spec.hand<a.stack||(m.filtered.contains(key)&&!spec.filters))continue;
         Asset alt=a;
-        if(a.stroke.active()){
-            if(!a.stroke.legal(spec,a.dir))continue;
-            alt.name=spec.name;
-        }else{
-            if(!spec.covers(old.reach))continue;
-            alt=Asset::straight(a.p,{&spec,old.reach},a.dir,key,a.stack);
-            alt.bank=a.bank;
-        }
+        // Compare physical actions before encoding the replacement. A
+        // measured adjustable reach can be another prototype's native one.
+        auto native=[&](int reach){
+            Point axis=delta[a.dir];
+            return Stroke{axis*reach,axis*(-reach),axis*-1};
+        };
+        Stroke action=a.stroke.active()?a.stroke:native(old.reach);
+        alt.stroke=action==native(spec.reach)?Stroke{}:action;
+        if(!alt.stroke.legal(spec,a.dir))continue;
+        alt.name=spec.name;
         double rate=service(alt);
         if(rate>choices.front().first+eps)choices.emplace_back(rate,move(alt));
     }
