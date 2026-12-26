@@ -1,15 +1,17 @@
 #pragma once
 #include "search/arrangement.hpp"
+#include "search/joint_choices.hpp"
+#include "search/shared_segment.hpp"
 
 namespace physical {
 // The decision describes a neighbourhood of the physical stations. Its
 // parent needs only a mapping and poses, not a feasible serial traversal.
 struct PortMove {
-    enum Mode { Sections, Parallel, Paired, Ordered } mode;
+    enum Mode { Sections, Parallel, Paired, Ordered, Shared } mode;
     string key,other;
     unsigned rank=0;
 
-    static vector<PortMove> offers(const Mapping& m,unsigned rank){
+    static vector<PortMove> offers(const Mapping& m,unsigned rank,vector<string>* stations=nullptr){
         auto& p=m.p;
         if(p.hw.splitters.empty())return {};
         struct Margin {int deposits=0,draws=0;double rate=0;bool fixed=false;};
@@ -44,7 +46,102 @@ struct PortMove {
             for(size_t i=0;i<(2*gap==n?n/2:n);++i)
                 moves.push_back({Paired,eligible[i],eligible[(i+gap)%n],rank});
         }
+        for(auto& [key,a]:margins)if(!a.fixed&&a.deposits>1&&a.draws>1)
+            moves.push_back({Shared,key,{},rank});
+        if(stations)*stations=std::move(eligible);
         return moves;
+    }
+};
+
+// A co-located set of hypotheses, owned by one complete mapped parent.
+// The ordinary no-device proposal stays with the parent. Each additional
+// choice uses one or two as-yet-unclaimed materials. Pair indices are
+// decoded lazily rather than storing a dense table of material pairs.
+struct PortSpace {
+    struct Work {
+        long long parents=0,options=0,proposed=0,started=0,installed=0,reviewed=0;
+        long long combined=0,moved=0,generation=0,routing=0,prefixes=0;
+    };
+    vector<string> keys;
+    vector<vector<PortMove>> single;
+    unsigned seed=0;
+    size_t width;
+    size_t count=0;
+    JointChoices pending;
+    struct Proposal {
+        JointChoices::Trial visit;
+        vector<PortMove> moves;
+        uint64_t prepared=0;
+        size_t waiting=0;
+    };
+    optional<Proposal> ready;
+    uint64_t spent=0;
+    size_t rangesLeft()const{
+        size_t n=0;
+        for(auto& f:pending.families)n+=f.ranges.size();
+        return n;
+    }
+    void prepare(Work& work){
+        if(!count||pending.done())return;
+        if(pending.first){++work.parents;work.options+=count;}
+        auto& next=ready.emplace();
+        next.visit=pending.take();
+        next.moves=select(next.visit);
+        // A waiting proposal already owns all the siblings of its
+        // structural prefix, even before its first physical attempt.
+        next.prepared=next.visit.work;
+        next.waiting=rangesLeft()+next.visit.opened.size();
+        ++work.proposed;
+        work.generation+=next.prepared;
+        work.prefixes+=next.waiting;
+    }
+    void complete(Work& work,uint64_t routing){
+        work.prefixes-=ready->waiting;
+        spent+=1+ready->visit.work+routing;
+        work.generation+=ready->visit.work-ready->prepared;
+        work.routing+=routing;
+        pending.release(std::move(ready->visit),routing);
+        ready.reset();
+        prepare(work);
+    }
+    void restart(Work& work){
+        pending={};spent=0;ready.reset();
+        prepare(work);
+    }
+    PortSpace(const Mapping& m,unsigned rank,size_t samples):seed(rank),width(samples){
+        auto options=PortMove::offers(m,rank,&keys);
+        if(keys.empty())return;
+        map<string,size_t> index;
+        for(size_t i=0;i<keys.size();++i)index[keys[i]]=i;
+        single.resize(keys.size());
+        count=keys.size()*(keys.size()-1)/2;
+        for(auto& move:options)if(move.mode!=PortMove::Paired){
+            single.at(index.at(move.key)).push_back(std::move(move));++count;
+        }
+    }
+    vector<PortMove> select(JointChoices::Trial& visit)const{
+        vector<PortMove> picked;
+        if(!count)return picked;
+        auto first=visit.choose(JointChoices::Structure,keys.size()-int(single.back().empty()));
+        vector<bool> used(keys.size());
+        size_t free=keys.size()-first;
+        for(size_t i=first;i<keys.size();++i)if(!used[i]){
+            --free;
+            size_t solos=single[i].size(),pass=i!=first;
+            size_t k=visit.choose(JointChoices::Structure,pass+solos+free);
+            if(k<pass)continue;
+            k-=pass;
+            if(k<solos){picked.push_back(single[i][k]);continue;}
+            k=(k-solos+seed)%free;
+            size_t j=i+1;
+            for(;j<keys.size();++j)if(!used[j]){
+                if(!k)break;
+                --k;
+            }
+            used[j]=true;--free;
+            picked.push_back({PortMove::Paired,keys[i],keys[j],seed});
+        }
+        return picked;
     }
 };
 
@@ -56,6 +153,13 @@ class PortSketch {
     const Problem& p;
     const FactoryState& s;
     const PortMove& choice;
+    JointChoices::Trial* trial;
+    // Rank zero keeps the old proposal. Each decision now has its own
+    // digit, so orientation, partition and socket exchanges can co-vary.
+    size_t select(JointChoices::Axis kind,size_t count,size_t preferred=0)const{
+        size_t value=trial?trial->choose(kind,count):0;
+        return !value?preferred:value<=preferred?value-1:value;
+    }
     PortPlan plan;
     int dir=0;
     Point point(int id)const{
@@ -92,7 +196,7 @@ class PortSketch {
         if(row.size()<2||together){sortAlong(row);return {move(row)};}
         ranges::sort(row,{},[&](int id){return tuple{across(id),along(id),id};});
         auto positions=gaps(row,true);
-        int i=positions[(choice.rank/2)%positions.size()];
+        int i=positions[select(JointChoices::Assignment,positions.size(),(choice.rank/2)%positions.size())];
         Panel parts{{row.begin(),row.begin()+i},{row.begin()+i,row.end()}};
         for(auto& side:parts)sortAlong(side);
         return parts;
@@ -121,7 +225,8 @@ class PortSketch {
     // Treat each incident socket as an oriented endpoint. Reverse labels
     // on the frozen board rank all poses in one pass per fixed endpoint.
     // The next device is still movable, so its centroid only breaks ties.
-    static void place(const Problem& p,const FactoryState& s,PortPlan& proposal,int i,Board& board){
+    static void place(const Problem& p,const FactoryState& s,PortPlan& proposal,int i,Board& board,
+                      JointChoices::Trial* visit){
         auto& node=s.network->nodes.at(~i);
         auto& d=proposal.devices.at(i);
         struct Port {int socket;bool output;Point goal;int label;};
@@ -147,6 +252,7 @@ class PortSketch {
                              e.tier?e.tier:p.hw.count(),-1,0,0});
         }
         vector<int> cost(4*size_t(board.n)*goals.size());
+        if(visit)visit->work+=cost.size();
         if(!goals.empty())guide::cpu({board.wall.data(),board.w,p.hw.channels.reach},
             board.n,goals.data(),int(goals.size()),cost.data());
         auto free=[&](Point q){return board.freeSquare(q,1,s.width,s.height);};
@@ -162,18 +268,37 @@ class PortSketch {
             }
             return score;
         };
-        Device candidate=d,best=d;
-        long long low=LLONG_MAX;
-        for(int y=0;y<s.height;++y)for(int x=0;x<s.width;++x)if(free({x,y})){
-            candidate.p={x,y};
-            for(int turn=0;turn<4;++turn)for(int flip=0;flip<=int(!d.join());++flip){
-                candidate.dir=(d.dir+turn)%4;
-                candidate.side=flip?-d.side:d.side;
-                auto score=rank(candidate);
-                if(score<low){best=candidate;low=score;}
+        auto scan=[&](auto accept){
+            Device candidate=d;
+            for(int y=0;y<s.height;++y)for(int x=0;x<s.width;++x)if(free({x,y})){
+                candidate.p={x,y};
+                for(int turn=0;turn<4;++turn)for(int flip=0;flip<=int(!d.join());++flip){
+                    candidate.dir=(d.dir+turn)%4;
+                    candidate.side=flip?-d.side:d.side;
+                    auto score=rank(candidate);
+                    if(visit)++visit->work;
+                    if(score<LLONG_MAX&&accept(candidate,score))return;
+                }
             }
+        };
+        Device best=d;
+        long long low=LLONG_MAX;
+        size_t slots=0,preferred=0;
+        scan([&](const Device& v,long long score){
+            if(score<low){best=v;low=score;preferred=slots;}
+            ++slots;
+            return false;
+        });
+        if(!slots)throw Blocked("no free junction pose");
+        if(size_t pick=visit?visit->choose(JointChoices::Location,slots):0){
+            // Deterministic row order excluding the preferred pose. No
+            // board-sized vector of alternatives per queued installation.
+            if(pick<=preferred)--pick;
+            scan([&](const Device& v,long long){
+                if(pick){--pick;return false;}
+                best=v;return true;
+            });
         }
-        if(low==LLONG_MAX)throw Blocked("no free junction pose");
         d=move(best);
         board.claim(d.p);
         if(d.side)board.claim(d.cell(1));
@@ -199,12 +324,14 @@ class PortSketch {
     void sections(const Row& row,bool parallel){
         auto sep=gaps(row);
         if(sep.empty())throw Blocked("no station cut");
-        int a=sep[choice.rank%sep.size()],b=a;
+        int a=sep[select(JointChoices::Assignment,sep.size(),choice.rank%sep.size())],b=a;
         // Two cuts need three nonempty panels with at least one
         // two-channel panel. Parallel arcs alone can have empty interiors.
         if(!parallel&&row.size()>=1+2+1){
             int alternative=sep[(choice.rank+1)%sep.size()];
             if(along(row[alternative-1])!=along(row[alternative])||choice.rank>0)b=alternative;
+            size_t preferred=size_t(ranges::find(sep,b)-sep.begin());
+            b=sep[select(JointChoices::Assignment,sep.size(),preferred)];
         }
         if(a>b)swap(a,b);
         vector<Panel> levels;
@@ -216,7 +343,7 @@ class PortSketch {
         // still legal, including when both sides have two occupied ports.
         for(size_t i=1;i<levels.size();){
             auto& x=levels[i-1];auto& y=levels[i];
-            if(x.size()!=y.size()||(x.size()==2&&(levels.size()==2||choice.rank%2))){++i;continue;}
+            if(x.size()!=y.size()||(x.size()==2&&select(JointChoices::Structure,2,levels.size()==2||choice.rank%2))){++i;continue;}
             for(size_t j=0;j<x.size();++j)x[j].insert(x[j].end(),y[j].begin(),y[j].end());
             levels.erase(levels.begin()+i);
         }
@@ -246,7 +373,7 @@ class PortSketch {
         auto split=[&](const Row& row){
             auto cuts=gaps(row);
             if(cuts.empty())throw Blocked("no shared segment");
-            int cut=cuts[choice.rank%cuts.size()];
+            int cut=cuts[select(JointChoices::Assignment,cuts.size(),choice.rank%cuts.size())];
             return Panel{{row.begin(),row.begin()+cut},{row.begin()+cut,row.end()}};
         };
         auto x=split(a),y=split(b);
@@ -265,9 +392,10 @@ class PortSketch {
         for(int id:row)(s.tracks[id].rate()>0?sources:users).push_back(id);
         int n=int(users.size());
         if(n<2||sources.empty())throw Blocked("incomplete ordered network");
-        int k=1+int(choice.rank%(n-1));
+        int k=1+int(select(JointChoices::DeviceCount,n-1,choice.rank%(n-1)));
         OrderedSkeletons domain(n);
-        auto spans=domain.at(n,k,(choice.rank/(n-1))%domain.count(n,k));
+        auto count=domain.count(n,k);
+        auto spans=domain.at(n,k,select(JointChoices::Assignment,count,(choice.rank/(n-1))%count));
         chain(sources);
         size_t next=0;
         auto install=[&](auto& self,int a,int b,int parent,int socket)->void{
@@ -309,14 +437,14 @@ class PortSketch {
             };
             Row old{0,1};
             auto alt=SocketMatch::force({old,old},old,0,1);
-            if((price(alt)<price(old))!=(choice.rank%2==1)){
+            if(select(JointChoices::Socket,2,(price(alt)<price(old))!=(choice.rank%2==1))){
                 auto& a=plan.links[legs[0]];auto& b=plan.links[legs[1]];
                 swap(a.to,b.to);swap(a.in,b.in);
             }
         }
     }
-    PortSketch(const Problem& problem,const FactoryState& placed,const PortMove& selection):
-        p(problem),s(placed),choice(selection){}
+    PortSketch(const Problem& problem,const FactoryState& placed,const PortMove& selection,JointChoices::Trial* visit):
+        p(problem),s(placed),choice(selection),trial(visit){}
     void generate(){
         Row a,b,from,to;
         for(int id=0;id<int(s.tracks.size());++id){
@@ -328,11 +456,21 @@ class PortSketch {
         }
         if(a.empty()||from.empty()||to.empty()||(choice.mode==PortMove::Paired&&b.empty()))
             throw Blocked("missing network margin");
-        auto vector=center(to)-center(from);
-        dir=abs(vector.x)>=abs(vector.y)?(vector.x<0?3:1):(vector.y<0?0:2);
-        dir=(dir+(choice.rank/3)%4)%4;
+        auto span=center(to)-center(from);
+        dir=abs(span.x)>=abs(span.y)?(span.x<0?3:1):(span.y<0?0:2);
+        dir=(dir+int(select(JointChoices::Orientation,4,(choice.rank/3)%4)))%4;
         sortAlong(a);sortAlong(b);
         switch(choice.mode){
+        case PortMove::Shared:{
+            if(from.size()<2||to.size()<2)throw Blocked("no shared trunk");
+            auto left=partition(from),right=partition(to);
+            int entrance=site(center({left[0].back(),left[1].back()}));
+            int exit=site(center({right[0].front(),right[1].front()}));
+            stage(left,0,entrance);
+            stage(Panel(1),entrance,exit);
+            stage(right,exit,0);
+            break;
+        }
         case PortMove::Paired:paired(move(a),move(b));break;
         case PortMove::Ordered:ordered(a);break;
         default:sections(a,choice.mode==PortMove::Parallel);break;
@@ -347,28 +485,90 @@ class PortSketch {
             for(auto& pair:{v.in,v.out})for(int j:pair)if(j>=0)level=max(level,flow.tiers[j]);
             auto& d=plan.devices[i];
             d.name=d.join()?p.hw.belts.at(level).name:distributor(level);
+            if(trial&&!d.join()){
+                vector<string> models{d.name};
+                for(auto& [name,grade]:p.hw.splitters)if(grade>=level&&name!=d.name)models.push_back(name);
+                d.name=models[select(JointChoices::Socket,models.size())];
+            }
+        }
+    }
+    // Price adjacent junctions jointly when their other neighbours are
+    // stations. Clamping both sites to the box of their contacts cannot
+    // increase Manhattan length. Directions and real tiles are checked later.
+    static void suggest(PortPlan& plan,const FactoryState& s,JointChoices::Trial& visit){
+        for(auto& link:plan.links)if(link.from<0&&link.to<0){
+            int x0=s.width,y0=s.height,x1=0,y1=0;
+            auto ends=[&](int id,vector<Point>& points){
+                auto& node=s.network->nodes.at(id);
+                for(auto& sockets:{node.in,node.out})for(int index:sockets)if(index>=0){
+                    auto& e=plan.links[index];
+                    if(&link==&e)continue;
+                    if(e.from<0&&e.to<0)return false;
+                    Point q=e.from>=0?linkEnd(s,e.from,e.out,true).first:linkEnd(s,e.to,e.in,false).first;
+                    points.push_back(q);
+                    x0=min(x0,q.x);y0=min(y0,q.y);x1=max(x1,q.x);y1=max(y1,q.y);
+                }
+                return !points.empty();
+            };
+            vector<Point> left,right;
+            if(!ends(link.from,left)||!ends(link.to,right)||visit.choose(JointChoices::Location,2))continue;
+            int w=x1-x0+1,h=y1-y0+1;
+            auto point=[&](int i){return Point{x0+i%w,y0+i/w};};
+            auto cost=[&](const auto& ports,int i){
+                long long sum=0;
+                for(auto q:ports)sum+=distance(q,point(i));
+                return sum;
+            };
+            auto pair=SharedSegment::minimum(w,h,[&](int i){return cost(left,i);},[&](int i){return cost(right,i);});
+            visit.work+=size_t(w)*h;
+            if(pair.from<0)continue;
+            plan.devices[~link.from].p=point(pair.from);
+            plan.devices[~link.to].p=point(pair.to);
         }
     }
 public:
-    static void apply(Arrangement& d,const Mapping& m,const PortMove& move,mt19937& random){
+    static void apply(Arrangement& d,const Mapping& m,const vector<PortMove>& moves,mt19937& random,
+                      JointChoices::Trial* visit){
         auto state=d.stations(m);
-        PortSketch proposal(m.p,state,move);
-        proposal.generate();
-        d.network=std::move(proposal.plan);
-        d.internal.erase(move.key);d.internal.erase(move.other);
+        PortPlan combined;
+        map<string,int> directions;
+        for(auto& move:moves){
+            PortSketch sketch(m.p,state,move,visit);
+            sketch.generate();
+            int offset=int(combined.devices.size());
+            for(auto& item:sketch.plan.devices)combined.devices.push_back(std::move(item));
+            for(auto e:sketch.plan.links){
+                if(e.from<0)e.from-=offset;
+                if(e.to<0)e.to-=offset;
+                combined.links.push_back(e);
+            }
+            for(auto& key:{move.key,move.other})if(!key.empty()){
+                if(!directions.emplace(key,sketch.dir).second)throw Blocked("two owners for one station set",-1,key);
+                d.internal.erase(key);
+                d.external.erase(key);
+            }
+        }
+        d.network=std::move(combined);
         auto bound=d.plan(m,random,0);
         d.orient(m,[&](int id,set<int>& reverse,int local){
             auto& t=bound.tracks.at(id);
-            if(t.key!=move.key&&t.key!=move.other)return;
-            if((t.dir+2)%4==proposal.dir){
+            auto it=directions.find(t.key);
+            if(it==directions.end())return;
+            bool turn=(t.dir+2)%4==it->second;
+            if(visit&&visit->choose(JointChoices::Orientation,2))turn=!turn;
+            if(turn){
                 reverse.insert(local);
-                ranges::reverse(t.taps);t.dir=proposal.dir;
+                ranges::reverse(t.taps);t.dir=(t.dir+2)%4;
             }else reverse.erase(local);
         });
         Board board(m.p,bound);
         ExitConflicts exits;
         board.reserve(m.p,bound,&exits);
-        for(int i=0;i<int(d.network.devices.size());++i)place(m.p,bound,d.network,i,board);
+        if(visit)suggest(d.network,bound,*visit);
+        for(int i=0;i<int(d.network.devices.size());++i)place(m.p,bound,d.network,i,board,visit);
+    }
+    static void apply(Arrangement& d,const Mapping& m,const PortMove& move,mt19937& random){
+        apply(d,m,vector<PortMove>{move},random,nullptr);
     }
 };
 } // namespace physical

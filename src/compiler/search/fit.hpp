@@ -439,6 +439,7 @@ struct FitWorkspace : SearchWork {
     int reusedMoves=0,tileSkips=0;
     size_t displacementWork=0;
     JointNeighborhood::Work jointWork;
+    PortSpace::Work ports;
     // Keep separate continuations for different partial installations.
     // Progress orders the queue, it never counts as an independent trial
     // for a different branch or generation.
@@ -559,7 +560,13 @@ struct FitWorkspace : SearchWork {
                 {"joint_exchange_work",jointWork.spent[2]},{"joint_relocation_work",jointWork.spent[3]},
                 {"joint_factor_queries",jointWork.queries},{"joint_factor_hits",jointWork.hits},
                 {"joint_shell_work",jointWork.shellWork},{"joint_shell_poses",jointWork.shellPoses},
-                {"joint_pages_used_up",jointWork.limited}};
+                {"joint_pages_used_up",jointWork.limited},
+                {"port_parents",ports.parents},{"port_structures",ports.options},
+                {"port_proposed",ports.proposed},{"port_attempted",ports.started},
+                {"port_pending",ports.proposed-ports.started},{"port_unexpanded_ranges",ports.prefixes},
+                {"port_installed",ports.installed},{"port_reviewed",ports.reviewed},
+                {"port_multi_material",ports.combined},{"port_pose_changes",ports.moved},
+                {"port_generation_work",ports.generation},{"port_route_expansions",ports.routing}};
         for(auto& [k,n]:mapping.items())total[k]=total.value(k,0LL)+n.get<long long>();
     }
 };
@@ -1811,13 +1818,23 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         }else stop=version;
     };
     enum class Start { None, Fresh, Remap, Dense };
+    shared_ptr<PortSpace> ports;
+    uint64_t routeStart=0;
+    // Settle on every exit from a trial, including a failed bind or a
+    // duplicate. Only the visited prefix is consumed. No extra fit pass.
+    auto settlePorts=[&]{
+        if(!ports)return;
+        ports->complete(cache.ports,cache.channels.work.expanded-routeStart);
+        if(!ports->ready)erase_if(cuts,[&](auto& c){return c.networks==ports;});
+        ports.reset();
+    };
     while(version<stop){
+        settlePorts();
         Timer placing(&cache.placement);
         int repairOrigin=-1;
         optional<RegionMove> region;
         optional<StationMove> station;
         optional<OutletProbe> outlet;
-        optional<PortMove> ports;
         StationSearch* walkOrigin=nullptr;
         Arrangement d;
         Start start=Start::None;
@@ -1973,15 +1990,18 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         if(!independentStart&&!probeControl&&!yieldTree&&!cuts.empty()&&!(exploreOrder&&junctionTried)&&
            (scanning?(!alternateMove||neighborhood.complete):!regroup&&repairs.empty())){
             nextCut=ranges::min_element(cuts,{},[&](const SupplyDomain& c){
-                return tuple{c.visits,!junctionTried&&(!c.bus||c.descendant),!c.networks.empty(),
-                             c.plan.floor.area(),-c.origin};
+                // Give every parent a first turn. Within a round compare
+                // work per structural option, not raw installation count.
+                double load=c.networks?double(c.networks->spent)/c.networks->count:0.;
+                return tuple{c.visits,!junctionTried&&(!c.bus||c.descendant),bool(c.networks),
+                             load,c.plan.floor.area(),-c.origin};
             });
             // A new assignment has had a turn. Its descendants compete
             // in the geometry scan, not in the initial bus slot ahead of
             // every unvisited sibling. A blocked root can use them now.
             // An untried port topology can provide an opening sample. Do
             // not borrow the last slots needed to close a measured parent.
-            bool spare=!nextCut->networks.empty()&&!nextCut->visits&&
+            bool spare=nextCut->networks&&!nextCut->visits&&
                        stop-version>cfg.samples-int(feasible.size());
             if((nextCut->descendant&&exploreOrder)||
                (!scanning&&leader&&(junctionTried||nextCut->descendant||!nextCut->bus||
@@ -2015,15 +2035,16 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             supplyOrigin=nextCut->origin;
             rebuild=nextCut->aisle;
             visits=nextCut->visits;
-            if(!nextCut->networks.empty()){
-                ports=move(nextCut->networks.back());
-                nextCut->networks.pop_back();
-            }
-            if(nextCut->networks.empty()){
+            if(!nextCut->networks){
                 d=move(nextCut->plan);
                 junctions=move(nextCut->choices);
                 cuts.erase(nextCut);
             }else{
+                ports=nextCut->networks;
+                routeStart=cache.channels.work.expanded;
+                ++cache.ports.started;
+                auto& selected=ports->ready->moves;
+                cache.ports.combined+=selected.size()>1||!selected.front().other.empty();
                 d=nextCut->plan;
                 ++nextCut->visits;
             }
@@ -2512,7 +2533,12 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         if(tree){
             event["topology_of"]=supplyOrigin;
             event["takeoffs"]=d.supplyForks.size();
-            if(ports)event["junction_key"]=ports->key;
+            if(ports){
+                auto& ticket=*ports->ready;
+                event["junction_key"]=ticket.moves.front().key;
+                for(auto& move:ticket.moves)event["junction_choices"].push_back({move.key,move.other,int(move.mode)});
+                event["junction_prefix"]=ticket.visit.path;
+            }
             if(d.supplyForks.size()>1)for(auto& [_,site]:d.supplyForks)event["supply_bus"].push_back(site);
         }else if(poleMove){
             event["excluded_poles"]=d.avoidPoles;
@@ -2734,12 +2760,13 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             // Keep the station-level decision even if allocation of the
             // original serial circuits fails below. The candidate spends
             // a normal trial and shares the existing topology cursor.
-            if(cfg.feedback&&init&&version<stop&&!m.p.hw.splitters.empty()){
-                auto alternatives=PortMove::offers(m,unsigned(generation+island+starts-1));
-                if(!alternatives.empty()){
-                    event["junction_proposals"]=alternatives.size();
-                    ranges::reverse(alternatives);
-                    cuts.push_back({d,version,true,false,{},0,false,move(alternatives)});
+            bool exposed=init||(station&&station->changesConnection())||region.has_value();
+            if(cfg.feedback&&exposed&&!ports&&!m.p.hw.splitters.empty()){
+                auto space=make_shared<PortSpace>(m,unsigned(generation+island+max(0,starts-1)),cfg.samples);
+                space->prepare(cache.ports);
+                if(space->ready){
+                    event["junction_proposals"]=space->count;
+                    cuts.push_back({d,version,true,false,{},0,!init,move(space)});
                 }
             }
             // Even at zero remaining trials the station cursor describes
@@ -2748,7 +2775,16 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             // Port proposals can require a complete capacity solve and
             // a placement pass. Charge that work even when admission fails.
             if(ports){
-                PortSketch::apply(d,m,*ports,rng);
+                auto& ticket=*ports->ready;
+                if(JointNeighborhood::position(d,m,ticket,ports->width)){
+                    ++cache.ports.moved;
+                    event["junction_repositioned"]=true;
+                }
+                // A resumed path belongs to this mapping and seed, not
+                // to the iteration which happened to serve its prefix.
+                mt19937 portRandom(ports->seed);
+                PortSketch::apply(d,m,ticket.moves,portRandom,&ticket.visit);
+                ++cache.ports.installed;
                 event["junction_devices"]=d.network.devices.size();
                 event["junction_links"]=d.network.links.size();
                 event["takeoffs"]=ranges::count_if(d.network.links,[](auto& e){return e.out==1;});
@@ -2890,6 +2926,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             RoutePressure measured;
             vector<double> traffic;
             auto metrics=check(m.p,trial,&cache,cfg.feedback?&measured.demand:nullptr,cfg.feedback?&traffic:nullptr);
+            if(ports)++cache.ports.reviewed;
             if(cfg.feedback&&!trial.grid.placed.empty()&&(init||poleMove||pending=="cover loads"))
                 queue->grids.emplace_back(d,trial,version);
             metrics["branch"]=branch;
@@ -3240,6 +3277,10 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 auto wider=cuts.back();
                 if(openAisle(wider.plan.floor,m,cache.prepared,min(limit,gridLimit))){
                     wider.aisle=true;
+                    if(wider.networks){
+                        wider.networks=make_shared<PortSpace>(*wider.networks);
+                        wider.networks->restart(cache.ports);
+                    }
                     cuts.push_back(move(wider));
                 }
             }
@@ -3579,6 +3620,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         result.events.push_back(move(event));
         if(!cfg.feedback&&!leader)break;
     }
+    settlePorts();
     close(version,scanned()?"neighborhood scanned":!cfg.feedback?"feedback off":
           version>=cfg.passes?"budget":version>=stop?"other branches":"no more proposals");
 }

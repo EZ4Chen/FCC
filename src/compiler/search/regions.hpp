@@ -835,7 +835,7 @@ struct SupplyDomain {
     BranchProduct choices;
     size_t visits=0;
     bool descendant=false; // a pending topology of an alternative interface
-    vector<PortMove> networks;
+    shared_ptr<PortSpace> networks;
 };
 
 // Stored per grouping within a single plant and island. The context on a

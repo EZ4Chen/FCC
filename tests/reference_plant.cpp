@@ -11,6 +11,20 @@ using namespace physical;
 using namespace test::small;
 using Ids=reference::Row;
 
+void portCoverage(const char* label,const J& p){
+    auto n=[&](const char* key){return p.at(key).get<long long>();};
+    ensure(n("port_proposed")==n("port_attempted")+n("port_pending")&&n("port_pending")>=0&&
+           n("port_unexpanded_ranges")>=0&&n("port_reviewed")<=n("port_installed")&&
+           n("port_installed")<=n("port_attempted")&&n("port_attempted")<=n("attempts"),
+           "inconsistent joint search accounting");
+    cout<<label;
+    for(auto key:{"port_parents","port_structures","port_proposed","port_attempted","port_pending",
+                  "port_unexpanded_ranges","port_installed","port_reviewed","port_multi_material",
+                  "port_pose_changes","port_generation_work","port_route_expansions"})
+        cout<<" "<<key<<"="<<n(key);
+    cout<<'\n';
+}
+
 void measure(const char* label,const Result& installed){
     const auto& m=installed.metrics;
     ensure(m.at("verified")&&m.at("residual")==0,"unverified reference installation");
@@ -29,6 +43,7 @@ void freePlacement(const char* label,const J& ir){
     auto out=compiler.compile(plan,plan.form.at("settings"),"static",progress);
     auto& p=out.profile;
     ensure(p.at("attempts")<=ir.at("optimization").at("passes")&&p.at("valid")>0,"tiny planner regression");
+    portCoverage(label,p);
     auto checked=compiler.verify(out.design,"static",progress);
     ensure(out.layout==checked.layout&&out.code==checked.code,"free placement did not replay");
     measure(label,checked);

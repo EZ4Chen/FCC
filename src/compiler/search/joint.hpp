@@ -14,6 +14,14 @@ struct JointSearch {
         vector<SupplyGroups> values;
         bool keep=false;
         size_t size()const{return values.size()+keep;}
+        void assign(Reconnection& edit,size_t index)const{
+            if(keep&&index==values.size()){
+                edit.keys.erase(key);
+                return;
+            }
+            auto& pick=values.at(index);
+            if(!pick.empty())edit.groups.emplace(key,pick);
+        }
     };
     RegionMove pose;
     vector<Axis> cuts;
@@ -33,14 +41,7 @@ struct JointSearch {
             pending.expand(step,true,n+1<count,true);
         }
         auto& edit=*next.reconnect;
-        for(size_t i=0;i<cuts.size();++i){
-            if(index[i]==cuts[i].values.size()){
-                edit.keys.erase(cuts[i].key);
-                continue;
-            }
-            auto& pick=cuts[i].values.at(index[i]);
-            if(!pick.empty())edit.groups.emplace(cuts[i].key,pick);
-        }
+        for(size_t i=0;i<cuts.size();++i)cuts[i].assign(edit,index[i]);
         for(size_t i=0;i<trees.size();++i)if(index[cuts.size()+i])
             if(!edit.branches.erase(trees[i]))edit.branches.insert(trees[i]);
         return next;
@@ -60,6 +61,69 @@ struct JointNeighborhood {
     DeliverySpace space;
     set<string> branching;
     set<string> bounded;
+
+    // At a newly grouped parent the old station ids no longer have
+    // meaning. Contact the new banks by material, choose all poses first
+    // and check the final footprint once. A bank may move into a cell
+    // vacated by another bank in this same proposal.
+    static bool position(Arrangement& d,const Mapping& m,PortSpace::Proposal& proposal,size_t width){
+        auto& path=proposal.visit;
+        set<string> keys;
+        for(auto& move:proposal.moves){
+            keys.insert(move.key);
+            if(!move.other.empty())keys.insert(move.other);
+        }
+        auto& f=d.floor;
+        auto coordinate=[&](int start,int end){
+            start=clamp(start,0,end);
+            int rank=int(path.choose(JointChoices::Location,size_t(end)+1));
+            int radius=min(start,end-start);
+            if(rank<=2*radius)return start+(rank%2?(rank+1)/2:-rank/2);
+            return start+(start>radius?radius-rank:rank-radius);
+        };
+        // Touching the material is a good locality preference. A bank
+        // outside that set may still occupy a required tile. Allow all
+        // owners to vacate their old sites in the same request.
+        auto touches=[&](auto& bank){
+            return ranges::any_of(bank.tracks,[&](auto& t){return keys.contains(t.key);});
+        };
+        bool expand=!ranges::all_of(m.banks,touches)&&path.choose(JointChoices::Exterior,2);
+        map<int,Pose> targets;
+        for(int i=0;i<int(m.banks.size());++i){
+            auto& bank=m.banks[i];
+            if(!expand&&!touches(bank))continue;
+            auto& before=f.poses.at(i);
+            auto after=before;
+            after.turn=(before.turn+int(path.choose(JointChoices::Orientation,4)))%4;
+            auto box=bank.box(after.turn);
+            if(box.x>f.width||box.y>f.height)throw Blocked("bank orientation outside port floor",i);
+            after.pos={coordinate(before.pos.x,f.width-box.x),coordinate(before.pos.y,f.height-box.y)};
+            if(after.turn!=before.turn||after.pos!=before.pos)targets.emplace(i,move(after));
+        }
+        if(targets.empty())return false;
+        if(!BankCells(m,f).compatible(m,f,targets))throw Blocked("joint bank footprint conflict");
+        // A moved station participates in other material factors as well.
+        // Lift exactly those factors at the new poses. The old support,
+        // release for allocation and re-priced supports are siblings.
+        set<int> changed;
+        for(auto& [id,_]:targets)changed.insert(id);
+        auto parent=make_shared<const BoundaryContext>(d,m.dependencies(),0,0);
+        RegionMove motion{{parent,move(changed)}};
+        motion.targets=move(targets);
+        JointNeighborhood live(m,parent,nullptr,keys,width);
+        auto affected=live.incident(motion);
+        for(auto& key:keys)affected.erase(key);
+        if(auto options=live.lift(motion,affected,nullptr)){
+            auto& edit=motion.reconnect.emplace();
+            for(auto& axis:options->cuts){
+                edit.keys.insert(axis.key);
+                axis.assign(edit,path.choose(JointChoices::Assignment,axis.size()));
+            }
+        }
+        d=motion.apply();
+        d.clearTraversal();
+        return true;
+    }
 
     JointNeighborhood(const Mapping& mapping,shared_ptr<const BoundaryContext> parent,const FactoryState* s,
                       set<string> keys,size_t width):

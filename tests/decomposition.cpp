@@ -1,5 +1,6 @@
 #include "placement/dependencies.hpp"
 #include "shared_resources.hpp"
+#include "joint_choices.hpp"
 #include "placement/transport.hpp"
 #include "routing/supply_order.hpp"
 #include "routing/supply_groups.hpp"
@@ -643,6 +644,8 @@ int main(){
         shared_reference::lanes();
         shared_reference::channels();
         shared_reference::indivisible();
+        joint_reference::placement();
+        joint_reference::continuation();
     }catch(const std::exception& failure){std::cerr<<failure.what()<<'\n';return 1;}
     laneUse();
     reachability();

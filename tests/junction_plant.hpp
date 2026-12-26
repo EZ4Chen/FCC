@@ -1,8 +1,139 @@
 #pragma once
 
+// Project onto the structural choices before expanding any socket/pose
+// siblings. The all-off case is the ordinary parent, never a paid duplicate.
+void combinedPorts(const J& hardware){
+    auto ir=smallPlant(hardware);
+    for(string key:{"left","right"}){
+        auto feed="raw-"+key,part="product-"+key;
+        ir["nets"][key]=item();
+        ir["nets"][feed]=item(1);
+        ir["nets"][part]=item(0,2);
+        auto source=smallRow(key,feed.c_str(),key.c_str());
+        source["ports"][1]["amount"]=2;
+        ir["modules"].push_back(source);
+        for(int i:{1,2})ir["modules"].push_back(smallRow(key+to_string(i),key.c_str(),part.c_str()));
+    }
+    test::Physical fixture(ir);
+    Hardware hw(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,hw);
+    Arrangement d;
+    d.depth=1;d.effort=5;d.opposed=false;d.partition.handoffs.emplace();
+    Mapping m(p,d.depth,d.opposed,d.gap,d.partition);
+    d.floor={60,62,{}};
+    for(auto& bank:m.banks){
+        auto& [id,machine]=bank.devices.front();
+        auto it=ranges::find(bank.tracks,id<3?"left":"right",&Track::key);
+        ensure(it!=bank.tracks.end()&&!it->taps.empty(),"missing port in combined parent");
+        auto tap=it->taps.front().p;
+        int center=15+30*(id/3);
+        Point station{id%3?44:10,center+(id%3==1?-6:id%3==2?6:0)};
+        Pose pose;
+        pose.turn=((tap.x<machine.origin.x)!=(station.y>center))?3:1;
+        pose.pos=station-bank.position(pose,tap);
+        d.floor.poses.push_back(pose);
+    }
+    auto width=ir.at("optimization").at("samples").get<size_t>();
+    PortSpace space(m,0,width);
+    PortSpace::Work work;
+    space.prepare(work);
+    auto projection=[](const auto& step){
+        pair<int,int> state{0,0};
+        for(auto& op:step.moves){
+            if(op.mode==PortMove::Paired)return pair{-1,-1};
+            (op.key=="left"?state.first:state.second)=1+int(op.mode);
+        }
+        return state;
+    };
+    auto paused=space;
+    auto saved=work;
+    set<pair<int,int>> states{{0,0}};
+    vector<pair<int,int>> order;
+    bool reviewed=false;
+    while(space.ready){
+        auto step=*space.ready;
+        auto state=projection(step);
+        ensure(states.insert(state).second,"duplicate structural child");
+        order.push_back(state);
+        ++work.started;
+        space.complete(work,1);
+        if(order.size()==3){paused=space;saved=work;}
+        if(state!=pair{1+int(PortMove::Ordered),1+int(PortMove::Ordered)})continue;
+        auto proposal=d;
+        mt19937 rng(0);
+        auto adjacent=step;
+        ensure(!JointNeighborhood::position(proposal,m,step,width),"parent pose unavailable");
+        auto loc=ranges::find(step.visit.opened,JointChoices::Location,&JointChoices::Trial::Siblings::family);
+        ensure(loc!=step.visit.opened.end()&&loc->count>1,"no joint movement at these stations");
+        adjacent.visit.path.assign(step.visit.path.begin(),step.visit.path.begin()+loc->depth);
+        adjacent.visit.path.push_back(1);
+        PortSketch::apply(proposal,m,step.moves,rng,&step.visit);
+        ensure(proposal.network.devices.size()==2&&proposal.network.links.size()==6,
+               "lost an independent branch or shared its identifier");
+        auto collision=proposal;
+        collision.network.devices[1].p=collision.network.devices.front().p;
+        bool refused=false;
+        try{fixture.replay(collision.decisions());}catch(const invalid_argument&){refused=true;}
+        ensure(refused,"conflicting splitters occupied the same cell");
+        auto shifted=d;
+        ensure(JointNeighborhood::position(shifted,m,adjacent,width),"sibling did not move");
+        PortSketch::apply(shifted,m,adjacent.moves,rng,&adjacent.visit);
+        ensure(fixture.replay(shifted.decisions()).metrics.at("verified"),
+               "collision ruled out the same structure at a new location");
+        auto generated=fixture.replay(proposal.decisions());
+        reviewed=generated.metrics.at("verified");
+    }
+    vector<int> modes{0,1+PortMove::Sections,1+PortMove::Parallel,1+PortMove::Ordered};
+    for(int a:modes)for(int b:modes)ensure(states.contains({a,b}),"lost structural child");
+    ensure(reviewed&&states.contains({-1,-1})&&states.size()==17&&work.prefixes==0,
+           "joint parent lost paired or independently enabled materials");
+    for(size_t i=3;i<order.size();++i){
+        ensure(paused.ready&&projection(*paused.ready)==order[i],"wrong resumed child");
+        ++saved.started;
+        paused.complete(saved,1);
+    }
+    ensure(!paused.ready&&saved.started==work.started,"paused page repeated");
+    paused.restart(saved);
+    ensure(paused.ready&&projection(*paused.ready)==order.front(),"stale exclusion after parent change");
+    cout<<"D2 material combinations="<<states.size()<<" concurrent splits verified="<<reviewed<<'\n';
+
+    // Changing the inlet count and removing a hand-off create new
+    // mappings. Try both orders. The remaining draw can branch again
+    // exactly when both consumers have ordinary belt contacts.
+    ir["nets"].erase("raw-right");
+    ir["nets"]["raw-left"]=item(2);
+    ir["modules"][3]["ports"][0]["net"]="raw-left";
+    test::Physical shared(ir);
+    Hardware devices(shared.hardware,shared.ir);
+    Problem both(shared.ir,devices);
+    map<pair<int,bool>,size_t> cardinality;
+    for(int n:{1,2,2,1})for(bool hand:{true,false}){
+        Partition selected;
+        if(n>InletPlan::minimum(both,"raw-left",both.maxTier))selected.inlets["raw-left"]=n;
+        selected.handoffs.emplace();
+        if(hand)selected.handoffs->emplace("left",0,1);
+        Mapping rows(both,both.limit,false,2,selected);
+        PortSpace rebuilt(rows,0,width);
+        PortSpace::Work current;
+        rebuilt.prepare(current);
+        bool left=false;
+        while(rebuilt.ready){
+            for(auto& op:rebuilt.ready->moves)left|=op.key=="left"&&op.mode==PortMove::Ordered;
+            ++current.started;
+            rebuilt.complete(current,0);
+        }
+        auto [prior,fresh]=cardinality.emplace(pair{n,hand},size_t(current.started));
+        ensure(prior->second==size_t(current.started)&&InletPlan::count(both,"raw-left",rows.feeds.counts)==n&&left!=hand,
+               "old hand-off or inlet assignment constrained a new mapping");
+    }
+    ensure(cardinality.size()==4,"missing remap corner");
+    cout<<"D2 rebuilt inlet and handoff combinations="<<cardinality.size()<<'\n';
+}
+
 // L3. Fix only the physical witness under test. Each internal station is
 // a real machine port. All raw inputs and final products use normal routing.
 void junctionPlant(const J& hardware){
+    combinedPorts(hardware);
     int opened=0,attempted=0,reviewed=0;
     struct Station {int x,y,rate;string key="mid";};
     struct Hop {int from,out,to,in,rate,tier=0;};
@@ -36,6 +167,7 @@ void junctionPlant(const J& hardware){
         test::Physical fixture(ir);
         if(divided){
             auto search=fixture.search();
+            portCoverage(label,search.at("profile"));
             ensure(search.at("attempts")<=ir.at("optimization").at("passes"),"extra junction budget");
             for(auto& e:search.at("trace")){
                 opened+=e.contains("junction_proposals");
@@ -98,6 +230,19 @@ void junctionPlant(const J& hardware){
             }
         }
         mt19937 rng(0);
+        if(sites.size()==4&&keys.size()==1&&ranges::count(sites,1,&Station::rate)==2){
+            auto offers=PortMove::offers(m,0);
+            auto shared=ranges::find(offers,PortMove::Shared,&PortMove::mode);
+            ensure(shared!=offers.end(),"no merge-trunk-branch proposal");
+            auto proposal=d;
+            proposal.network={};
+            JointChoices::Trial visit;
+            PortSketch::apply(proposal,m,vector{*shared},rng,&visit);
+            ensure(proposal.network.devices.size()==2&&proposal.network.links.size()==5&&
+                   fixture.replay(proposal.decisions()).metrics.at("verified"),
+                   "joint trunk did not survive physical replay");
+            cout<<label<<" shared trunk verified\n";
+        }
         // Only supply the station poses. Neither the port graph nor any
         // device location or branch flow is passed to the generator.
         if(!junctions.empty()){
