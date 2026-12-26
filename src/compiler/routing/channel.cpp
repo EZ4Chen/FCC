@@ -487,7 +487,7 @@ struct MandatoryUses {
     vector<int> visited,queue;
     map<int,map<int,bool>> required;
     int stamp=0;
-    long long nextCheck=0;
+    long long nextCheck=0,sweep=0;
     bool unavoidable(Maze& grid,const Request& t,int cell){
         if(t.a==cell||t.b==cell)return true;
         auto saved=fixed[cell];
@@ -517,25 +517,34 @@ struct MandatoryUses {
     }
     int prove(Maze& grid,const vector<int>& over,const vector<int>& jobs,const Request* requests,
               const vector<Route>& paths,const int* locks,int m,const vector<Crossing>* gaps){
-        // Buy at most one full reverse traversal per board's worth of
-        // repeated negotiation. A skipped check makes no inference.
-        const auto board=4LL*grid.n;
-        if(grid.spent()<nextCheck||grid.spent()+board>grid.allowance)return -1;
+        // Amortize indexing the padded board over negotiation. Once a
+        // mandatory owner is known, finish that certificate immediately
+        // if the remaining allowance covers checking the other owner.
+        if(grid.spent()<nextCheck)return -1;
         if(fixed.empty()){
             fixed=physical::RouteFacts{grid.w,{grid.wall,size_t(grid.n)},{requests,paths.size()},
                 {locks,size_t(m)},gaps?span<const Crossing>(*gaps):span<const Crossing>{}}.fixed();
-            visited.resize(board);
+            // Grid::back only enqueues free surface cells and this job's
+            // terminals. Underground spans skip intermediate cells. Each
+            // heading is visited at most once, including on padded maps.
+            sweep=4LL*(ranges::count(fixed,0)+2);
+            visited.resize(4*size_t(grid.n));
         }
+        bool paired=false;
         for(int k:over)if(k<grid.n){
             auto& known=required[k];
             int first=-1;
             for(int j:jobs)if(ranges::find(paths[j].use,k)!=paths[j].use.end()){
                 auto it=known.find(j);
                 if(it==known.end()){
-                    if(grid.spent()<nextCheck||grid.spent()+board>grid.allowance)return -1;
+                    if(grid.spent()+sweep>grid.allowance)return -1;
+                    if(grid.spent()<nextCheck){
+                        if(first<0||paired)return -1;
+                        paired=true;
+                    }
                     bool forced=unavoidable(grid,requests[j],k);
                     it=known.emplace(j,forced).first;
-                    nextCheck=grid.spent()+board;
+                    nextCheck=grid.spent()+4LL*grid.n;
                 }
                 if(it->second){
                     if(first>=0){witness={first,j};return k;}

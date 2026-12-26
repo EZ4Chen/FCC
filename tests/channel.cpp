@@ -211,6 +211,10 @@ void mandatoryInterior(){
         int rc=routeChannels(w,cells,wall.data(),nullptr,0,jobs,2,52,45,nullptr,0,nullptr,stats,
                              &feedback,nullptr,&memo,nullptr,ChannelRules(1));
         if(!repeat)rounds=feedback.rounds;
+        // The two witnesses fit in a single check window. Waiting for
+        // another full board of failed reroutes cannot teach us more.
+        if(!repeat&&memo.work.expanded-memo.work.cutExpansions>=2*4*cells)
+            throw runtime_error("the second mandatory owner waited for another board sweep");
         if(rc!=-2||feedback.forcedResource!=center||feedback.workLimited||feedback.roundLimited||
            feedback.resources!=vector<int>{center}||feedback.claims.size()!=1||feedback.claims[0].size()!=2||
            feedback.rounds!=rounds||rounds>=104||memo.reused!=repeat*2||
