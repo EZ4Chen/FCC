@@ -599,6 +599,37 @@ void inventoryRatios(const J& hw){
     s.circuits[0].tracks={0,2,5};s.circuits[1].tracks={1,3,4,6,7};
     checkInventorySharing(p,s);
 }
+void sharedGoalMix(){
+    // Same set of customers on both sides. A balanced passive root
+    // enforces the contract only for equal loads or equal percentages.
+    auto passive=[](double a,double b,bool swapFirst){
+        fcc::sharing::Passage graph;
+        vector<int> order{0};
+        graph.inject(0,77);
+        for(int side=0;side<2;++side){
+            double load=side?b:a;
+            int base=1+5*side;
+            for(int i=0;i<5;++i)order.push_back(base+i);
+            graph.connect(0,base,load);
+            graph.connect(base,base+1,load/2);
+            graph.connect(base,base+2,load/2);
+            graph.connect(base+2,base+3,load/4);
+            graph.connect(base+2,base+4,load/4);
+        }
+        graph.propagate(order);
+        for(int side=0;side<2;++side){
+            double load=side?b:a;
+            int base=1+5*side;
+            graph.claim({side&&swapFirst?"B":"A"},base+1,load/2,true);
+            graph.claim({side&&swapFirst?"A":"B"},base+3,load/4,true);
+            graph.claim({"C"},base+4,load/4,true);
+        }
+        graph.attribute(order,graph.obligations);
+        return graph.separated(order);
+    };
+    ensure(passive(4,2,false)&&passive(3,3,true)&&!passive(4,2,true),
+           "equal reachable goal sets erased unequal service obligations");
+}
 void downstreamInjection(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -2045,6 +2076,7 @@ int main(){
         inventoryCircuits(hw);
         inventoryDestinations(hw);
         inventoryRatios(hw);
+        sharedGoalMix();
         downstreamInjection(hw);
         pooledJunction(hw);
         endpointOrders(hw);

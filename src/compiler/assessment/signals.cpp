@@ -506,7 +506,6 @@ struct Audit {
             sharing::SupplyCuts cuts;
             bool routed=path.contains("segments");
             sharing::Passage graph;
-            sharing::Passage::Shares obligations;
             if(routed)graph=networkOf(path);
             for(auto& t:path.at("taps")){
                 int id=t.at(0),arm=t.at(2),pos=t.at(1);
@@ -525,8 +524,7 @@ struct Audit {
                     auto it=feeds.at(key).find(index.at(str(machines.at(id)->at("id"))));
                     if(it==feeds.at(key).end())continue;
                     goal=Goal(it->second,bound,id);
-                    goal=routed?graph.claim(goal,pos,mode=="strong"):cuts.draw(goal);
-                    if(routed)obligations[pos].add(goal,-q);
+                    goal=routed?graph.claim(goal,pos,-q,mode=="strong"):cuts.draw(goal);
                 }
                 auto& d=demand[goal];
                 if(d.arms.empty())order.push_back(goal);
@@ -534,12 +532,12 @@ struct Audit {
                 d.arms.insert(arm);
                 d.outputs.insert(leaf.contains(pos)?leaf.at(pos):0);
             }
-            if(routed)graph.attribute(path.at("assets").get<IDs>(),obligations);
+            if(routed)graph.attribute(path.at("assets").get<IDs>(),graph.obligations);
             for(auto& tap:path.at("taps"))if(tap.at(3)>0&&tap.at(0)>0){
                 Source src{key,tap.at(0)};
                 auto& goals=served[src];
                 sharing::Entitlement reached;
-                if(routed)reached=obligations[tap.at(1)];
+                if(routed)reached=graph.obligations[tap.at(1)];
                 else for(auto& [goal,d]:demand)reached.add(goal,d.rate);
                 for(auto& [goal,q]:reached.rates)goals.insert(goal);
                 auto [it,fresh]=outlets.try_emplace(src,move(reached));

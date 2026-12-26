@@ -41,6 +41,7 @@ struct Passage {
     // Every arriving edge owes exactly its own rate times the downstream
     // mix. A deposit after a fork must not enlarge the upstream shares.
     using Shares=std::map<int,Entitlement>;
+    Shares obligations;
     void attribute(const std::vector<int>& order,Shares& loads)const{
         for(auto i=order.rbegin();i!=order.rend();++i){
             auto row=next.find(*i);
@@ -60,15 +61,17 @@ struct Passage {
             for(auto& edge:next[id])origins[edge.to].insert(src.begin(),src.end());
         }
     }
-    Claim claim(Claim q,int at,bool strict){
+    Claim claim(Claim q,int at,double rate,bool strict){
         if(strict)q.cut=cuts.try_emplace(origins.at(at),int(cuts.size())).first->second;
         draws[at].insert(q);
+        obligations[at].add(q,rate);
         return q;
     }
     // A pickup in front of another goal is contested. At a fork the two
     // disjoint sets of goals receive the two physical shares of *that*
     // fork. Injections further down a leg do not contribute at this cut.
-    // Rejoining arms with the same users require no separate entitlement.
+    // Unequal loads can use either half of a passive splitter only if an
+    // arbitrary mixture of the two loads preserves every goal's share.
     bool separated(const std::vector<int>& order){
         auto users=draws;
         for(auto i=order.rbegin();i!=order.rend();++i){
@@ -80,8 +83,10 @@ struct Passage {
             if(pickup&&local.size()>1)return false;
             if(out.size()!=2)continue;
             auto& a=users[out[0].to];auto& b=users[out[1].to];
-            if(a==b)continue;
-            if(a.empty()||b.empty()||a.size()+b.size()!=local.size()||
+            if(a==b&&a.empty())continue;
+            if(!obligations.contains(out[0].to)||!obligations.contains(out[1].to))return false;
+            if(a==b&&obligations.at(out[0].to).equivalent(obligations.at(out[1].to)))continue;
+            if(a.empty()||b.empty()||(a!=b&&a.size()+b.size()!=local.size())||
                !rates::atMost(out[0].rate,out[1].rate)||!rates::atMost(out[1].rate,out[0].rate))return false;
             forks.insert(id);
         }

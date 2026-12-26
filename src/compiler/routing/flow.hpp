@@ -63,7 +63,7 @@ inline SupplyPlan withdrawalPlan(const Problem& p,const FactoryState& s,const Ci
                 auto goal=spec->second.find(p.owner.at(tap.machine));
                 if(goal!=spec->second.end()){
                     auto q=s.serving(tap.machine,goal->second);
-                    plan.add(graph?graph->claim(q,site.at(tap.p),p.signalMode=="strong"):cuts.draw(q),w);
+                    plan.add(graph?graph->claim(q,site.at(tap.p),w.rate,p.signalMode=="strong"):cuts.draw(q),w);
                 }
                 else plan.total+=w.rate;
             }else plan.total+=w.rate;
@@ -72,6 +72,7 @@ inline SupplyPlan withdrawalPlan(const Problem& p,const FactoryState& s,const Ci
             plan.sources.push_back({tap.machine,id,tap.arm,tap.amount});
         }
     }
+    if(graph)graph->attribute(c.path,graph->obligations);
     return plan;
 }
 inline SupplyPlan::Regions takeoffs(const Circuit& c){
