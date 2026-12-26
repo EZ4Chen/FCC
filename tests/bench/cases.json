@@ -1,0 +1,77 @@
+{
+  "gear": {
+    "targets": {
+      "iron-gear-wheel": 0.5
+    },
+    "lines": [
+      ["iron-gear-wheel", "assembling-machine-1"]
+    ]
+  },
+  "circuits": {
+    "targets": {
+      "electronic-circuit": 6,
+      "advanced-circuit": 1.5
+    },
+    "lines": [
+      ["advanced-circuit"],
+      ["electronic-circuit"],
+      ["copper-cable", "assembling-machine-3"]
+    ],
+    "passes": 40,
+    "max_area": 1250
+  },
+  "belt-hub": {
+    "targets": {
+      "transport-belt": 1,
+      "inserter": 1,
+      "splitter": 1
+    },
+    "lines": [
+      ["splitter", "assembling-machine-1"],
+      ["inserter", "assembling-machine-1"],
+      ["transport-belt", "assembling-machine-1"],
+      ["electronic-circuit", "assembling-machine-1"],
+      ["copper-cable", "assembling-machine-1"],
+      ["iron-gear-wheel", "assembling-machine-1"]
+    ],
+    "input_layout": "centralized"
+  },
+  "science": {
+    "targets": {
+      "automation-science-pack": 1,
+      "logistic-science-pack": 1
+    },
+    "lines": [
+      ["logistic-science-pack"],
+      ["automation-science-pack"],
+      ["inserter"],
+      ["transport-belt"],
+      ["electronic-circuit"],
+      ["copper-cable"],
+      ["iron-gear-wheel"]
+    ]
+  },
+  "oil": {
+    "targets": {
+      "plastic-bar": 2,
+      "sulfur": 1
+    },
+    "lines": [
+      ["sulfur", "chemical-plant"],
+      ["plastic-bar", "chemical-plant"],
+      ["basic-oil-processing", "oil-refinery"]
+    ]
+  },
+  "fork": {
+    "targets": {
+      "transport-belt": 2,
+      "inserter": 1
+    },
+    "lines": [
+      ["inserter", "assembling-machine-1"],
+      ["transport-belt", "assembling-machine-1"],
+      ["iron-gear-wheel", "assembling-machine-3"]
+    ],
+    "signals": "strong"
+  }
+}

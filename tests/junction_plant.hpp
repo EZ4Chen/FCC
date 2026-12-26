@@ -522,6 +522,12 @@ void junctionPlant(const J& hardware){
             set<int> ids;
             for(int id:path.at("assets"))ensure(ids.insert(id).second,"duplicate path asset");
             ensure(ranges::includes(ids,splitters),"missing distributor in physical path");
+            if(mixed){
+                auto& service=path.at("services");
+                ensure(service.size()==1&&ids.contains(service[0].at("entity").get<int>())&&
+                       service[0].at("kind")==(key=="mid"?"left_lane":"right_lane"),
+                       "mixed join lost its lane or treated a filter as a two-way service");
+            }
             for(auto& tap:path.at("taps")){
                 int i=tap[0].get<int>()-1;
                 ensure(sites.at(i).key==key&&ids.contains(tap[1].get<int>())&&tap[2]>0,
@@ -668,6 +674,18 @@ void junctionPlant(const J& hardware){
                 auto again=fixture.replay(pooled.decisions());
                 ensure(again.code==built.code&&again.design!=built.design,
                        "a pooled equal-flow witness changed the physical installation");
+                auto duties=[&](const J& layout){
+                    set<string> kinds;
+                    for(auto& path:layout.at("paths"))if(path.at("key")=="mid")
+                        for(auto& item:path.at("services")){
+                            ensure(splitters.contains(item.at("entity").get<int>()),"uninstalled service");
+                            kinds.insert(str(item.at("kind")));
+                        }
+                    return kinds;
+                };
+                ensure(duties(built.layout)==set<string>{"merge","split"}&&
+                       duties(again.layout)==set<string>{"merge","equal_split"},
+                       "a numerical balance was confused with the selected service");
             }
             swap(bad.links[0].from,bad.links[0].to);
             reject(bad,"reversed distributor input");

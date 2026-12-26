@@ -626,7 +626,14 @@ void sharedArmBudget(const J& hw){
         auto& archive=result.at("archive");
         auto it=ranges::find_if(archive,[](auto& entry){return entry.at("placement").contains("paired_rows");});
         ensure(it!=archive.end(),"missing paired layout");
-        p.replay(it->at("placement"));
+        auto built=p.replay(it->at("placement"));
+        map<int,set<string>> joins;
+        for(auto& path:built.layout.at("paths"))if(path.contains("services"))
+            for(auto& duty:path.at("services"))
+                joins[duty.at("entity").get<int>()].insert(str(duty.at("kind")));
+        ensure(joins.size()==2,"missing mixed pickup service");
+        for(auto& [_,lanes]:joins)ensure(lanes==set<string>{"left_lane","right_lane"},
+                                        "paired ingredients were assigned the same side");
     }
     // Same fixed machine contract as above. A wider catalog must not
     // make the entire topology disappear at the very same trial budget.

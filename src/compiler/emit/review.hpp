@@ -747,6 +747,12 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
         }
         paths.push_back({{"key",c.key},{"tier",c.tier},{"assets",move(path)},{"taps",move(taps)}});
         if(c.network)exportNetwork(s,c,paths.back(),first);
+        else if(!c.fluid&&!c.tracks.empty()){
+            int tail=c.tracks.back();
+            const auto& t=s.tracks.at(tail);
+            if(t.mate>=0)exportLaneService(paths.back(),ids.at(t.feed+delta[t.entry]),
+                                           LaneUse::pair(tail,t.mate,t.dir,t.entry).side);
+        }
         if(p.retention.contains(c.key)&&releasedSupply(s,c))paths.back()["released"]=true;
         if(!c.fluid&&p.hw.layers(c.key)>1)paths.back()["stack_height"]=p.hw.layers(c.key);
         bool measured=!readers.empty()&&p.feeds.contains(c.key);

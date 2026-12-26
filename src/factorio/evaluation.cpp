@@ -88,8 +88,7 @@ J measurementLayout(const Result& result){
     validate(ir);
     return layout;
 }
-namespace {
-J acceptance(const Result& result){
+J measurementContract(const Result& result){
     auto layout=measurementLayout(result);
     auto& ir=layout.at("ir");
     auto& hw=ir.at("hardware");
@@ -179,10 +178,23 @@ J acceptance(const Result& result){
         if(v.contains("continuation")){
             auto& a=v.at("continuation");
             p["entity"]=stoi(str(a.at("entity_id")));p["edge"]=a.at("edge");
+            p["remaining"]=a.at("remaining");
             p["from"]=id;p["role"]="continuation";boundary["ports"].push_back(p);
         }
     }
     doc["boundary"]=move(boundary);
+    // Device services are obligations, not a routing or flow certificate.
+    // The independent evaluator must recover all connectivity from the game.
+    auto junctions=J::array();
+    for(auto& path:layout.at("paths")){
+        auto add=[&](const J& entity,const J& kind){
+            junctions.push_back({{"entity",entity},{"material",path.at("key")},{"kind",kind}});
+        };
+        if(path.contains("services"))for(auto& s:path.at("services"))add(s.at("entity"),s.at("kind"));
+        if(path.contains("branches"))for(auto& b:path.at("branches"))
+            add(b.at("splitter"),b.value("balanced",false)?"equal_split":"split");
+    }
+    doc["service"]={{"input_layout",ir.value("input_layout","distributed")},{"junctions",move(junctions)}};
     auto& controls=doc["controls"]=J::array();
     auto control=[&](string kind,string k,J readers,J actuators,string cmp,int threshold,J floor=nullptr){
         if(actuators.empty())return;
@@ -236,7 +248,6 @@ J acceptance(const Result& result){
                         {"window_ticks",ticks},{"startup_limit_ticks",432000}};
     return doc;
 }
-}
 // Only an explicitly configured, separate FactoryBench installation runs
 // games. No request supplies an executable, command line or filesystem path.
 J Evaluation::run(const Result& result,const Progress& progress,Clock::time_point deadline)const{
@@ -256,7 +267,7 @@ J Evaluation::run(const Result& result,const Progress& progress,Clock::time_poin
             fs::remove_all(path,ec);
         }
     } temp{folder};
-    auto contract=acceptance(result);
+    auto contract=measurementContract(result);
     auto raw=contract.dump();
     saveFile(folder/"request.json",raw);
     progress.stage(result.layout.at("startup").empty()?fcc::tr("FactoryBench 独立地图热启动 · 三个完整窗口","FactoryBench isolated map · warm start · three full windows"):
@@ -274,8 +285,15 @@ J Evaluation::run(const Result& result,const Progress& progress,Clock::time_poin
     if(!report.contains("mode")&&verdict!="passed")
         throw Issue(verdict=="unsupported"?Outcome::Unsupported:Outcome::Failed,"FB_CONTRACT",report.value("reason",verdict));
     ensure(report.at("mode")==contract.at("assessment").at("mode"),tr("验收模式不一致","Inconsistent acceptance mode"));
-    if(verdict!="passed"&&verdict!="failed")
-        throw Issue(verdict=="unsupported"?Outcome::Unsupported:Outcome::Failed,"FB_"+verdict,report.value("reason",verdict));
+    if(verdict!="passed"&&verdict!="failed"){
+        // The temporary game directory is removed on return. Preserve only
+        // completed measurements, never the private environment or file paths.
+        J evidence={{"verdict",verdict},{"mode",report.at("mode")},{"identity",report.at("identity")}};
+        for(auto field:{"static","first","end_tick","startup_probe","warmup","windows","unit"})
+            if(report.contains(field))evidence[field]=report.at(field);
+        throw Issue(verdict=="unsupported"?Outcome::Unsupported:Outcome::Failed,"FB_"+verdict,
+                    report.value("reason",verdict),{{"measurement",move(evidence)}});
+    }
     if(verdict=="passed")ensure(report.at("windows").is_array()&&report.at("windows").size()==3,
                                 tr("缺少完整测量窗口","Missing measurement windows"));
     return {{"sig",contract.at("identity").at("design_id")},{str(report.at("mode")),report}};

@@ -70,16 +70,16 @@ class Client:
         self.session = hello['session']
         return hello
 
-    def job(self, op, accept='static', **args):
+    def job(self, op, accept='static', *, timeout=10, **args):
         job = self.call(op, accept=accept, **args)
         check(job.get('job_id'), f'{op} not accepted: {job.get("error")}')
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = self.call('status', job_id=job['job_id'])
             check(result.get('state'), result.get('error', 'job status missing'))
             if result['state'] != 'running':
                 return result
-            time.sleep(.015)
+            time.sleep(.25 if timeout > 10 else .015)
         raise TimeoutError(op)
 
 

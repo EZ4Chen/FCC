@@ -30,7 +30,7 @@ FCC 只保留两条分支。
 
 准备稳定版本时，从 `dev` 向 `main` 提交 [PR](.github/pull_request_template.md)，汇总本次改动、验证结果和未测范围。[PR 检查](.github/workflows/check.yml) 在 Linux 上构建 CPU 后端，运行 Mod 和通信测试、算法单测与固定规划回归。验收通过并获授权后合入 `main`，保留 `dev` 继续开发。发布另行决定。
 
-FactoryBench 独立开发，FCC 只维护采集、请求、进程与报告复核。
+FactoryBench 独立开发，FCC 只维护采集、请求、进程与报告复核。需要对照当前版本的预测和实装结果时，使用[同一蓝图的独立验收流程](docs/factorybench.md)。该流程显式启动隔离游戏，不在常规 CTest 中运行。
 
 ## 固定历史回归
 

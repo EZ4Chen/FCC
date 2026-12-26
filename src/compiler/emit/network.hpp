@@ -133,6 +133,10 @@ inline void reviewNetwork(const Problem& p,const FactoryState& s,const Board& bo
     }
 }
 
+inline void exportLaneService(J& path,int entity,int side){
+    path["services"].push_back({{"entity",entity},{"kind",side==0?"left_lane":"right_lane"}});
+}
+
 inline void exportNetwork(const FactoryState& s,const Circuit& c,J& path,int first){
     auto& net=*s.network;
     auto& installed=*s.installed;
@@ -148,5 +152,19 @@ inline void exportNetwork(const FactoryState& s,const Circuit& c,J& path,int fir
     auto& segments=path["segments"]=J::array();
     for(auto& e:installed.passages.at(c.key).segments)
         segments.push_back({first+e.from,first+e.to,e.out,e.in,e.rate});
+    // Export only the selected local obligations. A symmetric numerical
+    // witness alone does not turn an ordinary fork into an equal-service one.
+    for(auto [tile,id]:installed.passages.at(c.key).devices){
+        auto& d=net.device(id);
+        auto& v=net.nodes.at(id);
+        auto requireService=[&](const char* kind){
+            path["services"].push_back({{"entity",first+tile},{"kind",kind}});
+        };
+        if(d.join())exportLaneService(path,first+tile,v.items.at(c.key).lane);
+        else if(d.filter.empty()){
+            if(v.inputs()==2)requireService("merge");
+            if(v.outputs()==2)requireService(d.equalLoad?"equal_split":"split");
+        }
+    }
 }
 } // namespace physical
