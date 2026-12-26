@@ -1,5 +1,6 @@
 #pragma once
 #include "search/state.hpp"
+#include "routing/channel_assignment.hpp"
 
 namespace physical {
 // A grouped inlet supplies an equal share of the external contract. The
@@ -128,8 +129,67 @@ struct InletPlan {
             for(int i=0;i<m.count;++i)load[m.first+i]=i%width==width/2?tail:m.cap;
         }
     }
+    // Rebuild all rows from the same external contract. Only a selected
+    // whole withdrawal is fixed. Flexible rows share the *remaining* margins
+    // without inheriting any assignments made by the ordered proposal.
+    using Withdrawals=vector<pair<int,double>>;
+    bool allocate(const string& key,const Withdrawals& items,int n,double amount,bool local,SiteDomain& sites){
+        double target=amount/n,supplement=0;
+        if(local){
+            for(auto& [id,q]:items)supplement+=q;
+            supplement-=amount;
+        }
+        int columns=n+(supplement>eps);
+        if(columns<2||items.size()<2)return false;
+        bool whole=int(items.size())>=columns,any=false;
+        for(auto& [id,q]:items){
+            bool fits=q<=max(target,supplement)+eps;
+            whole&=fits;any|=fits;
+        }
+        if(!any)return false;
+        int mode=sites.choose({"intake:"+key,-1,0},whole?3:2);
+        if(!mode)return false;
+        vector<double> free(n,target);
+        if(columns>n)free.push_back(supplement);
+        vector<int> allowed(columns);
+        iota(allowed.begin(),allowed.end(),0);
+        bool all=mode==1&&whole;
+        optional<WholeChannels> domain;
+        if(all)domain.emplace(free,int(items.size()),[&](int i){
+            return ChannelAssignment::Row{items[i].second,allowed};
+        },eps);
+        Withdrawals flexible;
+        auto add=[&](int id,int j,double q){
+            shares[id][key].push_back({j<n?j:-1,q});
+            free[j]-=q;
+        };
+        for(int i=0;i<int(items.size());++i){
+            auto [id,q]=items[i];
+            vector<int> options;
+            if(all)options=domain->choices(i,q,allowed,free,eps);
+            else{
+                options.push_back(-1);
+                for(int j:allowed)if(q<=free[j]+eps)options.push_back(j);
+            }
+            if(options.empty())throw Blocked("indivisible intake prefix exceeds capacity",-1,key);
+            int j=options[sites.choose({"source:"+key,id,0},int(options.size()))];
+            if(j<0)flexible.emplace_back(id,q);
+            else add(id,j,q);
+        }
+        int j=0;
+        for(auto [id,q]:flexible)while(q>eps){
+            while(j<columns&&free[j]<=eps)++j;
+            if(j==columns)throw Blocked("intake residual exceeds capacity",-1,key);
+            double take=min(q,free[j]);
+            add(id,j,take);q-=take;
+        }
+        for(double q:free)if(abs(q)>eps)throw Blocked("unassigned intake quantity",-1,key);
+        return true;
+    }
+    InletPlan()=default;
     InletPlan(const Problem& p,const vector<double>& load,const vector<int>& order,
-              const map<string,int>& chosen,const string& material={},const vector<int>& priority={}){
+              const map<string,int>& chosen,const string& material={},const vector<int>& priority={},
+              SiteDomain* sites=nullptr){
         require(material.empty()==priority.empty()&&(p.centralized||priority.empty()),"invalid inlet grouping");
         require(p.centralized||chosen.empty(),"distributed feed cannot specify grouped inlets");
         set<string> local;
@@ -172,6 +232,7 @@ struct InletPlan {
             require(n>0&&amount/n<=cap+eps,"insufficient inlet capacity");
             counts[key]=n;
             double target=amount/n;
+            if(sites&&allocate(key,items,n,amount,local.contains(key),*sites))continue;
             // Prefer whole withdrawals in each bucket. Preserve station
             // order unless a complete withdrawal fits the gap further on.
             int inlet=0;

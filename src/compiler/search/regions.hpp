@@ -154,6 +154,40 @@ inline void installedSignalFactors(Dependencies& graph,const FactoryState& s){
     }
 }
 
+// These pins refer to the same immutable installation as the route and
+// control factors. They carry service obligations, not separate purchases.
+inline void sharedFactors(Dependencies& graph,const FactoryState& s){
+    using Kind=Dependencies::Kind;
+    using Pin=Dependencies::Pin;
+    using Role=Dependencies::Role;
+    map<tuple<string,int,bool>,vector<Pin>> inventories;
+    map<int,vector<Pin>> arms;
+    auto inventory=[&](const string& key,int id,int bank,int track,int tap,double q){
+        if(id>=0)inventories[{key,id,q>0}].push_back({bank,track,q,tap,Role::Material,id+1});
+    };
+    for(int id=0;id<int(s.tracks.size());++id){
+        auto& t=s.tracks[id];
+        for(int j=0;j<int(t.taps.size());++j){
+            auto& tap=t.taps[j];
+            inventory(t.key,tap.machine,t.group,id,j,tap.amount);
+            if(tap.arm>=0)arms[tap.arm].push_back({t.group,id,tap.amount,j,Role::Actuator,tap.arm+1});
+        }
+        if(t.mate>id){
+            auto& z=s.tracks.at(t.mate);
+            graph.add(Kind::Lane,to_string(id),{{t.group,id,t.rate(),-1,Role::Material,0,t.entry},
+                      {z.group,t.mate,z.rate(),-1,Role::Material,0,z.entry}});
+        }
+    }
+    for(auto& direct:s.direct){
+        auto& f=direct.flow;
+        inventory(f.key,f.from,s.machines.at(f.from).bank,-1,direct.arm,f.rate);
+        inventory(f.key,f.to,s.machines.at(f.to).bank,-1,direct.arm,-f.rate);
+    }
+    for(auto& [owner,pins]:inventories)if(pins.size()>1)
+        graph.add(Kind::Inventory,get<0>(owner),move(pins));
+    for(auto& [id,pins]:arms)if(pins.size()>1)graph.add(Kind::Arm,to_string(id),move(pins));
+}
+
 // Build only for a concrete failed installation. Each overloaded resource
 // contributes a separate factor. Include the installed cover where it exists,
 // without requiring the next installation to keep that tower or pole.
@@ -162,6 +196,7 @@ inline Dependencies installedDependencies(const Mapping& m,const FactoryState& s
     using Pin=Dependencies::Pin;
     auto graph=m.dependencies(&s);
     installedSignalFactors(graph,s);
+    sharedFactors(graph,s);
     if(auto& hit=fb.exits.tile){
         TileScope scope(s,*hit);
         vector<Pin> pins;
@@ -180,17 +215,24 @@ inline Dependencies installedDependencies(const Mapping& m,const FactoryState& s
         graph.add(Kind::Circuit,c.key,move(pins),c.input||c.output||c.through);
     }
     auto terminals=[&](int job,vector<Pin>& pins){
-        auto [a,b]=fb.links.at(job);
-        for(int id:{a,b})if(id>=0){
+        return fb.owners(job,[&](int id){
             auto& t=s.tracks.at(id);
             if(t.group>=0)pins.push_back({t.group,id,t.rate()});
-        }
-        return a<0||b<0;
+        });
     };
+    set<int> indexed;
     for(int j=0;j<int(fb.links.size());++j){
+        size_t k=size_t(j)-fb.portStart;
+        if(k<fb.component.size()&&fb.component[k]>=0&&!indexed.insert(fb.component[k]).second)continue;
         vector<Pin> pins;
         bool external=terminals(j,pins);
         graph.add(Kind::Route,to_string(j),move(pins),external);
+    }
+    if(auto& cut=fb.failure.cut;cut.violated()){
+        vector<Pin> pins;
+        bool external=false;
+        for(int job:cut.jobs)external|=terminals(job,pins);
+        graph.add(Kind::Conflict,"seam:"+to_string(cut.axis)+":"+to_string(cut.seam),move(pins),external);
     }
     for(size_t i=0;i<fb.failure.claims.size();++i){
         vector<Pin> pins;

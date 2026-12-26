@@ -14,6 +14,7 @@
 using namespace std;
 
 #include "routing/channel.hpp"
+#include "routing/channel_assignment.hpp"
 #include "routing/conflicts.hpp"
 #include "cuda/guide.hpp"
 using Route=ChannelPath;
@@ -383,7 +384,9 @@ ChannelCut physical::channelCut(const ChannelRules& rules,const RouteFacts& fact
     // request every optional opening and every grade allowed by any job.
     if(access)for(int p:access->passages)wall[p]=0;
     vector<int> eligible(rules.layers+2),spans;
+    bool mixed=false;
     for(auto& t:facts.jobs){
+        mixed|=t.minLevel!=facts.jobs.front().minLevel||t.maxLevel!=facts.jobs.front().maxLevel;
         wall[t.a]=wall[t.b]=0;
         int first=max(1,t.minLevel),last=min(t.maxLevel,rules.layers);
         if(first<=last){++eligible[first];--eligible[last+1];}
@@ -398,7 +401,7 @@ ChannelCut physical::channelCut(const ChannelRules& rules,const RouteFacts& fact
     auto at=[&](int axis,int cell){return axis?cell/w:cell%w;};
     for(int axis:{0,1}){
         int length=axis?n/w:w,lines=n/length;
-        vector<int> demand(length),capacity(length),open;
+        vector<int> demand(length),capacity(length),open,surface(length);
         for(auto& job:facts.jobs){
             int a=at(axis,job.a),b=at(axis,job.b);
             ++demand[min(a,b)];--demand[max(a,b)];
@@ -419,6 +422,7 @@ ChannelCut physical::channelCut(const ChannelRules& rules,const RouteFacts& fact
             for(int i=1,first=0,end=0;i<int(open.size());++i){
                 int a=open[i-1],b=open[i],gap=b-a;
                 if(gap>reach)continue;
+                if(gap==1)++surface[a];
                 int slots=(gap==1)+int(spans.end()-lower_bound(spans.begin(),spans.end(),gap));
                 // One distinct surface tile on EACH side is needed even
                 // for a tunnel. Allow every possible mouth in reach.
@@ -431,9 +435,42 @@ ChannelCut physical::channelCut(const ChannelRules& rules,const RouteFacts& fact
         for(int k=0,supply=0;k<length-1;++k){
             supply+=capacity[k];
             if(demand[k]-supply>best.required-best.available)best={axis,k,demand[k],supply,{}};
+            if(!mixed||best.violated()||demand[k]<2||demand[k]<=surface[k])continue;
+            // Even allowing every possible mouth, a subset of the jobs
+            // can run out of *its* grades before the aggregate cut fills.
+            // One surface slot per open line, at most one tunnel per grade
+            // per line. Ignore conflicts between these optimistic slots.
+            ChannelAssignment assignment;
+            assignment.capacity.resize(rules.layers+1);
+            assignment.capacity[0]=surface[k];
+            for(int line=0;line<lines;++line){
+                auto blocked=[&](int x){return wall[axis?x*w+line:line*w+x];};
+                int a=k,b=k+1;
+                while(a>=0&&k+1-a<=reach&&blocked(a))--a;
+                while(b<length&&b-a<=reach&&blocked(b))++b;
+                if(a<0||b>=length||b-a>reach)continue;
+                for(int l=1;l<=rules.layers;++l)if(rules.span[l]>=max(2,b-a))++assignment.capacity[l];
+            }
+            map<pair<int,int>,vector<int>> classes;
+            for(int j=0;j<int(facts.jobs.size());++j){
+                auto& t=facts.jobs[j];
+                if((at(axis,t.a)<=k)!=(at(axis,t.b)<=k))classes[{t.minLevel,t.maxLevel}].push_back(j);
+            }
+            vector<const vector<int>*> members;
+            for(auto& [range,jobs]:classes){
+                members.push_back(&jobs);
+                auto& row=assignment.rows.emplace_back(double(jobs.size()),vector<int>{0});
+                for(int l=max(1,range.first);l<=min(rules.layers,range.second);++l)row.allowed.push_back(l);
+            }
+            auto cut=assignment.split();
+            if(cut.violated()){
+                best={axis,k,int(cut.required),int(cut.available),{}};
+                for(int i:cut.restricted)best.jobs.insert(best.jobs.end(),members[i]->begin(),members[i]->end());
+                ranges::sort(best.jobs);
+            }
         }
     }
-    if(best.violated())for(int j=0;j<int(facts.jobs.size());++j){
+    if(best.violated()&&best.jobs.empty())for(int j=0;j<int(facts.jobs.size());++j){
         auto& t=facts.jobs[j];
         if((at(best.axis,t.a)<=best.seam)!=(at(best.axis,t.b)<=best.seam))best.jobs.push_back(j);
     }

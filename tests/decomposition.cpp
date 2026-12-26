@@ -1,4 +1,5 @@
 #include "placement/dependencies.hpp"
+#include "shared_resources.hpp"
 #include "placement/transport.hpp"
 #include "routing/supply_order.hpp"
 #include "routing/supply_groups.hpp"
@@ -638,6 +639,11 @@ void resumedCapacity(){
 }
 }
 int main(){
+    try{
+        shared_reference::lanes();
+        shared_reference::channels();
+        shared_reference::indivisible();
+    }catch(const std::exception& failure){std::cerr<<failure.what()<<'\n';return 1;}
     laneUse();
     reachability();
     creditInTransit();

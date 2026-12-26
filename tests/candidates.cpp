@@ -500,6 +500,56 @@ void sharedOutlet(const J& hw){
     pick.handoffs->emplace("mid",0,2);
     check(pick,.75);
 }
+void inventoryCircuits(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["modules"]=J::array({smallRow("maker","feed","out")});
+    ir["nets"]={{"feed",item(1)},{"out",item(0,1)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    Mapping m(p,1);
+    Arrangement d;
+    d.floor={36,24,{{{12,8},0}}};
+    auto base=d.stations(m);
+    auto id=int(ranges::find(base.tracks,"out",&Track::key)-base.tracks.begin());
+    auto& first=base.tracks.at(id).taps.front();
+    // Fix the physical station set for the allocation test. Both deposits
+    // must be charged against the same machine and the same output contract.
+    first.amount=.5;
+    auto other=base.tracks[id];
+    int second=int(base.tracks.size());
+    auto& tap=other.taps.front();
+    tap.p.y+=2;
+    auto arm=base.assets.at(tap.arm);
+    arm.p.y+=2;
+    tap.arm=int(base.assets.size());
+    base.assets.push_back(arm);
+    base.tracks.push_back(other);
+    SupplyGroups outlets{{id},{second}};
+    InternalStations split{{"out",outlets}};
+    SupplyChoices choices{7};
+    auto state=base;
+    allocate(p,state,0,{},{},&choices,{},split);
+    auto& cursor=choices.partitions.at("out");
+    size_t work=100;
+    bool seen=false;
+    while(auto offer=cursor.next(work))seen|=*offer==outlets;
+    ensure(seen,"two real hands at one inventory forced onto one belt");
+    auto bill=solve_static({p,state});
+    Dependencies inventories(m.banks.size());
+    sharedFactors(inventories,state);
+    auto common=ranges::find(inventories.factors,Dependencies::Kind::Inventory,&Dependencies::Factor::kind);
+    ensure(common!=inventories.factors.end()&&common->key=="out"&&common->pins.size()==2&&
+           common->pins.front().entity==common->pins.back().entity&&
+           common->pins.front().track!=common->pins.back().track,"lost gross inventory relation");
+    double total=0;
+    for(auto& shipment:bill.shipments)if(shipment.key=="out")total+=shipment.rate;
+    ensure(total==1&&ranges::count_if(state.circuits,[](auto& c){return c.key=="out";})==2,
+           "double credit for shared inventory");
+    base.tracks[second].taps[0].arm=base.tracks[id].taps[0].arm;
+    ensure(!coupledGroups(p,base,"out",{id,second},outlets,false),"same hand sold to two tracks");
+}
 void endpointOrders(const J& hw){
     auto ir=smallPlant(hw);
     ir["optimization"].update(J{{"rounds",1},{"passes",12}});
@@ -870,6 +920,111 @@ void laneChoices(const J& hw){
             hardware.at(b.assets[a.taps[0].arm].name).filters>0,"unfiltered parallel pickups");
     }
 }
+void jointIntakes(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    // No proper prefix of this order fills half the external contract.
+    ir["modules"]=J::array({smallRow("a","feed","out",2),smallRow("b","feed","out",2),
+                            smallRow("c","feed","out",3),smallRow("d","feed","out",3)});
+    ir["nets"]={{"feed",item(10)},{"out",item(0,4)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    Partition part;
+    part.inlets["feed"]=2;
+    Mapping original(p,p.limit,false,2,part);
+    SiteKey mode{"intake:feed",-1,0};
+    ensure(original.siteDomain.last.at(mode)==2,"missing whole or residual intake choice");
+    part.sites[mode]=1;
+    auto inspect=[&](const Mapping& m,bool whole){
+        array<double,2> amounts{};
+        vector<int> from;
+        for(int id=0;id<4;++id){
+            auto& shares=m.feeds.get(id,"feed");
+            ensure(!shares.empty()&&(!whole||shares.size()==1),"whole inlet split");
+            double sum=0;
+            for(auto& share:shares){amounts.at(share.inlet)+=share.rate;sum+=share.rate;}
+            ensure(abs(sum-(id<2?2:3))<eps,"withdrawal changed");
+            from.push_back(shares.front().inlet);
+        }
+        ensure(abs(amounts[0]-5)<eps&&abs(amounts[1]-5)<eps,"changed inlet margin");
+        return from;
+    };
+    inspect(original,false);
+    Mapping first(p,p.limit,false,2,part);
+    auto before=inspect(first,true);
+    int id=first.graph.stationOrder().front();
+    SiteKey source{"source:feed",id,0};
+    part.sites[source]=1;
+    Mapping next(p,p.limit,false,2,part);
+    auto after=inspect(next,true);
+    ensure(before[id]!=after[id]&&inner_product(before.begin(),before.end(),after.begin(),0,
+           plus<>(),not_equal_to<>())>=2,"only the split row was reopened");
+    part.sites[mode]=2;
+    part.sites[source]=2;
+    Mapping partial(p,p.limit,false,2,part);
+    ensure(inspect(partial,false)[id]==1,"residual fill moved a fixed station");
+    Mapping replay(p,p.limit,false,2,part);
+    ensure(inspect(replay,false)==inspect(partial,false),"intake replay changed the prefix");
+}
+
+void terminalPairs(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    auto row=smallRow("assembly","first","out");
+    ir["nets"]={{"first",item(1)},{"out",item(0,1)}};
+    for(int i=1;i<10;++i){
+        auto key="supply"+to_string(i);
+        row["ports"].push_back(pin(key.c_str(),-1));
+        ir["nets"][key]=item(1);
+    }
+    ir["modules"]=J::array({row});
+    cout<<"terminal pairs contacts="<<row.at("ports").size()<<'\n';
+    Physical fixture(ir);
+    Hardware hardware(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,hardware);
+    auto contacts=[](const Mapping& m){
+        auto& b=m.banks.front();
+        set<pair<string,string>> pairs;
+        for(auto& t:b.tracks)if(t.mate>=0){
+            auto& other=b.tracks.at(t.mate);
+            ensure(t.taps.front().arm==other.taps.front().arm&&t.entry!=other.entry,
+                   "paired ingredients lost one physical hand");
+            pairs.insert(minmax(t.key,other.key));
+        }
+        ensure(pairs.size()==3,"missed a simultaneous terminal pair");
+        return pairs;
+    };
+    Mapping origin(p,p.limit);
+    auto initial=contacts(origin);
+    Arrangement plan;
+    plan.floor={56,56,{{{12,12},0}}};
+    auto state=plan.stations(origin);
+    Dependencies graph(1);
+    sharedFactors(graph,state);
+    int arms=0,lanes=0;
+    for(auto& factor:graph.factors){
+        if(factor.kind==Dependencies::Kind::Arm){
+            auto& a=factor.pins.at(0);auto& b=factor.pins.at(1);
+            ensure(factor.pins.size()==2&&a.entity==b.entity&&a.track!=b.track&&
+                state.tracks[a.track].key!=state.tracks[b.track].key,"shared hand lost one service demand");
+            ++arms;
+        }
+        lanes+=factor.kind==Dependencies::Kind::Lane;
+    }
+    ensure(arms==3&&lanes==3,"shared resource indexed once per material");
+    auto it=ranges::find_if(origin.siteDomain.last,[](auto& entry){
+        return get<0>(entry.first)=="outer-pair"&&entry.second>1;
+    });
+    ensure(it!=origin.siteDomain.last.end(),"terminal pair fixed before routing");
+    Partition next;
+    for(int i=2;i<=it->second;i+=2){
+        next.sites[it->first]=i;
+        Mapping changed(p,p.limit,false,2,next);
+        if(contacts(changed)!=initial&&changed.siteDomain.used==next.sites)return;
+    }
+    throw runtime_error("failed to reopen a competing lane pair");
+}
 void sharedFace(const J& hw){
     auto ir=smallPlant(hw);
     ir["modules"]={smallRow("producer","feed","mid"),smallRow("consumer","mid","out")};
@@ -1029,6 +1184,60 @@ void controlBoundaries(const J& hw){
     auto e=controlObstruction("reach","feed",{{4,9}});
     ensure(e.conflict==Conflict::Controls&&e.controlSites.front()==pair{4,9},"lost control pressure");
 }
+void boundaryWitnesses(const physical::Mapping& m,physical::Arrangement plan){
+    using namespace physical;
+    // Keep the complete oriented pair and a replayable predecessor.
+    // No single bit value distinguishes the two disjoint relations.
+    plan.floor.width+=20;plan.floor.height+=20;
+    plan.floor.poses[1].pos.x+=12;
+    auto state=plan.stations(m);
+    int a=0,b=0;
+    while(state.tracks.at(b).group==state.tracks[a].group)++b;
+    PortPlan chain;
+    chain.devices.resize(3);
+    chain.links={{a,0,~0,0},{~0,0,~1,0},{~1,0,b,0},{a,0,~2,0}};
+    RouteFeedback fb;
+    fb.links={{-1,b},{a,-1},{-1,-1},{-1,b},{a,-1}};
+    fb.indexPorts(chain,1);
+    fb.failure.cut={0,5,2,1,{2}};
+    vector<int> owners;
+    ensure(!fb.owners(2,[&](int i){owners.push_back(i);})&&owners==vector<int>{a,b},
+           "internal junction route lost movable stations");
+    owners.clear();
+    fb.owners(4,[&](int i){owners.push_back(i);});
+    ensure(owners==vector<int>{a},"shared station fused unrelated devices");
+    auto graph=installedDependencies(m,state,fb);
+    auto conflict=ranges::find(graph.factors,Dependencies::Kind::Conflict,&Dependencies::Factor::kind);
+    ensure(conflict!=graph.factors.end()&&conflict->banks==vector<int>{0,1},"cut did not reopen adjacent banks");
+    auto parent=make_shared<const BoundaryContext>(plan,move(graph),5,1);
+    MotionDomain walk(m,parent,{}, {},1);
+    map<pair<int,int>,RegionMove> witnesses;
+    while(!walk.done()){
+        size_t work=1;
+        auto proposal=walk.take(m,work,true);
+        if(!proposal)continue;
+        auto x=proposal->at(0),y=proposal->at(1);
+        if(x.turn>0&&x.turn<=2&&y.turn>0&&y.turn<=2)
+            witnesses.emplace(pair{x.turn-1,y.turn-1},*proposal);
+    }
+    ensure(witnesses.size()==4,"orientation pair missing from boundary");
+    auto price=[&](bool equal,array<int,2> outside){
+        pair<int,int> best{INT_MAX,-1};
+        for(auto& [pins,predecessor]:witnesses){
+            auto [x,y]=pins;
+            if(x!=y||(x==y)!=equal)continue;
+            auto restored=predecessor.apply();
+            ensure(restored.floor.poses[0].turn==x+1&&restored.floor.poses[1].turn==y+1&&
+                   predecessor.state.context==parent,"mixed unrelated parents");
+            best=min(best,pair{(x?3:1)+outside[y],x});
+        }
+        return best;
+    };
+    ensure(price(false,{1,1}).second==-1,"joined disjoint boundary relations");
+    ensure(price(true,{1,10})==pair{2,0}&&price(true,{10,1})==pair{4,1},
+           "local price erased the other socket");
+    ensure(parent->parent.floor.poses[0].turn==0,"edited a frozen predecessor");
+}
 void simultaneousMotion(const J& hw){
     auto ir=smallPlant(hw);
     ir["modules"]={smallRow("first","feed","a"),smallRow("second","feed","b")};
@@ -1045,6 +1254,7 @@ void simultaneousMotion(const J& hw){
     f.width=12+m.banks[0].size.x+m.banks[1].size.x;
     f.height=12+max(m.banks[0].size.y,m.banks[1].size.y);
     f.poses={{{5,5},0},{{5+m.banks[0].size.x,5},0}};
+    boundaryWitnesses(m,d);
     auto parent=make_shared<BoundaryContext>(d,m.dependencies(),1,0);
     MotionDomain domain(m,parent,{{5+m.banks[0].size.x,5}},{},1);
     BankCells fixed(m,f);
@@ -1634,10 +1844,13 @@ int main(){
         independentDeliveries(hw);
         fractionalSupply(hw);
         sharedOutlet(hw);
+        inventoryCircuits(hw);
         endpointOrders(hw);
         contactCapacity(hw);
         fixedSplits(hw);
         laneChoices(hw);
+        terminalPairs(hw);
+        jointIntakes(hw);
         sharedFace(hw);
         outletConflicts(hw);
         controlBoundaries(hw);

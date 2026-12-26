@@ -139,6 +139,15 @@ void collectiveCut(){
         under.span[2]=under.reach=2;
         if(physical::channelCut(under,facts).violated()||run(under)<0||cut.violated())
             throw runtime_error("a legal underground crossing was lost");
+        wall[cell(0,-1)]=1;
+        auto subset=physical::channelCut(under,facts);
+        if(!subset.violated()||subset.jobs!=vector<int>{0,2}||subset.required!=2||subset.available!=1)
+            throw runtime_error("grade-restricted subset missed");
+        jobs[0].maxLevel=2;
+        if(physical::channelCut(under,facts).violated())throw runtime_error("old permission cut reused");
+        jobs[0].maxLevel=1;
+        wall[cell(0,-1)]=0;
+        if(physical::channelCut(under,facts).violated())throw runtime_error("old aperture cut reused");
         jobs[1].maxLevel=1;
         if(!physical::channelCut(under,facts).violated())throw runtime_error("unavailable grade counted");
         wall[cell(0,0)]=0;

@@ -16,9 +16,7 @@ namespace physical {
 vector<int> affected(const RouteFeedback& fb){
     vector<int> tracks;
     auto add=[&](int job){
-        auto [src,dst]=fb.links.at(job);
-        if(src>=0)tracks.push_back(src);
-        if(dst>=0)tracks.push_back(dst);
+        fb.owners(job,[&](int id){tracks.push_back(id);});
     };
     if(fb.failure.job>=0)add(fb.failure.job);
     if(fb.failure.cut.violated())for(int j:fb.failure.cut.jobs)add(j);

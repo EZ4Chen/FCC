@@ -517,12 +517,21 @@ inline vector<vector<int>> localSupply(const Problem& p,const FactoryState& s,co
     return regions;
 }
 
-// An adjustable direct transfer couples the balances of different paths.
+// A gross inventory is indexed by (machine, material, production/consumption).
+// Two different physical arms at that inventory can exchange load even
+// when there is no direct hand in the installation.
+struct InventoryUse {
+    set<pair<int,bool>> seen;
+    bool repeated(const Track& track){
+        for(auto& tap:track.taps)if(tap.machine>=0&&!seen.emplace(tap.machine,tap.amount>0).second)return true;
+        return false;
+    }
+};
 // Pin the gross quantities once for the whole material. The unordered
 // relaxation is only a proposal. An installed order uses each prefix arc.
 inline bool projectPaths(const Problem& p,FactoryState& s,const string& key,const SupplyGroups& paths,
                          double cap,bool ordered=true){
-    if(s.direct.empty()||p.boundary.at(key)!=0||p.retention.contains(key))return false;
+    if(p.boundary.at(key)!=0||p.retention.contains(key))return false;
     TransferFlow transport;
     struct Slot {int arm,machine;double scale;bool direct;};
     vector<Slot> slots;
@@ -535,7 +544,12 @@ inline bool projectPaths(const Problem& p,FactoryState& s,const string& key,cons
         transport.hand(f.from,f.to,f.rate,s.assets.at(hand.arm).armRate(p.hw,key));
         slots.push_back({hand.arm,f.from,1.,true});
     }
-    if(transport.loads.empty())return false;
+    if(transport.loads.empty()){
+        InventoryUse use;
+        if(p.competingDraw(key)||!ranges::any_of(paths,[&](auto& path){
+            return ranges::any_of(path,[&](int id){return use.repeated(s.tracks.at(id));});
+        }))return false;
+    }
     for(auto& path:paths){
         int last=ordered?-1:transport.flow.node();
         for(int id:path){
@@ -618,7 +632,7 @@ inline vector<int> interleave(const Problem& p,FactoryState& s,const string& key
     // again below on the actual orientation and tier.
     if(s.circuits.size()<chains.size()&&ranges::is_permutation(ids,chains[s.circuits.size()]))
         return chains[s.circuits.size()];
-    if(allowProjection&&inlet==0&&!s.direct.empty()&&projectPaths(p,s,key,{ids},cap))return ids;
+    if(allowProjection&&inlet==0&&projectPaths(p,s,key,{ids},cap))return ids;
     Withdrawals demand(p,s,b);
     StationFacts facts{{},demand.planned,inlet,eps};
     for(size_t i=0;i<ids.size();++i)facts.stops.push_back(demand.station(ids[i],i<a.size()));
@@ -838,8 +852,10 @@ inline bool plainStations(const Problem& p,const FactoryState& s,const string& k
     });
 }
 inline bool variablePins(const Problem& p,const FactoryState& s,const string& key,const vector<int>& ids){
-    return !s.direct.empty()&&p.boundary.at(key)==0&&!p.retention.contains(key)&&!p.competingDraw(key)&&
-        ranges::any_of(s.direct,[&](auto& hand){return hand.flow.key==key;})&&
+    InventoryUse use;
+    return p.boundary.at(key)==0&&!p.retention.contains(key)&&!p.competingDraw(key)&&
+        (ranges::any_of(s.direct,[&](auto& hand){return hand.flow.key==key;})||
+         ranges::any_of(ids,[&](int id){return use.repeated(s.tracks.at(id));}))&&
         ranges::all_of(ids,[&](int id){
             auto& t=s.tracks[id];
             return plainStation(t)&&t.mate<0&&ranges::all_of(t.taps,[](auto& tap){return tap.arm>=0;});
@@ -851,6 +867,48 @@ inline bool independentGroups(const FactoryState& s,const vector<int>& ids,const
     map<int,size_t> owner;
     for(size_t i=0;i<groups.size();++i)for(int id:groups[i])for(auto& tap:s.tracks[id].taps)
         if(owner.try_emplace(tap.machine,i).first->second!=i)return false;
+    return true;
+}
+
+// Independence is sufficient for a cheap proposal. A complete selection
+// can also contain coupled circuits: one physical arm belongs to one track,
+// and all arms at a machine draw from the same gross balance in solve_static.
+// Do not let the same unconstrained outlet bypass another delivery's control.
+inline bool coupledGroups(const Problem& p,const FactoryState& s,const string& key,
+                          const vector<int>& ids,const SupplyGroups& groups,bool variable){
+    double limit=p.outgoing(key)>0?p.hw.lane(key):0.;
+    if(!closedGroups(groups,ids,[&](int id){return s.tracks[id].rate();},eps,limit,variable))return false;
+    map<int,size_t> hand,source;
+    set<int> shared;
+    for(size_t i=0;i<groups.size();++i)for(int id:groups[i])for(auto& tap:s.tracks[id].taps){
+        if(tap.arm>=0&&hand.try_emplace(tap.arm,i).first->second!=i)return false;
+        if(tap.amount>0&&source.try_emplace(tap.machine,i).first->second!=i)shared.insert(tap.machine);
+    }
+    if(shared.empty())return true;
+    bool competing=p.competingDraw(key);
+    if(!competing&&p.signalMode!="strong")return true;
+    map<int,set<SupplyPlan::Goal>> targets;
+    auto users=p.feeds.find(key);
+    for(auto& group:groups){
+        set<int> owners;
+        set<SupplyPlan::Goal> draws;
+        double balance=0;
+        for(int id:group)for(auto& tap:s.tracks[id].taps){
+            balance+=tap.amount;
+            if(tap.amount>0){
+                if(shared.contains(tap.machine))owners.insert(tap.machine);
+            }else if(users!=p.feeds.end()){
+                auto use=users->second.find(p.owner.at(tap.machine));
+                if(use!=users->second.end())draws.insert(s.serving(tap.machine,use->second).work());
+            }
+        }
+        if(limit>0&&balance>eps)draws.insert(SupplyPlan::Goal{key});
+        for(int owner:owners){
+            auto& goals=targets[owner];
+            goals.insert(draws.begin(),draws.end());
+            if(goals.size()>1)return false;
+        }
+    }
     return true;
 }
 
@@ -922,7 +980,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
         vector<StationPartitions::Station> stations;
         for(int id:ids){
             auto& row=stations.emplace_back(id,s.tracks[id].rate());
-            for(auto& tap:s.tracks[id].taps)row.inventories.push_back(tap.machine);
+            for(auto& tap:s.tracks[id].taps)if(tap.arm>=0)row.ties.push_back(tap.arm);
         }
         auto& cursor=choices->partitions.try_emplace(key,move(stations),eps,exporting?p.hw.lane(key):0.).first->second;
         cursor.variable=variablePins(p,s,key,ids);
@@ -938,7 +996,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             throw Blocked("duplicate station ownership",-1,k);
         bool variable=variablePins(p,s,k,ids);
         if(chosen!=internal.end()&&(selected.contains(k)||!plainStations(p,s,k,ids)||
-           !independentGroups(s,ids,chosen->second,p.outgoing(k)>0?p.hw.lane(k):0.,variable)))
+           !coupledGroups(p,s,k,ids,chosen->second,variable)))
             throw Blocked("invalid internal station assignment",-1,k);
         bool fluid=s.tracks[ids.front()].dir<0;
         double boundary=p.boundary.at(k);
@@ -1214,10 +1272,10 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
                 if(paths.size()==groups.size()){
                     if(!ranges::all_of(paths,[&](auto& path){return pathFits(p,s,k,path);})&&
                        !projectPaths(p,s,k,paths,capacity))
-                        throw Blocked(Conflict::Capacity,"incompatible belt and direct flows",-1,k);
+                        throw Blocked(Conflict::Capacity,"incompatible station flows",-1,k);
                 }else if(!closedGroups(groups,ids,[&](int id){return s.tracks[id].rate();},eps)&&
                          !projectPaths(p,s,k,groups,capacity,false))
-                    throw Blocked(Conflict::Capacity,"unbalanced belt and direct groups",-1,k);
+                    throw Blocked(Conflict::Capacity,"unbalanced station groups",-1,k);
             }
             auto outputs=stationDeliveries(s,k,groups,-boundary);
             for(size_t i=0;i<groups.size();++i){

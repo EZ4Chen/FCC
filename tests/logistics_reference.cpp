@@ -144,7 +144,7 @@ void stationPartitions(){
         std::vector<StationPartitions::Station> rows;
         for(unsigned i=0;i<n;++i)rows.push_back({int(i),double(rate[i]),{int(i)}});
         // Station 2 contracts two previously unrelated inventories.
-        if(tie)rows[2].inventories={0,1,2};
+        if(tie)rows[2].ties={0,1,2};
         // Exhaust disjoint zero-sum subsets, independent of the label cursor.
         std::set<SupplyGroups> expected,actual;
         SupplyGroups assigned;

@@ -6,6 +6,7 @@
 #include "placement/handoffs.hpp"
 #include "routing/inputs.hpp"
 #include "routing/lanes.hpp"
+#include "routing/lane_pairs.hpp"
 #include "routing/direct.hpp"
 
 namespace physical {
@@ -930,12 +931,12 @@ struct Mapping {
             DirectSites::Cache* sites=nullptr)
         :selectedPorts(bindPorts(prob,choice)),p(selectedPorts?*selectedPorts:prob),
          siteDomain{choice.sites},graph(p,choice,&siteDomain),
-         feeds(p,graph.load,graph.stationOrder(),choice.inlets,choice.feedKey,choice.feedOrder),
          direct{p,sites},clearance(p.inventory?max(1,gap):gap),balanced(choice.balanced),requested(choice.transfers),
          requestedOffsets(choice.offsets){
-        feeds.propose(p,choice.inlets,alternatives);
-        portChoices(prob);
         try{
+            feeds=InletPlan(p,graph.load,graph.stationOrder(),choice.inlets,choice.feedKey,choice.feedOrder,&siteDomain);
+            feeds.propose(p,choice.inlets,alternatives);
+            portChoices(prob);
             buildRows(depth,opposed,gap,choice);
             // Only a routed contact can expose the cost/tracking trade.
             // Rebind an explicit choice by material and physical receiver.
@@ -1591,7 +1592,7 @@ struct Mapping {
     }
     // Use the two lanes of an outer belt for a pair of terminal ingredients.
     // The near belt stays independent, including its filter and cleanup site.
-    Bank terminalCell(int id,vector<string> keys)const{
+    Bank terminalCell(int id,vector<string> keys){
         auto& m=p.module(id);
         if(m.size<3||!m.draw.empty()||!m.charge.empty()||feeds.split(id)||keys.size()>12||
            ranges::any_of(m.pins,[](auto& pin){return pin.fluid;}))
@@ -1599,6 +1600,9 @@ struct Mapping {
         auto dedicated=[&](auto& k){
             return graph.rate(p,id,k)>0||p.perish.contains(k)||p.entry(k).through||p.retention.contains(k)||graph.consumers.at(k)>1;
         };
+        // A different near contact changes both the number of free outer
+        // bases and the set of compatible pairs. Rebuild both on each choice.
+        siteDomain.order("terminal",id,keys);
         stable_partition(keys.begin()+4,keys.end(),dedicated);
         Bank b;
         int z=m.size,n=int(keys.size());
@@ -1622,6 +1626,32 @@ struct Mapping {
         }
         int lanes=int(outer.size()),paired=n-4-lanes;
         if(paired>lanes)throw Blocked(Conflict::Capacity,"face capacity",-1,m.key);
+        LanePairs domain(n-4);
+        for(int i=4;i<n;++i)for(int j=i+1;j<n;++j){
+            auto& a=keys[i];auto& c=keys[j];
+            if(!dedicated(a)&&!dedicated(c)&&
+               Asset::sharedPickup(p.hw,2,a,graph.rate(p,id,a),c,graph.rate(p,id,c)).arm)
+                domain.allow(i-4,j-4);
+        }
+        auto pins=domain.all();
+        int bound=domain.maximum(pins);
+        if(bound<paired)throw Blocked(Conflict::Interface,"no feasible terminal matching",-1,m.key);
+        paired+=siteDomain.choose({"outer-pairs",id,0},bound-paired+1);
+        lanes=n-4-paired;
+        siteDomain.order("outer-face",id,outer);
+        vector<string> ordered(n);
+        for(int i=lanes-paired;i<lanes;++i){
+            auto pairs=domain.choices(pins,lanes-i);
+            auto preferred=ranges::find(pairs,LanePairs::Edge{i,i+paired});
+            if(preferred!=pairs.end())iter_swap(preferred,pairs.begin());
+            int rank=siteDomain.choose({"outer-pair",id,i},2*int(pairs.size()));
+            auto [a,c]=pairs.at(rank/2);
+            if(rank%2)swap(a,c);
+            ordered[4+i]=keys[4+a];ordered[4+paired+i]=keys[4+c];
+            pins=LanePairs::without(move(pins),a,c);
+        }
+        for(int i=0;i<int(pins.size());++i)ordered[4+i]=keys[4+pins[i]];
+        swap_ranges(keys.begin()+4,keys.end(),ordered.begin()+4);
         for(int i=0;i<lanes;++i){
             int face=outer[i];
             Point pos=b.position({{},face},{3+z,3});
@@ -2422,7 +2452,8 @@ struct Mapping {
             array<string,2> keys;
             vector<Hardware::Pick> pickups;
         };
-        auto pairInputs=[&](vector<string>& remaining){
+        int pairIndex=0;
+        auto pairInputs=[&](vector<string>& remaining,int needed=1){
             // A shared pickup must carry both ingredients. Keep high-volume
             // inputs on a near arm unless both can be served by the long arm.
             // Other rows may withdraw upstream. Reserve at most one
@@ -2435,14 +2466,12 @@ struct Mapping {
                 for(auto& bank:banks)for(auto& t:bank.tracks)if(t.key==k&&t.mate>=0)return false;
                 return true;
             };
-            SharedInput mixed;
-            int ia=-1,ic=-1,best=3;
+            LanePairs domain(int(remaining.size()));
+            map<LanePairs::Edge,vector<Hardware::Pick>> hands;
             for(int a=0;a<int(remaining.size());a++)if(terminal(remaining[a])){
                 for(int c=a+1;c<int(remaining.size());c++)if(terminal(remaining[c])){
                     const auto& one=remaining[a];
                     const auto& two=remaining[c];
-                    int shared=int(graph.consumers.at(one)>n)+int(graph.consumers.at(two)>n);
-                    if(shared>=best)continue;
                     vector<Hardware::Pick> pickups;
                     for(int i=first;i<first+n;++i){
                         auto pick=Asset::sharedPickup(p.hw,2,one,graph.rate(p,ids[i],one),
@@ -2451,13 +2480,20 @@ struct Mapping {
                         pickups.push_back(pick);
                     }
                     if(int(pickups.size())==n){
-                        best=shared;ia=a;ic=c;
-                        mixed.pickups=move(pickups);
+                        domain.allow(a,c);
+                        hands.emplace(LanePairs::Edge{a,c},move(pickups));
                     }
                 }
             }
-            if(ia<0)throw Blocked(Conflict::Interface,"no feasible terminal pair",-1,m.key);
-            mixed.keys={remaining[ia],remaining[ic]};
+            auto options=domain.choices(domain.all(),needed);
+            if(options.empty())throw Blocked(Conflict::Interface,"no feasible terminal pair",-1,m.key);
+            ranges::stable_sort(options,{},[&](auto edge){
+                return int(graph.consumers.at(remaining[edge.first])>n)+int(graph.consumers.at(remaining[edge.second])>n);
+            });
+            int rank=siteDomain.choose({"terminal-pair",ids[first],pairIndex++},2*int(options.size()));
+            auto [ia,ic]=options[rank/2];
+            SharedInput mixed{{remaining[ia],remaining[ic]},move(hands.at({ia,ic}))};
+            if(rank%2)swap(mixed.keys[0],mixed.keys[1]);
             remaining.erase(remaining.begin()+ic);
             remaining.erase(remaining.begin()+ia);
             return mixed;
@@ -2810,7 +2846,7 @@ struct Mapping {
             }
             bool shared=solids.size()>=4;
             if(shared){
-                auto pair=pairInputs(solids);
+                auto pair=pairInputs(solids,solids.size()==5?2:1);
                 commonBelt(pair,left,1,1);
             }
             if(shared&&solids.size()==3){

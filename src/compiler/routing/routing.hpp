@@ -356,6 +356,49 @@ struct RouteFeedback {
     bool disconnected=false,learned=false,reused=false;
     vector<pair<int,int>> links;
     vector<Point> hot;
+    // Device sockets are not external map terminals. Store one list of
+    // adjacent stations per connected component of devices. A job entirely
+    // between devices can then reopen its owners, including both materials
+    // of a shared leg. Never walk through a station into another component.
+    size_t portStart=0;
+    vector<int> component;
+    vector<vector<int>> anchors;
+    void indexPorts(const PortPlan& plan,size_t first){
+        portStart=first;
+        component.assign(plan.links.size(),-1);
+        anchors.clear();
+        vector<int> parent(plan.devices.size());
+        iota(parent.begin(),parent.end(),0);
+        auto root=[&](int i){
+            while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
+            return i;
+        };
+        for(auto& e:plan.links)if(e.from<0&&e.to<0)parent[root(~e.from)]=root(~e.to);
+        anchors.resize(parent.size());
+        for(size_t i=0;i<plan.links.size();++i){
+            auto& e=plan.links[i];
+            if(e.from>=0&&e.to>=0)continue;
+            int id=component[i]=root(~min(e.from,e.to));
+            if(e.from>=0)anchors[id].push_back(e.from);
+            if(e.to>=0)anchors[id].push_back(e.to);
+        }
+        for(auto& ids:anchors){
+            ranges::sort(ids);
+            ids.erase(unique(ids.begin(),ids.end()),ids.end());
+        }
+    }
+    template<class Accept>
+    bool owners(int job,Accept accept)const{
+        size_t i=size_t(job)-portStart;
+        if(i<component.size()&&component[i]>=0){
+            for(int id:anchors[component[i]])accept(id);
+            return false;
+        }
+        auto [a,b]=links.at(job);
+        if(a>=0)accept(a);
+        if(b>=0)accept(b);
+        return a<0||b<0;
+    }
     void describe(J& event)const{
         if(exits.reassigned)event["relocated_outlets"]=exits.reassigned;
         if(learned)event["learned_conflict"]=true;
@@ -588,7 +631,10 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
         feedback.links.emplace_back(link.src,link.dst);
     }
     const auto firstPortJob=jobs.size();
-    if(s.network)requestNetwork(p,s,b,jobs,feedback.links);
+    if(s.network){
+        requestNetwork(p,s,b,jobs,feedback.links);
+        feedback.indexPorts(s.network->plan,firstPortJob);
+    }
     for(auto& c:s.circuits)if(!c.fluid&&!c.network){
         Point last=c.inlet();int prev=c.inward;
         int prior=-1;

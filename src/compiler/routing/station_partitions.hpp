@@ -60,7 +60,7 @@ struct OutletCuts {
 // label. This gives one path per unordered partition, without enumerating
 // permutations of the groups or fixing their number up front.
 struct StationPartitions {
-    struct Station {int id;double flow;std::vector<int> inventories;};
+    struct Station {int id;double flow;std::vector<int> ties;};
     struct Step {
         size_t groups=0,next=0;
         std::array<size_t,2> missing{};
@@ -83,9 +83,8 @@ struct StationPartitions {
     StationPartitions(std::vector<Station> rows,double margin,double capacity=0):
             path(rows.size()),signs(rows.size()),tolerance(margin),outlet(capacity){
         std::ranges::sort(rows,{},&Station::id);
-        // A station may have several arms and share an inventory with
-        // each neighbour. Contract the transitive closure, including ties
-        // discovered after the first occurrence of either inventory.
+        // Contract only hard identities, including transitive ties. Two
+        // hands at the same inventory are coupled but need not be co-routed.
         std::map<int,size_t> first;
         auto root=[&](size_t i){
             while(pins[i].root!=i){
@@ -97,7 +96,7 @@ struct StationPartitions {
         for(auto& row:rows){
             size_t i=pins.size();
             pins.push_back({row.id,row.flow,i});
-            for(int owner:row.inventories){
+            for(int owner:row.ties){
                 auto a=root(i),b=root(first.try_emplace(owner,i).first->second);
                 pins[std::max(a,b)].root=std::min(a,b);
             }
