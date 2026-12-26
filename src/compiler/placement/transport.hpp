@@ -102,6 +102,11 @@ struct TransferFlow {
     // Netting them at a single vertex would silently cancel a return.
     std::map<std::pair<int,bool>,Pin> pins;
     std::vector<Load> loads;
+    double supplied=0,required=0;
+    void fixed(int at,double balance){
+        if(balance>0){flow.link(flow.source,at,balance);supplied+=balance;}
+        if(balance<0){flow.link(at,flow.sink,-balance);required-=balance;}
+    }
     int pin(int machine,double balance){
         auto [it,fresh]=pins.try_emplace(std::pair{machine,balance>0});
         if(fresh)it->second.node=flow.node();
@@ -127,18 +132,17 @@ struct TransferFlow {
     }
     // Commit atomically. A zero-flow station changes the discrete topology,
     // so require simultaneous positive support of all selected resources.
-    bool assign(double tolerance){
-        double out=0,in=0;
-        for(auto [_,p]:pins){
-            if(p.balance>0){flow.link(flow.source,p.node,p.balance);out+=p.balance;}
-            if(p.balance<0){flow.link(p.node,flow.sink,-p.balance);in-=p.balance;}
-        }
+    template<class Refine>
+    bool assign(double tolerance,Refine&& refine){
+        for(auto [_,p]:pins)fixed(p.node,p.balance);
         double sent=flow.solve(0.);
-        if(std::max(in,out)>sent+tolerance)return false;
+        if(std::max(required,supplied)>sent+tolerance)return false;
         for(auto& v:loads)if(!flow.open(v.edge))return false;
+        if(!refine(*this))return false;
         for(auto& v:loads)*v.value=std::copysign(flow.amount(v.edge),*v.value);
         return true;
     }
+    bool assign(double tolerance){return assign(tolerance,[](auto&){return true;});}
 };
 
 // Bipartite subproblem at a contact window. A missing contact has zero flow.

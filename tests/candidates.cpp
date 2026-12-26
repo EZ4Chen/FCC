@@ -648,6 +648,56 @@ void downstreamInjection(const J& hw){
     catch(const invalid_argument& e){refused=string(e.what()).find("uncontrolled shared inventory")!=string::npos;}
     ensure(refused,"different upstream shares passed an independent signal check");
 }
+void pooledJunction(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    auto g=smallRow("g","feed","x"),a=smallRow("a","feed","x");
+    g["ports"][1]["amount"]=2;a["ports"][1]["amount"]=4;
+    ir["modules"]={g,a,smallRow("c","x","out",4),smallRow("d","x","out",2)};
+    ir["nets"]={{"feed",item(2)},{"x",item()},{"out",item(0,2)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    FactoryState s;
+    s.width=48;s.height=24;
+    for(int j=0;j<4;++j)s.machines.push_back({{},0,1.});
+    auto station=[&](int machine,double rate){
+        int id=int(s.tracks.size());
+        auto arm=ranges::find_if(kit.arms,[&](auto& type){
+            Asset asset{{},type.name,0,0,"x"};
+            return !type.full&&asset.movingRate(kit,"x",kit.count(),false)>=4.;
+        });
+        ensure(arm!=kit.arms.end(),"no suitable physical arm");
+        s.assets.push_back({{1,id},arm->name,0,0,"x"});
+        s.tracks.push_back({"x",id,1,1,{{machine,{0,id},rate,id}}});
+    };
+    station(0,2);station(1,2);station(1,2);station(2,-4);station(3,-2);
+    PortPlan plan;
+    plan.devices.push_back({{12,10},1,1,kit.belts.at(1).splitter});
+    plan.links={{0,0,-1,0},{-1,0,1,0},{-1,1,2,0},{1,0,3,0},{2,0,4,0}};
+    bool blocked=false;
+    try{BeltNetwork locked(p,s,plan);}catch(const Blocked& e){blocked=e.conflict==Conflict::Capacity;}
+    ensure(blocked,"the initial 2/2 forces a dead branch");
+    auto original=s;
+    plan.pooled.insert("x");
+    auto replay=PortPlan::read(plan.encode(),s.width*s.height);
+    ensure(plan==replay,"lost shared inventory decision");
+    for(auto selected:{plan,replay}){
+        auto state=original;
+        BeltNetwork net(p,state,selected);
+        auto rate=[&](int id){return state.tracks[id].rate();};
+        ensure(abs(rate(1)-3)<eps&&abs(rate(2)-1)<eps&&abs(rate(0)-2)<eps&&
+               abs(rate(3)+4)<eps&&abs(rate(4)+2)<eps&&
+               abs(net.streams[1].at("x").rate-1)<eps&&abs(net.streams[2].at("x").rate-1)<eps,
+               "failed to share inventory across both outlets");
+    }
+    auto bad=plan;
+    bad.pooled.insert("out");
+    blocked=false;
+    try{BeltNetwork unknown(p,s,bad);}catch(const Blocked& e){blocked=e.conflict==Conflict::Interface;}
+    ensure(blocked,"foreign inventory accepted");
+    cout<<"junction ledger frozen=blocked pooled=3/1 delivered=4/2 replayed\n";
+}
 void inventoryCircuits(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -1996,6 +2046,7 @@ int main(){
         inventoryDestinations(hw);
         inventoryRatios(hw);
         downstreamInjection(hw);
+        pooledJunction(hw);
         endpointOrders(hw);
         contactCapacity(hw);
         fixedSplits(hw);

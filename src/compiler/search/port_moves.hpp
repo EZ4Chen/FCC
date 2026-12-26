@@ -151,7 +151,7 @@ class PortSketch {
     using Device=PortPlan::Device;
     using Link=PortPlan::Link;
     const Problem& p;
-    const FactoryState& s;
+    FactoryState& s;
     const PortMove& choice;
     JointChoices::Trial* trial;
     // Rank zero keeps the old proposal. Each decision now has its own
@@ -377,11 +377,11 @@ class PortSketch {
             return Panel{{row.begin(),row.begin()+cut},{row.begin()+cut,row.end()}};
         };
         auto x=split(a),y=split(b);
-        if(across(x[0].back())>across(y[0].back()))swap(x,y);
+        if(select(JointChoices::Socket,2,across(x[0].back())>across(y[0].back())))swap(x,y);
         Point left=center({x[0].back(),y[0].back()}),right=center({x[1].front(),y[1].front()});
         auto third=[](Point z){return Point{z.x/3,z.y/3};};
         int entrance=site(third(left*2+right),true);
-        if(across(x[1].front())>across(y[1].front()))swap(x[1],y[1]);
+        if(select(JointChoices::Socket,2,across(x[1].front())>across(y[1].front())))swap(x[1],y[1]);
         int exit=site(third(left+right*2),false,s.tracks[y[1].front()].key);
         stage({x[0],y[0]},0,entrance);
         plan.links.push_back({entrance,0,exit,0});
@@ -443,7 +443,7 @@ class PortSketch {
             }
         }
     }
-    PortSketch(const Problem& problem,const FactoryState& placed,const PortMove& selection,JointChoices::Trial* visit):
+    PortSketch(const Problem& problem,FactoryState& placed,const PortMove& selection,JointChoices::Trial* visit):
         p(problem),s(placed),choice(selection),trial(visit){}
     void generate(){
         Row a,b,from,to;
@@ -476,6 +476,14 @@ class PortSketch {
         default:sections(a,choice.mode==PortMove::Parallel);break;
         }
         reconnect();
+        // Open this axis before solving: the original equal split can
+        // require a dead arc even though the shared inventory can feed it.
+        if(trial)for(auto& key:{choice.key,choice.other})if(!key.empty()){
+            InventoryUse owners;
+            bool exchangeable=ranges::any_of(s.tracks,[&](auto& t){return t.key==key&&owners.repeated(t);})||
+                ranges::any_of(s.direct,[&](auto& hand){return hand.flow.key==key;});
+            if(exchangeable&&!select(JointChoices::Assignment,2))plan.pooled.insert(key);
+        }
         // Size the sockets against a *complete* feasible flow. Resolve
         // again at binding, since the cheaper grade can move the optimum.
         BeltNetwork flow(p,s,plan);
@@ -485,12 +493,18 @@ class PortSketch {
             for(auto& pair:{v.in,v.out})for(int j:pair)if(j>=0)level=max(level,flow.tiers[j]);
             auto& d=plan.devices[i];
             d.name=d.join()?p.hw.belts.at(level).name:distributor(level);
-            if(trial&&!d.join()){
+            if(trial){
+                // A load in one solution ranks devices, it is not a
+                // minimum over all feasible allocations on this graph.
                 vector<string> models{d.name};
-                for(auto& [name,grade]:p.hw.splitters)if(grade>=level&&name!=d.name)models.push_back(name);
+                if(d.join()){
+                    for(int k=1;k<=p.hw.count();++k)if(k!=level)models.push_back(p.hw.belts[k].name);
+                }else for(auto& [name,_]:p.hw.splitters)if(name!=d.name)models.push_back(name);
                 d.name=models[select(JointChoices::Socket,models.size())];
             }
         }
+        if(trial&&p.hw.count()>1)for(auto& link:plan.links)
+            link.tier=int(select(JointChoices::Socket,size_t(p.hw.count())+1));
     }
     // Price adjacent junctions jointly when their other neighbours are
     // stations. Clamping both sites to the box of their contacts cannot
@@ -530,11 +544,13 @@ public:
     static void apply(Arrangement& d,const Mapping& m,const vector<PortMove>& moves,mt19937& random,
                       JointChoices::Trial* visit){
         auto state=d.stations(m);
+        stackDeposits(m.p,state);
         PortPlan combined;
         map<string,int> directions;
         for(auto& move:moves){
             PortSketch sketch(m.p,state,move,visit);
             sketch.generate();
+            combined.pooled.merge(sketch.plan.pooled);
             int offset=int(combined.devices.size());
             for(auto& item:sketch.plan.devices)combined.devices.push_back(std::move(item));
             for(auto e:sketch.plan.links){

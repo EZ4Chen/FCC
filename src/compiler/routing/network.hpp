@@ -1,6 +1,6 @@
 #pragma once
 #include "search/state.hpp"
-#include "placement/transport.hpp"
+#include "routing/transfer.hpp"
 #include "routing/port_graph.hpp"
 
 namespace physical {
@@ -28,13 +28,18 @@ struct PortPlan {
     };
     vector<Device> devices;
     vector<Link> links;
-    bool empty()const{return devices.empty()&&links.empty();}
+    // With a pooled inventory the graph owns the per-arm rates. A
+    // frozen projection remains a separate, reproducible decision.
+    set<string> pooled;
+    bool empty()const{return devices.empty()&&links.empty()&&pooled.empty();}
     bool operator==(const PortPlan&)const=default;
     J encode()const{
         J sites=J::array(),edges=J::array();
         for(auto& d:devices)sites.push_back({d.p.x,d.p.y,d.dir,d.side,d.name,d.priority,d.filter});
         for(auto& e:links)edges.push_back({e.from,e.out,e.to,e.in,e.tier});
-        return {{"devices",move(sites)},{"links",move(edges)}};
+        J result={{"devices",move(sites)},{"links",move(edges)}};
+        if(!pooled.empty())result["pooled"]=pooled;
+        return result;
     }
     static PortPlan read(const J& row,size_t cells){
         const auto& sites=row.at("devices");
@@ -42,6 +47,11 @@ struct PortPlan {
         require(sites.is_array()&&edges.is_array()&&sites.size()<=cells&&edges.size()<=2*cells,
                 "invalid port network size");
         PortPlan plan;
+        if(row.contains("pooled")){
+            auto& keys=row.at("pooled");
+            require(keys.is_array()&&!keys.empty()&&keys.size()<=edges.size(),"invalid shared port inventories");
+            for(auto& key:keys)require(plan.pooled.insert(key.get<string>()).second,"duplicate shared inventory");
+        }
         for(auto& v:sites)plan.devices.push_back({{v.at(0),v.at(1)},v.at(2),v.at(3),v.at(4),v.at(5),v.at(6)});
         for(auto& v:edges)plan.links.push_back({v.at(0),v.at(1),v.at(2),v.at(3),v.at(4)});
         return plan;
@@ -89,7 +99,7 @@ struct BeltNetwork {
         admit(i!=types.end()&&(!d.join()||p.hw.belts.at(i->second).name==d.name),"unavailable junction");
         return i->second;
     }
-    explicit BeltNetwork(const Problem& p,const FactoryState& s,const PortPlan& proposal):plan(proposal){
+    explicit BeltNetwork(const Problem& p,FactoryState& s,const PortPlan& proposal):plan(proposal){
         streams.resize(plan.links.size());tiers.resize(streams.size());
         for(int i=0;i<int(plan.devices.size());++i){
             auto& d=plan.devices[i];
@@ -169,20 +179,28 @@ struct BeltNetwork {
             }
         }
         admit(order.size()==nodes.size(),"open or cyclic belt network");
+        for(auto& key:plan.pooled)admit(stations.contains(key),"unknown shared inventory");
         for(auto& [key,tracks]:stations)assign(p,s,key,tracks);
     }
     // Close all selected physical arcs before checking a cut. A spanning
     // forest alone need not carry the demand. Arc quantities are witnesses,
     // never a binding of one particular producer to a splitter outlet.
-    void assign(const Problem& p,const FactoryState& s,const string& key,const vector<int>& tracks){
-        CapacityFlow f;
+    void assign(const Problem& p,FactoryState& s,const string& key,const vector<int>& tracks){
+        ContactFlow contacts{p,s,key};
+        auto& model=contacts.transport;
+        bool shared=plan.pooled.contains(key);
+        if(shared)contacts.directHands();
         map<int,int> point;
-        for(int id:order)if(nodes.at(id).items.contains(key))point[id]=f.node();
-        double supply=0,demand=0;
+        for(int id:order)if(nodes.at(id).items.contains(key))point[id]=model.flow.node();
         for(int id:tracks){
-            double q=s.tracks[id].rate();
-            if(q>0){supply+=q;f.link(f.source,point.at(id),q);}
-            else{demand-=q;f.link(point.at(id),f.sink,-q);}
+            auto& station=s.tracks[id];
+            int at=point.at(id);
+            if(!shared)model.fixed(at,station.rate());
+            else for(auto& tap:station.taps){
+                // Consumers with spare production capacity keep their
+                // original rate; they may not claim another goal's share.
+                if(!contacts.attach(at,tap))model.fixed(at,tap.amount);
+            }
         }
         vector<pair<int,CapacityFlow::Edge>> used;
         map<int,CapacityFlow::Edge> arcs;
@@ -190,31 +208,34 @@ struct BeltNetwork {
             auto& link=plan.links[j];
             int upper=link.tier?link.tier:p.hw.count();
             for(int id:{link.from,link.to})if(id<0)upper=min(upper,nodes.at(id).tier);
-            auto e=f.link(point.at(link.from),point.at(link.to),p.hw.capacity(key,upper));
+            auto e=model.flow.link(point.at(link.from),point.at(link.to),p.hw.capacity(key,upper));
             used.emplace_back(j,e);arcs.emplace(j,e);
         }
-        if(abs(supply-demand)>eps||f.solve(0.)+eps<demand)
-            throw Blocked(Conflict::Capacity,"junction capacity or material balance",-1,key);
-        for(auto [_,e]:used)if(!f.open(e))
-            throw Blocked(Conflict::Capacity,"inactive junction connection",-1,key);
-        // Prefer equal service where the other outlets can actually donate
-        // flow on a residual cycle. A constrained downstream cut may instead
-        // require backpressure. Do not prescribe half before solving the cut.
-        for(int id:order){
-            auto& v=nodes.at(id);
-            if(v.outputs()!=2||!arcs.contains(v.out[0])||!arcs.contains(v.out[1]))continue;
-            auto a=arcs.at(v.out[0]),b=arcs.at(v.out[1]);
-            double gap=f.amount(b)-f.amount(a);
-            if(abs(gap)<=eps)continue;
-            auto before=f;
-            f.pivot(gap>0?a:b,0.,abs(gap)*.5);
-            if(ranges::any_of(used,[&](auto& item){return f.amount(item.second)<=0;}))f=move(before);
-        }
-        for(auto [j,e]:used){
-            double q=streams[j].at(key).rate=f.amount(e);
-            int grade=plan.links[j].tier?plan.links[j].tier:p.hw.tier(key,q);
-            tiers[j]=max(tiers[j],grade);
-        }
+        bool feasible=contacts.assign([&](TransferFlow& t){
+            auto& f=t.flow;
+            for(auto [_,e]:used)if(!f.open(e))return false;
+            // Prefer equal service where the other outlets can actually donate
+            // flow on a residual cycle. A constrained downstream cut may instead
+            // require backpressure. Do not prescribe half before solving the cut.
+            for(int id:order){
+                auto& v=nodes.at(id);
+                if(v.outputs()!=2||!arcs.contains(v.out[0])||!arcs.contains(v.out[1]))continue;
+                auto a=arcs.at(v.out[0]),b=arcs.at(v.out[1]);
+                double gap=f.amount(b)-f.amount(a);
+                if(abs(gap)<=eps)continue;
+                auto before=f;
+                f.pivot(gap>0?a:b,0.,abs(gap)*.5);
+                if(ranges::any_of(used,[&](auto& item){return f.amount(item.second)<=0;})||
+                   ranges::any_of(t.loads,[&](auto& load){return f.amount(load.edge)<=0;}))f=move(before);
+            }
+            for(auto [j,e]:used){
+                double q=streams[j].at(key).rate=f.amount(e);
+                int grade=plan.links[j].tier?plan.links[j].tier:p.hw.tier(key,q);
+                tiers[j]=max(tiers[j],grade);
+            }
+            return true;
+        });
+        if(!feasible)throw Blocked(Conflict::Capacity,"junction capacity or material balance",-1,key);
         using Origins=map<int,double>;
         map<int,Origins> available;
         auto& deliveries=shipments[key];

@@ -1,5 +1,6 @@
 #pragma once
 #include "search/state.hpp"
+#include "placement/transport.hpp"
 
 namespace physical {
 // Every substitution preserves the occupied tile and the two hand endpoints.
@@ -25,6 +26,81 @@ inline vector<pair<double,Asset>> strokeArms(const Problem& p,const Module& m,co
     });
     return choices;
 }
+// A gross inventory is indexed by (machine, material, production/consumption).
+// Two different physical arms at that inventory can exchange load even
+// when there is no direct hand in the installation.
+struct InventoryUse {
+    set<pair<int,bool>> seen;
+    bool repeated(const Track& track){
+        for(auto& tap:track.taps)if(tap.machine>=0&&!seen.emplace(tap.machine,tap.amount>0).second)return true;
+        return false;
+    }
+};
+// Gross pins and service capacities are the same for a path and a
+// directed port graph. The caller supplies only the transport edges.
+struct ContactFlow {
+    const Problem& p;
+    FactoryState& s;
+    const string& key;
+    TransferFlow transport;
+    struct Slot {int arm,machine;double scale;bool direct;};
+    vector<Slot> slots;
+    ContactFlow(const Problem& problem,FactoryState& state,const string& material):
+        p(problem),s(state),key(material){}
+    void directHands(){
+        for(auto& hand:s.direct)if(hand.flow.key==key){
+            auto& f=hand.flow;
+            // An unregulated competing receiver could consume another user's
+            // share. Hold its hand fixed instead of allocating that capacity.
+            auto& to=s.machines.at(f.to);
+            if(!fcc::rates::atMost(to.capacity(p.module(f.to)),to.load))continue;
+            transport.hand(f.from,f.to,f.rate,s.assets.at(hand.arm).armRate(p.hw,key));
+            slots.push_back({hand.arm,f.from,1.,true});
+        }
+    }
+    bool attach(int at,Tap& u){
+        auto& device=s.machines.at(u.machine);
+        if(u.amount<0&&!fcc::rates::atMost(device.capacity(p.module(u.machine)),device.load))return false;
+        double scale=device.hits>=0?device.load/device.capacity(p.module(u.machine)):1.;
+        double rate=s.assets.at(u.arm).movingRate(p.hw,key,p.hw.count(),false)*scale;
+        transport.attach(at,u.machine,u.amount,rate);
+        slots.push_back({u.arm,u.machine,scale,false});
+        return true;
+    }
+    template<class Refine>
+    bool assign(Refine&& refine){
+        // Prefer the installed equipment. A cut at those rates is not a cut
+        // at the maximum allowed rate on the same stroke. Expand only those
+        // capacities; the number of bases and every path remain unchanged.
+        if(slots.empty())return transport.assign(eps,refine);
+        auto installed=transport;
+        if(installed.assign(eps,refine))return true;
+        struct Change {size_t load;vector<pair<double,Asset>> choices;};
+        vector<Change> changes;
+        for(size_t i=0;i<slots.size();++i){
+            auto [id,machine,scale,direct]=slots[i];
+            auto& arm=s.assets.at(id);
+            // A dedicated override may be enforcing the burst bound of a
+            // competing direct transfer. Keep its service rule and prototype.
+            if(direct&&arm.stack)continue;
+            auto choices=strokeArms(p,p.module(machine),arm,key,[&](const Asset& a){
+                return scale*(direct?a.armRate(p.hw,key):a.movingRate(p.hw,key,p.hw.count(),false));
+            });
+            if(choices.size()==1)continue;
+            for(auto& [rate,_]:choices)transport.flow.raiseCapacity(transport.loads[i].edge,rate);
+            changes.push_back({i,move(choices)});
+        }
+        if(changes.empty()||!transport.assign(eps,refine))return false;
+        for(auto& [i,choices]:changes){
+            double need=abs(*transport.loads[i].value);
+            if(need<=choices.front().first+eps)continue;
+            auto chosen=ranges::find_if(choices,[&](auto& alt){return alt.first+eps>=need;});
+            require(chosen!=choices.end(),"no actuator for projected flow");
+            s.assets[slots[i].arm]=move(chosen->second);
+        }
+        return true;
+    }
+};
 inline vector<pair<double,Asset>> receiverArms(const Problem& p,const Module& m,const Asset& a,const string& key,bool intake){
     int tier=intake?p.maxTier:p.hw.count();
     return strokeArms(p,m,a,key,[&](const Asset& arm){return arm.movingRate(p.hw,key,tier,intake);});
