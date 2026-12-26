@@ -484,12 +484,6 @@ class PortSketch {
                 ranges::any_of(s.direct,[&](auto& hand){return hand.flow.key==key;});
             if(!exchangeable||select(JointChoices::Assignment,2))continue;
             plan.pooled.insert(key);
-            // A positive assignment may still require an unavailable
-            // meter. Keep both free and equal-load choices per fork.
-            if(p.feeds.contains(key))for(auto& link:plan.links)if(link.from<0&&link.out==1){
-                auto& d=plan.devices.at(~link.from);
-                if(d.filter.empty())d.equalLoad=select(JointChoices::Assignment,2)!=0;
-            }
         }
         // Size the sockets against a *complete* feasible flow. Resolve
         // again at binding, since the cheaper grade can move the optimum.
@@ -512,6 +506,15 @@ class PortSketch {
         }
         if(trial&&p.hw.count()>1)for(auto& link:plan.links)
             link.tier=int(select(JointChoices::Socket,size_t(p.hw.count())+1));
+        // Changing a grade can change the incoming witness. Decide the
+        // service projection only after the unconstrained ranking pass.
+        if(trial)for(int i=0;i<int(plan.devices.size());++i){
+            auto& node=flow.nodes.at(~i);
+            if(node.outputs()!=2||node.items.size()!=1)continue;
+            auto& key=node.items.begin()->first;
+            if(plan.pooled.contains(key)&&p.feeds.contains(key))
+                plan.devices[i].equalLoad=select(JointChoices::Assignment,2)!=0;
+        }
     }
     // Price adjacent junctions jointly when their other neighbours are
     // stations. Clamping both sites to the box of their contacts cannot

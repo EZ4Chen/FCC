@@ -629,6 +629,17 @@ void sharedGoalMix(){
     };
     ensure(passive(4,2,false)&&passive(3,3,true)&&!passive(4,2,true),
            "equal reachable goal sets erased unequal service obligations");
+    // A gets the whole left leg and half of the right leg. The shared
+    // customer does not prevent either fork from splitting its own input.
+    fcc::sharing::Passage graph;
+    vector<int> order{0,1,2,3,4};
+    graph.inject(0,1);
+    graph.connect(0,1,2);graph.connect(0,2,2);
+    graph.connect(2,3,1);graph.connect(2,4,1);
+    graph.propagate(order);
+    graph.claim({"A"},1,2,true);graph.claim({"A"},3,1,true);graph.claim({"B"},4,1,true);
+    graph.attribute(order,graph.obligations);
+    ensure(graph.separated(order)&&graph.forks.size()==2,"a shared goal excluded legal half splits");
 }
 void downstreamInjection(const J& hw){
     using namespace physical;
@@ -681,6 +692,16 @@ void downstreamInjection(const J& hw){
 }
 void constrainedJunction(const J& hw){
     using namespace physical;
+    for(double unit:{1.,1.e-6,1.e-10}){
+        CapacityFlow locked;
+        int fork=locked.node(),a=locked.node(),b=locked.node();
+        auto left=locked.link(fork,a,10.,4*unit),right=locked.link(fork,b,10.,3*unit);
+        auto movable=locked;
+        movable.link(b,a,unit);
+        ensure(!locked.equalize({{left,right}},{})&&movable.equalize({{left,right}},{})&&
+               fcc::rates::balanced(movable.amount(left),0.,movable.amount(right))&&
+               !fcc::rates::balanced(4*unit,-3.5*unit,0.),"absolute tolerance manufactured an equal service");
+    }
     auto ir=smallPlant(hw);
     ir["signals"]="strong";
     auto g=smallRow("g","feed","x");
@@ -735,6 +756,8 @@ void constrainedJunction(const J& hw){
     try{BeltNetwork denied(p,state,replay);}catch(const Blocked& e){refused=e.conflict==Conflict::Capacity;}
     ensure(refused&&state.assets[3].name=="small"&&abs(state.tracks[3].rate()+2./3)<eps,
            "an impossible equal-service projection changed its parent");
+    state.machines[2].actual=Module::Reading{1.1,155000};
+    ensure(!ContactFlow(p,state,"x").movableReceiver(2),"spare contested withdrawal became movable");
 }
 void pooledJunction(const J& hw){
     using namespace physical;
@@ -808,8 +831,16 @@ void pooledJunction(const J& hw){
         BeltNetwork net(one,state,plan);
         ensure(!one.feeds.contains("x")&&abs(state.tracks[3].rate()+4)<eps&&
                abs(state.tracks[4].rate()+2)<eps,"spare speed froze a single user's gross consumption");
-        one.feeds["x"][3]={"different"};
-        ensure(!ContactFlow(one,state,"x").movableReceiver(3),"spare contested withdrawal became movable");
+        receipt["signals"]="strong";
+        receipt["nets"]["out"]=item();
+        for(auto k:{"final1","final2"}){
+            receipt["nets"][k]=item(0,1);
+            receipt["modules"].push_back(smallRow(k,"out",k,.5));
+        }
+        Physical downstream(receipt);
+        Problem chain(downstream.ir,kit);
+        ensure(chain.feeds.contains("x")&&ContactFlow(chain,state,"x").movableReceiver(3),
+               "two downstream goals duplicated a single receiving inventory");
     }
     {
         // Reprice only a full-hand deposit preserving the chosen two

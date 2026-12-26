@@ -67,9 +67,9 @@ struct Passage {
         obligations[at].add(q,rate);
         return q;
     }
-    // A pickup in front of another goal is contested. At a fork the two
-    // disjoint sets of goals receive the two physical shares of *that*
-    // fork. Injections further down a leg do not contribute at this cut.
+    // A pickup in front of another goal is contested. At a fork use the
+    // loads from that cut, excluding injections further down a leg.
+    // A goal served on both sides receives the sum of its two shares.
     // Unequal loads can use either half of a passive splitter only if an
     // arbitrary mixture of the two loads preserves every goal's share.
     bool separated(const std::vector<int>& order){
@@ -86,7 +86,7 @@ struct Passage {
             if(a==b&&a.empty())continue;
             if(!obligations.contains(out[0].to)||!obligations.contains(out[1].to))return false;
             if(a==b&&obligations.at(out[0].to).equivalent(obligations.at(out[1].to)))continue;
-            if(a.empty()||b.empty()||(a!=b&&a.size()+b.size()!=local.size())||
+            if(a.empty()||b.empty()||
                !rates::atMost(out[0].rate,out[1].rate)||!rates::atMost(out[1].rate,out[0].rate))return false;
             forks.insert(id);
         }

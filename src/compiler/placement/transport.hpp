@@ -65,8 +65,7 @@ struct CapacityFlow {
     // arcs during that search so later corrections cannot change the cut.
     // A failure concerns this choice of incoming rates only. The caller
     // discards the scratch flow and keeps the unrestricted alternative.
-    bool equalize(const std::vector<std::pair<Edge,Edge>>& cuts,const std::vector<Edge>& free,
-                  double tolerance){
+    bool equalize(const std::vector<std::pair<Edge,Edge>>& cuts,const std::vector<Edge>& free){
         struct Fixed {Edge e;double rate,room;};
         std::vector<Fixed> fixed;
         for(auto [a,b]:cuts){
@@ -75,15 +74,18 @@ struct CapacityFlow {
             if(target<=0)return false;
             for(Edge e:{a,b}){
                 auto& arc=graph[e.from][e.index];
-                double left=arc.room+amount(e)-target;
-                if(left < -tolerance)return false;
+                double capacity=arc.room+amount(e),left=capacity-target;
+                if(!fcc::rates::atMost(target,capacity))return false;
                 fixed.push_back({e,target,std::max(0.,left)});
                 arc.room=graph[arc.to][arc.back].room=0;
             }
             int from=graph[a.from][a.index].to,to=graph[b.from][b.index].to;
-            while(from!=to&&need>tolerance){
+            while(from!=to&&need>0){
                 double sent=augment(from,to,0.,need,Path::Exchange);
-                if(!sent)return false;
+                if(!sent){
+                    if(!fcc::rates::atMost(target+need,target))return false;
+                    break;
+                }
                 need-=sent;
             }
         }

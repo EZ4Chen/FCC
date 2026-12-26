@@ -48,13 +48,27 @@ struct ContactFlow {
     TransferFlow transport;
     struct Slot {int arm,machine;double scale;bool direct;};
     vector<Slot> slots;
+    bool contested=false;
     ContactFlow(const Problem& problem,FactoryState& state,const string& material):
-        p(problem),s(state),key(material){}
+        p(problem),s(state),key(material){
+        if(!p.feeds.contains(key))return;
+        // Several final goals can be downstream of the *same* input bin.
+        // Count this material's receiving inventories, not reachable goals.
+        int receiver=-1;
+        auto include=[&](int machine){
+            if(machine<0||(receiver>=0&&receiver!=machine))contested=true;
+            receiver=machine;
+        };
+        contested=p.boundary.at(key)<0;
+        for(auto& hand:s.direct)if(hand.flow.key==key)include(hand.flow.to);
+        for(auto& track:s.tracks)if(track.key==key)
+            for(auto& tap:track.taps)if(tap.amount<0)include(tap.machine);
+    }
     bool movableReceiver(int machine)const{
         // Spare speed is a risk only at a contested withdrawal. A single
         // customer's hands still share the same fixed gross consumption.
         auto& target=s.machines.at(machine);
-        return !p.feeds.contains(key)||fcc::rates::atMost(target.capacity(p.module(machine)),target.load);
+        return !contested||fcc::rates::atMost(target.capacity(p.module(machine)),target.load);
     }
     void directHands(){
         for(auto& hand:s.direct)if(hand.flow.key==key){

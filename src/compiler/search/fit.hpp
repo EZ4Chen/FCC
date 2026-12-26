@@ -2430,7 +2430,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             pending="joint logistics";
             if(!joint->branches.empty()){
                 tree=exploreBus=true;
-                supplyOrigin=repairOrigin;
+                supplyOrigin=region->state.context->origin;
+                supplyGeneration=region->state.context->generation;
             }
         }
         bool init=start!=Start::None;

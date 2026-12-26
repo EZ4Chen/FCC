@@ -560,7 +560,7 @@ inline bool projectPaths(const Problem& p,FactoryState& s,const string& key,cons
     auto& transport=contacts.transport;
     if(transport.loads.empty()){
         InventoryUse use;
-        if(p.competingDraw(key)||!ranges::any_of(paths,[&](auto& path){
+        if((contacts.contested&&p.competingDraw(key))||!ranges::any_of(paths,[&](auto& path){
             return ranges::any_of(path,[&](int id){return use.repeated(s.tracks.at(id));});
         }))return false;
     }

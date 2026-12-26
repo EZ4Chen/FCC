@@ -247,7 +247,7 @@ struct BeltNetwork {
                     int id=plan.links[j].from;
                     if(id>=0||!device(id).equalLoad)unlocked.push_back(e);
                 }
-                if(!f.equalize(cuts,unlocked,eps))return false;
+                if(!f.equalize(cuts,unlocked))return false;
             }
             for(auto [j,e]:used){
                 double q=streams[j].at(key).rate=f.amount(e);
@@ -265,17 +265,19 @@ struct BeltNetwork {
             auto& contributions=available[id];
             double total=0;
             for(auto [_,q]:contributions)total+=q;
-            double peak=total;
+            double peak=total,arrived=total,change=0.;
             if(id>=0)for(auto& tap:s.tracks[id].taps){
                 if(tap.amount>0)contributions[tap.machine]+=tap.amount;
                 else{
-                    if(total<=0||total+eps< -tap.amount)throw Blocked("unsupplied graph tap",-1,key);
+                    if(total<=0||!fcc::rates::atMost(-tap.amount-change,arrived))
+                        throw Blocked("unsupplied graph tap",-1,key);
                     for(auto& [machine,q]:contributions)if(q>0){
                         double take=min(q,q*(-tap.amount/total));
                         deliveries.push_back({key,machine,tap.machine,take});q-=take;
                     }
                 }
                 total+=tap.amount;
+                change+=tap.amount;
                 peak=max(peak,total);
             }
             if(id>=0){
@@ -290,7 +292,7 @@ struct BeltNetwork {
                 auto& next=available[plan.links[edge].to];
                 for(auto [machine,q]:contributions)if(q>0)next[machine]+=q*(amount/total);
             }
-            if(abs(distributed-total)>eps)throw Blocked("unbalanced junction",-1,key);
+            if(!fcc::rates::balanced(arrived,change,distributed))throw Blocked("unbalanced junction",-1,key);
             v.items.at(key).rate=peak;
             available.erase(id);
         }

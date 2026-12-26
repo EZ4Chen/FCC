@@ -98,7 +98,7 @@ inline void reviewNetwork(const Problem& p,const FactoryState& s,const Board& bo
             }
         }
         for(int id:c.path){
-            require(abs(arrivals[id]+taps[id]-departures[id])<=eps,"unbalanced installed network");
+            require(fcc::rates::balanced(arrivals[id],taps[id],departures[id]),"unbalanced installed network");
             if(!s.assets[id].branchSide&&max(arrivals[id],departures[id])>
                p.hw.capacity(c.key,grade(s.assets[id]))+eps)
                 throw Blocked(Conflict::Capacity,"network tile overload",-1,c.key);

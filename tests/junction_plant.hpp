@@ -150,6 +150,8 @@ void junctionPlant(const J& hardware){
         for(auto& e:search.at("trace")){
             if(e.contains("junction_key")&&e.value("proposed_tree",false))
                 opened.emplace(e.at("generation").get<int>(),e.at("version").get<int>());
+            if(e.contains("topology_generation")&&e.contains("repair_generation")&&e.contains("joint_layout"))
+                ensure(e.at("topology_generation")==e.at("repair_generation"),"joint move changed parent generation");
             if(!e.value("combined_tree",false))continue;
             int parent=e.at("topology_generation");
             if(parent<e.at("generation").get<int>()&&opened.contains({parent,e.at("topology_of").get<int>()}))
