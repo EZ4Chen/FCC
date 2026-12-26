@@ -449,6 +449,27 @@ struct FitWorkspace : SearchWork {
         BoundaryQueue remaining;
     };
     deque<Opening> unfinished;
+    // Only the frozen proposal changes queues. Its mapping, pose, allocation
+    // and prefix move together. No accepted sample is transferred with it.
+    optional<SupplyDomain> takePort(){
+        vector<SupplyDomain>* source=nullptr;
+        size_t index=0;
+        long long oldest=0;
+        auto inspect=[&](BoundaryQueue& q){
+            for(size_t i=0;i<q.cuts.size();++i){
+                auto& space=q.cuts[i].networks;
+                if(!space||!space->ready)continue;
+                auto id=space->ready->sequence;
+                if(!source||id<oldest){source=&q.cuts;index=i;oldest=id;}
+            }
+        };
+        for(auto& [_,q]:boundaries)inspect(q);
+        for(auto& opening:unfinished)inspect(opening.remaining);
+        if(!source)return {};
+        auto cut=move((*source)[index]);
+        source->erase(source->begin()+index);
+        return cut;
+    }
     Opening resumeOpening(){
         auto next=ranges::min_element(unfinished,{},&Opening::missing);
         auto parent=move(*next);
@@ -562,7 +583,7 @@ struct FitWorkspace : SearchWork {
                 {"joint_shell_work",jointWork.shellWork},{"joint_shell_poses",jointWork.shellPoses},
                 {"joint_pages_used_up",jointWork.limited},
                 {"port_parents",ports.parents},{"port_structures",ports.options},
-                {"port_proposed",ports.proposed},{"port_attempted",ports.started},
+                {"port_proposed",ports.proposed},{"port_attempted",ports.started},{"port_resumed",ports.resumed},
                 {"port_pending",ports.proposed-ports.started},{"port_unexpanded_ranges",ports.prefixes},
                 {"port_installed",ports.installed},{"port_reviewed",ports.reviewed},
                 {"port_multi_material",ports.combined},{"port_pose_changes",ports.moved},
@@ -1563,7 +1584,8 @@ bool preferWholeRows(Arrangement& d,const Problem& p,const Settings& cfg){
 void refine(const Problem& p,const Settings& cfg,int limit,int island,int generation,FitWorkspace& cache,
             const FitResult* parent,int& version,set<string>& seen,Batch& result,int waiting,
             const Remap* request=nullptr,bool explore=false,bool varyCover=false,RemapQueue* choices=nullptr,
-            bool anotherAreaParent=false,const string& resume={},FitWorkspace::Opening* continuation=nullptr){
+            bool anotherAreaParent=false,const string& resume={},FitWorkspace::Opening* continuation=nullptr,
+            SupplyDomain* carried=nullptr){
     const int first=version;
     int startVersion=first,branch=result.branches++;
     bool repriced=false,repacked=request!=nullptr;
@@ -1644,6 +1666,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     // Area orders proposals, it cannot prove that a different set of
     // endpoints can route. Each pending cut owns its original geometry.
     auto cuts=move(queue->cuts);
+    if(carried)cuts.push_back(move(*carried));
     // Draining the materialized proposals is not an exhaustive scan if
     // generation itself used up its share of the page.
     size_t previousLimit=cache.jointWork.limited;
@@ -1982,7 +2005,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         // A failed parent can have a large implicit splitter domain. Resume
         // frozen station choices first, then alternate topology with other
         // proposals. A longer domain must not starve an independent repair.
-        bool resumed=!resume.empty()&&!leader;
+        bool resumed=(!resume.empty()||carried)&&!leader;
         bool yieldTree=!leader&&((resumed&&queued&&!triedBoundary)||
             (lastTree&&(!resumed||queued||!queue->grids.empty())));
         if(scanning&&neighborhood.complete&&lastTree&&(queued||(!poleTried&&!queue->grids.empty())))
@@ -2043,6 +2066,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 ports=nextCut->networks;
                 routeStart=cache.channels.work.expanded;
                 ++cache.ports.started;
+                if(ports->generation<generation)++cache.ports.resumed;
                 auto& selected=ports->ready->moves;
                 cache.ports.combined+=selected.size()>1||!selected.front().other.empty();
                 d=nextCut->plan;
@@ -2536,6 +2560,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             if(ports){
                 auto& ticket=*ports->ready;
                 event["junction_key"]=ticket.moves.front().key;
+                event["junction_parent_generation"]=ports->generation;
+                event["junction_ticket"]=ticket.sequence;
                 for(auto& move:ticket.moves)event["junction_choices"].push_back({move.key,move.other,int(move.mode)});
                 event["junction_prefix"]=ticket.visit.path;
             }
@@ -2763,6 +2789,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             bool exposed=init||(station&&station->changesConnection())||region.has_value();
             if(cfg.feedback&&exposed&&!ports&&!m.p.hw.splitters.empty()){
                 auto space=make_shared<PortSpace>(m,unsigned(generation+island+max(0,starts-1)),cfg.samples);
+                space->generation=generation;
                 space->prepare(cache.ports);
                 if(space->ready){
                     event["junction_proposals"]=space->count;
@@ -2848,7 +2875,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             // A new allocation or traversal has new takeoffs. Joint pose
             // products already own their branch switches independently.
             bool descendant=!tree&&((station&&station->changesConnection())||(region&&!region->reconnect));
-            if(cfg.feedback&&(init||descendant||shrinking||(outlet&&outlet->trim))&&
+            if(cfg.feedback&&(init||ports||descendant||shrinking||(outlet&&outlet->trim))&&
                d.supplyForks.empty()&&!m.p.hw.splitters.empty()&&version<stop){
                 auto sites=supplyCuts(m.p,trial.s);
                 if(!sites.empty()){
@@ -3759,8 +3786,24 @@ Batch fitBatch(const Problem& p,Settings cfg,int limit,int island,int generation
                    nullptr,false,false,nullptr,false,it->first);
         }
     }
-    refine(p,cfg,limit,island,generation,cache,parent?&*parent:nullptr,version,seen,result,waiting,
+    // A successful batch should not starve unfinished structures. Keep
+    // room for the incumbent and its samples. Charge one distinct window
+    // to this batch and return unused trials to the remaining branches.
+    optional<SupplyDomain> carried;
+    auto primary=cfg;
+    if(cfg.feedback&&parent&&!cache.restart&&cfg.passes-version>=2*cfg.samples+1){
+        carried=cache.takePort();
+        if(carried)primary.passes-=cfg.samples;
+    }
+    refine(p,primary,limit,island,generation,cache,parent?&*parent:nullptr,version,seen,result,waiting,
            nullptr,false,false,&transfer,awaitingRepair>0,{},opening?&*opening:nullptr);
+    if(carried){
+        auto slice=cfg;
+        slice.passes=version+cfg.samples;
+        slice.shareBeacons=carried->plan.partition.beaconRows;
+        refine(p,slice,limit,island,generation,cache,nullptr,version,seen,result,0,
+               nullptr,false,false,nullptr,false,{},nullptr,&*carried);
+    }
     // New parents discovered in this round are at the back of the queue.
     while(awaitingRepair&&result.reviewed.empty()&&version+cfg.samples<cfg.passes){
         auto seed=move(repairs.front());

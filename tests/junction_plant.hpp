@@ -179,6 +179,28 @@ void junctionPlant(const J& hardware){
                 }
             }
         }
+        if(divided&&!tiers&&junctions.size()==2){
+            // Separate D2 exercise. Use the real successful batch path,
+            // not a manually copied prefix or extra trials on the witness.
+            auto multi=ir;
+            multi["optimization"]["rounds"]=1;
+            auto search=test::Physical(multi).search();
+            auto& profile=search.at("profile");
+            portCoverage("D2 two batches",profile);
+            set<long long> tickets;
+            int resumed=0;
+            bool closed=false;
+            for(auto& e:search.at("trace")){
+                if(e.value("generation",-1)==0&&e.value("phase","")=="validated")closed=true;
+                if(!e.contains("junction_ticket"))continue;
+                ensure(tickets.insert(e.at("junction_ticket").get<long long>()).second,"a pending port trial ran twice");
+                if(e.at("generation")>e.at("junction_parent_generation"))++resumed;
+            }
+            ensure(closed&&resumed>0&&resumed==profile.at("port_resumed")&&
+                   tickets.size()==profile.at("port_attempted")&&
+                   search.at("attempts")<=2*ir.at("optimization").at("passes").get<int>(),
+                   "a closed batch lost its port continuations or borrowed trials");
+        }
         Hardware hw(fixture.hardware,fixture.ir);
         Problem p(fixture.ir,hw);
         if(compete)ensure(p.feeds.contains("mid"),"missing competing production goals");

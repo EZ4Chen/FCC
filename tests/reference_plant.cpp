@@ -15,10 +15,11 @@ void portCoverage(const char* label,const J& p){
     auto n=[&](const char* key){return p.at(key).get<long long>();};
     ensure(n("port_proposed")==n("port_attempted")+n("port_pending")&&n("port_pending")>=0&&
            n("port_unexpanded_ranges")>=0&&n("port_reviewed")<=n("port_installed")&&
-           n("port_installed")<=n("port_attempted")&&n("port_attempted")<=n("attempts"),
+           n("port_installed")<=n("port_attempted")&&n("port_resumed")<=n("port_attempted")&&
+           n("port_attempted")<=n("attempts"),
            "inconsistent joint search accounting");
     cout<<label;
-    for(auto key:{"port_parents","port_structures","port_proposed","port_attempted","port_pending",
+    for(auto key:{"port_parents","port_structures","port_proposed","port_attempted","port_pending","port_resumed",
                   "port_unexpanded_ranges","port_installed","port_reviewed","port_multi_material",
                   "port_pose_changes","port_generation_work","port_route_expansions"})
         cout<<" "<<key<<"="<<n(key);
