@@ -82,7 +82,20 @@ inline void reviewNetwork(const Problem& p,const FactoryState& s,const Board& bo
             links.emplace(u,v);
             arrivals[e.to]+=e.rate;departures[e.from]+=e.rate;
             if(traffic)(*traffic)[e.from]+=e.rate;
-            if(load){load->segment(u,v,e.rate);load->ordered+=n;}
+            if(load){
+                load->segment(u,v,e.rate);
+                // Stations are straight. For a routed arc the lower bound
+                // goes from the departure socket to the arrival socket,
+                // regardless of the turns and tunnels between them.
+                if(e.link<0)load->ordered+=n;
+                else{
+                    auto& link=net.plan.links.at(e.link);
+                    if(e.from==installed.nodes.at(link.from).back()){
+                        auto& last=s.assets.at(installed.nodes.at(link.to).front());
+                        load->ordered+=distance(u,link.in&&last.branchSide?last.other():last.p);
+                    }
+                }
+            }
         }
         for(int id:c.path){
             require(abs(arrivals[id]+taps[id]-departures[id])<=eps,"unbalanced installed network");

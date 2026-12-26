@@ -21,6 +21,34 @@ void check(bool valid,int id,string_view why){
                                     to_string(id)+" ("+string(why)+")");
 }
 
+// A second socket identifies the physical junction even if the two legs
+// meet again or carry different materials. Passive routing policies still
+// apply without a control network or a pair of competing consumers.
+void junctionPolicies(const J& layout,const J& entities){
+    set<int> junctions;
+    for(auto& path:rows(layout,"paths"))for(auto& edge:rows(path,"segments")){
+        if(edge.at(2)==1)junctions.insert(edge.at(0).get<int>());
+        if(edge.at(3)==1)junctions.insert(edge.at(1).get<int>());
+    }
+    if(junctions.empty())return;
+    set<int> seen;
+    for(auto& e:entities){
+        int id=e.at("entity_number");
+        if(!junctions.contains(id))continue;
+        auto& expected=layout.at("entities").at(id-1);
+        check(seen.insert(id).second&&e.at("name")==expected.at("name")&&
+              e.value("quality","normal")==expected.value("quality","normal")&&
+              e.value("direction",0)==expected.value("direction",0)&&!e.contains("input_priority"),
+              id,"junction identity or input policy");
+        if(expected.contains("filter"))
+            check(e.contains("filter")&&e.at("filter")==expected.at("filter")&&
+                  e.contains("output_priority")&&e.at("output_priority")==expected.at("output_priority"),
+                  id,"junction separator");
+        else check(!e.contains("output_priority")&&!e.contains("filter"),id,"junction output policy");
+    }
+    check(seen.size()==junctions.size(),0,"missing junction");
+}
+
 struct Audit {
     const J& ir;
     const J& layout;
@@ -517,14 +545,7 @@ struct Audit {
             if(routed){
                 auto ids=path.at("assets").get<IDs>();
                 if(graph.separated(ids)){
-                    for(int id:graph.forks){
-                        auto& e=*actual.at(id);
-                        auto& expected=layout.at("entities").at(id-1);
-                        check(e.at("name")==expected.at("name")&&!e.contains("input_priority")&&
-                              !e.contains("output_priority")&&!e.contains("filter")&&
-                              e.value("direction",0)==expected.value("direction",0),id,"junction policy");
-                        ++balanced;
-                    }
+                    balanced+=int(graph.forks.size());
                     for(auto& [_,d]:demand)for(int id:d.arms)check(!meters.contains(id),id,"duplicate allocation");
                     continue;
                 }
@@ -835,6 +856,7 @@ struct Audit {
 }
 
 J assess(const J& ir,const J& layout,const J& entities,const J& links){
+    junctionPolicies(layout,entities);
     if(!layout.contains("signal_inputs")&&rows(ir,"reserves").empty()&&ir.value("regulation","off")!="quota"&&
        rows(layout,"startup").empty()&&rows(layout,"retention").empty()&&rows(layout,"reserves").empty()&&
        !layout.contains("feed_shares")&&!layout.contains("freshness")&&

@@ -219,8 +219,7 @@ inline void compactEntry(const Problem& p,Trial& t,const J* placement=nullptr){
 inline size_t layoutIdentity(const Problem& p,const Trial& t){
     return hash<J>{}(materialize(p,t.s,t.wires));
 }
-// Each directed single-material belt segment counts once, even where a
-// pair of lanes shares a tail. Count buried distance, not just its mouths.
+// Count a physical step once, including the buried distance between mouths.
 inline J transportMetrics(const Problem& p,const FactoryState& s){
     int steps=0,turns=0,tunnels=0,trunks=0,takeoffs=0,internal=0,single=0;
     vector<bool> visited(s.assets.size());
@@ -246,6 +245,12 @@ inline J transportMetrics(const Problem& p,const FactoryState& s){
             trunks+=trunk;
             for(auto& e:part.segments){
                 auto& a=s.assets[e.from];auto& b=s.assets[e.to];
+                // A belt has one successor across both lanes. A splitter
+                // has two independent faces and each must keep its step.
+                if(!a.branchSide){
+                    if(visited[e.from])continue;
+                    visited[e.from]=true;
+                }
                 steps+=distance(e.out?a.other():a.p,e.in&&b.branchSide?b.other():b.p);
                 turns+=a.dir!=b.dir;
                 tunnels+=a.kind==1;

@@ -142,27 +142,42 @@ void junctionPlant(const J& hardware){
         ensure(built.summary.at("branches")==int(divided&&!mixed),"missing or duplicate junction fork");
         auto joined=ranges::any_of(hops,[](auto& e){return e.in==1;});
         ensure(built.summary.value("junction_merges",0)==int(joined&&!mixed),"wrong number of physical joins");
-        if(compete){
+        if(!splitters.empty()){
+            // A passive distributor is also a policy. Corrupt the final
+            // blueprint, leaving the reference layout and its rates intact.
+            auto bp=J::parse(decode(built.code.substr(1))).at("blueprint");
+            auto audit=[&]{signals::assess(fixture.ir,built.layout,bp.at("entities"),bp.value("wires",J::array()));};
+            auto mustReject=[&](const char* why){
+                try{audit();}catch(const invalid_argument&){return;}
+                throw runtime_error(why);
+            };
+            audit();
+            for(auto& e:bp.at("entities"))if(splitters.contains(e.at("entity_number").get<int>())){
+                auto original=e;
+                e["input_priority"]="left";
+                mustReject("a new input priority bypassed junction review");
+                e=original;
+                e["output_priority"]=mixed?"left":"right";
+                mustReject("a new output priority bypassed junction review");
+                e=original;
+                if(mixed){
+                    e["filter"]["name"]="mid";
+                    mustReject("incorrect separation filter in the exported blueprint");
+                    e=original;
+                }
+            }
             auto meters=built.layout.value("feed_shares",J::array());
-            if(divided)ensure(meters.empty(),"meter on separated users");
-            else{
+            if(compete&&divided)ensure(meters.empty(),"meter on separated users");
+            if(compete&&!divided){
                 ensure(meters.size()==2,"competing serial draws lost their meters after a merge");
                 auto& paths=built.layout.at("paths");
                 auto path=ranges::find_if(paths,[](auto& v){return v.at("key")=="mid";});
                 ensure(path!=paths.end()&&ranges::count_if(path->at("passage"),[](auto& row){
                     return row.size()==5&&row.at(4).size()==1;
                 })==1,"meter audit lost the second incoming path");
+                built.layout.at("feed_shares").clear();
+                mustReject("unmetered serial demands after merge");
             }
-            auto bp=J::parse(decode(built.code.substr(1))).at("blueprint");
-            auto audit=[&]{signals::assess(fixture.ir,built.layout,bp.at("entities"),bp.value("wires",J::array()));};
-            audit();
-            bool rejected=false;
-            if(divided){
-                for(auto& e:bp.at("entities"))if(splitters.contains(e.at("entity_number").get<int>()))
-                    e["output_priority"]="right";
-            }else built.layout.at("feed_shares").clear();
-            try{audit();}catch(const invalid_argument&){rejected=true;}
-            ensure(rejected,"changed distribution rule bypassed signal audit");
         }
         vector<double> margins(sites.size());
         vector<int> middle;
@@ -231,7 +246,35 @@ void junctionPlant(const J& hardware){
             Trial trial;
             RouteFeedback feedback;
             d.prepare(m,trial,0);d.realize(p,trial,feedback);
-            review(p,trial.s,trial.wires);
+            TransportDemand loads;
+            review(p,trial.s,trial.wires,&loads);
+            auto& join=d.network.devices.front();auto& separator=d.network.devices.back();
+            for(int i:{0,1}){
+                auto& source=sites[i];auto& sink=sites[i+2];
+                auto& load=loads.at(source.key);
+                int length=distance({source.x,source.y},join.p)+distance(join.p,separator.p)
+                          +distance(separator.cell(i),{sink.x,sink.y});
+                ensure(load.ordered==length&&load.steps>=length,"wrong per-material junction distance");
+            }
+            // Each surface belt has one successor. A splitter can use
+            // both mouths. Account for each buried gap exactly once.
+            int steps=0,turns=0,tunnels=0;
+            set<pair<int,int>> pairs;
+            auto count=[&](int u,int v){
+                if(!pairs.emplace(u,v).second)return;
+                auto& a=trial.s.assets.at(u);auto& b=trial.s.assets.at(v);
+                steps+=a.kind==1?distance(a.p,b.p):1;
+                turns+=a.dir!=b.dir;
+                tunnels+=a.kind==1;
+            };
+            for(auto& c:trial.s.circuits){
+                if(c.network){
+                    for(auto& e:trial.s.installed->passages.at(c.key).segments)count(e.from,e.to);
+                }else for(size_t j=1;j<c.path.size();++j)count(c.path[j-1],c.path[j]);
+            }
+            auto metrics=transportMetrics(p,trial.s);
+            ensure(metrics.at("steps")==steps&&metrics.at("turns")==turns&&metrics.at("underground_pairs")==tunnels,
+                   "shared segment reported twice");
             auto installed=make_shared<InstalledNetwork>(*trial.s.installed);
             auto& shared=installed->links.at(2);
             ensure(!shared.empty(),"shared leg missing from installation");
