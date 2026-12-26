@@ -6,6 +6,7 @@
 #include "search/partition_domain.hpp"
 #include "search/packing.hpp"
 #include "search/regions.hpp"
+#include "search/transport_graph.hpp"
 #include "assessment/signals.hpp"
 
 namespace {
@@ -413,6 +414,16 @@ void independentDeliveries(const J& hw){
         s.circuits.front().tracks={0,1,2,3};
         physical::bindDestinations(p,s);
         ensure(s.destinations.empty(),"FIFO pairing narrowed a common supply");
+        physical::SupplyBranches choices;
+        physical::ForkSite gate{2,{7,3},1,1,false};
+        choices.emplace(gate.index(),gate);
+        auto root=physical::TransportSearch::capture(p,s,{"mid"},nullptr,choices);
+        ensure(root->edges("mid").size()==4&&root->devices.size()==1,"ordered cut missing from root");
+        root->explicitKeys.insert("mid");
+        auto plan=root->project();
+        ensure(plan.links.size()==4&&plan.devices.front().p==gate.trunk&&
+               ranges::count_if(plan.links,[](auto& e){return e.out==1;})==1,
+               "ordered cut lost placement or socket in graph projection");
         s.circuits.front().branches={{2,4,{},1}};
         auto fork=physical::supplyTopology(p,s,{"mid"});
         ensure(ranges::count_if(fork.nodes,[&](const auto& n){

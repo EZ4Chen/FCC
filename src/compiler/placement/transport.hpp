@@ -59,45 +59,24 @@ struct CapacityFlow {
         a.room-=q;graph[a.to][a.back].room+=q;
         return q;
     }
-    // Project a *proposal* onto selected equal-output cuts in topological
-    // order. At the current incoming rate, shifting d from b to a is
-    // exactly a residual flow of d from head(a) to head(b). Remove both
-    // arcs during that search so later corrections cannot change the cut.
-    // A failure concerns this choice of incoming rates only. The caller
-    // discards the scratch flow and keeps the unrestricted alternative.
+    // Keep the gross supply/demand arcs saturated. Every other movement
+    // is a circulation, including changes of the flow ENTERING a junction.
+    struct Limit {
+        std::vector<std::pair<Edge,double>> terms;
+        double bound=0;
+        bool equality=false;
+    };
+    enum class Projection { Feasible, Infeasible, Unresolved };
+    struct Work {size_t cycles=0,blocks=0,pivots=0;};
+    Projection project(const std::vector<Limit>& limits,const std::vector<Edge>& positive,Work* work=nullptr);
     bool equalize(const std::vector<std::pair<Edge,Edge>>& cuts,const std::vector<Edge>& free){
-        struct Fixed {Edge e;double rate,room;};
-        std::vector<Fixed> fixed;
+        std::vector<Limit> rows;
+        auto positive=free;
         for(auto [a,b]:cuts){
-            if(amount(a)>amount(b))std::swap(a,b);
-            double target=(amount(a)+amount(b))*.5,need=target-amount(a);
-            if(target<=0)return false;
-            for(Edge e:{a,b}){
-                auto& arc=graph[e.from][e.index];
-                double capacity=arc.room+amount(e),left=capacity-target;
-                if(!fcc::rates::atMost(target,capacity))return false;
-                fixed.push_back({e,target,std::max(0.,left)});
-                arc.room=graph[arc.to][arc.back].room=0;
-            }
-            int from=graph[a.from][a.index].to,to=graph[b.from][b.index].to;
-            while(from!=to&&need>0){
-                double sent=augment(from,to,0.,need,Path::Exchange);
-                if(!sent){
-                    if(!fcc::rates::atMost(target+need,target))return false;
-                    break;
-                }
-                need-=sent;
-            }
+            rows.push_back({{{a,1.},{b,-1.}},0.,true});
+            positive.insert(positive.end(),{a,b});
         }
-        // Saturating a residual path may have emptied a contact. Reopen
-        // every selected free arc before making the equal pairs available.
-        for(auto e:free)if(!open(e))return false;
-        for(auto [e,rate,room]:fixed){
-            auto& arc=graph[e.from][e.index];
-            arc.room=room;
-            graph[arc.to][arc.back].room=rate;
-        }
-        return true;
+        return project(rows,positive)==Projection::Feasible;
     }
 private:
     enum class Path { Send, Preserve, Exchange };

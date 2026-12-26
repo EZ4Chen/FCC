@@ -4,6 +4,7 @@
 #include "emit/review.hpp"
 #include "routing/supply_tree.hpp"
 #include "routing/freshness.hpp"
+#include "search/transport_graph.hpp"
 
 namespace physical {
 
@@ -122,6 +123,7 @@ struct Batch {
 };
 struct Trial {
     FactoryState s;
+    shared_ptr<const TransportSearch> topology; // immutable pre-route parent
     Wires wires;
     GridReport grid;
     Routing routed;
@@ -630,7 +632,11 @@ struct Arrangement : LayoutDecision {
             }
         }
         bindOrder(map.p,s,pinned);
-        bindDestinations(map.p,s);
+        set<string> editable;
+        for(auto& [key,margin]:TransportSearch::margins(map.p,map.banks))
+            if(margin.open())editable.insert(key);
+        trial.topology=TransportSearch::capture(map.p,s,move(editable),nullptr,supplyForks);
+        bindDestinations(map.p,s,&trial.topology->graph);
         // The supply order is final here, before collisions, pathfinding
         // and power. Only the head of a productive return segment is primed.
         if(auto heads=chargeHeads(map.p,s);!heads.empty()){
@@ -667,7 +673,10 @@ struct Arrangement : LayoutDecision {
             if(p.hw.twoTiles(a.name))occupied.claim(secondCell(a.p,a.dir),i);
             if(a.branchSide)occupied.claim(a.other(),i);
         }
-        if(grid==GridPolicy::Cover)trial.grid.shifted=openPowerSites(p,s,occupied);
+        if(grid==GridPolicy::Cover){
+            trial.grid.shifted=openPowerSites(p,s,occupied);
+            if(trial.grid.shifted)reindexNetwork(s);
+        }
         int original=installedBill(p,s);
         trial.sizing=sizeEquipment(p,s,batchInputs,expedited,partition.sites);
         evaluateFreshness(p,s);

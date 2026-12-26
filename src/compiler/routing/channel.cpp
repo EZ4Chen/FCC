@@ -5,6 +5,7 @@
 #include <queue>
 #include <tuple>
 #include <limits>
+#include <new>
 #include <map>
 #include <stdexcept>
 #include <vector>
@@ -1185,6 +1186,7 @@ int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
         }
         if(feedback)feedback->roundLimited=true;
         return -2;
-    }catch(const fcc::Cancelled&){throw;}
-    catch(...){return -3;}
+    // A failed installation audit or cancellation belongs to its caller.
+    // Only failure to allocate space is a channel resource error here.
+    }catch(const std::bad_alloc&){return -3;}
 }

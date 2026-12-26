@@ -68,6 +68,9 @@ struct JointNeighborhood {
     // vacated by another bank in this same proposal.
     static bool position(Arrangement& d,const Mapping& m,PortSpace::Proposal& proposal,size_t width){
         auto& path=proposal.visit;
+        // A complete sampled graph can keep a good floor without drawing
+        // the unchanged value separately for every bank coordinate.
+        if(path.draw&&!path.choose(JointChoices::Exterior,2))return false;
         set<string> keys;
         for(auto& move:proposal.moves){
             keys.insert(move.key);

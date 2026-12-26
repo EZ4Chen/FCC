@@ -467,6 +467,13 @@ void jointPassage(bool allow){
         throw runtime_error("joint crossing must use the installed quote");
     for(int i=0;i<size;++i)if(allow?(steps[i].cell!=a+i||steps[i].dir!=1):steps[i].cell==a+3)
         throw runtime_error("pipe or source orientation leaked across proposals");
+    struct AuditFailure : logic_error {AuditFailure():logic_error("installation audit"){}};
+    try{
+        auto fail=[](const auto&,const auto&,int)->ChannelQuote{throw AuditFailure{};};
+        routeChannels(width,n,wall.data(),nullptr,0,&job,1,5,45,steps.data(),int(steps.size()),
+                      &end,stats,nullptr,nullptr,nullptr,nullptr,rules,&exchange,fail,&access);
+    }catch(const AuditFailure&){return;}
+    throw runtime_error("channel solver obscured an installation error");
 }
 }
 int main(){

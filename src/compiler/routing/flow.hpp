@@ -15,16 +15,19 @@ namespace physical {
 inline bool releasedSupply(const FactoryState& s,const Circuit& c){
     return ranges::any_of(c.tracks,[&](int i){return s.tracks[i].port==retention::Port::internal;});
 }
-inline void bindDestinations(const Problem& p,FactoryState& s){
+inline void bindDestinations(const Problem& p,FactoryState& s,const fcc::logistics::Transport* current=nullptr){
     if(p.destinations.split.empty())return;
-    set<string> keys;
-    for(auto& [_,outputs]:p.destinations.split)
-        for(auto& [key,goals]:outputs.via)keys.insert(key);
-    auto topology=supplyTopology(p,s,keys);
+    optional<fcc::logistics::Transport> partial;
+    if(!current){
+        set<string> keys;
+        for(auto& [_,outputs]:p.destinations.split)
+            for(auto& [key,goals]:outputs.via)keys.insert(key);
+        current=&partial.emplace(supplyTopology(p,s,keys));
+    }
     // Only products whose declared destinations can narrow need a trace.
     // The allocation ledger is one possible matching, not reachability.
     fcc::sharing::Destinations::Links links;
-    topology.trace([&](const auto& source){
+    current->trace([&](const auto& source){
         if(source.machine<0)return false;
         auto it=p.destinations.split.find(p.owner.at(source.machine));
         return it!=p.destinations.split.end()&&it->second.via.contains(p.production.materials[source.material].key);

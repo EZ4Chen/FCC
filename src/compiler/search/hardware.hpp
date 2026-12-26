@@ -74,6 +74,7 @@ struct Alternative {
 struct Blocked : runtime_error {
     int group; string net;
     Conflict conflict=Conflict::Other;
+    enum class Flow { None, FixedConflict, Unresolved } flow=Flow::None;
     enum class Orders { Unspecified, FixedStations, KnownConflict, Limited } orders=Orders::Unspecified;
     vector<int> stations;
     int first=-1, count=0;

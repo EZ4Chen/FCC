@@ -548,6 +548,8 @@ struct FitWorkspace : SearchWork {
     const Mapping* lastMap=nullptr;
     LayoutDecision previous;
     FactoryState prepared;
+    shared_ptr<const TransportSearch> preparedTopology;
+    SupplyBranches preparedForks;
 
     static RowKey rowKey(int depth,bool opposed,int gap,const Partition& choice){
         auto key=choice;
@@ -571,8 +573,9 @@ struct FitWorkspace : SearchWork {
     void prepare(const Arrangement& d,const Mapping& m,Trial& trial,int version){
         // Effort changes the router only. Any geometry, assignment or port
         // change invalidates the pre-route resource and shipment accounting.
-        if(lastMap==&m&&previous.sameBinding(d)){
+        if(lastMap==&m&&previous.sameBinding(d)&&preparedForks==d.supplyForks){
             trial.s=prepared;
+            trial.topology=preparedTopology;
             trial.s.powerPrototype=d.partition.powerPrototype;
             trial.s.version=version;
             ++preparations;
@@ -581,6 +584,8 @@ struct FitWorkspace : SearchWork {
             lastMap=&m;
             previous=d;
             prepared=trial.s;
+            preparedTopology=trial.topology;
+            preparedForks=d.supplyForks;
         }
     }
     void accumulateInto(J& total)const{
@@ -599,6 +604,12 @@ struct FitWorkspace : SearchWork {
                 {"tree_resumed",resumedTrees},
                 {"port_pending",ports.proposed-ports.started},{"port_unexpanded_ranges",ports.prefixes},
                 {"port_installed",ports.installed},{"port_reviewed",ports.reviewed},
+                {"graph_constructed",ports.open},{"graph_revisions",ports.revised},
+                {"graph_feedback",ports.guided},
+                {"graph_explorations",ports.explored},{"graph_closed",ports.closed},
+                {"graph_unresolved",ports.unsolved},{"graph_reconnections",ports.matched},
+                {"graph_limited",ports.limited},{"graph_fixed_conflicts",ports.proven},
+                {"flow_cycles",ports.cycles},{"flow_coupled_blocks",ports.blocks},{"flow_pivots",ports.pivots},
                 {"port_multi_material",ports.combined},{"port_pose_changes",ports.moved},
                 {"port_generation_work",ports.generation},{"port_route_expansions",ports.routing}};
         for(auto& [k,n]:mapping.items())total[k]=total.value(k,0LL)+n.get<long long>();
@@ -2046,7 +2057,11 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             // not borrow the last slots needed to close a measured parent.
             bool spare=nextCut->networks&&!nextCut->visits&&
                        stop-version>cfg.samples-int(feasible.size());
-            if((nextCut->descendant&&exploreOrder)||
+            // At an over-limit site repair a proven rigid excess before
+            // spending a trial on another wiring of the same footprint.
+            // Keep the full graph cursor: it can move banks on later pages.
+            bool repairFirst=leader&&!scanning&&fixedExcess&&!repacked&&nextCut->networks;
+            if(repairFirst||(nextCut->descendant&&exploreOrder)||
                (!scanning&&leader&&(junctionTried||nextCut->descendant||!nextCut->bus||
                                     (!spare&&feasible.size()<size_t(cfg.samples)))))nextCut=cuts.end();
         }
@@ -2091,7 +2106,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 if(supplyGeneration<generation)++cache.ports.resumed;
                 auto& selected=ports->ready->moves;
                 cache.ports.combined+=selected.size()>1||!selected.front().other.empty();
-                d=nextCut->plan;
+                d=ports->ready->placement?*ports->ready->placement:nextCut->plan;
                 ++nextCut->visits;
             }
             pending=ports?"route port network":"route supply tree";
@@ -2812,13 +2827,20 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             // Keep the station-level decision even if allocation of the
             // original serial circuits fails below. The candidate spends
             // a normal trial and shares the existing topology cursor.
-            bool exposed=init||(station&&station->changesConnection())||region.has_value();
-            if(cfg.feedback&&exposed&&!ports&&!m.p.hw.splitters.empty()){
+            // A physical takeoff changes the editable graph as well as
+            // the placement. Give its cut a separate immutable parent.
+            bool exposed=init||(station&&station->changesConnection())||region.has_value()||tree;
+            shared_ptr<PortSpace> openedPorts;
+            if(cfg.feedback&&exposed&&!ports){
                 auto space=make_shared<PortSpace>(m,unsigned(generation+island+max(0,starts-1)),cfg.samples);
-                space->prepare(cache.ports);
+                space->seedPaths(source,unsigned(version));
+                if(!tree||ranges::any_of(d.supplyForks,[&](const auto& item){
+                    return ranges::find(space->keys,trial.s.tracks.at(item.second.track).key)!=space->keys.end();
+                }))space->prepare(cache.ports);
                 if(space->ready){
+                    openedPorts=space;
                     event["junction_proposals"]=space->count;
-                    enqueue({d,version,true,false,{},0,!init,move(space)});
+                    enqueue({d,version,space->distribution(),false,{},0,!init,move(space)});
                 }
             }
             // Even at zero remaining trials the station cursor describes
@@ -2828,6 +2850,11 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             // a placement pass. Charge that work even when admission fails.
             if(ports){
                 auto& ticket=*ports->ready;
+                if(ticket.visit.draw){
+                    ++cache.ports.explored;
+                    event["graph_exploration"]=true;
+                }
+                if(ticket.directed)event["graph_feedback"]=true;
                 if(JointNeighborhood::position(d,m,ticket,ports->width)){
                     ++cache.ports.moved;
                     event["junction_repositioned"]=true;
@@ -2835,7 +2862,12 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 // A resumed path belongs to this mapping and seed, not
                 // to the iteration which happened to serve its prefix.
                 mt19937 portRandom(ports->seed);
-                PortSketch::apply(d,m,ticket.moves,portRandom,&ticket.visit);
+                ticket.placement=make_shared<const Arrangement>(d);
+                PortSketch::apply(d,m,ticket.moves,portRandom,&ticket.visit,&ticket);
+                if(ticket.constructed)event["graph_construction"]=true;
+                if(ticket.revised)event["graph_revision"]=true;
+                ticket.placement=make_shared<const Arrangement>(d);
+                event["graph_reconnections"]=ticket.child->reconnections;
                 ++cache.ports.installed;
                 event["junction_devices"]=d.network.devices.size();
                 event["junction_links"]=d.network.links.size();
@@ -2890,6 +2922,20 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             }
             // A multi-takeoff bus may have reordered its chain.
             cache.prepare(d,m,trial,version);
+            if(openedPorts){
+                openedPorts->root=trial.topology;
+                openedPorts->ready->parent=openedPorts->root;
+                // Inherit the original order and exterior decisions too.
+                // This is a snapshot, not the mutable incumbent.
+                openedPorts->rootSite=make_shared<const Arrangement>(d);
+                openedPorts->ready->placement=openedPorts->rootSite;
+            }
+            if(ports&&trial.s.network){
+                auto& work=trial.s.network->projection;
+                cache.ports.cycles+=work.cycles;
+                cache.ports.blocks+=work.blocks;
+                cache.ports.pivots+=work.pivots;
+            }
             // The reservation and its continuation have separate trace
             // records. Recompute against the actual footprint for audit,
             // without applying leaf pruning to a continuation.
@@ -2978,7 +3024,10 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             RoutePressure measured;
             vector<double> traffic;
             auto metrics=check(m.p,trial,&cache,cfg.feedback?&measured.demand:nullptr,cfg.feedback?&traffic:nullptr);
-            if(ports)++cache.ports.reviewed;
+            if(ports){
+                ++cache.ports.reviewed;
+                event["graph_result"]="reviewed";
+            }
             if(cfg.feedback&&!trial.grid.placed.empty()&&(init||poleMove||pending=="cover loads"))
                 queue->grids.emplace_back(d,trial,version);
             metrics["branch"]=branch;
@@ -3239,6 +3288,27 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 if(scanning)neighborhood.consider(recommend(feasible,cfg,parent&&parent->score.bodyArea<=limit?parent:nullptr));
             }
         }catch(const Blocked& e){
+            if(ports){
+                auto& ticket=*ports->ready;
+                if(ticket.constructed)event["graph_construction"]=true;
+                if(ticket.revised)event["graph_revision"]=true;
+                ticket.feedback=e.conflict;
+                if(!e.net.empty())ticket.conflicts.emplace(e.net,-1);
+                if(!fb.links.empty())for(int id:affected(fb))
+                    if(id>=0&&id<int(trial.s.tracks.size()))
+                        ticket.conflicts[trial.s.tracks[id].key]=id;
+                if(e.flow==Blocked::Flow::Unresolved){
+                    ++cache.ports.unsolved;
+                    event["graph_result"]="flow_unresolved";
+                }else if(e.flow==Blocked::Flow::FixedConflict||fb.fixedConflict()||fb.exits.tile||
+                         e.orders==Blocked::Orders::FixedStations||e.orders==Blocked::Orders::KnownConflict){
+                    ++cache.ports.proven;
+                    event["graph_result"]="fixed_conflict";
+                }else if(fb.failure.workLimited||fb.failure.roundLimited||e.orders==Blocked::Orders::Limited){
+                    ++cache.ports.limited;
+                    event["graph_result"]="limited";
+                }else event["graph_result"]="blocked";
+            }
             // Excessive extent rules out this installed segment only. Offer
             // shorter rows without imposing a width limit on the factory.
             if(mapped&&e.conflict==Conflict::Pipeline)
@@ -3294,6 +3364,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             if(mapped&&init&&!leader&&version-startVersion>=cfg.samples)reserveChoices();
             event["phase"]="blocked";event["error"]=e.what();event["net"]=e.net;
             event["proof_scope"]=fb.fixedConflict()?"fixed_requests":"none";
+            if(e.flow==Blocked::Flow::FixedConflict)event["proof_scope"]="fixed_junctions";
             if(e.orders==Blocked::Orders::FixedStations||e.orders==Blocked::Orders::KnownConflict){
                 event["proof_scope"]="fixed_stations";
                 if(e.orders==Blocked::Orders::KnownConflict)event["reused_conflict"]=true;

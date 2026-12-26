@@ -46,6 +46,8 @@ inline void requestNetwork(const Problem& p,const FactoryState& s,const Board& b
 inline void indexNetwork(FactoryState& s,InstalledNetwork& installed,Circuit& c){
     auto& net=*s.network;
     auto& part=installed.passages[c.key];
+    c.path.clear();
+    c.terminals.clear();
     for(int id:net.order){
         auto& v=net.nodes.at(id);
         if(!v.items.contains(c.key))continue;
@@ -82,6 +84,18 @@ inline void indexNetwork(FactoryState& s,InstalledNetwork& installed,Circuit& c)
             part.segments.push_back({previous,next,socket,wire.in,carried.rate,e});
         }
     }
+}
+
+// Station endpoints, link flows and paths survive a slide of an interior
+// hand. Prefix flows do not. Re-derive them from the new tap positions,
+// leaving any other quote on this same set of paths unchanged.
+inline void reindexNetwork(FactoryState& s){
+    if(!s.installed)return;
+    auto next=make_shared<InstalledNetwork>();
+    next->nodes=s.installed->nodes;
+    next->links=s.installed->links;
+    for(auto& c:s.circuits)if(c.network)indexNetwork(s,*next,c);
+    s.installed=move(next);
 }
 
 template<class Steps,class RoutingReport>

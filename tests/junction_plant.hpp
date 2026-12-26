@@ -67,9 +67,23 @@ void combinedPorts(const J& hardware){
         ensure(loc!=step.visit.opened.end()&&loc->count>1,"no joint movement at these stations");
         adjacent.visit.path.assign(step.visit.path.begin(),step.visit.path.begin()+loc->depth);
         adjacent.visit.path.push_back(1);
-        PortSketch::apply(proposal,m,step.moves,rng,&step.visit);
+        PortSketch::apply(proposal,m,step.moves,rng,&step.visit,&step);
         ensure(proposal.network.devices.size()==2&&proposal.network.links.size()==6,
                "lost an independent branch or shared its identifier");
+        ensure(step.child&&step.child->project()==proposal.network,"parent lost the chosen poses or modes");
+        Trial prepared;
+        proposal.prepare(m,prepared,1);
+        auto parent=prepared.topology;
+        ensure(parent&&parent->project()==proposal.network&&
+               parent->graph.service.size()==prepared.s.circuits.size(),"graph binding lost exterior circuits");
+        auto local=proposal;
+        PortSpace::Proposal revise;
+        revise.parent=parent;
+        revise.moves.push_back({PortMove::Revise,"left",{},0,-1,Conflict::Controls});
+        PortSketch::apply(local,m,revise.moves,rng,&revise.visit,&revise);
+        ensure(local.network.devices.at(1)==proposal.network.devices.at(1)&&
+               parent->project()==proposal.network&&revise.child->project()==local.network,
+               "a local decision displaced or repriced an unrelated component");
         auto collision=proposal;
         collision.network.devices[1].p=collision.network.devices.front().p;
         bool refused=false;
@@ -83,9 +97,9 @@ void combinedPorts(const J& hardware){
         auto generated=fixture.replay(proposal.decisions());
         reviewed=generated.metrics.at("verified");
     }
-    vector<int> modes{0,1+PortMove::Sections,1+PortMove::Parallel,1+PortMove::Ordered};
+    vector<int> modes{0,1+PortMove::Sections,1+PortMove::Parallel,1+PortMove::Ordered,1+PortMove::Free};
     for(int a:modes)for(int b:modes)ensure(states.contains({a,b}),"lost structural child");
-    ensure(reviewed&&states.contains({-1,-1})&&states.size()==17&&work.prefixes==0,
+    ensure(reviewed&&states.contains({-1,-1})&&states.size()==26&&work.prefixes==0,
            "joint parent lost paired or independently enabled materials");
     for(size_t i=3;i<order.size();++i){
         ensure(paused.ready&&projection(*paused.ready)==order[i],"wrong resumed child");
@@ -132,8 +146,115 @@ void combinedPorts(const J& hardware){
 
 // L3. Fix only the physical witness under test. Each internal station is
 // a real machine port. All raw inputs and final products use normal routing.
+// Two arms of a shared source feed two equal-output distributors. Their
+// available totals must be solved together with the two downstream merges.
+void jointBranchFlow(const J& hardware){
+    auto ir=smallPlant(hardware);
+    ir["allowed_devices"]["belts"].push_back("fast-transport-belt");
+    ir["signals"]="strong";
+    auto g=smallRow("g","feed","x");
+    g["ports"][1]["amount"]=4;
+    ir["modules"]={g,smallRow("a","x","one",2),smallRow("b","x","two",2)};
+    ir["nets"]={{"feed",item(1)},{"x",item()},{"one",item(0,1)},{"two",item(0,1)}};
+    test::Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    kit.belts.at(1).speed=2;kit.belts.at(2).speed=8;
+    auto arm=kit.arms.front();
+    arm.full=false;arm.hand=1;arm.swings=10;
+    kit.arms={arm};
+    Problem p(fixture.ir,kit);
+    FactoryState state;
+    state.width=48;state.height=36;
+    for(int i=0;i<3;++i)state.machines.push_back({{},0,1.});
+    for(int id=0;id<4;++id){
+        state.assets.push_back({{1,id},arm.name,0,0,"x"});
+        state.tracks.push_back({"x",id,1,1,{{std::max(0,id-1),{0,id},id<2?2.:-2.,id}}});
+    }
+    PortPlan plan;
+    plan.pooled.insert("x");
+    for(int i=0;i<4;++i)plan.devices.push_back({{12,4+6*i},1,1,kit.belts.at(2).splitter,-1,{},i<2});
+    plan.links={{0,0,-1,0},{1,0,-2,0},{-1,0,-3,0,1},{-1,1,-4,0},
+                {-2,0,-3,1},{-2,1,-4,1,1},{-3,0,2,0},{-4,0,3,0}};
+    auto actual=PortPlan::read(plan.encode(),state.width*state.height);
+    BeltNetwork net(p,state,actual);
+    for(int j=2;j<6;++j)
+        ensure(fcc::rates::balanced(net.streams[j].at("x").rate,0.,1.),"joint flow did not reach physical branch");
+    ensure(net.projection.blocks==1&&state.tracks[0].rate()==2&&state.tracks[1].rate()==2,
+           "kept the first shared-inventory witness");
+    auto fixed=actual;
+    fixed.pooled.clear();
+    auto separate=state;
+    BeltNetwork unpooled(p,separate,fixed);
+    for(int j=2;j<6;++j)
+        ensure(fcc::rates::balanced(unpooled.streams[j].at("x").rate,0.,1.),
+               "equal split required a pooled inventory");
+    // A cut can remove a pair of distributors, insert both at an edge,
+    // and return to the original graph without altering other materials.
+    auto root=TransportSearch::open(p,state,{"x"});
+    root.explicitKeys.insert("x");
+    int material=p.production.index.at("x");
+    int a=root.station[0],b=root.station[2];
+    int original=root.belt(a,0,b,0);
+    root.belt(root.station[1],0,root.station[3],0);
+    auto flat=root.project();
+    auto branch=root;
+    auto add=[&](int in,int out){
+        auto device=plan.devices.front();device.equalLoad=false;
+        return branch.device(device,in,out);
+    };
+    JointChoices::Trial grow;
+    grow.path={1,0}; // one free split/merge pair, then stop
+    branch.replace("x",{original},{},OpenPorts{grow},4,add);
+    auto installed=branch.project();
+    ensure(installed.devices.size()==2&&installed.links.size()==5&&root.project()==flat,
+           "inserting devices lost the unchanged parent or component");
+    auto opened=branch.edges("x");
+    std::set<int> removed;
+    for(auto [v,id]:branch.site)if(id<0)removed.insert(v);
+    JointChoices::Trial shrink;
+    branch.replace("x",{opened.back()},removed,OpenPorts{shrink},4,add);
+    auto compact=branch.project();
+    ensure(compact.devices.empty()&&compact.links.size()==2&&
+           std::ranges::is_permutation(compact.links,flat.links),"device removal changed exterior sockets");
+    auto s=state;
+    BeltNetwork restored(p,s,compact);
+    ensure(restored.stations.at("x").size()==4&&material==root.graph.nodes[a].material,
+           "restored station graph did not close");
+}
+
+// Exercise the production scheduler, not a manually selected sketch. A
+// validated trial has to survive serialization and independent compilation.
+void graphAdmission(const J& hardware){
+    auto ir=smallPlant(hardware);
+    ir["modules"]={smallRow("a","feed","x"),smallRow("b","x","y"),smallRow("c","y","part")};
+    ir["nets"]={{"feed",item(1)},{"part",item(0,1)},{"x",item()},{"y",item()}};
+    ir["optimization"]["rounds"]=1;
+    ir["optimization"]["passes"]=16;
+    test::Physical plant(ir);
+    auto run=plant.search();
+    auto& profile=run.at("profile");
+    portCoverage("Graph admission",profile);
+    ensure(run.at("attempts")<=32&&profile.at("graph_constructed")>0&&profile.at("graph_closed")>0,
+           "a free graph could not enter the physical queue");
+    for(auto& e:run.at("trace"))if(e.value("graph_construction",false)&&e.value("reviewed",false)){
+        for(auto& row:run.at("archive")){
+            if(!row.at("placement").contains("network")||row.at("version")!=e.at("version")||
+               row.at("generation")!=e.at("generation")||row.at("branch")!=e.at("branch"))continue;
+            auto& network=row.at("placement").at("network");
+            if(network.at("devices").size()<2||network.at("links").size()<4)continue;
+            auto result=plant.replay(row.at("placement"));
+            ensure(result.metrics.at("verified")&&result.metrics.at("residual")==0,
+                   "ordinary search lost the material balance on graph replay");
+            return;
+        }
+    }
+    throw runtime_error("graph proposals did not survive the search and independent replay");
+}
+
 void junctionPlant(const J& hardware){
+    graphAdmission(hardware);
     combinedPorts(hardware);
+    jointBranchFlow(hardware);
     {
         // Two successive cuts. Reopening the internal graph exposes an
         // independent external tree. The next successful round must be
@@ -322,6 +443,25 @@ void junctionPlant(const J& hardware){
         });
         auto built=fixture.replay(d.decisions());
         measure(label,built);
+        if(mixed){
+            Trial joined;
+            d.prepare(m,joined,1);
+            auto original=joined.topology;
+            ensure(original->project()==d.network&&original->coupled({"mid"})==set<string>{"mid","other"},
+                   "lost physical identity of shared channels");
+            auto detached=d;
+            PortSpace::Proposal change;
+            change.parent=original;
+            change.moves={{PortMove::Free,"mid"}};
+            PortSketch::apply(detached,m,change.moves,rng,&change.visit,&change);
+            ensure(change.child&&change.child->explicitKeys==set<string>{"mid","other"}&&
+                   change.child->coupled({"mid"})==set<string>{"mid"}&&
+                   change.child->project()==detached.network&&original->project()==d.network,
+                   "editing one lane silently fixed or erased its partner");
+            Trial rebound;
+            detached.prepare(m,rebound,2);
+            ensure(rebound.topology->project()==detached.network,"released channels changed during binding");
+        }
         auto& entities=built.layout.at("entities");
         set<int> splitters;
         for(auto& e:entities)if(hw.splitters.contains(str(e.at("name")))){

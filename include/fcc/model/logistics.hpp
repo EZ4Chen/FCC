@@ -139,6 +139,33 @@ struct Transport {
         nodes[from].exits.push_back(id);
         return id;
     }
+    // Cut edges still own their two sockets. Only this simultaneous
+    // permutation changes ownership; the inverse restores the same slots.
+    // Validate the entire replacement before touching the graph.
+    void reconnect(const std::vector<int>& cut,const std::vector<int>& mate){
+        if(cut.size()!=mate.size())throw std::invalid_argument("unpaired cut");
+        std::vector<bool> taken(cut.size());
+        std::vector<std::pair<int,int>> destinations;
+        std::map<int,bool> ids;
+        for(size_t i=0;i<cut.size();++i){
+            const auto& a=arcs.at(cut[i]);
+            int j=mate[i];
+            if(a.linked||!ids.emplace(cut[i],true).second||unsigned(j)>=cut.size()||taken[j])
+                throw std::invalid_argument("invalid open socket");
+            taken[j]=true;
+            const auto& b=arcs.at(cut[j]);
+            if(a.channel.medium!=b.channel.medium||a.channel.lane!=b.channel.lane||
+               (a.channel.lane!=Lane::Unbound&&a.channel.resource!=b.channel.resource))
+                throw std::invalid_argument("incompatible open channels");
+            endpoints(a.from,b.to,a.channel);
+            destinations.emplace_back(b.to,b.channel.inlet);
+        }
+        for(size_t i=0;i<cut.size();++i){
+            auto& a=arcs[cut[i]];
+            std::tie(a.to,a.channel.inlet)=destinations[i];
+            a.linked=true;
+        }
+    }
     // Only commits to directed reachability in the supplied subgraph.
     // Each terminal occurrence can have its own position in the order.
     // Visit a reachable node once even after merges, parallel arcs or loops.

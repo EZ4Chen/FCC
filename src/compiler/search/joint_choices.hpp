@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -12,7 +14,7 @@ namespace physical {
 // independent lists of coordinates from differently grouped parents.
 struct JointChoices {
     using Rank=std::size_t;
-    enum Axis { Structure, DeviceCount, Assignment, Orientation, Socket, Location, Exterior, Count };
+    enum Axis { Structure, DeviceCount, Assignment, Orientation, Socket, Location, Exterior, Graph, Count };
     using Path=std::vector<Rank>;
     struct Range {
         std::shared_ptr<const Path> path;
@@ -25,13 +27,25 @@ struct JointChoices {
         struct Siblings {Axis family;Rank depth,count;};
         std::vector<Siblings> opened;
         std::uint64_t work=0;
-        Rank choose(Axis axis,Rank n){
+        // One whole path, including joint changes, can be proposed before
+        // its lexicographic predecessors. These draws consume a real trial
+        // and never consume or overwrite the exact continuation.
+        std::optional<std::minstd_rand> draw;
+        Rank choose(Axis axis,Rank n,bool preferFirst=true){
             ++work;
             if(!n)throw std::logic_error("empty joint choice");
             if(n==1)return 0;
             if(depth<path.size()){
                 if(path[depth]>=n)throw std::logic_error("changed joint parent");
                 return path[depth++];
+            }
+            if(draw){
+                // Give the preferred answer additional mass, keeping every
+                // other answer possible. No product of cardinalities.
+                Rank digit=std::uniform_int_distribution<Rank>(0,n-1)(*draw);
+                if(preferFirst&&std::uniform_int_distribution<int>(0,1)(*draw))digit=0;
+                path.push_back(digit);++depth;
+                return digit;
             }
             opened.push_back({axis,depth++,n});
             path.push_back(0);

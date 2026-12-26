@@ -96,6 +96,7 @@ struct BeltNetwork {
     vector<int> tiers;
     map<string,vector<int>> stations;
     map<string,vector<Shipment>> shipments;
+    CapacityFlow::Work projection;
     const PortPlan::Device& device(int node)const{return plan.devices.at(~node);}
     static void admit(bool condition,string_view reason){
         if(!condition)throw Blocked(Conflict::Interface,string(reason));
@@ -106,7 +107,10 @@ struct BeltNetwork {
         admit(i!=types.end()&&(!d.join()||p.hw.belts.at(i->second).name==d.name),"unavailable junction");
         return i->second;
     }
-    explicit BeltNetwork(const Problem& p,FactoryState& s,const PortPlan& proposal):plan(proposal){
+    // Typing and socket ownership precede any capacity solve. A proposal
+    // can be opened or reconnected without fixing a single tap quantity.
+    struct Topology {};
+    BeltNetwork(const Problem& p,const FactoryState& s,const PortPlan& proposal,Topology):plan(proposal){
         streams.resize(plan.links.size());tiers.resize(streams.size());
         for(int i=0;i<int(plan.devices.size());++i){
             auto& d=plan.devices[i];
@@ -178,8 +182,7 @@ struct BeltNetwork {
                 v.items.emplace(key,Channel{});
             }
             if(id<0&&device(id).equalLoad)
-                admit(v.outputs()==2&&v.items.size()==1&&plan.pooled.contains(v.items.begin()->first),
-                      "equal service requires a shared single-material fork");
+                admit(v.outputs()==2&&v.items.size()==1,"equal service requires a single-material fork");
             for(int j:{0,1})if(int e=v.out[j];e>=0){
                 auto& output=streams[e];
                 if(id<0&&!device(id).filter.empty()){
@@ -190,6 +193,9 @@ struct BeltNetwork {
         }
         admit(order.size()==nodes.size(),"open or cyclic belt network");
         for(auto& key:plan.pooled)admit(stations.contains(key),"unknown shared inventory");
+    }
+    explicit BeltNetwork(const Problem& p,FactoryState& s,const PortPlan& proposal)
+        :BeltNetwork(p,s,proposal,Topology{}){
         for(auto& [key,tracks]:stations)assign(p,s,key,tracks);
     }
     // Close all selected physical arcs before checking a cut. A spanning
@@ -221,10 +227,11 @@ struct BeltNetwork {
             auto e=model.flow.link(point.at(link.from),point.at(link.to),p.hw.capacity(key,upper));
             used.emplace_back(j,e);arcs.emplace(j,e);
         }
+        bool unresolved=false;
         bool feasible=contacts.assign([&](TransferFlow& t){
             auto& f=t.flow;
             for(auto [_,e]:used)if(!f.open(e))return false;
-            vector<pair<CapacityFlow::Edge,CapacityFlow::Edge>> cuts;
+            vector<CapacityFlow::Limit> cuts;
             // Prefer equal service where the other outlets can actually donate
             // flow on a residual cycle. A constrained downstream cut may instead
             // require backpressure. Do not prescribe half before solving the cut.
@@ -232,7 +239,10 @@ struct BeltNetwork {
                 auto& v=nodes.at(id);
                 if(v.outputs()!=2||!arcs.contains(v.out[0])||!arcs.contains(v.out[1]))continue;
                 auto a=arcs.at(v.out[0]),b=arcs.at(v.out[1]);
-                if(id<0&&device(id).equalLoad){cuts.emplace_back(a,b);continue;}
+                if(id<0&&device(id).equalLoad){
+                    cuts.push_back({{{a,1.},{b,-1.}},0.,true});
+                    continue;
+                }
                 double gap=f.amount(b)-f.amount(a);
                 if(abs(gap)<=eps)continue;
                 auto before=f;
@@ -241,13 +251,12 @@ struct BeltNetwork {
                    ranges::any_of(t.loads,[&](auto& load){return f.amount(load.edge)<=0;}))f=move(before);
             }
             if(!cuts.empty()){
-                vector<CapacityFlow::Edge> unlocked;
-                for(auto& slot:t.loads)unlocked.push_back(slot.edge);
-                for(auto [j,e]:used){
-                    int id=plan.links[j].from;
-                    if(id>=0||!device(id).equalLoad)unlocked.push_back(e);
-                }
-                if(!f.equalize(cuts,unlocked))return false;
+                vector<CapacityFlow::Edge> active;
+                for(auto& slot:t.loads)active.push_back(slot.edge);
+                for(auto [_,e]:used)active.push_back(e);
+                auto status=f.project(cuts,active,&projection);
+                unresolved|=status==CapacityFlow::Projection::Unresolved;
+                if(status!=CapacityFlow::Projection::Feasible)return false;
             }
             for(auto [j,e]:used){
                 double q=streams[j].at(key).rate=f.amount(e);
@@ -256,7 +265,11 @@ struct BeltNetwork {
             }
             return true;
         });
-        if(!feasible)throw Blocked(Conflict::Capacity,"junction capacity or material balance",-1,key);
+        if(!feasible){
+            Blocked failure(Conflict::Capacity,unresolved?"joint flow unresolved":"junction capacity or material balance",-1,key);
+            failure.flow=unresolved?Blocked::Flow::Unresolved:Blocked::Flow::FixedConflict;
+            throw failure;
+        }
         using Origins=map<int,double>;
         map<int,Origins> available;
         auto& deliveries=shipments[key];

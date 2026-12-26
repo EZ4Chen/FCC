@@ -49,7 +49,8 @@ add_library(fcc_assessment STATIC src/compiler/assessment/variability.cpp src/co
 target_include_directories(fcc_assessment PRIVATE src/compiler)
 target_link_libraries(fcc_assessment PUBLIC fcc_options)
 # A single executable owns the engine and its matching resources.
-add_library(fcc_engine STATIC src/compiler/engine.cpp src/compiler/routing/channel.cpp)
+add_library(fcc_engine STATIC src/compiler/engine.cpp src/compiler/routing/channel.cpp
+  src/compiler/routing/flow_projection.cpp)
 target_include_directories(fcc_engine PRIVATE src/compiler)
 target_link_libraries(fcc_engine PRIVATE fcc_options fcc_economy fcc_assessment)
 

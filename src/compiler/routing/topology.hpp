@@ -208,16 +208,20 @@ struct SupplyGraph {
     // A branch owns [begin,end). Its first exit is the continuing trunk,
     // its second exit the takeoff. An interval may end on the last station
     // when a real outlet or an onward conveyor follows it.
+    struct Takeoff {int node,track,count,asset;};
+    vector<Takeoff> takeoffs;
     template<class Sorted>
-    void belt(const Circuit& c,bool balanced,Sorted sorted){
+    void belt(const Circuit& c,bool balanced,Sorted sorted,const vector<int>* stations=nullptr){
         if(c.network){portGraph(c);return;}
         int material=p.production.index.at(c.key);
         struct Exit {int node,socket=-1;};
-        Exit head{graph.junction(material)};
+        // An editable internal station has one direction of transfer.
+        // Its taps have already been attached to a single graph vertex.
+        Exit head{stations?-1:graph.junction(material)};
         if(c.input>0)outside(head.node,true,{Medium::Belt,installed?device(c.path.front(),Function::Conveyor):-1});
         vector<const Branch*> branches;
         for(auto& b:c.branches)branches.push_back(&b);
-        if(installed&&branches.size()>1){
+        if(branches.size()>1){
             // Local edits can install siblings in either order.
             map<int,int> pos;
             for(int id:c.tracks)pos.emplace(id,int(pos.size()));
@@ -228,12 +232,12 @@ struct SupplyGraph {
             SupplyPlan::Regions spans;
             for(auto b:branches)spans.push_back(c.stations(*b));
             forks=SupplyPlan::intervals(c.tracks,spans,c.continues());
-            require(forks.size()==spans.size(),"invalid supply topology");
+            if(forks.size()!=spans.size())throw Blocked("invalid supply topology",-1,c.key);
         }
         auto advance=[&](int target,Channel channel){
             channel.outlet=head.socket;
-            graph.connect(head.node,target,channel);
-            head={target};
+            if(head.node>=0)graph.connect(head.node,target,channel);
+            head={target,stations?0:-1};
         };
         vector<pair<size_t,Exit>> resume;
         size_t next=0;
@@ -249,12 +253,22 @@ struct SupplyGraph {
                 mode.inputs=1;mode.outputs=2;
                 mode.priority=installed?(balanced?-1:1):fcc::logistics::Resource::undecided;
                 int split=graph.junction(material,id);
+                if(stations){
+                    auto& b=*branches[next];
+                    takeoffs.push_back({split,b.track,b.count,b.splitter});
+                }
                 advance(split,{Medium::Belt,-1,Lane::Unbound,-1,0});
                 resume.emplace_back(forks[next++].end,Exit{split,0});
                 head={split,1};
             }
             int id=c.tracks[i];
             auto& track=s.tracks.at(id);
+            if(stations){
+                int at=stations->at(id);
+                advance(at,{Medium::Belt,-1,Lane::Unbound,-1,0});
+                graph.service.back().push_back({at,stationAddress(p,track)});
+                continue;
+            }
             Channel channel{Medium::Belt};
             if(track.mate>=0){
                 auto side=LaneUse::pair(id,track.mate,track.dir,track.entry).side;
@@ -274,7 +288,7 @@ struct SupplyGraph {
                 int site=installed?device(tiles.at(tap.p),Function::Conveyor):-1;
                 int at=graph.junction(material,site);
                 advance(at,channel);
-                if(installed&&first)graph.service.back().push_back({at,stationAddress(p,track)});
+                if(first&&!graph.service.empty())graph.service.back().push_back({at,stationAddress(p,track)});
                 first=false;
                 if(tap.sorted>=0)sorted(at,tap);
                 else transfer(at,tap);
@@ -288,6 +302,12 @@ struct SupplyGraph {
         }
     }
     map<int,int> lanes;
+    void ordinary(const Circuit& c,const vector<int>* stations=nullptr){
+        belt(c,false,[&](int at,const Tap& tap){
+            for(auto& [producer,_]:s.collection.outlets.at(tap.sorted).producers)
+                attach(at,producer,true,{Medium::Handling});
+        },stations);
+    }
 };
 
 inline fcc::logistics::Transport supplyTopology(const Problem& p,const FactoryState& s,
@@ -296,10 +316,7 @@ inline fcc::logistics::Transport supplyTopology(const Problem& p,const FactorySt
     for(auto& hand:s.direct)if(keys.contains(hand.flow.key))view.direct(hand);
     for(auto& c:s.circuits){
         if(!keys.contains(c.key)||c.fluid||p.retention.contains(c.key))continue;
-        view.belt(c,false,[&](int at,const Tap& tap){
-            for(auto& [producer,_]:s.collection.outlets.at(tap.sorted).producers)
-                view.attach(at,producer,true,{SupplyGraph::Medium::Handling});
-        });
+        view.ordinary(c);
     }
     return move(view.graph);
 }

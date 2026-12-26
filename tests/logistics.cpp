@@ -137,6 +137,23 @@ void graphDecisions(){
         t.trace([](auto&){return true;},[&](auto& a,auto& b){seen.emplace(a.machine,b.machine);});
         return seen;
     };
+    { // An entire ring changes at once. A rejected permutation must not
+      // partially wire an open cut, and its inverse restores every arc.
+        auto ir=contract({1,1,1,-1,-1,-1});
+        Graph g(ir);Transport t(g);
+        for(int i=0;i<3;++i)t.connect(endpoint(t,i),endpoint(t,i+3),{Medium::Belt},false);
+        auto open=Decision::write(t);
+        rejects([&]{t.reconnect({0,1,2},{1,2,2});});
+        check(open==Decision::write(t),"rejected ring mutated an open graph");
+        t.reconnect({0,1,2},{0,1,2});
+        auto original=Decision::write(t,true);
+        for(auto& edge:t.arcs)edge.linked=false;
+        t.reconnect({0,1,2},{1,2,0});
+        check(edges(t)==std::multiset<std::pair<int,int>>{{0,4},{1,5},{2,3}},"lost joint reassignment");
+        for(auto& edge:t.arcs)edge.linked=false;
+        t.reconnect({0,1,2},{2,0,1});
+        check(original==Decision::write(roundTrip(t),true),"inverse changed resource ownership");
+    }
     { // A1. Two physical inputs, not a pair of one-input dividers.
         auto ir=contract({1,1,-1,-1});
         Graph g(ir);Transport t(g);
