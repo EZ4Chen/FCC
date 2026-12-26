@@ -451,22 +451,34 @@ struct FitWorkspace : SearchWork {
     deque<Opening> unfinished;
     // Only the frozen proposal changes queues. Its mapping, pose, allocation
     // and prefix move together. No accepted sample is transferred with it.
-    optional<SupplyDomain> takePort(){
+    long long issued=0,resumedTrees=0;
+    // Each exposed product of decisions needs a turn (port, port plus
+    // tree, or tree alone). A large tree frontier must not hide a newly
+    // exposed combination. Within a family use FIFO.
+    static size_t family(const SupplyDomain& cut){
+        if(cut.networks)return 0;
+        return cut.plan.network.empty()?2:1;
+    }
+    array<int,3> topologyVisits{};
+    optional<SupplyDomain> takeTopology(){
         vector<SupplyDomain>* source=nullptr;
         size_t index=0;
-        long long oldest=0;
+        tuple<int,size_t,long long> priority{};
         auto inspect=[&](BoundaryQueue& q){
             for(size_t i=0;i<q.cuts.size();++i){
-                auto& space=q.cuts[i].networks;
-                if(!space||!space->ready)continue;
-                auto id=space->ready->sequence;
-                if(!source||id<oldest){source=&q.cuts;index=i;oldest=id;}
+                auto& cut=q.cuts[i];
+                // Within a fresh batch the ordinary tree wins ties. Give
+                // its sibling the first tie on resumption.
+                auto kind=family(cut);
+                auto rank=tuple{topologyVisits[kind],kind,cut.sequence};
+                if(!source||rank<priority){source=&q.cuts;index=i;priority=rank;}
             }
         };
         for(auto& [_,q]:boundaries)inspect(q);
         for(auto& opening:unfinished)inspect(opening.remaining);
         if(!source)return {};
         auto cut=move((*source)[index]);
+        ++topologyVisits[family(cut)];
         source->erase(source->begin()+index);
         return cut;
     }
@@ -584,6 +596,7 @@ struct FitWorkspace : SearchWork {
                 {"joint_pages_used_up",jointWork.limited},
                 {"port_parents",ports.parents},{"port_structures",ports.options},
                 {"port_proposed",ports.proposed},{"port_attempted",ports.started},{"port_resumed",ports.resumed},
+                {"tree_resumed",resumedTrees},
                 {"port_pending",ports.proposed-ports.started},{"port_unexpanded_ranges",ports.prefixes},
                 {"port_installed",ports.installed},{"port_reviewed",ports.reviewed},
                 {"port_multi_material",ports.combined},{"port_pose_changes",ports.moved},
@@ -1667,6 +1680,11 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     // endpoints can route. Each pending cut owns its original geometry.
     auto cuts=move(queue->cuts);
     if(carried)cuts.push_back(move(*carried));
+    auto enqueue=[&](SupplyDomain cut){
+        if(cut.generation<0)cut.generation=generation;
+        cut.sequence=++cache.issued;
+        cuts.push_back(move(cut));
+    };
     // Draining the materialized proposals is not an exhaustive scan if
     // generation itself used up its share of the page.
     size_t previousLimit=cache.jointWork.limited;
@@ -1676,7 +1694,6 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
     };
     bool poleTried=false,lastTree=false,gapTried=false;
     bool junctionTried=false,sharedTried=false,alternateMove=false;
-    int supplyOrigin=0;
     optional<Arrangement> leader;
     vector<ForkSite> leaderForks;
     int starts=0,nextEdge=0,extra=0,compression=0,skipped=0;
@@ -1849,6 +1866,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         if(!ports)return;
         ports->complete(cache.ports,cache.channels.work.expanded-routeStart);
         if(!ports->ready)erase_if(cuts,[&](auto& c){return c.networks==ports;});
+        else for(auto& c:cuts)if(c.networks==ports)c.sequence=++cache.issued;
         ports.reset();
     };
     while(version<stop){
@@ -2000,6 +2018,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             triedBoundary=true;
         };
         BranchProduct junctions;
+        int supplyOrigin=0,supplyGeneration=generation;
+        long long ticketId=0;
         size_t visits=0;
         auto nextCut=cuts.end();
         // A failed parent can have a large implicit splitter domain. Resume
@@ -2056,6 +2076,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             starts=cfg.samples;
         }else if(tree){
             supplyOrigin=nextCut->origin;
+            supplyGeneration=nextCut->generation;
+            ticketId=nextCut->sequence;
             rebuild=nextCut->aisle;
             visits=nextCut->visits;
             if(!nextCut->networks){
@@ -2066,7 +2088,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 ports=nextCut->networks;
                 routeStart=cache.channels.work.expanded;
                 ++cache.ports.started;
-                if(ports->generation<generation)++cache.ports.resumed;
+                if(supplyGeneration<generation)++cache.ports.resumed;
                 auto& selected=ports->ready->moves;
                 cache.ports.combined+=selected.size()>1||!selected.front().other.empty();
                 d=nextCut->plan;
@@ -2502,7 +2524,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                                                                        exploreBus,joint?joint->branches:set<string>{});
                 if(!junctions.empty()){
                     auto child=d.withBranch(m,junctions,proposals);
-                    if(!junctions.empty())cuts.push_back({move(d),supplyOrigin,false,false,move(junctions),visits+1});
+                    if(!junctions.empty())enqueue({move(d),supplyOrigin,false,false,move(junctions),visits+1,
+                                                  false,{},supplyGeneration});
                     d=move(child);
                 }
             }catch(const Blocked&){
@@ -2556,12 +2579,14 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
         }
         if(tree){
             event["topology_of"]=supplyOrigin;
+            event["topology_generation"]=supplyGeneration;
+            if(ticketId)event["topology_ticket"]=ticketId;
+            if(!ports&&supplyGeneration<generation)++cache.resumedTrees;
+            if(!ports&&!d.network.empty())event["combined_tree"]=true;
             event["takeoffs"]=d.supplyForks.size();
             if(ports){
                 auto& ticket=*ports->ready;
                 event["junction_key"]=ticket.moves.front().key;
-                event["junction_parent_generation"]=ports->generation;
-                event["junction_ticket"]=ticket.sequence;
                 for(auto& move:ticket.moves)event["junction_choices"].push_back({move.key,move.other,int(move.mode)});
                 event["junction_prefix"]=ticket.visit.path;
             }
@@ -2789,11 +2814,10 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             bool exposed=init||(station&&station->changesConnection())||region.has_value();
             if(cfg.feedback&&exposed&&!ports&&!m.p.hw.splitters.empty()){
                 auto space=make_shared<PortSpace>(m,unsigned(generation+island+max(0,starts-1)),cfg.samples);
-                space->generation=generation;
                 space->prepare(cache.ports);
                 if(space->ready){
                     event["junction_proposals"]=space->count;
-                    cuts.push_back({d,version,true,false,{},0,!init,move(space)});
+                    enqueue({d,version,true,false,{},0,!init,move(space)});
                 }
             }
             // Even at zero remaining trials the station cursor describes
@@ -2876,14 +2900,14 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             // products already own their branch switches independently.
             bool descendant=!tree&&((station&&station->changesConnection())||(region&&!region->reconnect));
             if(cfg.feedback&&(init||ports||descendant||shrinking||(outlet&&outlet->trim))&&
-               d.supplyForks.empty()&&!m.p.hw.splitters.empty()&&version<stop){
+               d.supplyForks.empty()&&!m.p.hw.splitters.empty()){
                 auto sites=supplyCuts(m.p,trial.s);
                 if(!sites.empty()){
                     bool competing=ranges::any_of(sites,[&](auto& site){
                         auto& c=trial.s.circuits[site.circuit];
                         return m.p.feeds.contains(c.key)&&withdrawalPlan(m.p,trial.s,c).demands.size()>1;
                     });
-                    cuts.push_back({d,version,sites.size()>1||competing});
+                    enqueue({d,version,sites.size()>1||competing});
                     cuts.back().descendant=descendant;
                     event["proposed_tree"]=true;
                 }
@@ -3299,7 +3323,8 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             auto& fail=fb.failure;
             // Widen a site only on measured congestion. A pending serial
             // attempt is not evidence that its banks need to be moved.
-            if(!cuts.empty()&&cuts.back().origin==version&&cuts.back().bus&&!leader&&fail.excess>0){
+            if(!cuts.empty()&&cuts.back().generation==generation&&cuts.back().origin==version&&
+               cuts.back().bus&&!leader&&fail.excess>0){
                 auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
                 auto wider=cuts.back();
                 if(openAisle(wider.plan.floor,m,cache.prepared,min(limit,gridLimit))){
@@ -3308,7 +3333,7 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                         wider.networks=make_shared<PortSpace>(*wider.networks);
                         wider.networks->restart(cache.ports);
                     }
-                    cuts.push_back(move(wider));
+                    enqueue(move(wider));
                 }
             }
             fb.describe(event);
@@ -3792,7 +3817,7 @@ Batch fitBatch(const Problem& p,Settings cfg,int limit,int island,int generation
     optional<SupplyDomain> carried;
     auto primary=cfg;
     if(cfg.feedback&&parent&&!cache.restart&&cfg.passes-version>=2*cfg.samples+1){
-        carried=cache.takePort();
+        carried=cache.takeTopology();
         if(carried)primary.passes-=cfg.samples;
     }
     refine(p,primary,limit,island,generation,cache,parent?&*parent:nullptr,version,seen,result,waiting,

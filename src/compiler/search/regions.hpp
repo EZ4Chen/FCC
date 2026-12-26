@@ -836,6 +836,8 @@ struct SupplyDomain {
     size_t visits=0;
     bool descendant=false; // a pending topology of an alternative interface
     shared_ptr<PortSpace> networks;
+    int generation=-1;
+    long long sequence=0;
 };
 
 // Stored per grouping within a single plant and island. The context on a

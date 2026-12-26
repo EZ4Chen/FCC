@@ -134,6 +134,30 @@ void combinedPorts(const J& hardware){
 // a real machine port. All raw inputs and final products use normal routing.
 void junctionPlant(const J& hardware){
     combinedPorts(hardware);
+    {
+        // Two successive cuts. Reopening the internal graph exposes an
+        // independent external tree. The next successful round must be
+        // able to resume that combination on exactly this parent.
+        auto ir=smallPlant(hardware);
+        ir["optimization"]["rounds"]=2;
+        ir["nets"]={{"in",item(2)},{"mid",item()},{"out",item(0,2)}};
+        for(int i=0;i<4;++i)
+            ir["modules"].push_back(smallRow("m"+to_string(i),i<2?"in":"mid",i<2?"mid":"out"));
+        auto search=test::Physical(ir).search();
+        auto& profile=search.at("profile");
+        set<pair<int,int>> opened;
+        bool served=false;
+        for(auto& e:search.at("trace")){
+            if(e.contains("junction_key")&&e.value("proposed_tree",false))
+                opened.emplace(e.at("generation").get<int>(),e.at("version").get<int>());
+            if(!e.value("combined_tree",false))continue;
+            int parent=e.at("topology_generation");
+            if(parent<e.at("generation").get<int>()&&opened.contains({parent,e.at("topology_of").get<int>()}))
+                served=true;
+        }
+        ensure(served&&profile.at("tree_resumed")>0&&search.at("attempts")<=24,
+               "a successful window stranded the other material's branch");
+    }
     int opened=0,attempted=0,reviewed=0;
     struct Station {int x,y,rate;string key="mid";};
     struct Hop {int from,out,to,in,rate,tier=0;};
@@ -192,9 +216,9 @@ void junctionPlant(const J& hardware){
             bool closed=false;
             for(auto& e:search.at("trace")){
                 if(e.value("generation",-1)==0&&e.value("phase","")=="validated")closed=true;
-                if(!e.contains("junction_ticket"))continue;
-                ensure(tickets.insert(e.at("junction_ticket").get<long long>()).second,"a pending port trial ran twice");
-                if(e.at("generation")>e.at("junction_parent_generation"))++resumed;
+                if(!e.contains("junction_key"))continue;
+                ensure(tickets.insert(e.at("topology_ticket").get<long long>()).second,"a pending port trial ran twice");
+                if(e.at("generation")>e.at("topology_generation"))++resumed;
             }
             ensure(closed&&resumed>0&&resumed==profile.at("port_resumed")&&
                    tickets.size()==profile.at("port_attempted")&&

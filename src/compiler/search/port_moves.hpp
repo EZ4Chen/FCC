@@ -65,12 +65,10 @@ struct PortSpace {
     vector<string> keys;
     vector<vector<PortMove>> single;
     unsigned seed=0;
-    int generation=0;
     size_t width;
     size_t count=0;
     JointChoices pending;
     struct Proposal {
-        long long sequence=0;
         JointChoices::Trial visit;
         vector<PortMove> moves;
         uint64_t prepared=0;
@@ -93,7 +91,7 @@ struct PortSpace {
         // structural prefix, even before its first physical attempt.
         next.prepared=next.visit.work;
         next.waiting=rangesLeft()+next.visit.opened.size();
-        next.sequence=++work.proposed;
+        ++work.proposed;
         work.generation+=next.prepared;
         work.prefixes+=next.waiting;
     }
