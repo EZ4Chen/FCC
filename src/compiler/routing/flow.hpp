@@ -486,6 +486,8 @@ inline bool projectPaths(const Problem& p,FactoryState& s,const string& key,cons
                          double cap,bool ordered=true){
     if(s.direct.empty()||p.boundary.at(key)!=0||p.retention.contains(key))return false;
     TransferFlow transport;
+    struct Slot {int arm,machine;double scale;bool direct;};
+    vector<Slot> slots;
     for(auto& hand:s.direct)if(hand.flow.key==key){
         auto& f=hand.flow;
         // An unregulated competing receiver could consume another user's
@@ -493,6 +495,7 @@ inline bool projectPaths(const Problem& p,FactoryState& s,const string& key,cons
         auto& to=s.machines.at(f.to);
         if(!fcc::rates::atMost(to.capacity(p.module(f.to)),to.load))continue;
         transport.hand(f.from,f.to,f.rate,s.assets.at(hand.arm).armRate(p.hw,key));
+        slots.push_back({hand.arm,f.from,1.,true});
     }
     if(transport.loads.empty())return false;
     for(auto& path:paths){
@@ -504,14 +507,43 @@ inline bool projectPaths(const Problem& p,FactoryState& s,const string& key,cons
                 if(u.machine<0||u.arm<0||u.buffer>=0||u.chest>=0||u.relay>=0||!u.amount)return false;
                 auto& device=s.machines.at(u.machine);
                 if(u.amount<0&&!fcc::rates::atMost(device.capacity(p.module(u.machine)),device.load))return false;
-                double rate=s.assets.at(u.arm).movingRate(p.hw,key,p.hw.count(),false);
-                if(device.hits>=0)rate*=device.load/device.capacity(p.module(u.machine));
+                double scale=device.hits>=0?device.load/device.capacity(p.module(u.machine)):1.;
+                double rate=s.assets.at(u.arm).movingRate(p.hw,key,p.hw.count(),false)*scale;
                 if(ordered)last=transport.tap(last,u.machine,u.amount,rate,cap);
                 else transport.attach(last,u.machine,u.amount,rate);
+                slots.push_back({u.arm,u.machine,scale,false});
             }
         }
     }
-    return transport.assign(eps);
+    // Prefer the installed equipment. A cut at those rates is not a cut
+    // at the maximum allowed rate on the same stroke. Expand only those
+    // capacities; the number of bases and every path remain unchanged.
+    auto installed=transport;
+    if(installed.assign(eps))return true;
+    struct Change {size_t load;vector<pair<double,Asset>> choices;};
+    vector<Change> changes;
+    for(size_t i=0;i<slots.size();++i){
+        auto [id,machine,scale,direct]=slots[i];
+        auto& arm=s.assets.at(id);
+        // A dedicated override may be enforcing the burst bound of a
+        // competing direct transfer. Keep its service rule and prototype.
+        if(direct&&arm.stack)continue;
+        auto choices=strokeArms(p,p.module(machine),arm,key,[&](const Asset& a){
+            return scale*(direct?a.armRate(p.hw,key):a.movingRate(p.hw,key,p.hw.count(),false));
+        });
+        if(choices.size()==1)continue;
+        for(auto& [rate,_]:choices)transport.flow.raiseCapacity(transport.loads[i].edge,rate);
+        changes.push_back({i,move(choices)});
+    }
+    if(changes.empty()||!transport.assign(eps))return false;
+    for(auto& [i,choices]:changes){
+        double need=abs(*transport.loads[i].value);
+        if(need<=choices.front().first+eps)continue;
+        auto chosen=ranges::find_if(choices,[&](auto& alt){return alt.first+eps>=need;});
+        require(chosen!=choices.end(),"no actuator for projected flow");
+        s.assets[slots[i].arm]=move(chosen->second);
+    }
+    return true;
 }
 inline bool pathFits(const Problem& p,const FactoryState& s,const string& key,const vector<int>& ids){
     double level=0;
@@ -783,6 +815,29 @@ inline bool independentGroups(const FactoryState& s,const vector<int>& ids,const
     for(size_t i=0;i<groups.size();++i)for(int id:groups[i])for(auto& tap:s.tracks[id].taps)
         if(owner.try_emplace(tap.machine,i).first->second!=i)return false;
     return true;
+}
+
+// The tolerance belongs to one delivery contract, not to every mouth.
+// Suppress rounding noise only if the remaining mouths still meet it.
+inline vector<double> stationDeliveries(const FactoryState& s,const string& key,const SupplyGroups& groups,
+                                        double target){
+    vector<double> rates;
+    double total=0,large=0;
+    for(auto& group:groups){
+        double net=0;
+        for(int id:group)net+=s.tracks[id].rate();
+        if(net< -eps||(!target&&net>eps))
+            throw Blocked(Conflict::Capacity,"unbalanced station group",-1,key);
+        double out=target>0?max(0.,net):0.;
+        rates.push_back(out);
+        total+=out;
+        if(out>eps)large+=out;
+    }
+    if(abs(large-target)<=eps){
+        for(double& q:rates)if(q<=eps)q=0;
+    }else if(abs(total-target)>eps)
+        throw Blocked(Conflict::Capacity,"unbalanced station deliveries",-1,key);
+    return rates;
 }
 // Price one fixed order in linear space. A gap is unavailable if it would
 // split a common inventory. The partition cursor also covers other orders
@@ -1108,20 +1163,12 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
                          !projectPaths(p,s,k,groups,capacity,false))
                     throw Blocked(Conflict::Capacity,"unbalanced belt and direct groups",-1,k);
             }
-            double delivered=0;
-            for(auto& group:groups){
+            auto outputs=stationDeliveries(s,k,groups,-boundary);
+            for(size_t i=0;i<groups.size();++i){
                 vector<int> from,to;
-                double net=0;
-                for(int id:group){
-                    double q=s.tracks[id].rate();
-                    net+=q;
-                    (q>0?from:to).push_back(id);
-                }
-                double out=boundary<0&&net>eps?net:0.;
-                emit(interleave(p,s,k,move(from),move(to),p.hw.lane(k),0.,choices,chains,false,variable),0.,out);
-                delivered+=out;
+                for(int id:groups[i])(s.tracks[id].rate()>0?from:to).push_back(id);
+                emit(interleave(p,s,k,move(from),move(to),p.hw.lane(k),0.,choices,chains,false,variable),0.,outputs[i]);
             }
-            require(abs(delivered+boundary)<=eps,"unbalanced station deliveries");
         };
         if(chosen!=internal.end()){
             grouped(chosen->second);

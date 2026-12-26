@@ -28,6 +28,10 @@ struct CapacityFlow {
         auto& a=graph[e.from][e.index];
         return graph[a.to][a.back].room;
     }
+    void raiseCapacity(Edge e,double capacity){
+        auto& arc=graph[e.from][e.index];
+        arc.room=std::max(arc.room,capacity-amount(e));
+    }
     double solve(double tolerance){
         double sent=0;
         while(auto q=augment(source,sink,tolerance,std::numeric_limits<double>::infinity()))sent+=q;

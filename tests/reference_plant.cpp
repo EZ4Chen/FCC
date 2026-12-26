@@ -1253,7 +1253,88 @@ void jointTransfer(const J& hardware){
     measure("joint transfer",fixture.replay(d.decisions()));
 }
 
+void transferUpgrades(const J& hardware){
+    // The two belts have fixed ends, so each must carry q. The single
+    // direct 0 -> 3 contact must carry 4-q. Initially both shares are 2.
+    for(double q:{1.,3.})for(bool fast:{false,true}){
+        auto ir=smallPlant(hardware);
+        auto& arms=ir["allowed_devices"]["arms"];
+        arms={"inserter"};
+        if(fast)arms.push_back("fast-inserter");
+        auto a=smallRow("a","feed","mid"),b=smallRow("b","feed","mid");
+        a["ports"][1]["amount"]=4.;b["ports"][1]["amount"]=q;
+        ir["modules"]={a,b,smallRow("c","mid","end",q),smallRow("d","mid","end",4.)};
+        ir["nets"]={{"feed",item(2)},{"mid",item()},{"end",item(0,2)}};
+        test::Physical fixture(ir);
+        Hardware hw(fixture.hardware,fixture.ir);
+        Problem p(fixture.ir,hw);
+        FactoryState seed;
+        seed.machines={{{8,8},0,1.},{{12,16},0,1.},{{8,0},0,1.},{{12,8},0,1.}};
+        seed.assets.push_back({{11,9},"inserter",3,0,"mid"});
+        seed.direct.push_back({{"mid",0,3,2.},0});
+        // The fixed-rate endpoints 1 and 2 already have two hands each.
+        // Only 0 and 3 exchange volume with the direct connection.
+        for(int i=0;i<4;++i){
+            int count=i==1||i==2?2:1;
+            auto& t=seed.tracks.emplace_back(Track{"mid",i,1,1});
+            for(int j=0;j<count;++j){
+                Point base=seed.machines[i].origin+Point{j,i<2?-1:3};
+                int id=int(seed.assets.size());
+                seed.assets.push_back({base,"inserter",2,0,"mid"});
+                t.taps.push_back({i,base+Point{0,i<2?-1:1},(i<2?1.:-1.)*(count==1?2.:q/count),id});
+            }
+        }
+        auto project=[&](FactoryState& s){return projectPaths(p,s,"mid",{{0,2},{1,3}},hw.lane("mid"));};
+        if(fast&&q==1.){
+            auto metered=seed;
+            metered.assets[0].stack=hw.at("inserter").hand;
+            ensure(!project(metered)&&metered.assets[0].name=="inserter"&&metered.direct.front().flow.rate==2.,
+                   "replaced a metered direct hand or changed its flow");
+        }
+        auto s=seed;
+        bool ok=project(s);
+        ensure(ok==fast,"fixed arm bound hid a legal upgrade or a disallowed arm was installed");
+        ensure(s.assets.size()==seed.assets.size()&&s.direct.size()==1,"changed the selected contacts");
+        for(size_t i=0;i<s.assets.size();++i){
+            auto& old=seed.assets[i];auto& arm=s.assets[i];
+            ensure(arm.p==old.p&&arm.pickup(hw)==old.pickup(hw)&&arm.drop(hw)==old.drop(hw),
+                   "an arm upgrade changed a physical endpoint");
+            if(!ok)ensure(arm.name==old.name,"failed projection replaced a hand");
+        }
+        auto& h=s.direct.front();
+        ensure(h.flow.rate==(ok?4-q:2.)&&h.flow.rate<=s.assets[h.arm].armRate(hw,"mid")+eps,
+               "direct assignment exceeded its installed hand or changed on failure");
+        for(int i=0;i<4;++i){
+            auto& t=s.tracks[i];
+            ensure(t.rate()==(ok?(i<2?q:-q):seed.tracks[i].rate()),"a belt lost its pin margin");
+            for(auto& tap:t.taps){
+                ensure(abs(tap.amount)<=s.assets[tap.arm].movingRate(hw,"mid",1,false)+eps,
+                       "belt assignment exceeded its installed hand");
+                if(!ok)ensure(tap.amount==seed.tracks[i].taps.front().amount,"failed projection changed a tap");
+            }
+        }
+    }
+}
+
 void residualOutlets(const J& hardware){
+    {
+        // A single tolerance per external claim. Rounding every outlet
+        // independently would lose 1.5 eps and abort the entire search.
+        FactoryState s;
+        for(double q:{1.,1.+.75*eps,-1.,1.+.75*eps,-1.}){
+            int i=int(s.tracks.size());
+            auto& track=s.tracks.emplace_back(Track{"mid",i,1,1});
+            track.taps.push_back({i,{i,0},q,-1});
+        }
+        SupplyGroups paths{{0},{1,2},{3,4}};
+        auto rates=stationDeliveries(s,"mid",paths,1.+1.5*eps);
+        ensure(rates[0]==1&&rates[1]>0&&rates[2]>0&&abs(rates[1]+rates[2]-1.5*eps)<1e-12,
+               "independent rounding lost a delivery");
+        s.tracks[1].taps[0].amount=s.tracks[3].taps[0].amount=1.-.75*eps;
+        bool refused=false;
+        try{stationDeliveries(s,"mid",paths,1.-1.5*eps);}catch(const Blocked&){refused=true;}
+        ensure(refused,"a locally inconsistent allocation escaped its global balance");
+    }
     auto ir=smallPlant(hardware);
     ir["signals"]="strong";ir["regulation"]="quota";
     ir["nets"]={{"feed",item(2)},{"mid",item(0,9)},{"end",item(0,1)}};
@@ -1537,6 +1618,7 @@ void referencePlant(){
     poseLots(hw);
     residualOutlets(hw);
     jointTransfer(hw);
+    transferUpgrades(hw);
     simultaneousBranches(hw);
     ordinarySupply(hw);
 }

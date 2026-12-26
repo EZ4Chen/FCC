@@ -3,10 +3,12 @@
 
 namespace physical {
 // Every substitution preserves the occupied tile and the two hand endpoints.
-inline vector<pair<double,Asset>> receiverArms(const Problem& p,const Module& m,const Asset& a,const string& key,bool intake){
+// The same physical swing has different service rates for belt and direct work.
+template<class Service>
+inline vector<pair<double,Asset>> strokeArms(const Problem& p,const Module& m,const Asset& a,const string& key,
+                                             Service service){
     auto& old=p.hw.at(a.name);
-    int tier=intake?p.maxTier:p.hw.count();
-    vector<pair<double,Asset>> choices{{a.movingRate(p.hw,key,tier,intake),a}};
+    vector<pair<double,Asset>> choices{{service(a),a}};
     if(old.full)return choices;
     for(auto& spec:p.hw.arms){
         if(spec.full||spec.name==a.name||spec.hand<a.stack||(m.filtered.contains(key)&&!spec.filters))continue;
@@ -19,13 +21,17 @@ inline vector<pair<double,Asset>> receiverArms(const Problem& p,const Module& m,
             alt=Asset::straight(a.p,{&spec,old.reach},a.dir,key,a.stack);
             alt.bank=a.bank;
         }
-        double rate=alt.movingRate(p.hw,key,tier,intake);
+        double rate=service(alt);
         if(rate>choices.front().first+eps)choices.emplace_back(rate,move(alt));
     }
     stable_sort(choices.begin()+1,choices.end(),[&](const auto& x,const auto& y){
         return p.hw.at(x.second.name).cost()<p.hw.at(y.second.name).cost();
     });
     return choices;
+}
+inline vector<pair<double,Asset>> receiverArms(const Problem& p,const Module& m,const Asset& a,const string& key,bool intake){
+    int tier=intake?p.maxTier:p.hw.count();
+    return strokeArms(p,m,a,key,[&](const Asset& arm){return arm.movingRate(p.hw,key,tier,intake);});
 }
 
 // A pick is selected in local bank coordinates. Only the finished bank
