@@ -224,6 +224,8 @@ struct Reserve {
 // machine. A lane bias is one representable step of 51/256 of a tile.
 struct Stroke {
     Point from{},to{},bias{};
+    static constexpr int offset=51;
+    static constexpr double step=offset/256.;
     bool active()const{return from!=Point{};}
     bool operator==(const Stroke&) const = default;
     Stroke rotate(int n)const{return {rotateBy(from,n),rotateBy(to,n),rotateBy(bias,n)};}
@@ -233,9 +235,24 @@ struct Stroke {
                abs(bias.x)+abs(bias.y)<=1&&
                (a.offset||(bias==delta[direction]*-1&&to==bias*max(abs(to.x),abs(to.y))));
     }
+    Point displacement(const Hardware::Arm& a,int dir)const{
+        return active()?bias*offset:delta[dir]*(-a.dropOffset);
+    }
+    // Compare the physical action, including the prototype's signed drop
+    // offset. Only an exactly representable action may be re-encoded.
+    optional<Stroke> on(const Hardware::Arm& old,const Hardware::Arm& replacement,int dir)const{
+        Point a=active()?from:delta[dir]*old.reach;
+        Point b=active()?to:a*-1;
+        Point d=displacement(old,dir);
+        if(a==delta[dir]*replacement.reach&&b==a*-1&&d==Stroke{}.displacement(replacement,dir))
+            return Stroke{};
+        Stroke explicitMove{a,b,{d.x/offset,d.y/offset}};
+        if(explicitMove.bias*offset!=d||!explicitMove.legal(replacement,dir))return nullopt;
+        return explicitMove;
+    }
     double swings(const Hardware::Arm& a)const{
         if(!active())return a.swings;
-        double x=to.x+bias.x*(51./256),y=to.y+bias.y*(51./256);
+        double x=to.x+bias.x*step,y=to.y+bias.y*step;
         double turn=atan2(abs(from.x*y-from.y*x),from.x*x+from.y*y);
         double travel=abs(hypot(x,y)-hypot(double(from.x),double(from.y)));
         // A straight arm set to a different reach has the same angular

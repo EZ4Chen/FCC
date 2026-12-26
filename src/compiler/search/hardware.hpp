@@ -115,6 +115,7 @@ struct Hardware {
         double wire=0;
         int beltStack=1;
         int qualityLevel=0;
+        int dropOffset=0; // signed displacement past the target tile centre, in 1/256 tiles
         auto cost()const{return tuple{qualityLevel,weight,watts};}
         bool accepts(int x,int y)const{
             x=abs(x);y=abs(y);
@@ -344,6 +345,7 @@ struct Hardware {
             double ticks=ceil(max(.5/spin,travel/extend)-1.e-9);
             Arm a{unit(v),v.at("reach"),v.at("weight"),v.at("filters"),v.at("watts"),
                   30./max(1.,ticks),v.at("hand"),spin,extend,v.at("full")};
+            a.dropOffset=int(lround((v.at("drop").at(1).get<double>()-a.reach)*256.));
             a.beltStack=v.value("belt_stack",1);
             a.qualityLevel=level(a.name);
             a.wire=v.value("wire",0.);

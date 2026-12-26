@@ -90,7 +90,7 @@ inline const Hardware::Arm* trackingChoice(const Hardware& hw,const Asset& arm,c
     for(auto& a:hw.arms){
         if(!motion.fits(a.rotation,a.extension)||a.full!=old.full||a.filters<old.filters||
            a.wire<old.wire||a.beltStack<old.beltStack||arm.stack>a.hand||
-           (!arm.stroke.active()&&a.reach!=old.reach)||!arm.stroke.legal(a,arm.dir)||
+           arm.stroke.on(old,a,arm.dir)!=arm.stroke||
            arm.stroke.swings(a)<arm.stroke.swings(old)||hw.hand(a,key,arm.stack)!=arm.handSize(hw,key))continue;
         if(!best||a.cost()<best->cost())best=&a;
     }
@@ -241,8 +241,8 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
                     return p.hw.movingRate(a,c.key,tier,false,min(p.hw.hand(a,c.key),batch),0.,arm.stroke.swings(a))+eps>=peak;
                 };
                 for(auto& a:p.hw.arms){
-                    if(a.full||(!arm.stroke.active()&&a.reach!=old.reach)||
-                       !arm.stroke.legal(a,arm.dir)||arm.stack>a.hand||(controlled&&a.wire<old.wire)||
+                    if(a.full||arm.stroke.on(old,a,arm.dir)!=arm.stroke||
+                       arm.stack>a.hand||(controlled&&a.wire<old.wire)||
                        (module.filtered.contains(c.key)&&!a.filters))continue;
                     if(!timed&&pair{!clears(a),a.cost()}>=pair{!clears(*best),best->cost()})continue;
                     double rate=p.hw.movingRate(a,c.key,tier,c.input&&u.amount<0,arm.stack,0.,arm.stroke.swings(a));

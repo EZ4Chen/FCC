@@ -216,7 +216,7 @@ inline void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
     for(int id:deposits){
         auto& t=s.tracks[id];
         double side[2]{};
-        for(auto& u:t.taps)if(u.amount>0)addDeposit(side,s,u,t.dir);
+        for(auto& u:t.taps)if(u.amount>0)addDeposit(side,p.hw,s,u,t.dir);
         loads.push_back({side[0],side[1],!t.ordered&&t.mate<0&&!t.sortedStart()});
     }
     auto flip=depositDirections(loads,p.hw.lane(c.key),eps);
@@ -232,7 +232,7 @@ inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expe
             LaneSupply load;
             double combined=0;
             for(int id:c.tracks)for(auto& u:s.tracks[id].taps){
-                load.pass(s,u,s.tracks[id].dir);
+                load.pass(p.hw,s,u,s.tracks[id].dir);
                 combined=max(combined,load.remaining);
             }
             // Routing can turn at a tap. Reserve the possible merged

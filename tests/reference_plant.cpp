@@ -1292,13 +1292,22 @@ void transferUpgrades(const J& hardware){
             auto& old=*ranges::find(hw.arms,"inserter",&Hardware::Arm::name);
             auto prior=old;
             old.reach=2;old.rings={1};old.offset=true;
-            for(auto& a:adjustable.assets){
-                Point axis=delta[a.dir];
-                a.stroke={axis,axis*-1,axis*-1};
+            for(auto& device:adjustable.assets){
+                Point axis=delta[device.dir];
+                device.stroke={axis,axis*-1,axis*-1};
             }
             auto shifted=adjustable;
             shifted.assets[0].stroke.bias={};
             ensure(!project(shifted),"an upgrade changed the actual deposit offset");
+            auto& replacement=*ranges::find(hw.arms,"fast-inserter",&Hardware::Arm::name);
+            auto offset=replacement.dropOffset;
+            auto different=adjustable;
+            replacement.dropOffset=-offset;
+            ensure(!project(different),"a reversed offset was mistaken for a matching stroke");
+            replacement.dropOffset=0;
+            ensure(!project(different)&&project(shifted)&&!shifted.assets[0].stroke.active(),
+                   "a centred native deposit was not distinguished from a far-side deposit");
+            replacement.dropOffset=offset;
             ensure(project(adjustable)&&!adjustable.assets[0].stroke.active()&&
                    adjustable.assets[0].name=="fast-inserter"&&adjustable.direct[0].flow.rate==3.,
                    "same endpoints hidden by the old arm's explicit vector");

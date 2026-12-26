@@ -328,8 +328,8 @@ inline Evidence review(const Problem& p,const FactoryState& s,const Wires& wires
                 }
                 for(int t:c.tracks)for(auto& u:s.tracks[t].taps){
                     auto& a=s.assets.at(u.arm);
-                    auto bias=a.stroke.active()?a.stroke.bias:delta[a.dir]*-1;
-                    require(u.amount>0&&abs(bias.y)==1,"invalid collector drop");
+                    auto bias=a.stroke.displacement(p.hw.at(a.name),a.dir);
+                    require(u.amount>0&&bias.y!=0,"invalid collector drop");
                     lanes[bias.y<0]+=u.amount;
                 }
                 double peak=max(lanes[0],lanes[1]);
@@ -590,7 +590,7 @@ inline J materialize(const Problem& p,const FactoryState& s,const Wires& wires){
             auto& h=a.stroke;
             require(h.legal(p.hw.at(a.name),a.dir),"unavailable inserter vector");
             e["pickup_position"]={h.from.x,h.from.y};
-            e["drop_position"]={h.to.x+h.bias.x*(51./256),h.to.y+h.bias.y*(51./256)};
+            e["drop_position"]={h.to.x+h.bias.x*Stroke::step,h.to.y+h.bias.y*Stroke::step};
         }
         if(a.stack)e["override_stack_size"]=a.stack;
         if(a.kind)e["type"]=a.kind==1?"input":"output";

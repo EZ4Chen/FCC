@@ -12,16 +12,10 @@ inline vector<pair<double,Asset>> strokeArms(const Problem& p,const Module& m,co
     if(old.full)return choices;
     for(auto& spec:p.hw.arms){
         if(spec.full||spec.name==a.name||spec.hand<a.stack||(m.filtered.contains(key)&&!spec.filters))continue;
+        auto action=a.stroke.on(old,spec,a.dir);
+        if(!action)continue;
         Asset alt=a;
-        // Compare physical actions before encoding the replacement. A
-        // measured adjustable reach can be another prototype's native one.
-        auto native=[&](int reach){
-            Point axis=delta[a.dir];
-            return Stroke{axis*reach,axis*(-reach),axis*-1};
-        };
-        Stroke action=a.stroke.active()?a.stroke:native(old.reach);
-        alt.stroke=action==native(spec.reach)?Stroke{}:action;
-        if(!alt.stroke.legal(spec,a.dir))continue;
+        alt.stroke=*action;
         alt.name=spec.name;
         double rate=service(alt);
         if(rate>choices.front().first+eps)choices.emplace_back(rate,move(alt));

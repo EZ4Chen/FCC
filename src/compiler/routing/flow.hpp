@@ -128,7 +128,7 @@ struct BeltCut {
 // take either side. Past it neither lane can exceed its previous load or
 // the remaining combined flow. Only use this envelope on deposits followed
 // by withdrawals, never across a mixed belt, side feed or splitter.
-inline void addDeposit(double (&side)[2],const FactoryState& s,const Tap& tap,int dir){
+inline void addDeposit(double (&side)[2],const Hardware& hw,const FactoryState& s,const Tap& tap,int dir){
     if(tap.sorted>=0){
         auto& feed=s.assets.at(tap.sorted);
         auto travel=delta[dir],approach=delta[feed.dir];
@@ -138,7 +138,7 @@ inline void addDeposit(double (&side)[2],const FactoryState& s,const Tap& tap,in
         return;
     }
     auto& arm=s.assets.at(tap.arm);
-    Point drop=arm.stroke.active()?arm.stroke.bias:delta[arm.dir]*-1;
+    Point drop=arm.stroke.displacement(hw.at(arm.name),arm.dir);
     Point step=delta[dir];
     int cross=step.x*drop.y-step.y*drop.x;
     // An axial drop can land on either lane. Bound both possible loads,
@@ -149,11 +149,11 @@ inline void addDeposit(double (&side)[2],const FactoryState& s,const Tap& tap,in
 struct LaneSupply {
     double side[2]{},remaining=0,peak=0;
     bool draining=false;
-    double pass(const FactoryState& s,const Tap& u,int dir){
+    double pass(const Hardware& hw,const FactoryState& s,const Tap& u,int dir){
         double before=max(side[0],side[1]);
         if(u.amount>0){
             if(draining)throw Blocked("interleaved lane supply");
-            addDeposit(side,s,u,dir);
+            addDeposit(side,hw,s,u,dir);
         }else draining=true;
         remaining+=u.amount;
         if(remaining< -eps)throw Blocked("unsupplied lane");
@@ -174,7 +174,7 @@ inline map<Point,double> installedLaneLoads(const Problem& p,const FactoryState&
         auto it=ports.find(a.p);
         if(it==ports.end())loads[a.p]=max(lane.side[0],lane.side[1]);
         else{
-            loads[a.p]=lane.pass(s,*it->second,a.dir);
+            loads[a.p]=lane.pass(p.hw,s,*it->second,a.dir);
             ports.erase(it);
         }
     }
@@ -293,7 +293,7 @@ inline Balance solve_static(ProductionView v){
                 returns.at(t.taps[0].machine).at(t.key)+=t.taps[1].amount;
             }
             for(auto& tap:t.taps){
-                if(c.laneSupply&&lanes.pass(s,tap,t.dir)>p.hw.capacity(c.key,c.tier)+eps)
+                if(c.laneSupply&&lanes.pass(p.hw,s,tap,t.dir)>p.hw.capacity(c.key,c.tier)+eps)
                     throw Blocked(Conflict::Capacity,"deposit lane capacity",t.group,c.key);
                 if(tap.sorted>=0){
                     auto& outlet=s.collection.outlets.at(tap.sorted);
@@ -769,16 +769,15 @@ inline void stackDeposits(const Problem& p,FactoryState& s){
                asset.armRate(p.hw,t.key)+eps>=rate)continue;
             const Hardware::Arm* best=nullptr;
             for(auto& a:p.hw.arms){
-                if(!p.hw.stacks(a,t.key)||(filter&&!a.filters)||
-                   (!asset.stroke.active()&&!a.covers(old.reach))||!asset.stroke.legal(a,asset.dir)||
-                   asset.stroke.rate(a,height)+eps<rate)continue;
+                if(!p.hw.stacks(a,t.key)||(filter&&!a.filters))continue;
+                auto action=asset.stroke.on(old,a,asset.dir);
+                if(!action||action->rate(a,height)+eps<rate)continue;
                 if(!best||tuple{a.cost(),a.name}<tuple{best->cost(),best->name})best=&a;
             }
             if(!best)throw Blocked(Conflict::Capacity,"stack inserter capacity",t.group,t.key);
             // An exact override also allows a four-layer arm to produce
             // two- or three-layer stacks without a partial final drop.
-            if(!asset.stroke.active()&&old.reach!=best->reach)
-                asset.stroke=Asset::straight(asset.p,{best,old.reach},asset.dir,t.key).stroke;
+            asset.stroke=*asset.stroke.on(old,*best,asset.dir);
             asset.name=best->name;
             asset.stack=height;
         }
