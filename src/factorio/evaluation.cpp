@@ -1,6 +1,7 @@
 #include <fcc/language.hpp>
 #include <fcc/model/retention.hpp>
 #include <fcc/factorio.hpp>
+#include <fcc/service.hpp>
 #include <fcc/platform/measurement.hpp>
 
 namespace fcc {
@@ -285,11 +286,13 @@ J Evaluation::run(const Result& result,const Progress& progress,Clock::time_poin
     if(!report.contains("mode")&&verdict!="passed")
         throw Issue(verdict=="unsupported"?Outcome::Unsupported:Outcome::Failed,"FB_CONTRACT",report.value("reason",verdict));
     ensure(report.at("mode")==contract.at("assessment").at("mode"),tr("验收模式不一致","Inconsistent acceptance mode"));
+    report["service"]=service::diagnose(contract,report);
+    report.erase("service_trace");
     if(verdict!="passed"&&verdict!="failed"){
         // The temporary game directory is removed on return. Preserve only
         // completed measurements, never the private environment or file paths.
         J evidence={{"verdict",verdict},{"mode",report.at("mode")},{"identity",report.at("identity")}};
-        for(auto field:{"static","first","end_tick","startup_probe","warmup","windows","unit"})
+        for(auto field:{"static","first","end_tick","startup_probe","warmup","windows","unit","service"})
             if(report.contains(field))evidence[field]=report.at(field);
         throw Issue(verdict=="unsupported"?Outcome::Unsupported:Outcome::Failed,"FB_"+verdict,
                     report.value("reason",verdict),{{"measurement",move(evidence)}});

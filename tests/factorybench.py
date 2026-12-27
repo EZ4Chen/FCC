@@ -101,7 +101,7 @@ def static_check(args, name, view, code, signature):
 def outcome(report):
     return {k: report[k] for k in ('verdict', 'reason', 'static', 'first', 'startup_probe', 'warmup', 'end_tick',
                                     'request_digest', 'environment',
-                                    'unit', 'windows', 'stock_drift') if k in report}
+                                    'unit', 'windows', 'stock_drift', 'service') if k in report}
 
 
 def compare(summary, measured, request):

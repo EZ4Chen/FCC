@@ -60,10 +60,11 @@ target_link_libraries(fcc_common PUBLIC fcc_options PRIVATE fcc_zlib fcc_resourc
 add_library(fcc_model STATIC src/model/catalog.cpp src/model/contract.cpp)
 target_link_libraries(fcc_model PUBLIC fcc_common)
 
-add_library(fcc_bench STATIC src/bench/audit.cpp)
+add_library(fcc_bench STATIC src/bench/audit.cpp src/bench/installed.cpp src/bench/service.cpp
+  src/bench/batch.cpp src/bench/startup.cpp src/bench/competition.cpp src/bench/outlets.cpp)
 target_link_libraries(fcc_bench PUBLIC fcc_model)
 add_library(fcc_factorio STATIC src/factorio/evaluation.cpp)
-target_link_libraries(fcc_factorio PUBLIC fcc_model)
+target_link_libraries(fcc_factorio PUBLIC fcc_model PRIVATE fcc_bench)
 
 add_library(fcc_compiler STATIC
   src/compiler/planner/planner.cpp
