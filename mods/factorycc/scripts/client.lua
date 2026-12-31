@@ -7,11 +7,25 @@ local D=require("scripts.diagnostics")
 local Build=require("scripts.build")
 local Catalog=require("scripts.catalog")
 local C={players={}}
+local operations={"prepare","compile","status","verify","blueprint","disconnect"}
+local function contains(list,item)
+  if type(list)=="table" then
+    for _,v in ipairs(list) do if v==item then return true end end
+  end
+  return false
+end
+local function supported(offered,known)
+  local result={}
+  for _,name in ipairs(known) do
+    if contains(offered,name) then result[#result+1]=name end
+  end
+  return result
+end
 
 local function request(c,body)
   c.error=nil
   c.inlet_plans=nil
-  c.pending=T.begin(c.session,T.stage(c.index,body,c.page_size))
+  c.pending=T.begin(c.session,T.stage(c.index,body,c.page_size,c.port))
 end
 local function fail(c,message,response,op)
   op=op or c.capturing and "capture" or c.pending and c.pending.operation or c.poll_at and "status" or "form"
@@ -43,19 +57,56 @@ end
 
 -- The full prototype catalogue is only needed while measuring a plan.
 -- A connected client owns its snapshot. An offline export owns no session.
-local function capture(player,s)
-  local ok,data=pcall(Plan.capture,player,s)
+local function capture(player,s,benchmark)
+  local ok,data=pcall(Plan.capture,player,s,benchmark)
   Catalog.clear()
   if not ok then error(data,0) end
   return data
 end
-function C.export(player,s)
+local function prepare(player,s,c)
+  require_plan(player,s)
+  c.capturing=true
+  c.capture_input={planner=s.packed,mods=script.active_mods}
+  c.snapshot=capture(player,s)
+  c.capturing,c.capture_input=nil,nil
+  request(c,{op="prepare",snapshot=c.snapshot})
+end
+-- A new FP plan owns a fresh form, snapshot and job state. Only the
+-- negotiated connection survives. Offline imports never open a session.
+function C.sync(player,s)
+  local index=player.index
+  local old=C.players[index]
+  D.last[index]=nil
+  if not old then return end
+  if not old.session then
+    -- A pending hello has not captured anything yet and will read s on reply.
+    if not (s.packed and old.pending and old.pending.operation=="hello") then C.players[index]=nil end
+    return
+  end
+  local c={index=index,session=old.session,port=old.port,game_port=old.game_port,
+    frame_message=old.frame_message,page_size=old.page_size,backend=old.backend,
+    backend_build=old.backend_build,backend_api=old.backend_api,platform=old.platform,
+    architecture=old.architecture,accepts=old.accepts,guides=old.guides,cuda=old.cuda,status=old.status}
+  C.players[index]=c
+  if old.pending and old.pending.operation=="prepare" then
+    -- The backend serializes imports per session. Drain this transfer but
+    -- never install its form. Multiple edits coalesce into one new upload.
+    c.pending=old.pending
+    c.resync=true
+  elseif s.packed then
+    prepare(player,s,c)
+  end
+end
+function C.export(player,s,benchmark)
   local tr=Locale.text(player)
   if game.is_multiplayer() then error(tr("导出编译快照仅支持单人游戏。","Compilation snapshots can only be exported in single-player."),0) end
   require_plan(player,s)
   local c=C.players[player.index]
-  local data=c and c.snapshot or capture(player,s)
-  local path="factorycc/planner-"..data.token.."-"..Build.build..".json"
+  -- A private benchmark export must never enrich the online session,
+  -- regular snapshots, or diagnostic exports with the player's settings.
+  local data=not benchmark and c and c.snapshot or capture(player,s,benchmark)
+  local prefix=benchmark and "factorycc/bench-" or "factorycc/planner-"
+  local path=prefix..data.token.."-"..Build.version..".json"
   helpers.write_file(path,helpers.table_to_json(data),false,player.index)
   return tr("已导出到 script-output/","Exported to script-output/")..path
 end
@@ -71,14 +122,16 @@ end
 function C.connect(player,s)
   local tr=Locale.text(player)
   C.drop(player.index)
-  local c={index=player.index}
+  -- A changed preference affects the next connection. Retries, replies
+  -- and disconnects always use the endpoint that owns this session.
+  local c={index=player.index,port=player.mod_settings[T.setting].value}
   C.players[player.index]=c
   if game.is_multiplayer() then
     c.error=tr("本机编译仅适用于单人游戏。可继续浏览产线图。","Local compilation requires single-player. You can still browse the production graph.")
     return
   end
   require_plan(player,s)
-  request(c,{op="hello",mod_version=Build.build,game_version=script.active_mods.base})
+  request(c,{op="hello",mod_version=Build.build,api=Build.api,requires=operations,game_version=script.active_mods.base})
 end
 function C.cancel_delivery(index)
   local c=C.players[index]
@@ -196,14 +249,24 @@ local function finish(player,s,c,p)
   c.pending=nil
   c.status=p.kind=="timeout" and "offline" or p.kind=="protocol" and "unsupported" or
     p.kind=="busy" and "busy" or "online"
+  if c.resync and p.kind~="session" then
+    c.resync=nil
+    if s.packed then prepare(player,s,c) end
+    return true
+  end
   if op=="hello" and p.kind~="timeout" then
-    local backend=p.build or p.version or p.diagnostic and p.diagnostic.backend
+    local backend=p.version or p.diagnostic and p.diagnostic.backend or p.build
     if type(backend)~="string" then backend=nil end
     c.backend=backend
-    if p.build~=Build.build and (p.ok or backend or p.kind=="build") then
+    c.backend_build=p.build
+    c.backend_api=p.api
+    if p.kind=="api" or p.kind=="capability" or p.kind=="build" or (p.ok or backend) and p.api~=Build.api then
       c.status="mismatch"
-      fail(c,tr("构建不匹配。后端 ","Build mismatch. Backend ")..tostring(backend or tr("未知","unknown"))..tr("，Mod ",", mod ")..Build.build..
-        tr("。请关闭旧后端，使用与 Mod 同一套构建的程序。",". Close the old backend and start the one packaged with this mod."),p,op)
+      local detail=p.kind=="capability" and p.error or
+        tr("接口版本不匹配。后端 API ","API mismatch. Backend API ")..tostring(p.api or "—")..
+        tr("，Mod API ",", mod API ")..Build.api..
+        tr("。请将后端和 Mod 更新到相同接口版本。",". Update the backend and mod to the same API version.")
+      fail(c,detail,p,op)
       return true
     end
   end
@@ -216,28 +279,33 @@ local function finish(player,s,c,p)
     return true
   end
   if op=="hello" then
-    if not T.valid_page_size(p.page_size) or p.page_size~=pending.page_size or not p.accepts or not p.guides then
-      c.status="unsupported"
-      error(tr("后端 ","Backend ")..tostring(p.build)..tr(" 与 Mod "," and mod ")..Build.build..tr(" 的协议不匹配。"," use different protocols."),0)
+    local missing
+    for _,opname in ipairs(operations) do
+      if not contains(p.operations,opname) then missing=opname break end
     end
-    c.cuda=false
-    for _,guide in ipairs(p.guides) do if guide=="cuda" then c.cuda=true end end
+    if not contains(p.accepts,"static") then missing="static" end
+    if not contains(p.guides,"off") then missing="off" end
+    if not contains(p.guides,"cpu") then missing="cpu" end
+    if missing then
+      c.status="unsupported"
+      fail(c,tr("后端缺少必要能力 ","Backend lacks required capability ")..missing,p,op)
+      return true
+    end
+    if not T.valid_page_size(p.page_size) or p.page_size~=pending.page_size or type(p.build)~="string" or p.build=="" then
+      c.status="unsupported"
+      error(tr("后端 ","Backend ")..tostring(c.backend)..tr(" 与 Mod "," and mod ")..Build.version..tr(" 的协议不匹配。"," use different protocols."),0)
+    end
+    c.cuda=contains(p.guides,"cuda")
     c.page_size=p.page_size
     T.bind(c,p.game_port,pending.id)
     c.session=check_id(tr,p.session)
-    c.backend=p.build
     c.platform=p.platform
     c.architecture=p.architecture
-    c.accepts=p.accepts
-    c.guides=p.guides
+    c.accepts=supported(p.accepts,{"static","warm","cold"})
+    c.guides=supported(p.guides,{"off","cpu","cuda"})
     -- Do not touch prototypes or serialize the factory until the local
-    -- compiler has confirmed the build, protocol and session.
-    require_plan(player,s)
-    c.capturing=true
-    c.capture_input={planner=s.packed,mods=script.active_mods}
-    c.snapshot=capture(player,s)
-    c.capturing,c.capture_input=nil,nil
-    request(c,{op="prepare",snapshot=c.snapshot})
+    -- compiler has confirmed the API, operations and session.
+    prepare(player,s,c)
   elseif op=="prepare" then
     check_id(tr,p.snapshot_id)
     if not (p.options and p.settings and p.supplies and p.defaults and p.graph) then
@@ -258,7 +326,7 @@ local function finish(player,s,c,p)
   elseif op=="blueprint" then
     if p.result_id~=c.result.result_id or type(p.code)~="string" then error(tr("蓝图与所选结果不符。","The blueprint does not match the selected result."),0) end
     if s.tab~=4 or not player.gui.screen.fcc_main then return false end
-    -- Importing a new plan drops the old client and download. Also
+    -- Importing a new plan invalidates the old download. Also
     -- reject a changed research/force context while this one was in flight.
     require_plan(player,s)
     deliver(player,p.code)
@@ -280,7 +348,7 @@ local function advance(player,s,c,event)
   end
 end
 function C.advance(player,s,c,event)
-  if event and event.source_port~=T.port then
+  if event and event.source_port~=c.port then
     if event.source_port~=c.game_port or event.payload~=c.frame_message then return end
     event=nil
   end

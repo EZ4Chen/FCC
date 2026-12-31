@@ -20,7 +20,7 @@ inline set<CleanupSite> cleanupSites(const Problem& p,const FactoryState& s){
             if(c.output||end<0||!p.module(end).maturation)add(-1,id,c.key);
         };
         terminal(c.tracks.back(),c.path.back());
-        for(auto& branch:c.branches)terminal(branch.track,branch.path.back());
+        for(auto& branch:c.branches)terminal(c.stations(branch).back(),branch.path.back());
         for(int track:c.tracks)for(auto& u:s.tracks[track].taps){
             if(u.chest>=0)add(-1,u.chest,c.key);
             if(u.buffer>=0)add(-1,u.buffer,c.key);
@@ -39,7 +39,8 @@ inline void routeCleanup(const Problem& p,FactoryState& s,Board& b,bool powered)
     set<Point> mouths;
     for(auto& c:s.circuits)if(!c.fluid){
         auto clear=[&](int id){auto& a=s.assets[id];mouths.insert(a.p+delta[a.dir]);};
-        clear(c.path.back());
+        if(c.network){for(int id:c.terminals)clear(id);}
+        else clear(c.path.back());
         for(auto& branch:c.branches)clear(branch.path.back());
     }
     auto inside=[&](Point q){return q.x>=0&&q.y>=0&&q.x<s.width&&q.y<s.height;};

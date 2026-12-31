@@ -1,0 +1,24 @@
+#!/bin/sh
+# FactoryCC standalone backend. Run with sh <filename> [options].
+set -eu
+case "$0" in
+  /*) self=$0 ;;
+  *) self=./$0 ;;
+esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/factorycc.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+tail -c @size@ "$self" > "$work/backend.tar.gz"
+digest=$(@checksum@ < "$work/backend.tar.gz")
+if [ "${digest%% *}" != "@digest@" ]; then
+  echo "FactoryCC: damaged package" >&2
+  exit 1
+fi
+tar -xzf "$work/backend.tar.gz" -C "$work"
+# Preserve terminal input and forward service shutdown to the backend.
+exec 3<&0
+"$work/@program@" "$@" <&3 3<&- &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; exit 143' TERM HUP INT
+wait "$pid"
+exit 0
+# FCC_PAYLOAD

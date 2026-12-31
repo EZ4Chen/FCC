@@ -1,4 +1,5 @@
 #pragma once
+#include "../reuse.hpp"
 #include <limits>
 #include <vector>
 #include <functional>
@@ -24,10 +25,10 @@ struct ChannelRules {
 };
 struct Request {
     int a,h,b,end,minLevel,maxLevel,axis,line,band;
-    bool operator==(const Request& r)const{
-        return a==r.a&&h==r.h&&b==r.b&&end==r.end&&minLevel==r.minLevel&&maxLevel==r.maxLevel&&
-               axis==r.axis&&line==r.line&&band==r.band;
-    }
+    // An endpoint shared with a pickup or deposit belongs to the station.
+    // Its local load need not be the load of the intervening route.
+    int firstLevel=0,lastLevel=0;
+    bool operator==(const Request&)const=default;
 };
 struct Step { int cell,dir,kind,level; };
 // A row owns both pickup tiles. It may give up the surface between them by
@@ -41,16 +42,26 @@ struct Crossing {
 };
 // Count actual graph searches, including failed paths, repricing and local
 // branch negotiations. A reused path expands no states.
+struct ChannelRelease {
+    std::vector<int> jobs,cells;
+    bool operator==(const ChannelRelease&)const=default;
+};
 struct ChannelWork {
     long long searches=0,expanded=0,splits=0;
+    long long replayed=0,epochHits=0,epochReplayed=0;
+    long long logical()const{return expanded+replayed;}
     // Included in the totals above, not an independent work allowance.
     long long cutChecks=0,cutExpansions=0;
+    long long serviceSearches=0,serviceExpanded=0;
+    long long labels=0,unfinished=0,groups=0,extensions=0,jointSearches=0,jointExpanded=0;
+    long long merges=0,subsetChecks=0;
+    ChannelRelease active;
     std::stop_token stop;
 };
 // The first negotiation sweep depends on the static board, then on the
 // solutions of earlier requests in order. A changed resource invalidates all
 // states whose straight jump or surface step could have inspected that cell.
-// No parent cost survives a change to congestion prices in later sweeps.
+// Later sweeps use a separate, board-local certificate of observed fees.
 struct ChannelMemo {
     struct Connection {
         Request request{};
@@ -77,21 +88,38 @@ struct RouteAccess {
 // All costs here are installed costs, including resized underground pairs,
 // power and controls. A negative bill means the layout could not close.
 struct ChannelQuote {
+    std::vector<ChannelRelease> releases;
+    int labels=0;
+    long long merges=0,subsetChecks=0;
+    bool unfinished=false;
     int bill=-1,bodyArea=0;
     long long work=0;
     std::string unknown;
     std::vector<int> legs;
     // Surface positions occupied only when finishing the installation.
     std::vector<int> sites;
+    // Optional surface pressure by routing job, in padded board coordinates.
+    // A hint buys no priority during the original channel negotiation.
+    std::vector<std::vector<std::pair<int,int>>> pressure;
 };
 // A nonnegative key identifies the leg which opened a reroute. The
 // unmodified and tariff-polished installations each occur at most once.
 inline constexpr int originalRoute=-2,tariffRoute=-1;
+// Disjoint from the in-place walk's route indices. These trials never
+// influence which paths are used for the next search request.
+inline constexpr int independentRoute(int j){return originalRoute-1-j;}
 using QuoteRoutes=std::function<ChannelQuote(const std::vector<ChannelPath>&,
                                              const std::vector<Crossing>&,int)>;
 struct RouteExchange {
     int probes=0,quoted=0,blocked=0,accepted=0,concessions=0,saving=0;
-    int before=-1,after=-1,rescued=0,rejectedCheaper=0;
+    int before=-1,after=-1,rescued=0,rejectedCheaper=0,independent=0;
+};
+// Every request in jobs must cross the seam after this column (axis 0)
+// or row (axis 1). A collective deficit has no mandatory tile or pair.
+struct ChannelCut {
+    int axis=-1,seam=0,required=0,available=0;
+    std::vector<int> jobs;
+    bool violated()const{return required>available;}
 };
 struct Congestion {
     // Best epoch, with one entry per overloaded physical resource.
@@ -113,9 +141,11 @@ struct Congestion {
     // deliberately do not stand in for the amount of excess occupation.
     int hits=0,overloaded=0,worst=0;
     std::vector<int> contention;
+    ChannelCut cut;
 };
 int routeChannels(int w,int n,const unsigned char *wall,const int *locks,int m,
         Request *jobs,int count,int rounds,int discount,Step *steps,int capacity,int *ends,int *stats,
         Congestion* feedback,std::vector<Crossing>* crossings=nullptr,ChannelMemo* memo=nullptr,const int* guides=nullptr,
         const ChannelRules& rules=ChannelRules{},RouteExchange* exchange=nullptr,
-        const QuoteRoutes& quote={},const RouteAccess* access=nullptr,ChannelWork* localWork=nullptr);
+        const QuoteRoutes& quote={},const RouteAccess* access=nullptr,ChannelWork* localWork=nullptr,
+        const QuoteRoutes& facilities={});

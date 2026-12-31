@@ -3,6 +3,7 @@ file(READ "${IDENTITY}" identity)
 string(JSON version GET "${identity}" version)
 string(JSON build GET "${identity}" build)
 string(JSON commit GET "${identity}" commit)
+string(JSON api GET "${identity}" api)
 set(directory "${DIST}/FactoryCC-${version}")
 file(MAKE_DIRECTORY "${directory}")
 foreach(kind IN ITEMS APP MOD)
@@ -22,7 +23,7 @@ if(GPU)
 endif()
 file(CONFIGURE OUTPUT "${directory}/manifest.json" CONTENT [=[
 {
-  "version":"@version@", "build":"@build@", "commit":"@commit@",
+  "api":@api@, "version":"@version@", "build":"@build@", "commit":"@commit@",
   "platform":"@OS@", "architecture":"@ARCH@", "cuda_compiled":@cuda@,
   "backend":{"name":"@APP_NAME@", "sha256":"@APP_HASH@"},
   "mod":{"name":"@MOD_NAME@", "sha256":"@MOD_HASH@"}

@@ -38,7 +38,7 @@ struct Allocation {
     vector<int> limits;
     vector<string> modes;
     set<size_t> observed;
-    int spent=0,paired=0;
+    int spent=0,paired=0,granted=0;
     const Solution* previous=nullptr;
     J rounds=J::array();
     string reason;
@@ -50,13 +50,13 @@ struct Allocation {
         if(!quota)return;
         int jobs=int(cache.size()),valid=0,attempts=0;
         vector<int> near(cfg.islands),routed(cfg.islands),refining(cfg.islands);
-        vector<long long> expanded(cfg.islands);
+        vector<long long> expanded(cfg.islands),logical(cfg.islands);
         vector<int> reviewed(cfg.islands),fresh(cfg.islands),front(cfg.islands);
         vector<int> opening(cfg.islands);
         vector<set<size_t>> discoveries(cfg.islands);
         set<size_t> found;
-        using Loss=pair<decltype(fcc::economy::Balance{}.rank(1,{})),decltype(fcc::economy::Candidate{}.tieBreak())>;
-        const Loss worst{{numeric_limits<double>::infinity(),numeric_limits<double>::infinity(),INT_MAX},{}};
+        using Loss=pair<fcc::economy::Rank,decltype(fcc::economy::Candidate{}.tieBreak())>;
+        const Loss worst{{numeric_limits<double>::infinity(),numeric_limits<double>::infinity(),INT_MAX,0.},{}};
         vector<Loss> best(cfg.islands,worst),prior=best,now=best;
         map<string,int> failures;
         for(int i=0;i<jobs;++i){
@@ -64,6 +64,7 @@ struct Allocation {
             int island=i%cfg.islands;
             attempts+=trials(b);valid+=int(b.reviewed.size());
             expanded[island]+=b.expanded;
+            logical[island]+=b.logical;
             reviewed[island]+=int(b.reviewed.size());
             // Use the preceding round as a common reference for all workers.
             for(size_t id:b.reviewed)if(!observed.contains(id)){
@@ -80,6 +81,9 @@ struct Allocation {
             if(b.refining)++refining[island];
             for(auto& e:b.events)if(e.contains("error")){
                 ++failures[e.at("error").get<string>()];
+                // A layout can still be repaired, but a certificate for
+                // this binding is not progress toward routing that binding.
+                if(e.value("proof_scope","none")!="none")continue;
                 int left=e.value("excess",-1);
                 if(left==0||(left>0&&left<=Congestion::repairable&&left<e.value("initial_excess",-1)))
                     ++routed[island];
@@ -91,7 +95,7 @@ struct Allocation {
         auto& row=rounds.emplace_back(J{{"round",gen+1},{"limits",limits},{"attempts",attempts},
             {"verified",valid},{"new_layouts",found.size()},{"new_by_island",fresh},{"modes",modes},
             {"failures",failures},{"reason",reason},{"elapsed_ms",micros(elapsed)/1000.},
-            {"route_expansions",expanded},{"verified_by_island",reviewed},{"near_routes_by_island",routed},
+            {"route_expansions",expanded},{"logical_route_expansions",logical},{"verified_by_island",reviewed},{"near_routes_by_island",routed},
             {"refining_by_island",refining}});
         if(!gen){
             long long separate=0;
@@ -116,8 +120,8 @@ struct Allocation {
             auto selection=fcc::economy::select(pool.options);
             auto [island,chosen]=points[pool.ids[selection.winner]];
             auto loss=[&](const Solution& s){
-                return Loss{selection.balance.rank(s.value.bodyArea,s.value.effort,cfg.shapeLoss(s.metrics)),
-                            cfg.candidate(s.value,s.metrics).tieBreak()};
+                auto candidate=cfg.candidate(s.value,s.metrics);
+                return Loss{selection.balance.rank(candidate),candidate.tieBreak()};
             };
             // A new ideal can move every relative score. Reprice the
             // preceding winner against this round's identical reference.
@@ -140,11 +144,25 @@ struct Allocation {
             same=ranges::all_of(best,[&](auto& v){return v==loss(*chosen);});
             row["best_area"]=chosen->value.bodyArea;
             row["best_bill"]=chosen->value.bill;
-            row["best_variable_us"]=selection.balance.priced()?J(chosen->value.effort.us):J(nullptr);
+            row["best_variable_us"]=chosen->value.effort.unknown.empty()&&chosen->value.effort.us?J(chosen->value.effort.us):J(nullptr);
         }
         if(gen==cfg.rounds)return;
         if(!cfg.budget){fill(limits.begin(),limits.end(),cfg.passes);return;}
-        int available=cfg.budget-spent-paired;
+        // Size only reserves work. The first real round determines how
+        // many islands still have a productive frontier. Time and worker
+        // completion order never enter this decision.
+        if(!gen&&cfg.reserveTrials>0){
+            int productive=0;
+            for(int i=0;i<cfg.islands;++i){
+                bool progress=near[i]||routed[i]||refining[i]||
+                              (fresh[i]&&(!same||valid<attempts));
+                if(progress)++productive;
+            }
+            granted=cfg.reserveTrials*productive/cfg.islands;
+            row["productive_starts"]=productive;
+            row["extra_trials"]=granted;
+        }
+        int available=budget()-spent-paired;
         int cap=available/(cfg.rounds-gen);
         fill(limits.begin(),limits.end(),0);
         bool easy=attempts>0&&valid*2>=attempts&&ranges::max(near)==0&&ranges::max(refining)==0;
@@ -200,16 +218,17 @@ struct Allocation {
                 ++ordinal;
             }
         auto proposed=limits;
-        balanceRoutes(limits,expanded,progress,minimum);
+        balanceRoutes(limits,logical,progress,minimum);
         if(limits!=proposed){
             row["before_work_allocation"]=move(proposed);
             reason+=fcc::tr(" · 按新布局和布线进展的寻路工作量调整",
                             " · Adjusted for routing work per new layout or nearly connected route");
         }
     }
-    int budget()const{return cfg.budget?cfg.budget:cfg.passes*cfg.islands*(cfg.rounds+1);}
+    int budget()const{return cfg.budget?cfg.budget+granted:cfg.passes*cfg.islands*(cfg.rounds+1);}
     J report()const{
-        return {{"budget",budget()},{"paired_in_budget",true},{"rounds",rounds}};
+        return {{"budget",budget()},{"base_trials",budget()-granted},{"reserve_trials",cfg.reserveTrials},
+                {"extra_trials",granted},{"exhausted",spent+paired>=budget()},{"paired_in_budget",true},{"rounds",rounds}};
     }
 };
 }

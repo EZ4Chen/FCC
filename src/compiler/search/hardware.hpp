@@ -1,15 +1,18 @@
 #pragma once
 #include "routing/channel.hpp"
+#include "routing/lane_use.hpp"
 #include <fcc/economy.hpp>
 #include <fcc/model/geometry.hpp>
 #include <fcc/model/pipeline.hpp>
 #include <fcc/model/retention.hpp>
+#include <fcc/model/transfer.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -64,7 +67,7 @@ struct SiteDomain {
 struct Alternative {
     int first;
     string mode;
-    enum Kind { Transfer, Faces, Sockets, Inlets, Offset } kind=Transfer;
+    enum Kind { Transfer, Faces, Sockets, Inlets, Offset, ReleaseLanes } kind=Transfer;
     vector<int> slots;
     map<string,int> inlets;
     optional<DirectOffset> contact;
@@ -72,19 +75,42 @@ struct Alternative {
 struct Blocked : runtime_error {
     int group; string net;
     Conflict conflict=Conflict::Other;
+    enum class Flow { None, FixedConflict, Unresolved } flow=Flow::None;
     enum class Orders { Unspecified, FixedStations, KnownConflict, Limited } orders=Orders::Unspecified;
     vector<int> stations;
     int first=-1, count=0;
-    int release=-1; // consumer module whose direct partition cannot be built
+    int release=-1; // receiver, or the first receiver on a whole failed row
+    int thermalMachine=-1; // owner of a heat load isolated by this particular placement
+    int directSource=-1; // known only for a particular conflicting hand
+    bool terminalMatching=false; // no matching for this particular continuous face
+    vector<int> terminalBundles;
+    int fieldReceiver=-1;
     vector<Alternative> alternatives;
     vector<int> boundaries;
     SiteChoices sites;
+    // Stable machine ids only. Track and bank ids die on a remap.
+    // This slice orders sibling proposals, it is never an infeasibility cut.
+    set<int> owners;
+    SiteChoices dependencies(const SiteChoices& domain)const{
+        SiteChoices result;
+        for(auto& [axis,last]:domain){
+            auto& [kind,id,slot]=axis;
+            if(owners.contains(id)||(id>=0&&(id==first||id==release||id==directSource||id==fieldReceiver||
+               id==thermalMachine))||(!net.empty()&&kind.ends_with(":"+net)))
+                result.emplace(axis,last);
+        }
+        return result;
+    }
     double requiredRate=0,availableRate=0;
+    // A reader on the transport path and a placeable circuit device
+    // depend on different decisions, even if both report the same tile.
+    enum class ControlSite { Equipment, Path } controlSite=ControlSite::Equipment;
     vector<pair<int,int>> controlSites;
     Blocked(string reason,int g=-1,string k=""):runtime_error(reason),group(g),net(k){}
     Blocked(Conflict type,string reason,int g=-1,string k=""):Blocked(move(reason),g,move(k)){conflict=type;}
 };
-inline void require(bool ok,string_view msg){if(!ok)throw runtime_error(string(msg));}
+struct PhysicalViolation : runtime_error {using runtime_error::runtime_error;};
+inline void require(bool ok,string_view msg){if(!ok)throw PhysicalViolation(string(msg));}
 
 using fcc::PipelineBox;
 
@@ -95,6 +121,7 @@ struct Hardware {
         int span;
         string splitter;
         bool open=false;
+        vector<string> distributors;
         const string& type(int kind)const{return kind?tunnel:name;}
     };
     struct Arm {
@@ -108,6 +135,7 @@ struct Hardware {
         double wire=0;
         int beltStack=1;
         int qualityLevel=0;
+        int dropOffset=0; // signed displacement past the target tile centre, in 1/256 tiles
         auto cost()const{return tuple{qualityLevel,weight,watts};}
         bool accepts(int x,int y)const{
             x=abs(x);y=abs(y);
@@ -167,7 +195,9 @@ struct Hardware {
         auto it=stackCaps.find(key);
         return it==stackCaps.end()?INT_MAX:it->second;
     }
-    int hand(const Arm& a,const string& key)const{return min(a.hand,stackCap(key));}
+    int hand(const Arm& a,const string& key,int overrideCount=0)const{
+        return min(overrideCount?min(overrideCount,a.hand):a.hand,stackCap(key));
+    }
     // Without a belt assignment only the mechanical cycle bounds the hand.
     // Never use the price or the prototype name to infer a transfer rate.
     double beltRate(const Arm& a,const string& key)const{return hand(a,key)*a.swings;}
@@ -184,23 +214,23 @@ struct Hardware {
             speed=max(speed,layers(key)*a.swings);
         return speed;
     }
-    // Cycles are measured in ticks. The belt must advance between stacks.
-    // A full inlet is replenished by both lanes. A single lane has one
-    // ready stack at the tap. Inventory transfers do not pay this wait.
+    fcc::transfer::Belt contact(const string& key,int grade,bool both,double upstream=0)const{
+        return {capacity(key,grade,both)-upstream,layers(key),both};
+    }
     double movingRate(const Arm& a,const string& key,int grade,bool both,int stack=0,double upstream=0,
                       double swings=0.)const{
-        int n=min(stack?stack:a.hand,stackCap(key));
-        double stream=capacity(key,grade,both)-upstream;
-        if(stream<=0)return 0;
-        double wait=n<=layers(key)?0.:ceil(60.*(both?n:n-layers(key))/stream-1.e-9);
-        return min(stream,60.*n/(60./(swings>0?swings:a.swings)+wait));
+        return contact(key,grade,both,upstream).throughput(hand(a,key,stack),swings>0?swings:a.swings);
     }
     bool adjustable=false;
     vector<Pole> poles;
     map<string,int> splitters;
     map<string,int> grades,prices;
-    string marker,arithmetic,decider,pump,heatPipe,attractor,provider,requester,hub,robot;
-    double lightningRange=0,arithmeticWire=0,markerWire=0;
+    string marker,constant,arithmetic,decider,pump,provider,requester,hub,robot;
+    double arithmeticWire=0,constantWire=0;
+    struct Attractor {int size;double radius;};
+    struct Thermal {double capacity,maximum,gradient,specific;int radius;};
+    map<string,Attractor> attractors;
+    map<string,Thermal> thermal;
     map<string,double> controlWatts;
     string pipe,buried,chest;
     int chestSide=1,chestSlots=0;
@@ -232,13 +262,14 @@ struct Hardware {
     map<string,int> beaconSides;
     int side(const string& name)const{
         if(auto it=beaconSides.find(name);it!=beaconSides.end())return it->second;
+        if(auto it=attractors.find(name);it!=attractors.end())return it->second.size;
         if(name==hub)return hubSize;
         if(name==chest)return chestSide;
         if(auto post=pole(name))return post->size;
         return name==tank.name?tank.size:1;
     }
     bool poweredPort(const string& name)const{
-        return arm(name)!=nullptr||beaconSides.contains(name)||name==pump||name==decider||name==hub;
+        return arm(name)!=nullptr||beaconSides.contains(name)||name==pump||name==decider||name==hub||attractors.contains(name);
     }
     int pipeReach=0;
     optional<PipelineBox> pipeBox,buriedBox,tankBox;
@@ -304,7 +335,9 @@ struct Hardware {
         if(data.contains("circuit_reach"))circuitReach=data.at("circuit_reach");
         for(auto& v:data.at("belts")){
             Belt a{unit(v),v.value("tunnel",""),v.value("loader",""),v.at("speed"),v.value("loader_speed",0.),v.at("span"),
-                   v.value("splitter",string{}),v.value("open_inlet",false)};
+                   v.value("splitter",string{}),v.value("open_inlet",false),v.value("splitters",vector<string>{})};
+            require(a.distributors.empty()?a.splitter.empty():a.splitter==a.distributors.front(),
+                    "splitter outside measured belt interface");
             int i=int(belts.size());
             require(a.speed>0&&a.speed>=belts.back().speed&&(a.loader.empty()||a.loaderSpeed+1e-6>=a.speed)&&
                     (a.span>=2||(a.span==0&&a.open))&&a.span<=255,"invalid belt or tunnel "+a.name);
@@ -314,12 +347,12 @@ struct Hardware {
                 grades[a.tunnel]=i;
             }
             if(v.contains("wire"))circuitReach[a.name]=v.at("wire");
-            if(!a.splitter.empty()){
-                auto [it,fresh]=splitters.emplace(a.splitter,i);
-                if(fresh)require(prices.emplace(a.splitter,8*prices.at(a.name)).second,
-                                 "splitter duplicates another device "+a.splitter);
+            for(auto& name:a.distributors){
+                auto [it,fresh]=splitters.emplace(name,i);
+                if(fresh)require(prices.emplace(name,8*prices.at(a.name)).second,
+                                 "splitter duplicates another device "+name);
                 else require(abs(belts[it->second].speed-a.speed)<=1e-6&&
-                             prices.at(a.splitter)==8*prices.at(a.name),"ambiguous splitter "+a.splitter);
+                              prices.at(name)==8*prices.at(a.name),"ambiguous splitter "+name);
             }
             channels.span[i]=a.span;
             channels.reach=max(channels.reach,a.span);
@@ -335,6 +368,7 @@ struct Hardware {
             double ticks=ceil(max(.5/spin,travel/extend)-1.e-9);
             Arm a{unit(v),v.at("reach"),v.at("weight"),v.at("filters"),v.at("watts"),
                   30./max(1.,ticks),v.at("hand"),spin,extend,v.at("full")};
+            a.dropOffset=int(lround((v.at("drop").at(1).get<double>()-a.reach)*256.));
             a.beltStack=v.value("belt_stack",1);
             a.qualityLevel=level(a.name);
             a.wire=v.value("wire",0.);
@@ -418,11 +452,20 @@ struct Hardware {
                 provider=name;providerSlots=v.at("slots");
                 require(providerSlots>0,"empty provider chest");
             }else if(kind=="lightning-attractor"){
-                attractor=name;lightningRange=v.at("radius");
-            }else if(kind=="heat-pipe")heatPipe=name;
-            else{
+                int side=v.at("size").at(0);
+                require(fcc::geometry::fits(side,side)&&v.at("size")==J{side,side},"invalid lightning footprint");
+                attractors.emplace(name,Attractor{side,v.at("radius")});
+                continue;
+            }else if(kind=="heat-pipe"){
+                thermal.emplace(name,Thermal{v.at("capacity"),v.at("maximum"),v.at("gradient"),
+                    v.at("specific_heat"),int(floor(v.value("radius",0.)))});
+            }else{
                 auto wire=v.value("wire",0.);
-                if(kind=="constant-combinator"){marker=name;markerWire=wire;}
+                if(kind=="constant-combinator"){
+                    // An unwired item label does not imply a working clock source.
+                    marker=name;
+                    if(wire>0){constant=name;constantWire=wire;}
+                }
                 else if(kind=="arithmetic-combinator"){arithmetic=name;arithmeticWire=wire;}
                 else if(kind=="decider-combinator"){decider=name;controlWire=wire;}
                 else throw runtime_error("unknown control device "+name);
@@ -445,7 +488,7 @@ struct Hardware {
     // Speed is physical belt travel. Stacks multiply the density of
     // this material only, including on a lane shared with another item.
     double capacity(const string& key,int grade,bool both=false)const{
-        return belts.at(grade).speed*layers(key)*(both?1.:.5);
+        return LaneUse::capacity(belts.at(grade).speed,layers(key),both);
     }
     double lane(const string& key)const{return capacity(key,count());}
     int tier(const string& key,double rate,bool both=false)const{

@@ -280,7 +280,13 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
     // Independently reconstruct the working rectangle from blueprint IDs,
     // prototype dimensions and the first pair in each solid inlet path.
     map<int,int> mouths;
-    map<int,double> inletDemand;
+    map<pair<int,string>,double> inletDemand;
+    map<int,const J*> sharedRoutes;
+    map<int,map<string,string>> lanes;
+    set<int> pairedMouths;
+    for(auto& port:layout.at("ports"))if(port.contains("lane"))
+        pairedMouths.insert(stoi(str(port.at("entity_id"))));
+    map<int,int> sharedMarkers;
     set<int> transfers;
     auto layers=ir.value("belt_stacks",J::object());
     for(auto& path:layout.at("paths")){
@@ -305,19 +311,57 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
         }
         if(ids.size()>=2){
             mouths.emplace(ids[0],ids[1]);
-            for(auto& u:path.at("taps"))inletDemand[ids[0]]-=u.at(3).get<double>();
+            for(auto& u:path.at("taps"))inletDemand[{ids[0].get<int>(),str(path.at("key"))}]-=u.at(3).get<double>();
+            if(pairedMouths.contains(ids[0].get<int>())&&path.contains("services"))for(auto& service:path.at("services")){
+                if(service.at("entity")!=ids[0]||!service.at("kind").get<string>().ends_with("_lane"))continue;
+                int id=ids[0];
+                auto [it,first]=sharedRoutes.emplace(id,&ids);
+                ensure(first||ids==*it->second,tr("混料入口路径不一致","Mismatched mixed inlet paths"));
+                ensure(lanes[id].emplace(str(service.at("kind")),str(path.at("key"))).second,
+                       tr("混料入口重复使用同一侧","Duplicate inlet lane"));
+            }
         }
     }
+    for(int id:pairedMouths)
+        ensure(lanes[id].size()==2&&lanes[id].contains("left_lane")&&lanes[id].contains("right_lane")&&
+               lanes[id].at("left_lane")!=lanes[id].at("right_lane"),tr("混料入口需要两种原料","Missing inlet pair"));
     set<int> fixtures;
+    // Verify the exported label itself, including fluid ports. Membership in
+    // an entity family cannot certify that the correct signal was written.
+    for(const auto& port:layout.at("ports"))if(port.contains("marker_id")){
+        int id=number(port.at("marker_id"),1,int(entities.size()),"marker_id");
+        const auto& label=entities.at(id-1);
+        const auto& sections=label.at("control_behavior").at("sections").at("sections");
+        const auto& filters=sections.at(0).at("filters");
+        bool paired=port.contains("lane");
+        int laneIndex=port.value("lane","")=="right"?1:0;
+        const auto& signal=filters.at(laneIndex);
+        ensure(port.at("role")=="input"&&markers.contains(str(label.at("name")))&&
+               sections.size()==1&&filters.size()==(paired?2u:1u)&&signal.at("index")==laneIndex+1&&signal.at("name")==port.at("item")&&
+               signal.value("type","item")==port.value("material_type","item")&&
+               signal.value("quality","normal")==port.value("quality","normal")&&signal.at("count")==1,
+               fcc::tr("入口标识与实际物料不符 ","Input marker does not match its material: ")+str(port.at("item")));
+    }
     for(auto& port:layout.at("ports"))if(port.at("role")=="input"&&port.value("material_type","item")=="item"){
         int id=stoi(str(port.at("entity_id"))),end=mouths.at(id);
         auto& a=entities.at(id-1);auto& b=entities.at(end-1);
-        int layersIn=layers.value(port.value("net",str(port.at("item"))),1);
+        auto key=port.value("net",str(port.at("item")));
+        int layersIn=layers.value(key,1);
+        bool paired=port.contains("lane");
+        if(paired){
+            string lane=str(port.at("lane"));
+            ensure(ir.value("input_layout","")=="mixed"&&(lane=="left"||lane=="right")&&
+                   !port.contains("continuation")&&!port.contains("loader")&&
+                   lanes[id].contains(lane+"_lane")&&lanes[id].at(lane+"_lane")==key&&
+                   port.at("required_rate").get<double>()<=port.at("capacity").get<double>()+1.e-7,
+                   tr("混料入口供料不符","Invalid mixed inlet service"));
+            lanes[id].erase(lane+"_lane");
+        }
         ensure(port.value("stack_height",1)==layersIn&&ranges::any_of(profile.at("belts"),[&](const J& belt){
             return (belt.at("name")==a.at("name")||belt.value("tunnel","")==str(a.at("name")))&&
-                   nearly(belt.at("speed").get<double>()*layersIn,port.at("capacity"));
+                   nearly(belt.at("speed").get<double>()*layersIn/(paired?2:1),port.at("capacity"));
         }),fcc::tr("入口层数与实装带速不符 ","Inlet layers and installed belt speed do not match for ")+str(port.at("item")));
-        ensure(nearly(inletDemand.at(id),port.at("required_rate")),fcc::tr("入口与实际取料点的供需不符 ","Inlet supply differs from demand at pickup points: ")+str(port.at("item")));
+        ensure(nearly(inletDemand.at({id,key}),port.at("required_rate")),fcc::tr("入口与实际取料点的供需不符 ","Inlet supply differs from demand at pickup points: ")+str(port.at("item")));
         if(port.value("surface_inlet",false)){
             ensure(!port.contains("marker_id")&&!a.contains("type")&&!b.contains("type")&&a.at("name")==b.at("name")&&
                    a.at("direction")==b.at("direction")&&ranges::any_of(profile.at("belts"),[&](const auto& belt){
@@ -326,11 +370,18 @@ J audit(const J& ir,const J& profile,const J& layout,const J& metrics){
             continue;
         }
         int label=port.at("marker_id");
+        if(paired){
+            auto [it,first]=sharedMarkers.emplace(id,label);
+            if(!first){
+                ensure(it->second==label,tr("混料入口标识不一致","Mismatched mixed inlet markers"));
+                continue;
+            }
+        }
         ensure(a.at("type")=="input"&&b.at("type")=="output"&&a.at("name")==b.at("name")&&
-               markers.contains(str(entities.at(label-1).at("name")))&&
                fixtures.insert(id).second&&fixtures.insert(end).second&&fixtures.insert(label).second,
                fcc::tr("物品入口组件与路径不一致","Item inlet components do not match the routes"));
     }
+    for(int id:pairedMouths)ensure(lanes.at(id).empty(),tr("混料入口缺少带道","Missing mixed inlet lane"));
     ensure(metrics.value("tower_count",0)==(beacons.is_null()?0:beacons.at("count").get<int>()),fcc::tr("导出插件塔数量与布局不符","Exported beacon count differs from the layout"));
     int64_t bill=0;
     int x0=w,y0=h,x1=0,y1=0;

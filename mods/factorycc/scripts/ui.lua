@@ -408,12 +408,14 @@ return Locale.view(function(tr,lang)
   local function connection(index)
     if game.is_multiplayer() then return tr("多人只读","Read-only"),DIM,tr("多人游戏可查看产线，不连接本机编译器。","Multiplayer supports the production graph only. The local compiler stays disconnected.") end
     local c=Client.players[index] or {}
-    local hint="Mod  "..Build.build..tr("\n后端  ","\nBackend  ")..(c.backend or tr("未连接","Disconnected"))
+    local hint="Mod  "..Build.version..tr("\n后端  ","\nBackend  ")..(c.backend or tr("未连接","Disconnected"))
+    hint=hint.."\nMod API "..Build.api.."  ·  "..tr("后端 API ","Backend API ")..tostring(c.backend_api or "—")
+    if c.backend_build then hint=hint.."\n"..Build.build.."\n"..c.backend_build end
     if c.platform and c.architecture then
       hint=hint.."\n"..c.platform.." · "..c.architecture
     end
     if c.status=="mismatch" then
-      return tr("后端构建不匹配","Build mismatch"),GOLD,tr("请关闭旧后端，使用与 Mod 同一套构建的程序。\n","Close the old backend and start the one packaged with this mod.\n")..hint
+      return tr("接口不兼容","Incompatible API"),GOLD,(c.error or "").."\n"..hint
     end
     if c.status=="unsupported" then return tr("后端协议不匹配","Protocol mismatch"),GOLD,hint end
     if c and (c.pending or c.poll_at) then
@@ -422,7 +424,7 @@ return Locale.view(function(tr,lang)
       return tr("后端通信中","Transferring"),BLUE,hint
     end
     if c.status=="offline" then
-      return tr("后端未响应","No response"),{1,0.55,0.45},tr("请启动本机 FactoryCC 后端，确认游戏启动选项包含 --enable-lua-udp 18434。\n","Start the local FactoryCC backend and check that the game launch options include --enable-lua-udp 18434.\n")..hint
+      return tr("后端未响应","No response"),{1,0.55,0.45},tr("请单独启动 FactoryCC，并核对终端与模组设置中的后端端口。\n","Start FactoryCC separately. Check the backend port in the terminal and Mod settings.\n")..hint
     end
     if c.status=="online" or c.status=="busy" then
       local suffix=c.cuda and tr("CUDA 可用","CUDA available") or "CPU"
@@ -444,7 +446,7 @@ return Locale.view(function(tr,lang)
     local action=frame.header.session
     local attached=c and (c.session or c.pending)
     local s=storage.views and storage.views[player.index]
-    action.visible=not game.is_multiplayer() and s~=nil and s.packed~=nil and (s.tab~=4 or attached~=nil)
+    action.visible=not game.is_multiplayer() and (attached~=nil or (s~=nil and s.packed~=nil and s.tab~=4))
     action.caption=attached and tr("断开","Disconnect") or tr("连接后端","Connect")
     action.tags={fcc=attached and "cc_disconnect" or "cc_connect"}
     action.tooltip=attached and tr("停止本次任务并释放编译缓存，保留导入的 FP 规划和偏好。","Stop this task and release the compilation cache. The imported FP plan and preferences are kept.") or
@@ -468,9 +470,7 @@ return Locale.view(function(tr,lang)
       frame=screen.add{type="frame",name="fcc_main",direction="vertical"}
       local head=row(frame)
       head.name="header"
-      local revision=Build.build:sub(#Build.release+2)
-      local caption=Build.version==Build.release and "FCC "..Build.release or {"fcc.build",Build.release,revision}
-      local t=head.add{type="label",caption=caption,style="frame_title"}
+      local t=head.add{type="label",caption="FCC "..Build.version,style="frame_title"}
       t.style.maximal_width=width-tr(390,450)
       t.tooltip="FactoryCC "..Build.build.."\n"..Build.commit
       t.drag_target=frame
@@ -515,7 +515,9 @@ return Locale.view(function(tr,lang)
     else label(bar,tr("生产规划","Production plan"),GOLD) end
     fill(bar)
     if s.packed then
-      local export=button(bar,tr("导出快照","Export snapshot"),"export",nil,tr("将已导入的工厂及设备目录写入 script-output/factorycc，供离线网页导入。","Save the imported factory and equipment catalog to script-output/factorycc for the offline web app."))
+      local export=button(bar,tr("导出快照","Export snapshot"),"export",nil,tr(
+        "将已导入的工厂及设备目录写入 script-output/factorycc，供离线网页导入。\nShift + 点击可另存 FactoryBench 验收快照，含地图种子、科技和模组设置。请勿公开分享。",
+        "Save the imported factory and equipment catalog to script-output/factorycc for the offline web app.\nShift-click to export a private FactoryBench snapshot with the map seed, research and mod settings. Keep it local."))
       export.enabled=not game.is_multiplayer()
       if not export.enabled then export.tooltip=tr("导出编译快照仅支持单人游戏。","Compilation snapshots can only be exported in single-player.") end
       local b=button(bar,tr("编译蓝图","Compile"),"tab",4,tr("编译已导入的规划。如果已在 FP 中修改，请先同步。","Compile the imported plan. Sync changes from FP first."))
@@ -523,7 +525,7 @@ return Locale.view(function(tr,lang)
       b.enabled=not game.is_multiplayer()
       if not b.enabled then b.tooltip=tr("本机编译仅支持单人游戏。","Local compilation requires single-player.") end
     end
-    button(bar,g and tr("同步 FP 规划","Sync FP plan") or tr("导入 FP 规划","Import FP plan"),"sync",nil,tr("读取 Factory Planner 当前工厂。修改或切换工厂后，请手动同步。计划变化时保留设备和布局偏好，重置进料规则和旧蓝图。","Read the current factory from Factory Planner. Sync after edits or switching factories. Changed plans retain equipment and layout preferences but reset inlet rules and blueprints."),"fcc_import")
+    button(bar,g and tr("同步 FP 规划","Sync FP plan") or tr("导入 FP 规划","Import FP plan"),"sync",nil,tr("读取 Factory Planner 当前工厂。已连接时自动提交变更，离线时仅更新产线图。计划变化时保留设备和布局偏好，重置进料规则和旧蓝图。","Read the current Factory Planner factory. Sync sends changes over the existing connection or updates only the graph when offline. Changed plans keep equipment and layout preferences but clear inlet rules and old blueprints."),"fcc_import")
     if g then
       local tabs=row(body)
       for i,text in ipairs{tr("产线图","Graph"),tr("机器组","Machines"),tr("物料供需","Materials")} do

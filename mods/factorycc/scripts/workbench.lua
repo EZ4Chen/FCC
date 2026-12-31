@@ -1,4 +1,6 @@
 local Locale=require("scripts.locale")
+local Technology=require("scripts.technology")
+local Transport=require("scripts.transport")
 return Locale.view(function(tr,lang)
   local C=require("scripts.client")
   local F=require("scripts.form")[lang]
@@ -20,7 +22,7 @@ return Locale.view(function(tr,lang)
     return tr("完整布局 ","Full layout ")..v.width.." × "..v.height..tr("（"," (")..v.area..tr(" 格）"," tiles)")
   end
 
-  local reasons={no_catalog=tr("快照缺少建造配方","Snapshot lacks construction recipes"),no_placement=tr("缺少放置物品","Missing placeable item"),quality=tr("品质未估价","Quality not priced"),no_supply=tr("本星球无可用配方或采集路径","No recipe or gathering route on this planet")}
+  local reasons={no_catalog=tr("快照缺少建造配方","Snapshot lacks construction recipes"),no_placement=tr("缺少放置物品","Missing placeable item"),quality=tr("品质未估价","Quality not priced"),no_supply=tr("未找到可用配方或采集路径","No available recipe or gathering route")}
   local function labor(cost,variable)
     if not cost.captured or not next(cost.raw) then return tr("未估价","Unpriced") end
     return number((variable and cost.variable_us or cost.total_us)/1000000)..tr(" 秒"," s")
@@ -29,25 +31,90 @@ return Locale.view(function(tr,lang)
     local cost,b,p=m.construction,m.selection,m.rated_power
     local modes={none=tr("无信号","None"),minimal=tr("最少信号","Minimal"),auto=tr("自动","Auto"),strong=tr("强控制","Strict")}
     label(parent,tr("信号网络    ","Circuits    ")..modes[m.signals.mode]..tr("    红绿线 ","    Red/green wires ")..m.signals.links..tr(" 条",""),BLUE,w)
+    local audit=m.signals.audit
+    if audit and (audit.rated_direct_sources or 0)>0 then
+      label(parent,tr("有 %d 处直插共用出料库存，仅校验额定流量。要控制缺料分配，请选强控制。",
+        "%d shared direct outputs checked at rated flow only. Use Strict for shortage control."):format(
+        audit.rated_direct_sources),GOLD,w)
+    end
+    if audit and (audit.quota_targets or 0)>0 then
+      label(parent,tr("末端限产    %d 台由装机产能限制 · %d 台由完工脉冲限制",
+        "Output limits    %d machines capped by capacity · %d by completion pulses"):format(
+        audit.capacity_limited,audit.quota_targets-audit.capacity_limited),BLUE,w)
+    end
+    if m.topology and m.topology.holding_items then
+      local t=m.topology
+      label(parent,tr("物流估算    在途 ","Transport estimate    In transit ")..number(t.moving_items)
+        ..tr(" 件 · 分支到料时间差折合 "," items · Branch delay equivalent ")..number(t.alignment_items)..tr(" 件"," items"),DIM,w)
+    end
+    if m.topology then
+      local t=m.topology
+      if (t.shared_belt_assets or 0)>0 then
+        label(parent,tr("左右分料    两种进料共用 %d 个带实体，清单只计一次。",
+          "Separate lanes    Two ingredients share %d belt entities. Each counts once."):format(t.shared_belt_assets),DIM,w)
+      end
+      if t.outage_fraction then
+        label(parent,tr("单点停供    需求按剩余供给等比缩减后，线路造成的最大额外缺口占原需求 ",
+          "One source offline    Worst extra shortfall after scaling demand to remaining supply    ")..number(t.outage_fraction*100).."%",DIM,w)
+      end
+      if (t.unprimed_fraction or 0)>0 then
+        label(parent,tr("优先出口畅通时，需等待支路积料的需求占比最高为 ",
+          "Demand that depends on a priority branch backing up    up to ")..number(t.unprimed_fraction*100).."%",DIM,w)
+      end
+    end
     local f=m.signals.feedback
     if f and f.components and f.components>0 then
       label(parent,(tr("局部反馈检查    %d 组回路 · 最长 %d tick · 响应符合预期 %d · 未判定 %d · 异常 %d",
         "Local feedback    %d loops · up to %d ticks · expected responses %d · inconclusive %d · unexpected %d")):format(
         f.components,f.max_ticks,f.observed,f.inconclusive,f.violations),f.violations>0 and RED or (f.inconclusive>0 and GOLD or BLUE),w)
     end
+    if f and f.shortage then
+      local x=f.shortage
+      label(parent,tr("缺料检查    %d 条供料带 · 每条 %d 次单件到料 · 超出偏差范围 %d 条",
+        "Shortage check    %d feeds · %d isolated item pulses per feed · %d outside tolerance"):format(
+        x.feeds,x.arrivals,x.outside_envelope),x.outside_envelope>0 and GOLD or DIM,w)
+      label(parent,tr("单件检查    未取走 %d 件 · 最长到达时间 %d tick",
+        "Isolated items    %d unclaimed · longest travel %d ticks"):format(
+        x.unclaimed,x.longest_transit_ticks),x.unclaimed>0 and GOLD or DIM,w)
+    end
     label(parent,tr("布局用料 ","Layout materials ")..labor(cost,true)..tr("    全厂已估 ","    Factory estimate ")..labor(cost),BLUE,w)
+    if b and b.economics then
+      local e=b.economics
+      local measured=b.effective_seconds~=nil
+      label(parent,(measured and tr("动态评估","Dynamic estimate") or tr("静态估算","Static estimate"))
+        ..tr("    有效生产 ","    Effective production ")..number(b.effective_seconds or b.estimated_effective_seconds)
+        .." / "..number(e.horizon)..tr(" 秒"," s"),BLUE,w)
+      label(parent,tr("每格工时 ","Work per tile ")..number(e.site.seconds_per_tile)
+        ..tr(" 秒    实体占地 "," s    Occupied ")..e.site.occupied_tiles
+        ..tr(" 格    最大临边空地 "," tiles    Largest open edge rectangle ")..e.site.edge_tiles..tr(" 格"," tiles"),DIM,w)
+      label(parent,tr("固体在途占用 ","In-transit solids ")..number(e.inventory_seconds)
+        ..tr(" 秒    预计回收 "," s    Recoverable ")..number(e.inventory_recovered_seconds)..tr(" 秒"," s"),DIM,w)
+      if b.work_per_effective_second then
+        label(parent,tr("每有效生产秒的投入 ","Work per effective second ")..number(b.work_per_effective_second),DIM,w)
+      end
+      if b.economic_scope=="known_work_only" or not e.inventory_complete then
+        label(parent,tr("有缺价项，仅统计已知工时。","Some prices are missing. Only known work is shown."),GOLD,w)
+      end
+      if not measured and not e.forecast.complete then label(parent,tr("仅覆盖可估计的交付路径。","Only modelled delivery paths are included."),GOLD,w) end
+    end
     if b and b.cost_loss then
       label(parent,tr("与本次可行方案的单项最低值相比，面积多 ","Compared to the best individual values, area is up ")..number(b.area_loss*100)..tr("%，布局用料工时多 ","% and material time is up ")..number(b.cost_loss*100)..tr("%。","%."),DIM,w)
+    elseif b and b.known_work_loss then
+      label(parent,tr("缺价清单相同的方案中，已知制造工时比最低值多 ","Known manufacturing work above the minimum with the same unpriced bill    ")..number(b.known_work_loss*100).."%",DIM,w)
     elseif b then
-      label(parent,cost.captured and tr("各方案的用料工时无法比较，本次不计入评分。","Material gathering times cannot be compared and are excluded from the score.") or tr("快照缺少建造配方，请从游戏重新导出。","Construction recipes missing. Export a new snapshot in the game."),GOLD,w)
+      label(parent,cost.captured and tr("该方案缺少有效工时基准。","No work benchmark for this layout.") or tr("快照缺少建造配方，请从游戏重新导出。","Construction recipes missing. Export a new snapshot in the game."),GOLD,w)
     end
     if b and b.shape_loss and m.shape and m.shape.target>0 then
-      label(parent,tr("外形超出首选区间的扣分为 ","Shape penalty outside the preferred range is ")..number(b.shape_loss*100)..tr("%，与面积和可比的用料工时一起评分。","%. The score also considers area and comparable gathering times."),DIM,w)
+      label(parent,tr("外形超出首选区间的扣分为 ","Shape penalty outside the preferred range is ")..number(b.shape_loss*100)..tr("%，与面积和可比的用料工时一起评分。","%. The score also considers area and comparable construction times."),DIM,w)
     end
     label(parent,tr("额定负载 ","Rated load ")..number(p.watts/1e6)..tr(" MW    机器 "," MW    Machines ")..number(p.machines/1e6)..tr(" MW    插件塔 "," MW    Beacons ")..number(p.beacons/1e6)..tr(" MW    物流与控制 "," MW    Logistics and control ")..number(p.logistics/1e6).." MW",BLUE,w)
     if p.unrated>0 then label(parent,tr("缺少 ","Missing power ratings for ")..W.count(p.unrated," 个控制器","controller")..tr("的功率。","."),GOLD,w) end
     if cost.captured then
-      label(parent,tr("工时为标准采集设备的工作秒数。布局用料包括插件塔、塔内插件、进出料和电网。","Time is measured in seconds of standard resource gathering. Layout materials include beacons, beacon modules, transport and power. ")
+      if cost.processing_us and cost.processing_us>0 then
+        label(parent,tr("全厂已估工时    采集 ","Estimated factory work    Extraction ")..number(cost.extraction_us/1e6)
+          ..tr(" 秒    加工及回收 "," s    Processing and recycling ")..number(cost.processing_us/1e6)..tr(" 秒"," s"),DIM,w)
+      end
+      label(parent,tr("工时按各星球可用工序的采集、加工和回收时间计算，不计星际运输。布局用料包括插件塔、塔内插件、进出料和电网。","Work covers extraction, crafting and recycling across planets, excluding interplanetary transport. Layout materials include beacons, beacon modules, transport and power. ")
         ..(m.beacons and m.beacons.joint and tr("联合优化还计入机器和机内插件。","Joint optimization also counts machines and their modules.") or tr("机器及机内插件仅计入全厂清单。","Machines and their modules count only toward the factory total.")),DIM,w)
     end
     if #cost.unpriced>0 then
@@ -79,13 +146,25 @@ return Locale.view(function(tr,lang)
     local r=c.result
     local m,a=r.summary,r.assessment
     local entry=a.attempts[#a.attempts]
+    local compiled=c.last_compile and c.last_compile.settings
+    if compiled and (compiled.signals~=c.form.settings.signals or compiled.regulation~=c.form.settings.regulation) then
+      label(parent,tr("信号或限产设置已改变。此处仍是上次编译的蓝图，重新编译后新设置才会生效。",
+        "Circuit or output limit settings changed. This blueprint uses the previous settings. Recompile to apply the changes."),GOLD,w)
+    end
     if r.rechecking then
       label(parent,tr("本次复核未完成。以下为上次验收记录，复核通过后可取图。","Verification did not finish. The last acceptance is shown below. Verify again before taking the blueprint."),RED,w)
     end
     local heading=label(parent,tr("综合推荐    ","Recommended    ")..body_size(m),GOLD,w)
     heading.style.font="heading-1"
     heading.tooltip=F.area_note
-    label(parent,tr("编译构建    ","Compiler build    ")..m.compiler.build,DIM,w).tooltip=m.compiler.commit
+    label(parent,tr("编译版本    ","Compiler version    ")..m.compiler.version,DIM,w).tooltip=m.compiler.build.."\n"..m.compiler.commit
+    if r.history_error then
+      label(parent,tr("蓝图可以正常领取，但未能保存历史。请检查后端历史目录和写入权限。",
+        "The blueprint is available but could not be saved to history. Check the backend history folder and write permissions."),GOLD,w)
+    elseif r.history_id then
+      label(parent,tr("已保存到后端的「蓝图历史」，可在那里对照生产图和实体布局。",
+        "Saved to the backend's blueprint history. Open it to compare the production graph and layout."),DIM,w)
+    end
     label(parent,full_size(m)..tr("    机器 ","    Machines ")..m.machines..tr("    实体 ","    Entities ")..m.entities,DIM,w)
     label(parent,tr("主体排除物品入口专用的两个地下带端点和常量运算器，保留电杆等设施。拼接按完整布局计算。","The main area excludes two underground belt ends and one constant combinator per item inlet. Poles count. Tiling uses full dimensions."),DIM,w)
     quote(parent,m,w)
@@ -147,6 +226,9 @@ return Locale.view(function(tr,lang)
         inlet_plans(parent,d.inlet_plans,w)
       end
       label(parent,tr("联合优化    ","Joint optimization    ")..W.count(p.partitions," 种分组","grouping").."    "..W.count(p.structures," 种结构","structure").."    "..W.count(p.valid," 个可行方案","feasible layout").."    "..number(p.total_ms).." ms",DIM,w)
+      if p.branches and p.branches.partial_delivery then
+        label(parent,tr("已通过静态复核。搜索分支未凑足目标样本，布局比较范围有限。","Static verification passed. No branch reached its sample target, so fewer layouts were compared."),DIM,w)
+      end
       if p.allocation then
         label(parent,(tr("预算 %d 次 · %d 线程 · 每组上限 %d 台 · 种子 %d","Budget %d · Threads %d · Group limit %d · Seed %d")):format(p.allocation.budget,p.config.workers,p.limit,p.config.seed),DIM,w)
         for _,row in ipairs(p.allocation.rounds or {}) do
@@ -226,7 +308,10 @@ return Locale.view(function(tr,lang)
         label(parent,directions[q.edge]..(tr("侧第 %d 行第 %d 列，%.4g MW，入口温度需高于 %.2f °C。",
           " edge, row %d, column %d. Supply %.4g MW above %.2f °C.")):format(q.row,q.column,q.watts/1e6,q.minimum_temperature),BLUE,w)
       end
-      label(parent,tr("各入口功率按稳态负荷估算。温度为静态下界，冷启动需要预热热管，运行时还需保留传热温差。","Inlet power estimates assume steady operation. Temperatures are lower bounds. Preheat the pipes and allow for the temperature drop under load."),DIM,w)
+      if h.converged==false then
+        label(parent,tr("热网功率平衡未收敛，入口数据未经确认。","Heat balance did not converge. Inlet estimates are unverified."),GOLD,w)
+      end
+      label(parent,tr("按稳态估算入口功率和温度。同一热网各口等温供热，冷启动需预热并保留温差余量。","Steady-state estimates assume equal inlet temperatures on each network. Preheat the pipes and allow temperature headroom."),DIM,w)
     end
     if m.freshness then
       label(parent,tr("保质期与等待","Shelf life and waiting"),GOLD,w)
@@ -273,12 +358,69 @@ return Locale.view(function(tr,lang)
         label(parent,{"",title("item",t.a),tr(" 与 "," and "),title("item",t.b),tr(" 单次常规完工的协方差为 "," have covariance per normal craft of "),number(t.normal)},DIM,w)
       end
     end
+    if m.delivery_timing then
+      local t=m.delivery_timing
+      label(parent,tr("多级物流估算","Production and transport estimates"),GOLD,w)
+      if t.truncated then
+        label(parent,tr("达到事件上限，未使用部分结果选型。","Event limit reached. Partial results were excluded from ranking."),DIM,w)
+      else
+        if t.nominal_only then
+          label(parent,tr("从空线启动。第 %d 秒起观察 %d 秒满供交付，未评估缺料与恢复。实际产量以游戏为准。",
+            "From empty, after %d s of warm-up, observed full supply for %d s. Shortage and recovery were not tested. Actual output may vary.")
+            :format(t.warmup_seconds,t.window_seconds),DIM,w)
+        else
+          label(parent,tr("从空线启动。第 %d 秒起观察 %d 秒，分别按满供和 %.1f%% 供料估算，实际产量以游戏为准。",
+          "From empty, after %d s of warm-up, observed for %d s with full and %.1f%% supply. Actual output may vary.")
+          :format(t.warmup_seconds,t.window_seconds,100*t.supply_fraction),DIM,w)
+        end
+        local pair=t.nominal.adjacent
+        if pair then
+          local state={
+            balanced=tr("两段均达标，库存收支平衡。","Both windows met their targets with balanced inventory."),
+            window_shift=tr("交付跨窗，合计达标，库存收支平衡。","Deliveries crossed the window boundary. Combined targets were met with balanced inventory."),
+            below_both=tr("同一产物连续两段未达标。","The same product missed its target in both windows."),
+            unsettled=tr("尚不能确认供需稳定。","Steady flow is still uncertain.")
+          }
+          label(parent,tr("满供最低交付率 %.2f%%，连同前一段共 %d 秒为 %.2f%%。",
+            "Lowest full-supply delivery %.2f%%. Including the preceding window, over %d s it was %.2f%%.")
+            :format(100*t.nominal.minimum_fulfillment,pair.duration_seconds,100*pair.minimum_fulfillment).." "..state[pair.status],DIM,w)
+          if pair.status=="below_both" and pair.split_wait_material then
+            label(parent,{"",title("item",pair.split_wait_material),tr(
+              "　两段都出现同一库存的一个出口多取、另一个少取。少取的一侧也有机器等料。",
+              "  In both windows, one outlet drew more than planned and another drew less from the same inventory. A machine on the latter route also waited for this item.")},GOLD,w)
+          end
+        end
+        for key,v in pairs(t.nominal.deliveries) do
+          local partial=t.limited and t.limited.deliveries[key]
+          label(parent,{"",title("item",key),tr("  首件 ","  First output "),v.first_seconds and number(v.first_seconds)..tr(" 秒"," s") or "—",
+            tr(" · 满供 "," · Full "),number(v.delivered_per_second),partial and tr("/秒 · 缺料 ","/s · Limited ") or "",partial and number(partial.delivered_per_second) or "",
+            tr("/秒 · 成品库存变化 ","/s · Finished stock change "),number(v.unshipped_change)},BLUE,w)
+          if v.hand_change and v.window_deficit>0 then
+            label(parent,tr("本段交付 %s 件，机械臂持有量变化 %s，带上 %s，机内 %s，箱内 %s。",
+              "Delivered %s this window. Stock changes in hands %s, on belts %s, in machines %s, in chests %s.")
+              :format(number(v.window_delivered),number(v.hand_change),number(v.belt_change),
+                      number(v.machine_change),number(v.store_change)),DIM,w)
+          end
+        end
+        if t.recovery then label(parent,t.recovered_by_seconds and tr("恢复满供后 %d 秒内，所有出口至少有一个共同窗口达到目标。",
+          "Within %d s of restoring supply all outlets met their targets in the same window."):format(t.recovered_by_seconds)
+          or tr("恢复供料后的观察期内，未见所有出口同时达标。","No window met all targets after supply was restored."),DIM,w) end
+      end
+    end
     if m.simulation then
       local t=m.simulation
       label(parent,(tr("离散事件模拟 · %d 秒 · 种子 %d","Discrete event simulation · %d s · seed %d")):format(t.seconds,t.seed),GOLD,w)
       label(parent,(t.requires_charge and tr("仅投入声明的启动量。","Only the declared initial charge was added. ") or tr("从空线启动。","Started empty. "))..
         tr("按物料汇总库存和在途量，假定清理口畅通。样本不能替代实机验收。","Inventory and items in transit are pooled by material. Spoilage outlets are assumed clear. Samples cannot replace in-game acceptance."),DIM,w)
       if t.truncated then label(parent,tr("达到事件上限，已排除未跑完的样本。计划 ","Event limit reached. Incomplete samples excluded. Planned ")..t.requested..tr(" 次，完成 ",", completed ")..t.trials..tr(" 次。","."),RED,w) end
+      local phase=t.phases and t.phases[1]
+      local checkpoint=phase and phase.startup_observation
+      if checkpoint then
+        label(parent,tr("启动观察 · %.1f 秒内有 %d / %d 台机器完成首批。","Startup observation · By %.1f s, %d of %d machines finished their first batch."):format(checkpoint.seconds,checkpoint.machines_finished,t.machines),DIM,w)
+      end
+      if t.effective_loss_seconds then
+        label(parent,tr("按交付缺口折算 · 启动损失 %.1f 秒，稳态损失 %.1f 秒。","Equivalent delivery loss · %.1f s during startup, %.1f s during steady operation."):format(t.startup_loss_seconds,t.steady_loss_seconds),DIM,w)
+      end
       if t.first_batch_seconds then label(parent,tr("自动积累首批原料平均用时 ","Mean time to accumulate the first charge: ")..number(t.first_batch_seconds)..tr(" 秒。"," s."),DIM,w) end
       label(parent,(tr("%d / %d 次进入持续观察，启动时限 %.1f 秒。","Steady samples %d / %d    Startup time limit %.1f s.")):format(t.steady,t.trials,t.cold_limit),BLUE,w)
       if t.steady>0 then
@@ -296,7 +438,26 @@ return Locale.view(function(tr,lang)
           tr("过期约 ","About ")..number(q.expired)..tr(" 件，恢复需求后"," items expired. When demand resumed, ")..(q.restarted and tr("已重新取料。","pickup restarted.") or tr("未观察到全部恢复。","full recovery was not observed."))),DIM,w)
       end
       local u=m.runtime_selection
-      if u then label(parent,tr("复核 ","Checked ")..#u.compared..tr(" 个候选。",#u.compared==1 and " candidate. " or " candidates. ")..(u.changed and tr("按启动和库存表现调整了推荐。","Recommendation adjusted for startup and inventory.") or tr("保留面积和工时综合推荐。","Kept the area and gathering time recommendation.")),DIM,w) end
+      if u then
+        local reasons={selected=tr("已选用","Selected"),incomplete_observation=tr("观察未完成","Incomplete observation"),
+          incomplete_reference=tr("基准观察未完成","Incomplete reference"),risk_regression=tr("运行风险增加","Higher operating risk"),
+          different_evidence=tr("观察条件不同","Different conditions"),economic_tradeoff=tr("综合代价更高","Higher combined cost"),
+          no_dynamic_gain=tr("未改善交付","No delivery gain"),safer_alternative=tr("另有更稳定的方案","Safer alternative"),
+          lower_combined_loss=tr("另有综合损失更低的方案","Lower combined loss elsewhere")}
+        for _,q in ipairs(u.compared) do
+          if q.pools and q.pools>0 then
+            local reason=reasons[q.reason] or ""
+            local probe=q.startup_observation
+            local start=q.ramp_seconds and tr("准备 %.1f 秒 · ","Ready in %.1f s · "):format(q.ramp_seconds)
+              or probe and tr("启动观察 %.1f 秒 · %d 台已完工 · ","Startup observation %.1f s · Machines with a completed batch %d · "):format(probe.seconds,probe.machines_finished) or ""
+            local loss=q.steady_loss_seconds and tr("稳态损失 %.1f 秒 · ","Steady loss %.1f s · "):format(q.steady_loss_seconds) or ""
+            if q.worse and #q.worse==1 and q.worse[1]=="steady_loss_seconds" then reason=tr("稳态交付缺口更大","Larger steady delivery deficit") end
+            label(parent,tr("候选 %d · %d 个回流库存区 · %d 格 · ","Candidate %d · %d return pools · %d tiles · "):format(q.id,q.pools,q.body_area)..
+              start..loss..reason,DIM,w)
+          end
+        end
+      end
+      if u then label(parent,tr("复核 ","Checked ")..#u.compared..tr(" 个候选。",#u.compared==1 and " candidate. " or " candidates. ")..(u.changed and tr("按启动和库存表现调整了推荐。","Recommendation adjusted for startup and inventory.") or tr("保留面积和工时综合推荐。","Kept the area and construction time recommendation.")),DIM,w) end
     end
     if m.adjustable_arms and m.adjustable_arms>0 then
       label(parent,(tr("可调机械臂 %d 只    转角 ≤90° 的有 %d 只，其中 ≤45° 的有 %d 只","%d adjustable inserters    %d rotate ≤90°, including %d at ≤45°")):format(
@@ -456,9 +617,15 @@ return Locale.view(function(tr,lang)
           local side=port.edge=="left" or port.edge=="right"
           text=text..(side and tr(" 第 %d 行"," · row %d") or tr(" 第 %d 列"," · column %d")):format(side and port.row or port.column)
         end
-        local rate=port.capacity and tr("    单带 ","    Belt ")..number(port.capacity).." /s"..(port.stack_height and tr("（"," (")..port.stack_height..tr(" 层）"," layers)") or "") or tr("    管道","    Pipe")
+        if port.lane then text=text..(port.lane=="left" and tr(" · 左带道"," · left lane") or tr(" · 右带道"," · right lane")) end
+        local rate=port.capacity and (port.lane and tr("    单侧 ","    Lane ") or tr("    单带 ","    Belt "))..number(port.capacity).." /s"..(port.stack_height and tr("（"," (")..port.stack_height..tr(" 层）"," layers)") or "") or tr("    管道","    Pipe")
         local measured=port.measured_rate and tr("    实测 ","    Measured ")..number(port.measured_rate).." /s" or ""
         label(parent,{"",title(port.material_type or "item",port.item,port.temperature),"    ",text,tr("    本座计划 ","    Local plan "),number(port.required_rate)," /s",out and "" or rate,measured},BLUE,w)
+        if port.full_speed_draw then
+          local excess=port.full_speed_excess or 0
+          local warning=excess>1e-7 and tr("，超过入口运力 ",", exceeding inlet capacity by ")..number(excess).." /s" or ""
+          label(parent,tr("    按当前分配同时满速取料约 ","    Estimated draw at simultaneous full speed ")..number(port.full_speed_draw).." /s"..warning,excess>1e-7 and GOLD or DIM,w)
+        end
         if out then
           local vertical=port.edge=="top" or port.edge=="bottom"
           count=math.min(count or out.copies,out.copies)
@@ -477,7 +644,8 @@ return Locale.view(function(tr,lang)
     if m.branch_flows and #m.branch_flows>0 then
       label(parent,tr("分流器负载（每秒）","Splitter load per second"),GOLD)
       for _,v in ipairs(m.branch_flows) do
-        label(parent,{"",title("item",v.key),"    #",v.splitter,tr("    流入 ","    In "),number(v.incoming),tr("    优先支路 ","    Priority "),number(v.rate),
+        label(parent,{"",title("item",v.key),"    #",v.splitter,tr("    流入 ","    In "),number(v.incoming),
+          v.balanced and tr("    均分支路 ","    Equal split ") or tr("    优先支路 ","    Priority "),number(v.rate),
           tr("    继续供给 ","    Onward "),number(v.onward)},BLUE,w)
       end
     end
@@ -492,13 +660,13 @@ return Locale.view(function(tr,lang)
       end
       local us=m.construction.sizing_saved_us
       if type(us)=="number" then
-        label(parent,(us<0 and tr("增加采集工时 ","Added gathering time ") or tr("节省采集工时 ","Gathering time saved "))..number(math.abs(us)/1000000)..tr(" 秒"," s"),DIM,w)
+        label(parent,(us<0 and tr("增加建造工时 ","Added construction time ") or tr("节省建造工时 ","Construction time saved "))..number(math.abs(us)/1000000)..tr(" 秒"," s"),DIM,w)
       else
         label(parent,tr("调整前后的未估价项目不同或缺少建造数据，仅列数量。","Only quantities are shown because prices are missing or unpriced items differ."),DIM,w)
       end
     end
     if next(m.construction.raw) then
-      label(parent,tr("全厂基础资源    ","Factory raw resources    ")..m.construction.planet,GOLD,w)
+      label(parent,tr("全厂基础资源（所有产地）","Factory raw resources (all origins)"),GOLD,w)
       for k,v in pairs(m.construction.raw) do
         local kind,name=k:match("^([^/]+)/(.+)$")
         label(parent,{"",title(kind,name)," × ",number(v)},DIM,w)
@@ -554,6 +722,9 @@ return Locale.view(function(tr,lang)
     scroll.style.horizontally_stretchable=true
     scroll.style.vertically_stretchable=true
     local host=W.col(scroll)
+    if Technology.preview(player) then
+      label(host,tr("已允许规划未解锁内容。实际生产仍受当前科技限制。","Planning includes unresearched options. Production still requires the relevant research."),GOLD,w-24)
+    end
     if c and c.form then
       if c.tab=="report" then report(host,c,w-20)
       else F.draw(host,c,w-20) end
@@ -562,8 +733,10 @@ return Locale.view(function(tr,lang)
       label(host,tr("本机编译","Compile"),GOLD).style.font="heading-1"
       label(host,tr("编译使用已导入的规划和当前游戏的机器、插件与物流设备。修改 Planner 后请先点击「同步 FP 规划」。","Compilation uses the imported plan and current machines, modules and transport equipment. Click Sync FP plan after changes in Planner."),DIM,w-24)
       if not c or c.error then
-        label(host,tr("需要编译时，启动本机 FactoryCC 后端，再点击「连接后端」。连接成功后才采集并提交规划。","To compile, start the local FactoryCC backend and click Connect. FCC measures and sends the plan after a successful connection."),BLUE,w-24)
-        label(host,tr("首次使用请将 --enable-lua-udp 18434 加入游戏启动选项并重启游戏。平时可以不开后端。","Add --enable-lua-udp 18434 to the game launch options once and restart Factorio. You can leave the backend closed between uses."),DIM,w-24)
+        local port=player.mod_settings[Transport.setting].value
+        label(host,tr("1. 首次使用时，把 --enable-lua-udp 18434 加入游戏启动选项并重启游戏。游戏端口须与后端不同。","1. Add --enable-lua-udp 18434 to Factorio's launch options once and restart the game. Use separate game and backend ports."),DIM,w-24)
+        label(host,tr("2. 单独启动配套的 FactoryCC 后端并保持运行。Windows 上双击解压后的 FactoryCC.exe。","2. Start the matching FactoryCC backend separately and keep it running. On Windows, extract the ZIP and double-click FactoryCC.exe."),BLUE,w-24)
+        label(host,tr("3. 确认后端监听 UDP ","3. Check that the backend listens on UDP ")..port..tr("，再点击「连接后端」。无需开启 HTTP。"," and click Connect. HTTP is optional."),BLUE,w-24)
       end
     end
     local footer=row(body)

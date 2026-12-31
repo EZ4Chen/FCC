@@ -42,7 +42,7 @@ function D.export(index)
   end
   local tag=copy.diagnostic.id
   assert(type(tag)=="string" and tag:match("^FCC%-[%w%-]+$") and #tag<=64,tr("诊断编号无效。","Invalid diagnostic ID."))
-  local path="factorycc/reports/"..tag.."-"..Build.build..".json"
+  local path="factorycc/reports/"..tag.."-"..Build.version..".json"
   helpers.write_file(path,helpers.table_to_json(copy),false,index)
   return tr("已保存到 script-output/","Saved to script-output/")..path
 end

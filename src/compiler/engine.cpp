@@ -1,6 +1,7 @@
 #include <fcc/language.hpp>
 #include "physical.hpp"
 #include <memory>
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include "assessment/events.hpp"
@@ -8,6 +9,9 @@
 #include "search/capacity.hpp"
 #include "placement/paired_rows.hpp"
 #include "search/budget.hpp"
+#include "emit/transport.hpp"
+#include "placement/service_pressure.hpp"
+#include "placement/manifolds.hpp"
 namespace physical {
 // Read the stored poses of explicit designs created before physical row mapping.
 // Search never constructs these legacy groups or inherits saved placements.
@@ -36,9 +40,71 @@ Trial evaluate(const Problem& p,Draft& d,int variant,int version,SearchWork* wor
     trial.value=score(p,s);
     return trial;
 }
-J replay(const Problem& p,const J& placement){
-    if(placement.contains("paired_rows"))return replayPaired(p,placement);
-    if(placement.contains("chains"))return replayFit(p,placement);
+static J releaseProof(const ChannelWork& work){
+    return {{"jobs",work.active.jobs},{"cells",work.active.cells}};
+}
+J replay(const Problem& p,const J& placement,fcc::assessment::timing::Observations* observe=nullptr,
+         bool record=false,const J* transport=nullptr){
+    optional<fcc::logistics::Transport> pinned;
+    if(transport)pinned.emplace(fcc::logistics::Decision::read(p.production,*transport,true));
+    bool joint=placement.contains("service_release");
+    require(!joint||placement.contains("service_leg"),"missing joint route key");
+    auto emit=[&](const Problem& installed,Trial& t){
+        if(placement.contains("services"))services::replay(installed,t,placement.at("services"),joint);
+        if(placement.contains("pipe_forest"))manifolds::replay(installed,t,placement.at("pipe_forest"));
+        J result={{"metrics",check(installed,t,nullptr,nullptr,nullptr,observe)},
+                  {"layout",materialize(installed,t.s,t.wires)}};
+        if(record||transport){
+            auto analysis=serviceAnalysis(installed,t.s);
+            if(!analysis.is_null())result["metrics"]["service_analysis"]=move(analysis);
+            // Costs alone cannot distinguish two unpriced assets. Check
+            // the installed prototype, quality, module and count before
+            // projecting shared equipment onto multiple material paths.
+            size_t first=installed.machinePurchases.empty()?t.s.machines.size():0;
+            require(fcc::economy::purchases(result.at("layout").at("entities"),first)==variablePurchases(installed,t.s),
+                    "installed equipment differs from the variable purchase list");
+            auto bound=installedTransport(installed,t.s);
+            auto graph=fcc::logistics::Decision::write(bound,true);
+            if(transport)require(graph==*transport,"reconstructed transport does not match the signed decision");
+            result["transport"]=move(graph);
+        }
+        return result;
+    };
+    if(placement.contains("service_leg")){
+        auto parent=placement;
+        auto key=parent.at("service_leg");
+        parent.erase("service_leg");parent.erase("services");parent.erase("service_release");
+        ChannelWork decision;
+        require(parent.contains("chains")&&!parent.contains("forks")&&!parent.contains("route_leg")&&
+                key.is_number_integer()&&key>=0&&key<=INT_MAX,"invalid service route parent");
+        optional<Trial> chosen;
+        auto select=[&](const Problem& q,Trial& t,int id){
+            if(id<0)return services::hints(q,t);
+            if(key==id&&joint==!decision.active.jobs.empty()&&
+               (!joint||placement.at("service_release")==releaseProof(decision)))chosen=move(t);
+            return ChannelQuote{};
+        };
+        return replayFit(p,parent,pinned?&*pinned:nullptr,[&](const Problem& q,Trial&){
+            require(bool(chosen),"missing service route");
+            return emit(q,*chosen);
+        },select,&decision);
+    }
+    if(placement.contains("services")||placement.contains("pipe_forest")){
+        auto parent=placement;
+        parent.erase("services");
+        parent.erase("pipe_forest");
+        if(parent.contains("paired_rows")){
+            auto t=replayPaired(p,parent);
+            return emit(p,t);
+        }
+        require(parent.contains("chains"),"missing routed service parent");
+        return replayFit(p,parent,pinned?&*pinned:nullptr,emit);
+    }
+    if(placement.contains("paired_rows")){
+        auto t=replayPaired(p,placement);
+        return emit(p,t);
+    }
+    if(placement.contains("chains"))return replayFit(p,placement,pinned?&*pinned:nullptr,emit);
     require(!p.inventory,"stock delivery needs a bounded site");
     Draft d;
     d.aspect=placement.at("aspect");d.gap=placement.at("gap");
@@ -55,11 +121,17 @@ J replay(const Problem& p,const J& placement){
     }
     require(covered.size()==p.owner.size()&&decisions(d,variant)==placement,"incomplete placement");
     auto trial=evaluate(p,d,variant,0);
-    return {{"metrics",check(p,trial)},{"layout",materialize(p,trial.s,trial.wires)}};
+    return emit(p,trial);
 }
 struct SearchProfile {
-    Duration search{},paired{},replay{};
+    Duration search{},paired{},replay{},facilities{};
+    int serviceWorkers=0;
+    J serviceWork=J::object(),replayWork=J::object();
+    int workers=0,replayWorkers=0;
     J pairedWork=J::object();
+    long long heatCells=0,powerCells=0,serviceBids=0,serviceVariants=0,independent=0;
+    ChannelWork facilityWork;
+    heating::FacilityWork refit;
 };
 struct Plant {
     J selection;
@@ -68,6 +140,7 @@ struct Plant {
 J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,int limit,SearchProfile& elapsed,
            vector<FitWorkspace>& cache,J trace,J& selected,stop_token stop){
     vector<Solution> done;
+    Team team(cfg.workers);
     int jobs=int(cache.size()),count=int(plants.size());
     auto owner=[&](int i){return cache[i].plant;};
     // Split an island's finite passes among the plants assigned to it.
@@ -90,7 +163,7 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             int remaining=pairQuota-allocation.paired;
             int windows=min(count-i,remaining/cfg.samples);
             budget.passes=(remaining+windows-1)/windows;
-            pairedCandidates(plants[i].problem,budget,limit,paired[i],elapsed.pairedWork,stop);
+            pairedCandidates(plants[i].problem,budget,limit,paired[i],elapsed.pairedWork,stop,cache.front().observer);
             allocation.paired+=trials(paired[i]);
         }
         for(int i=0;i<cfg.islands;++i)
@@ -174,13 +247,17 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             budget.passes=passes[i];
             auto& b=batch[id];
             Timer total(&cache[i].worker);
+            ParallelWork::Scope nested(cache[i].inner,team);
+            BeaconWork::Scope measure(cache[i].beaconTime);
 #ifdef FCC_CUDA
             // An island can switch workers only after this batch closes.
             cache[i].cuda=&gpu;
 #endif
             auto before=cache[i].channels.work.expanded;
+            auto charged=cache[i].channels.work.logical();
             if(budget.passes)b=fitBatch(plants[owner(i)].problem,budget,limit,island,gen,cache[i]);
             b.expanded=cache[i].channels.work.expanded-before;
+            b.logical=cache[i].channels.work.logical()-charged;
 #ifdef FCC_CUDA
             cache[i].cuda=nullptr;
 #endif
@@ -191,6 +268,154 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         gpu.close();
 #endif
     };
+    // Freeze every search decision (including adaptive stopping) before
+    // considering any edits. No service proposal can displace a trial.
+    auto refitServices=[&](){
+        Finalists pool;
+        struct Source {Batch* batch;size_t index;int plant;};
+        vector<Source> sources;
+        auto include=[&](Batch& b,int plant){
+            for(size_t i=0;i<b.closed.size();++i){
+                pool.add(cfg,b.closed[i],sources.size());
+                sources.push_back({&b,i,plant});
+            }
+        };
+        for(int gen=0;gen<=cfg.rounds;++gen)
+            for(int i=0;i<jobs;++i)include(batch[gen*jobs+i],owner(i));
+        for(int i=0;i<count;++i)include(paired[i],i);
+        if(pool.options.empty())return;
+        auto frontier=fcc::economy::select(pool.options).frontier;
+        struct Bid {
+            optional<Solution> replacement;
+            vector<Solution> extra;
+            heating::FacilityWork refit;
+            ChannelWork routes;
+            ParallelWork counters;
+            long long heat=0,power=0,bids=0;
+            exception_ptr error;
+        };
+        vector<Bid> bids(frontier.size());
+        auto evaluateBid=[&](size_t k){
+            auto& out=bids[k];
+            ParallelWork::Scope nested(out.counters,team);
+            fcc::checkStop(stop);
+            auto [b,id,plant]=sources[pool.ids[frontier[k]]];
+            auto parent=b->closed[id];
+            auto& p=plants[plant].problem;
+            bool grid=p.heat||parent.metrics.at("power").at("poles")>=2;
+            if(!grid&&p.hw.pipe.empty())return;
+            vector<Solution> proposals;
+            auto offer=[&](const Problem& installed,Trial& t)->J{
+                auto pipes=[&](const Trial& base){
+                    if(!cfg.feedback||!parent.placement.contains("chains"))return;
+                    manifolds::negotiate(installed,base,[&](Trial& next,const J& forest){
+                        fcc::checkStop(stop);
+                        if(next.value.bodyArea>limit)return;
+                        auto metrics=parent.metrics;
+                        metrics.update(check(installed,next));
+                        if(cfg.preference(metrics)!=cfg.preference(parent.metrics))return;
+                        metrics["local_variant"]="pipe_forest";
+                        auto row=parent.placement;
+                        row["pipe_forest"]=forest;
+                        proposals.push_back({next.value,move(metrics),move(row)});
+                    });
+                };
+                if(!grid){pipes(t);return nullptr;}
+                services::Site site(installed,t);
+                auto improved=services::improve(site,out.refit);
+                if(!improved){pipes(t);return nullptr;}
+                auto& trial=improved->trial;
+                auto metrics=parent.metrics;
+                metrics.update(check(installed,trial));
+                if(cfg.preference(metrics)!=cfg.preference(parent.metrics)||
+                   cfg.shapeLoss(metrics)>cfg.shapeLoss(parent.metrics)){pipes(t);return nullptr;}
+                metrics["local_variant"]="services";
+                auto row=parent.placement;
+                row["services"]=improved->edit.write();
+                // Reuse the parent's tie position for its strictly improved
+                // installation when the catalog has no construction prices.
+                // Keep the original independently eligible and replayable.
+                parent=Solution{move(trial.value),move(metrics),move(row)};
+                out.replacement=parent;
+                pipes(trial);
+                return nullptr;
+            };
+            // Do not modify the placement being read by replayFit.
+            auto decisions=parent.placement;
+            ChannelWork replayWork;
+            replayWork.stop=stop;
+            auto bid=[&](const Problem& installed,Trial& t,int leg){
+                fcc::checkStop(stop);
+                if(leg<0)return services::hints(installed,t,&out.heat,&out.power);
+                ++out.bids;
+                auto row=decisions;
+                row["service_leg"]=leg;
+                services::Site site(installed,t);
+                bool joint=!replayWork.active.jobs.empty();
+                if(joint)row["service_release"]=releaseProof(replayWork);
+                auto retain=[&](Trial& result){
+                    if(result.value.bodyArea>limit)return;
+                    auto metrics=parent.metrics;
+                    metrics.update(check(installed,result));
+                    if(cfg.preference(metrics)!=cfg.preference(parent.metrics))return;
+                    metrics["local_variant"]=joint?"service_joint":"service_route";
+                    proposals.push_back({result.value,move(metrics),row});
+                };
+                // A rebuild with fewer inlets may buy more hardware. Keep
+                // the raw installation independently in the economic pool.
+                if(joint)retain(t);
+                if(auto improved=services::improve(site,out.refit,joint)){
+                    row["services"]=improved->edit.write();
+                    retain(improved->trial);
+                }else if(!joint)retain(t);
+                return ChannelQuote{};
+            };
+            try{
+                if(decisions.contains("paired_rows")){
+                    auto t=replayPaired(p,decisions);
+                    offer(p,t);
+                }else if(decisions.contains("chains")){
+                    bool probe=cfg.feedback&&!decisions.contains("forks")&&!decisions.contains("route_leg");
+                    replayFit(p,decisions,nullptr,offer,probe?FacilityBid(bid):FacilityBid{},&replayWork);
+                    out.routes=move(replayWork);
+                    out.extra=move(proposals);
+                }
+            }catch(const Blocked&){
+                // Infeasibility of the optional edit leaves the parent intact.
+            }
+        };
+        // No worker may append to a parent's vector while another is reading
+        // it. Preserve the original tie position and proposal order.
+        atomic_size_t cursor{0};
+        elapsed.serviceWorkers=team.lanes(int(frontier.size()),[&](int,int){
+            for(;;){
+                auto k=cursor.fetch_add(1,memory_order_relaxed);
+                if(k>=bids.size())return;
+                try{evaluateBid(k);}catch(...){bids[k].error=current_exception();}
+            }
+        });
+        for(size_t k=0;k<bids.size();++k){
+            auto& out=bids[k];
+            if(out.error)rethrow_exception(out.error);
+            auto& source=sources[pool.ids[frontier[k]]];
+            auto& closed=source.batch->closed;
+            if(out.replacement){
+                swap(closed[source.index],*out.replacement);
+                closed.push_back(move(*out.replacement));
+            }
+            elapsed.serviceVariants+=out.extra.size();
+            for(auto& extra:out.extra)closed.push_back(move(extra));
+            out.counters.add(elapsed.serviceWork);
+            elapsed.refit.merge(out.refit);
+            elapsed.heatCells+=out.heat;elapsed.powerCells+=out.power;elapsed.serviceBids+=out.bids;
+            auto& exchange=elapsed.facilityWork;
+            auto& r=out.routes;
+            exchange.searches+=r.serviceSearches;exchange.expanded+=r.serviceExpanded;
+            exchange.labels+=r.labels;exchange.merges+=r.merges;exchange.subsetChecks+=r.subsetChecks;
+            exchange.unfinished+=r.unfinished;exchange.groups+=r.groups;exchange.extensions+=r.extensions;
+            exchange.jointSearches+=r.jointSearches;exchange.jointExpanded+=r.jointExpanded;
+        }
+    };
     bool screened=false;
     for(int gen=0;jobs&&gen<=cfg.rounds;++gen){
         for(int i=0;i<cfg.islands;++i)scheduleIsland(i,gen);
@@ -200,30 +425,53 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         if(cfg.feedback&&!screened)for(int id:ready){
             int i=id%jobs;
             auto& p=plants[owner(i)].problem;
-            if(passes[i]<=cfg.samples||(!p.stochastic&&p.perish.empty()))continue;
+            if(passes[i]<=cfg.samples||(!p.stochastic&&p.perish.empty()&&!p.competingItems))continue;
             probe=i;
-            cache[i].simulate=[&,i](const J& layout)->J{
+            cache[i].simulate=[&,i](const Problem& problem,const Trial& t,const J& metrics)->J{
+                // A geometric repair only needs the critical material. Use
+                // the already computed forecast, never a second full window.
+                if(!problem.stochastic&&problem.perish.empty())
+                    return metrics.at("topology").value("timing",J{});
+                auto layout=materialize(problem,t.s,t.wires);
                 if(!fcc::assessment::needsSimulation(production,layout))return {};
                 auto& plant=plants[owner(i)];
                 auto ir=production;
                 if(!ir.value("fixed_machines",true))restoreMachines(ir,plant.problem.hw,plant.selection);
                 if(layout.contains("freshness"))fcc::assessment::applyResearchFlows(ir,layout);
-                return fcc::assessment::simulate(ir,layout,fcc::assessment::measuredRoutes(ir,layout),stop);
+                auto routes=fcc::assessment::measuredRoutes(ir,layout);
+                auto observation=fcc::assessment::simulate(ir,layout,routes,stop,cfg.eventLimit?cfg.eventLimit:-1);
+                observation["model_key"]=fcc::assessment::observationKey(ir,layout,routes);
+                return observation;
             };
             break;
         }
         auto start=Clock::now();
-        vector<future<void>> threads;
-        for(int k=1;k<min(jobs,cfg.workers);k++)threads.push_back(async(launch::async,work));
-        work();
-        for(auto& worker:threads)worker.get();
+        const int active=int(ranges::count_if(passes,[](int n){return n>0;}));
+        int workers=min(cfg.workers,max(1,active));
+        elapsed.workers=max(elapsed.workers,workers);
+        team.lanes(workers,[&](int,int){work();});
         if(probe>=0){
             screened=!cache[probe].simulate;
             cache[probe].simulate={};
         }
         allocation.observe(gen,batch,paired,cache,Clock::now()-start);
     }
+    allocation.previous=nullptr;
+    {
+        Timer refit(&elapsed.facilities);
+        refitServices();
+    }
+    // Do not let extra independent quotations steer sampling, early
+    // stopping or which original parent receives facility refinement.
+    for(auto& b:batch){
+        elapsed.independent+=b.independent.size();
+        for(auto& v:b.independent)b.closed.push_back(move(v));
+    }
     parallel.stop();
+    // Preserve the selection among fully sampled branches. Only when
+    // none closed do we rank reviewed layouts from open windows.
+    auto complete=[](const Batch& b){return !b.closed.empty();};
+    bool usePartial=!ranges::any_of(batch,complete)&&!ranges::any_of(paired,complete);
     // Deterministic archive order is independent of worker completion time.
     vector<int> owners;
     set<size_t> layouts;
@@ -243,6 +491,12 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
             e.update(selection);
             trace.push_back(move(e));
         }
+        if(usePartial)b.closed=move(b.partial);
+        else for(auto& v:b.partial)if(v.metrics.contains("return_model")){
+            auto& skipped=v.metrics;
+            skipped["phase"]="partial_sample";skipped.update(selection);
+            trace.push_back(move(skipped));
+        }
         for(auto& r:b.closed){
             variants+=r.metrics.contains("local_variant");
             r.placement.update(selection);
@@ -254,7 +508,8 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         for(int i=0;i<jobs;i++)collect(batch[gen*jobs+i],owner(i));
     for(int i=0;i<count;++i){
         int before=attempts;
-        pairedValid+=int(ranges::count_if(paired[i].closed,[](auto& r){return !r.metrics.contains("local_variant");}));
+        auto& group=usePartial?paired[i].partial:paired[i].closed;
+        pairedValid+=int(ranges::count_if(group,[](auto& r){return !r.metrics.contains("local_variant");}));
         collect(paired[i],i);
         pairedAttempts+=attempts-before;
     }
@@ -285,30 +540,68 @@ J optimize(const J& production,const vector<Plant>& plants,const Settings& cfg,i
         auto choice=fcc::economy::select(pool.options);
         auto winner=pool.ids[choice.winner];
         selected=plants[owners[winner]].selection;
+        // Close the last round on the same priced frontier as delivery.
+        // Preserve the actual pre-exchange observation for budget audits.
+        if(!allocation.rounds.empty()&&(elapsed.independent||elapsed.serviceVariants||
+            ranges::any_of(archive,[](auto& row){return row.at("placement").contains("services");}))){
+            auto& last=allocation.rounds.back();
+            for(auto key:{"best_area","best_bill","best_variable_us"})
+                if(last.contains(key))last["before_services"][key]=last.at(key);
+            auto& value=done[winner].value;
+            last["best_area"]=value.bodyArea;
+            last["best_bill"]=value.bill;
+            last["best_variable_us"]=value.effort.unknown.empty()&&value.effort.us?J(value.effort.us):J(nullptr);
+        }
         if(cfg.aspect)shape["band"]=archive.at(winner).at("shape_band");
-        for(auto index:choice.frontier){
-            auto id=pool.ids[index];
-            auto& r=done[id];
-            auto& placement=r.placement;
-            auto row=archive.at(id);
-            Timer replayTime(&elapsed.replay);
-            auto decisions=placement;
-            decisions.erase("equipment");
-            decisions.erase("line_counts");
-            decisions.erase("buffer");
-            auto rebuilt=replay(plants[owners[id]].problem,decisions);
-            require(rebuilt["metrics"]["area"]==r.value.area&&rebuilt["metrics"]["body_area"]==r.value.bodyArea&&
-                    rebuilt["metrics"]["bill"]==r.value.bill&&rebuilt["metrics"]["variable_us"]==r.value.effort.us&&
-                    rebuilt["metrics"]["unpriced_key"]==r.value.effort.unknown&&
-                    rebuilt["metrics"]["purchases"]==r.value.effort.purchases&&
-                    rebuilt["metrics"]["sizing"]==row.at("sizing"),"replay mismatch");
-            row["layout"]=move(rebuilt["layout"]);front.push_back(move(row));
+        // Selection is closed. Each replay reads an immutable decision and
+        // owns its board. Completion order never chooses a winner or error.
+        Timer replayTime(&elapsed.replay);
+        const auto& frozen=as_const(archive);
+        const size_t n=choice.frontier.size();
+        vector<J> rows(n);
+        vector<exception_ptr> errors(n);
+        atomic_size_t next{0};
+        auto rebuild=[&,lang=fcc::language](){
+            fcc::LanguageScope locale(lang);
+            for(;;){
+                size_t j=next.fetch_add(1,memory_order_relaxed);
+                if(j>=n)return;
+                try{
+                    fcc::checkStop(stop);
+                    auto id=pool.ids[choice.frontier[j]];
+                    const auto& r=done[id];
+                    auto row=frozen.at(id);
+                    auto decisions=r.placement;
+                    decisions.erase("equipment");
+                    decisions.erase("line_counts");
+                    decisions.erase("buffer");
+                    auto rebuilt=replay(plants[owners[id]].problem,decisions);
+                    require(rebuilt["metrics"]["area"]==r.value.area&&rebuilt["metrics"]["body_area"]==r.value.bodyArea&&
+                            rebuilt["metrics"]["bill"]==r.value.bill&&rebuilt["metrics"]["variable_us"]==r.value.effort.us&&
+                            rebuilt["metrics"]["unpriced_key"]==r.value.effort.unknown&&
+                            rebuilt["metrics"]["purchases"]==r.value.effort.purchases&&
+                            rebuilt["metrics"]["sizing"]==row.at("sizing"),"replay mismatch");
+                    row["layout"]=move(rebuilt["layout"]);
+                    rows[j]=move(row);
+                }catch(...){errors[j]=current_exception();}
+            }
+        };
+        elapsed.replayWorkers=min(cfg.workers,int(n));
+        vector<ParallelWork> observations(elapsed.replayWorkers);
+        team.lanes(elapsed.replayWorkers,[&](int lane,int){
+            ParallelWork::Scope nested(observations[lane],team);
+            rebuild();
+        });
+        for(auto& sample:observations)sample.add(elapsed.replayWork);
+        for(size_t j=0;j<n;++j){
+            if(errors[j])rethrow_exception(errors[j]);
+            front.push_back(move(rows[j]));
         }
     }
     return {{"trace",move(trace)},{"archive",move(archive)},{"frontier",move(front)},{"shape",move(shape)},{"allocation",allocation.report()},
             {"attempts",attempts},{"feasible_seen",reviewed},{"unique_layouts",layouts.size()},
             {"paired_attempts",pairedAttempts},{"paired_valid",pairedValid},
-            {"branches",{{"sampled",sampled},{"incomplete",incomplete},{"scanned",scanned},{"budget_limited",limited}}},
+            {"branches",{{"sampled",sampled},{"partial_delivery",usePartial&&!done.empty()},{"incomplete",incomplete},{"scanned",scanned},{"budget_limited",limited}}},
             {"partitions",partitions.size()},{"valid",done.size()-variants},{"local_variants",variants},{"structures",structures.size()}};
 }
 // Count trial failures once. Reviewed layouts may also miss the sample
@@ -344,13 +637,23 @@ J searchDiagnostics(const J& report){
     int extended=0,stalled=0,limited=0,roundLimited=0,fixed=0,branches=0,congested=0;
     map<string,int> scopes;
     int regions=0,largest=0,orderLimited=0,areaParents=0;
+    int jointLayouts=0,jointBranches=0,jointGroups=0,jointReviewed=0,jointRevisits=0;
     int footprintSplits=0,gapClosures=0;
     int stationTrials=0,externalTrials=0,internalTrials=0,combinedTrials=0,resumed=0;
-    int learned=0,reused=0,backtracks=0,pageLimited=0;
+    int learned=0,reused=0,backtracks=0,pageLimited=0,channelCuts=0;
     long long stationProposals=0,jointProposals=0;
+    int corridorStarts=0,trunkWalks=0,stationExchanges=0,earlyPipes=0;
+    J capacityCuts=J::object();
+    J cycleTrials=J::array();
     for(auto& e:report.at("trace")){
         pageLimited+=e.value("order_page_limited",false);
         if(!e.contains("request")||e.at("phase")=="validated")continue;
+        if(e.contains("cycle_region")){
+            auto proposal=e.at("cycle_region");
+            for(auto k:{"island","generation","version","phase","reviewed","error","net"})
+                if(e.contains(k))proposal[k]=e.at(k);
+            cycleTrials.push_back(move(proposal));
+        }
         footprintSplits+=e.at("request")=="split by footprint";
         gapClosures+=e.at("request")=="close interior gap";
         if(e.contains("proof_scope"))++scopes[e.at("proof_scope").get<string>()];
@@ -360,7 +663,26 @@ J searchDiagnostics(const J& report){
         reused+=e.value("reused_conflict",false);
         backtracks+=e.value("conflict_backtrack",false);
         stationProposals+=e.value("station_proposals",0LL);
+        corridorStarts+=e.value("corridor_links",0)>0;
+        trunkWalks+=e.value("trunk_walks",0);
+        stationExchanges+=e.value("station_exchanges",0);
+        earlyPipes+=e.contains("early_pipe_layout");
+        if(e.contains("capacity_cut")){
+            auto& cut=e.at("capacity_cut");
+            auto& worst=capacityCuts[cut.at("material").get<string>()];
+            if(worst.is_null()||cut.at("excess")>worst.at("excess")){
+                worst=cut;
+                for(auto key:{"island","generation","version"})if(e.contains(key))worst[key]=e.at(key);
+            }
+        }
         if(e.contains("joint_proposals"))jointProposals+=e.at("joint_proposals").size();
+        if(e.contains("joint_layout")){
+            ++jointLayouts;
+            jointRevisits+=e.at("joint_layout").value("revisit",false);
+            jointBranches+=!e.at("joint_layout").at("branches").empty();
+            jointGroups+=!e.at("joint_layout").at("groups").empty();
+            jointReviewed+=e.value("reviewed",false);
+        }
         if(e.contains("station_choice")){
             ++stationTrials;
             if(e.at("station_choice").contains("groups"))++internalTrials;
@@ -385,17 +707,16 @@ J searchDiagnostics(const J& report){
         limited+=e.value("routing_work_limited",false);
         roundLimited+=e.value("routing_round_limited",false);
         fixed+=e.value("routing_fixed_conflict",false);
+        channelCuts+=e.contains("channel_cut");
         if(e.at("request")=="route supply tree"&&e.value("takeoffs",0)>1){
             ++branches;
             congested+=e.value("error","")=="routing congestion";
         }
         if(e.contains("error"))++rejected[reason(e)];
     }
-    int samples=report.at("feasible_seen").get<int>()-report.at("valid").get<int>();
     auto& archive=report.at("archive");
     int eligible=int(ranges::count_if(archive,[](auto& row){return row.value("eligible",false);}));
     int preference=int(archive.size())-eligible,rank=eligible-int(report.at("frontier").size());
-    if(samples>0)rejected[tr("分支样本不足","Insufficient samples")]=samples;
     if(preference>0)rejected[tr("偏好排序","Preference ranking")]=preference;
     if(rank>0)rejected[tr("未进入候选前沿","Outside final frontier")]=rank;
     J reasons=J::array();
@@ -405,15 +726,22 @@ J searchDiagnostics(const J& report){
         inlets.push_back({{"inputs",move(plan.inputs)},{"attempts",plan.attempts},
                           {"passed",plan.passed},{"failures",plan.failures}});
     return {{"extended",extended},{"stalled",stalled},{"routing_work_limited",limited},
+            {"cycle_trials",move(cycleTrials)},
+            {"corridor_starts",corridorStarts},{"trunk_walks",trunkWalks},
+            {"station_exchanges",stationExchanges},{"early_pipe_layouts",earlyPipes},
+            {"peak_cuts",move(capacityCuts)},
             {"proof_scopes",move(scopes)},{"order_search_limited",orderLimited},
             {"station_proposals",stationProposals},{"station_trials",stationTrials},{"external_trials",externalTrials},
             {"internal_trials",internalTrials},{"joint_station_trials",combinedTrials},{"resumed_station_trials",resumed},
             {"learned_conflicts",learned},{"reused_conflicts",reused},
             {"conflict_backtracks",backtracks},{"order_page_limited",pageLimited},
             {"joint_proposals",jointProposals},
+            {"joint_layouts",jointLayouts},{"joint_branches",jointBranches},{"joint_groups",jointGroups},
+            {"joint_reviewed",jointReviewed},{"joint_revisits",jointRevisits},
             {"joint_moves",regions},{"largest_region",largest},{"area_parents",areaParents},
             {"footprint_splits",footprintSplits},{"interior_compactions",gapClosures},
-            {"routing_round_limited",roundLimited},{"routing_fixed_conflicts",fixed},{"bus_attempts",branches},
+            {"routing_round_limited",roundLimited},{"routing_fixed_conflicts",fixed},{"channel_capacity_cuts",channelCuts},
+            {"bus_attempts",branches},
             {"bus_congested",congested},{"rejections",move(reasons)},{"inlet_plans",move(inlets)}};
 }
 J search(const J& production,const Hardware& hardware,Guidance guide,bool compare,
@@ -421,6 +749,8 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     Settings cfg{config.at("seed"),config.at("islands"),config.at("rounds"),config.at("samples"),
                  config.at("workers"),config.at("passes"),config.at("feedback")};
     cfg.budget=config.value("budget",0);
+    cfg.reserveTrials=config.value("reserve_trials",0);
+    cfg.eventLimit=config.value("event_limit",0);
     cfg.staticRanking=!config.value("external_review",false)&&!production.contains("risk_horizon");
     auto shape=config.value("shape",string("auto"));
     cfg.aspect=targetAspect(shape);
@@ -429,6 +759,12 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     require(cfg.islands>0&&cfg.islands<=64&&cfg.rounds>=0&&cfg.rounds<=32&&cfg.workers>0,
             "invalid search dimensions");
     require(cfg.passes>0&&cfg.passes<=512&&cfg.samples>=2&&cfg.samples<=32,"invalid sample budget");
+    if(observer.progress&&observer.progress->searching){
+        const auto& modules=production.at("modules");
+        fcc::SearchInfo info{Allocation(cfg).budget()+cfg.reserveTrials,cfg.workers,int(modules.size()),0,production.value("fixed_machines",true)};
+        for(auto& m:modules)info.machines+=m.at("count").get<int>();
+        observer.progress->searching(info);
+    }
     vector<Plant> plants;
     J trace=J::array();
     int least=INT_MAX,examined=0;
@@ -611,20 +947,56 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     report["shape"]["target"]=cfg.aspect;
     if(profile){
         J total=move(elapsed.pairedWork);
+        for(auto& row:report.at("trace"))if(row.contains("request")&&
+            (row.at("request")=="partition return inventory"||row.at("request")=="joint return layout"||row.at("request")=="joint facility placement")){
+            auto& entry=total["coupled_trials"][row.at("request").get<string>()];
+            if(entry.is_null())entry=J::object();
+            entry["attempts"]=entry.value("attempts",0)+1;
+            if(row.contains("return_move")){
+                auto& move=entry["moves"][row.at("return_move").get<string>()];
+                if(move.is_null())move=J::object();
+                move["attempts"]=move.value("attempts",0)+1;
+                if(row.value("reviewed",false))move["reviewed"]=move.value("reviewed",0)+1;
+                else move["last_block"]=row.value("error","unresolved");
+            }
+            if(row.contains("stock_signals")){
+                auto& signal=row.at("stock_signals");
+                entry["signals"]=signal;
+                for(auto key:{"retries","swapped","readers"})
+                    entry[key]=entry.value(key,0)+signal.value(key,0);
+                if(signal.value("joint",false))entry["joint"]=entry.value("joint",0)+1;
+            }
+            if(row.value("reviewed",false))entry["reviewed"]=entry.value("reviewed",0)+1;
+            else entry["last_block"]=row.value("error","unresolved");
+        }
         total["paired_routes"]=total.value("routes",0LL);
         total["paired_route_expansions"]=total.value("route_expansions",0LL);
         for(auto& w:cache)w.accumulateInto(total);
+        total["service_exchange"]={{"wall_us",micros(elapsed.facilities)},{"heat_cells",elapsed.heatCells},{"power_cells",elapsed.powerCells},
+            {"routes",elapsed.facilityWork.searches},{"expansions",elapsed.facilityWork.expanded},
+            {"release_merges",elapsed.facilityWork.merges},{"subset_checks",elapsed.facilityWork.subsetChecks},
+            {"release_labels",elapsed.facilityWork.labels},{"unfinished",elapsed.facilityWork.unfinished},
+            {"groups",elapsed.facilityWork.groups},{"extensions",elapsed.facilityWork.extensions},
+            {"joint_routes",elapsed.facilityWork.jointSearches},{"joint_expansions",elapsed.facilityWork.jointExpanded},
+            {"bids",elapsed.serviceBids},{"variants",elapsed.serviceVariants},{"independent",elapsed.independent}};
+        total["service_exchange"]["refit"]=elapsed.refit.report();
+        total["service_exchange"]["workers"]=elapsed.serviceWorkers;
+        total["service_exchange"]["parallel"]=move(elapsed.serviceWork);
+        total["replay_parallel"]=move(elapsed.replayWork);
+        total["search_workers"]=elapsed.workers;
+        total["replay_workers"]=elapsed.replayWorkers;
         total["search_wall_us"]=micros(elapsed.search);
         total["equivalent_buffers_skipped"]=equivalentBoxes;
         total["diagnostics"]=searchDiagnostics(report);
         size_t pending=0,incomplete=0,partitions=0,remaps=0,supplies=0,grids=0,proposals=0;
-        size_t openings=0,motions=0,outlets=0,areaParents=0;
+        size_t openings=0,motions=0,outlets=0,areaParents=0,joint=0;
         for(auto& workspace:cache){
             openings+=workspace.unfinished.size();
             areaParents+=workspace.areaRepairs.size();
             auto countPending=[&](const BoundaryQueue& q){
                 pending+=q.orders.size();
                 motions+=q.motions.size();
+                joint+=q.pendingJoint();
                 outlets+=q.outlets.size();
                 supplies+=q.cuts.size();
                 grids+=q.grids.size();
@@ -645,7 +1017,8 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
         total["diagnostics"]["candidate_domains"]={{"mapping_proposals",proposals},
             {"pending_mapping_domains",partitions},{"pending_remaps",remaps},
             {"pending_supply_parents",supplies},{"pending_power_parents",grids},{"pending_sample_parents",openings},
-            {"pending_motion_domains",motions},{"pending_outlet_plans",outlets},{"pending_area_parents",areaParents}};
+            {"pending_motion_domains",motions},{"pending_joint_poses",joint},
+            {"pending_outlet_plans",outlets},{"pending_area_parents",areaParents}};
         total["paired_wall_us"]=micros(elapsed.paired);
         total["replay_wall_us"]=micros(elapsed.replay);
         for(auto key:{"attempts","feasible_seen","unique_layouts","branches","paired_attempts","paired_valid","local_variants","equipment_limited","allocation"})
@@ -655,7 +1028,7 @@ J search(const J& production,const Hardware& hardware,Guidance guide,bool compar
     return report;
 }
 // Each message owns its IR, search state, CUDA workspaces and verification.
-J dispatch(J request,SearchObserver observer){
+J dispatch(J request,SearchObserver observer,fcc::assessment::timing::Observations* observations){
     fcc::LanguageScope locale(fcc::clientLanguage(request.value("locale","")));
     auto& production=request.at("production");
     bool resize=!production.value("fixed_machines",true);
@@ -698,7 +1071,9 @@ J dispatch(J request,SearchObserver observer){
     Problem p(production,hardware,placement.value("buffer",""));
     placement.erase("buffer");
     p.guidance=guide;
-    auto response=replay(p,placement);
+    fcc::assessment::timing::Observations single{observer.progress?observer.progress->stop:stop_token{},{}};
+    auto response=replay(p,placement,observations?observations:&single,request.value("record_transport",false),
+                         request.contains("transport")?&request.at("transport"):nullptr);
     if(resize){
         response["machines"]=move(production.at("modules"));
         response["nets"]=move(production.at("nets"));
@@ -715,9 +1090,9 @@ bool cudaAvailable() noexcept {
 #endif
 }
 
-string runPhysical(string_view request,const Progress* progress){
+string runPhysical(string_view request,const Progress* progress,assessment::timing::Observations* observations){
     try{
-        return physical::dispatch(J::parse(request),{progress}).dump();
+        return physical::dispatch(J::parse(request),{progress},observations).dump();
     }catch(const Cancelled&){throw;}
     catch(const exception& e){
         throw invalid_argument(e.what());

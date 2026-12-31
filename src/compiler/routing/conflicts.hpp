@@ -27,6 +27,8 @@ struct RouteFacts {
     }
 };
 
+ChannelCut channelCut(const ChannelRules& rules,const RouteFacts& facts,const RouteAccess* access=nullptr);
+
 // A learned clause is conditional on physical requests, not job numbers,
 // material names or a count of conflicts. It remains true if obstacles
 // are added. Removing a premise reopens the branch. Scoped to one island.
@@ -48,7 +50,7 @@ struct RouteConflicts {
         return bits;
     }
     bool remember(const ChannelRules& limits,const RouteFacts& f,const Congestion& conflict,bool disconnected){
-        if(conflict.workLimited||conflict.roundLimited)return false;
+        if(conflict.workLimited||conflict.roundLimited||conflict.cut.violated())return false;
         Proof p{{},conflict.forcedResource,{}};
         if(disconnected&&conflict.job>=0){
             p.requests.push_back(f.jobs[conflict.job]);

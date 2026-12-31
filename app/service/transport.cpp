@@ -30,12 +30,11 @@ class Loopback {
     mutex transferLock;
     map<Endpoint,shared_ptr<Transfer>> transfers;
     Jobs& jobs;
-    // Identify the service on an occupied port without starting a session
-    // unless the launcher actually intends to reuse it.
-    static bool ready(int endpoint,bool allowSharing,string& otherBuild){
+    // A launcher probe must never appear as a connected player or create a session.
+    static bool ready(int endpoint,string& otherBuild,string& otherVersion){
         platform::LoopbackSocket probe(700);
         if(!probe.connect(endpoint))return false;
-        J request=allowSharing?J{{"op","hello"},{"mod_version",FCC_BUILD}}:J{{"op","health"}};
+        J request={{"op","health"}};
         auto rid=id(),data=encode(request.dump());
         auto wire=J{{"v",protocol},{"player",1},{"session",""},{"request",rid},{"page",1},{"pages",1},
                     {"size",data.size()},{"checksum",checksum(data)},{"data",data}}.dump();
@@ -54,12 +53,12 @@ class Loopback {
             otherBuild=hello.value("build",hello.value("version",""));
             if(otherBuild.empty()&&hello.contains("diagnostic"))
                 otherBuild=hello.at("diagnostic").value("backend","");
-            if(!allowSharing||hello.value("build","")!=FCC_BUILD)return false;
+            otherVersion=hello.value("version",otherBuild);
+            if(!hello.value("ok",false)||otherBuild.empty()||hello.value("api",0)!=FCC_API)return false;
             const auto& operations=hello.at("operations");
-            for(auto op:{"prepare","compile","status","verify","blueprint"})
-                if(find(operations.begin(),operations.end(),op)==operations.end())return false;
-            return hello.at("ok")==true&&hello.at("page_size")>0&&hello.at("page_size")<=pageSize&&
-                   hello.at("game_port")==probe.port()&&!str(hello.at("session")).empty();
+            return operations.is_array()&&ranges::all_of(gameOperations,[&](auto op){
+                return find(operations.begin(),operations.end(),op)!=operations.end();
+            });
         }catch(const exception&){return false;}
     }
     J accept(const J& packet,int port,J& tag){
@@ -177,11 +176,15 @@ public:
         socket_.emplace(200);
         if(!socket_->bind(port)){
             socket_.reset();
-            string other;
-            if(ready(port,allowSharing,other))return;
-            if(!other.empty()&&other!=FCC_BUILD)throw runtime_error(fcc::tr("端口 ","Port ")+to_string(port)+fcc::tr(" 的后端 "," is used by backend ")+other+
-                fcc::tr(" 与当前程序 " FCC_BUILD " 构建不匹配。请关闭旧后端后重试。",", which differs from the current build " FCC_BUILD ". Close the old backend and try again."));
-            if(other==FCC_BUILD)throw runtime_error(fcc::tr("FactoryCC " FCC_BUILD " 已占用游戏通信端口 ","FactoryCC " FCC_BUILD " already uses game communication port ")+to_string(port));
+            string other,version;
+            const bool compatible=ready(port,other,version);
+            if(allowSharing&&compatible)return;
+            if(!other.empty()){
+                const auto label=version==FCC_VERSION&&other!=FCC_BUILD?other:version;
+                string reason=compatible?tr("已占用游戏通信端口 ","already uses game communication port "):
+                                         tr("接口不兼容，请先关闭该后端。端口 ","has an incompatible API. Stop it first. Port ");
+                throw runtime_error("FactoryCC "+label+" "+reason+to_string(port));
+            }
             throw runtime_error(fcc::tr("游戏通信端口已占用 ","Game communication port already in use: ")+to_string(port));
         }
     }
@@ -237,6 +240,7 @@ void routes(httplib::Server& app,Jobs& jobs,const ServerOptions& opts,string add
     for(auto [url,key,mime]:{tuple{"/","FCC_INDEX_HTML","text/html; charset=utf-8"},
         tuple{"/app.js","FCC_APP_JS","text/javascript; charset=utf-8"},tuple{"/drawing.js","FCC_DRAWING_JS","text/javascript; charset=utf-8"},
         tuple{"/locale.js","FCC_LOCALE_JS","text/javascript; charset=utf-8"},
+        tuple{"/history.js","FCC_HISTORY_JS","text/javascript; charset=utf-8"},
         tuple{"/style.css","FCC_STYLE_CSS","text/css; charset=utf-8"},
         tuple{"/example.json","FCC_EXAMPLE_JSON","application/json"}}){
         auto content=resource(key);
@@ -256,13 +260,68 @@ void routes(httplib::Server& app,Jobs& jobs,const ServerOptions& opts,string add
             res.set_content(J{{"ok",false},{"error",string(e.what())}}.dump(-1,' ',false,J::error_handler_t::replace),"application/json");
         }
     });
-    if(opts.game.empty())app.Post("/exit",[](const Request& req,Response& res){
+    if(opts.game.empty()&&!opts.terminal)app.Post("/exit",[](const Request& req,Response& res){
         if(req.get_header_value("Content-Type")!="application/json"){res.status=415;return;}
         ending=true;res.set_content("{}","application/json");
     });
 }
-int launch(vector<string> args,int servicePort){
+// The terminal owns the HTTP listener separately from the UDP channel. A
+// stopped listener can't be reused, so bind a fresh instance on each start.
+class LocalWeb {
+    Jobs& jobs;
+    const ServerOptions& opts;
+    unique_ptr<httplib::Server> server;
+    jthread thread;
+    exception_ptr error;
+    string address;
+public:
+    LocalWeb(Jobs& api,const ServerOptions& options):jobs(api),opts(options){}
+    ~LocalWeb(){stop();}
+    bool running()const{return server&&server->is_running();}
+    void stop(){
+        if(server)server->stop();
+        if(thread.joinable())thread.join();
+        server.reset();
+    }
+    void check(){
+        if(!running()){
+            stop();
+            if(error)rethrow_exception(exchange(error,nullptr));
+            throw runtime_error(tr("无法启动本机网页","Local web server could not start"));
+        }
+    }
+    void start(int port){
+        if(running())return;
+        stop();
+        error={};
+        address="127.0.0.1:"+to_string(port);
+        auto next=make_unique<httplib::Server>();
+        routes(*next,jobs,opts,address);
+        ensure(next->bind_to_port("127.0.0.1",port),string(tr("网页端口不可用 ","Web port unavailable "))+address);
+        server=move(next);
+        thread=jthread([this,lang=language]{
+            LanguageScope locale(lang);
+            try{
+                if(!server->listen_after_bind())
+                    throw runtime_error(tr("本机网页监听失败","Web listener failed"));
+            }catch(...){error=current_exception();server->decommission();}
+            if(!opts.terminal)requestShutdown();
+        });
+        server->wait_until_ready();
+        check();
+    }
+    void open(int port,const string& route,bool show){
+        start(port);
+        if(show)openBrowser("http://"+address+"/"+route);
+    }
+    void finish(){
+        stop();
+        if(error)rethrow_exception(exchange(error,nullptr));
+    }
+};
+void configureGame(vector<string>& args,int servicePort){
     bool configured=false;
+    int gamePort=ServerOptions::gamePort;
     constexpr string_view udpFlag="--enable-lua-udp";
     for(size_t i=0;i<args.size();++i){
         if(i&&(args[i]==udpFlag||args[i].starts_with("--enable-lua-udp="))){
@@ -271,39 +330,30 @@ int launch(vector<string> args,int servicePort){
             bool attached=args[i]!=udpFlag;
             ensure(attached||i+1<args.size(),fcc::tr("缺少游戏 UDP 端口","Missing game UDP port"));
             auto token=attached?args[i].substr(udpFlag.size()+1):args[i+1];
-            ensure(!token.empty()&&token.find_first_not_of("0123456789")==string::npos,fcc::tr("游戏端口无效","Invalid game port"));
-            int port=0;
-            for(auto digit:token){
-                port=port*10+(digit-'0');
-                ensure(port<=65535,fcc::tr("游戏端口无效","Invalid game port"));
-            }
-            ensure(port>0&&port!=servicePort,fcc::tr("游戏端口无效或冲突","Invalid or conflicting game port"));
+            gamePort=portNumber(token);
         }
     }
+    ensure(gamePort!=servicePort,localizedFormat("游戏和后端的 UDP 端口都是 {}。请为 --enable-lua-udp 选择其他端口。",
+        "Factorio and the backend both use UDP {}. Choose a different port for --enable-lua-udp.",gamePort));
     if(!configured){
-        ensure(servicePort!=ServerOptions::gamePort,fcc::tr("游戏默认端口与服务端口冲突","The default game port conflicts with the service port"));
         args.emplace_back(udpFlag);
-        args.emplace_back(to_string(ServerOptions::gamePort));
+        args.emplace_back(to_string(gamePort));
     }
-    return launchGame(args);
 }
 }
 
 void requestShutdown() noexcept {ending=true;}
 
 int serve(Jobs& jobs,const ServerOptions& opts){
+    auto game=opts.game;
+    if(!game.empty())configureGame(game,opts.udpPort);
     platform::Network network;
     Loopback channel(jobs,opts.udpPort,!opts.game.empty());
-    if(!opts.game.empty()&&!channel.ownsPort())return launch(opts.game,opts.udpPort);
-    httplib::Server server;
-    string address="127.0.0.1:"+to_string(opts.httpPort);
-    if(opts.httpPort){
-        routes(server,jobs,opts,address);
-        ensure(server.bind_to_port("127.0.0.1",opts.httpPort),fcc::tr("网页端口已占用 ","Web port already in use: ")+address);
-    }
-    if(opts.game.empty())watchForShutdown();
-    exception_ptr udpError,httpError;
-    jthread udp,http;
+    if(!game.empty()&&!channel.ownsPort())return runProcess(game);
+    LocalWeb web(jobs,opts);
+    if(opts.game.empty()&&!opts.pixel)watchForShutdown();
+    exception_ptr udpError;
+    jthread udp;
     if(opts.udpPort)udp=jthread([&](stop_token stop){
         try{channel.run(stop);}
         catch(...){udpError=current_exception();requestShutdown();}
@@ -313,33 +363,27 @@ int serve(Jobs& jobs,const ServerOptions& opts){
     auto close=[&]{
         jobs.stop();
         udp.request_stop();
-        server.stop();
+        web.stop();
         if(udp.joinable())udp.join();
-        if(http.joinable())http.join();
     };
     int rc=0;
     try{
-        if(opts.httpPort){
-            http=jthread([&]{
-                try{
-                    if(!server.listen_after_bind()&&!ending)
-                        throw runtime_error(tr("网页服务启动或运行失败","Web service failed to listen"));
-                }catch(...){
-                    httpError=current_exception();
-                    server.decommission();
-                }
-                requestShutdown();
-            });
-            server.wait_until_ready();
-            if(!ending&&!opts.quiet)openBrowser("http://"+address+"/");
+        if(opts.terminal){
+            runTerminal(jobs,opts,{[&]{return web.running();},
+                [&](int port,const string& route,bool show){web.open(port,route,show);},
+                [&]{web.stop();}},ending);
+        }else{
+            if(opts.httpPort){
+                web.open(opts.httpPort,"",!opts.quiet&&opts.settings.openBrowser);
+            }
+            if(!ending)readyBanner(opts);
+            if(!game.empty())rc=runProcess(game);
+            else while(!ending&&!jobs.idleExpired())this_thread::sleep_for(chrono::milliseconds(80));
         }
-        if(!ending)readyBanner(opts);
-        if(!opts.game.empty())rc=launch(opts.game,opts.udpPort);
-        else while(!ending)this_thread::sleep_for(chrono::milliseconds(80));
     }catch(...){close();throw;}
     close();
     if(udpError)rethrow_exception(udpError);
-    if(httpError)rethrow_exception(httpError);
+    web.finish();
     return rc;
 }
 }

@@ -1,18 +1,8 @@
 #pragma once
 #include "routing/routing.hpp"
 #include "routing/inventory.hpp"
+#include "routing/signal_domain.hpp"
 namespace physical {
-
-// Stock normally uses green. Red can also carry return counts or a
-// separate tank reading. Relays share wires only for distinct signals.
-struct ReservePin {
-    Point center2;
-    double reach;
-    bool reaches(const ReservePin& b)const{
-        Point d=center2-b.center2;
-        return hypot(double(d.x),double(d.y))<=2*min(reach,b.reach)+eps;
-    }
-};
 
 // A single threshold goes straight to the machine. Combined predicates
 // consume the same readings at the decider's input, never at its output.
@@ -21,7 +11,7 @@ inline int reserveTarget(const FactoryState& s,int id){
     return gate<0?id+1:int(s.machines.size())+1+gate;
 }
 
-inline map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const map<string,Inventory>& stores){
+inline map<int,ReservePin> reservePins(const Problem& p,const FactoryState& s,const Stores& stores){
     map<int,ReservePin> pins;
     auto& t=p.hw.tank;
     for(auto& r:p.reserves)for(int id:r.consumers){
@@ -120,7 +110,10 @@ inline void assignCredits(FactoryState& s,const SignalComponents& bus){
     }
 }
 
-inline void connectReserves(const Problem& p,FactoryState& s){
+inline bool independentLoop(const Inventory& v){
+    return v.pilot&&v.boxes.size()==1&&v.readersAndControls()==v.boxes;
+}
+inline void connectReserves(const Problem& p,FactoryState& s,bool deferLoops=false){
     if(p.reserves.empty()&&p.retention.empty())return;
     auto stores=inventories(p,s);
     auto pins=reservePins(p,s,stores);
@@ -128,6 +121,8 @@ inline void connectReserves(const Problem& p,FactoryState& s){
     set<int> privateGreen;
     for(auto& [_,v]:stores)privateGreen.insert(v.finish.begin(),v.finish.end());
     array<SignalGraph,2> networks;
+    map<pair<int,int>,pair<string,int>> reserved;
+    int pool=0;
     auto connect=[&](int start,set<int> pending,const string& key,int color=2){
         auto& graph=networks.at(color-1);
         while(!pending.empty()){
@@ -156,6 +151,8 @@ inline void connectReserves(const Problem& p,FactoryState& s){
                     // its own gate if green isn't its private pulse line.
                     bool bridge=color==2&&b<first&&!privateGreen.contains(b)&&
                         s.controls.contains(b-1)&&pending.contains(reserveTarget(s,b-1));
+                    auto owner=reserved.find({color,b});
+                    if(owner!=reserved.end()&&owner->second.first==key&&owner->second.second!=pool)continue;
                     if(bridge||(b>=first&&p.hw.pole(s.assets[b-first].name))){
                         visit(a,b);
                     }
@@ -168,6 +165,7 @@ inline void connectReserves(const Problem& p,FactoryState& s){
             for(int node=target;parent.at(node)[0];){
                 auto [a,b]=parent.at(node);
                 node=a;
+                if(!s.pools.empty())for(int id:{a,b})reserved[{color,id}]={key,pool};
                 graph[a].insert(b);graph[b].insert(a);
                 s.signals.push_back({a,b,color});
             }
@@ -182,7 +180,10 @@ inline void connectReserves(const Problem& p,FactoryState& s){
         if(r.release)pending[1].insert(first+ranges::find(s.circuits,r.fluid,&Circuit::key)->outletPump);
         for(int color:{2,1})connect(first+s.tanks.at(i),move(pending[color-1]),r.fluid,color);
     }
-    for(auto& [key,v]:stores){
+    for(auto& [identity,v]:stores){
+        auto& [key,id]=identity;
+        pool=id;
+        if(deferLoops&&independentLoop(v))continue;
         connect(*v.boxes.begin(),v.readersAndControls(),key);
         if(v.belt||v.pilot)connect(*v.boxes.begin(),v.loopPins(),key,1);
     }
@@ -212,11 +213,17 @@ inline void reviewReserves(const Problem& p,const FactoryState& s,const Board& b
         require((v.creditWire==1||v.creditWire==2)&&credits.insert(bus.channel(reserveTarget(s,id),v.creditWire)).second,
                 "overlapping completion credits");
     const auto& graph=networks[1];
-    for(auto& [key,v]:stores){
+    map<pair<string,int>,set<int>> visited;
+    for(auto& [identity,v]:stores){
+        auto& key=identity.first;
+        if(!s.pools.empty())for(int color:{1,2})
+            for(int pin:connectedPins(networks.at(color-1),*v.boxes.begin()))
+                if(!visited[{key,color}].insert(pin).second)throw Blocked(Conflict::Controls,"merged stock signals",-1,key);
         auto joined=connectedPins(graph,*v.boxes.begin());
         for(int id:v.readersAndControls())require(joined.contains(id),"disconnected inventory signal "+key);
         if(v.belt||v.pilot){
-            auto loop=connectedPins(networks[0],*v.boxes.begin());
+            if(v.greenLoop)require(independentLoop(v),"stock colour has other readers");
+            auto loop=connectedPins(networks[v.greenLoop?1:0],*v.boxes.begin());
             for(int id:v.loopPins())require(loop.contains(id),"disconnected return belt signal "+key);
         }
     }

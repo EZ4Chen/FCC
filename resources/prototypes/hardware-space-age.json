@@ -471,6 +471,7 @@
       "wire": 9
     },
     "constant-combinator": {
+      "constant_signals": true,
       "kind": "constant-combinator",
       "size": [
         1,
@@ -616,6 +617,7 @@
     },
     "heat-pipe": {
       "capacity": 1000000000,
+      "specific_heat": 1000000,
       "gradient": 1,
       "kind": "heat-pipe",
       "maximum": 1000,
@@ -1365,6 +1367,7 @@
   "schema": "factorycc.hardware.v1",
   "worlds": {
     "aquilo": {
+      "freezing": 30,
       "heating": true
     },
     "fulgora": {

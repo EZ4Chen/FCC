@@ -17,10 +17,10 @@ function(fcc_link_platform)
   target_sources(fcc_common PRIVATE src/platform/windows/random.cpp)
   target_link_libraries(fcc_common PRIVATE bcrypt)
   target_sources(fcc_factorio PRIVATE src/platform/windows/measurement.cpp)
-  target_sources(FactoryCC PRIVATE app/windows/setup.cpp app/windows/desktop.cpp
+  target_sources(FactoryCC PRIVATE app/windows/setup.cpp app/windows/desktop.cpp app/windows/pixel.cpp
     src/platform/windows/loopback.cpp cmake/Version.rc)
-  set_property(TARGET FactoryCC PROPERTY WIN32_EXECUTABLE TRUE)
+  # Interactive shells wait for a console executable. A GUI subsystem
+  # returns the prompt while --tui is still reading from the same console.
   target_compile_definitions(FactoryCC PRIVATE FCC_INSTALL)
-  target_link_libraries(FactoryCC PRIVATE ws2_32 shell32 user32)
-  target_link_options(FactoryCC PRIVATE /ENTRY:wmainCRTStartup)
+  target_link_libraries(FactoryCC PRIVATE ws2_32 shell32 user32 gdi32)
 endfunction()

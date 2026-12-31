@@ -3,8 +3,9 @@
 #include <fcc/model/probability.hpp>
 #include <fcc/model/rates.hpp>
 #include <fcc/model/retention.hpp>
-#include <charconv>
 #include <format>
+#include <locale>
+#include <sstream>
 
 namespace fcc {
 namespace {
@@ -147,9 +148,16 @@ struct Reader {
         if(at==string::npos||fluid(name)||kinds.contains(name))return name;
         string key=name.substr(0,at);
         double t=0;
-        auto end=name.data()+name.size();
-        auto [ptr,ec]=from_chars(name.data()+at+1,end,t);
-        ensure(!key.empty()&&ptr==end&&ec==errc()&&fluid(key),fcc::tr("无法识别 Planner 流体或温度 ","Unknown Planner fluid or temperature: ")+name);
+        // FP uses a decimal point regardless of the player's locale. Older
+        // macOS targets lack floating-point from_chars. Keep its strict
+        // whole-token syntax and reject nonzero values rounded to zero.
+        auto suffix=name.substr(at+1);
+        istringstream input(suffix);
+        input.imbue(locale::classic());
+        input>>noskipws>>t;
+        bool underflow=t==0&&suffix.find_first_of("123456789")<suffix.find_first_of("eE");
+        ensure(!key.empty()&&!suffix.starts_with('+')&&input&&input.eof()&&isfinite(t)&&!underflow&&fluid(key),
+               fcc::tr("无法识别 Planner 流体或温度 ","Unknown Planner fluid or temperature: ")+name);
         return temperature(key,t);
     }
     static double utility(const J& node,const string& field,const string& key){
@@ -480,8 +488,10 @@ struct Reader {
                  {"crafts",crafts},{"cycle",cycle},{"speed",speed},{"bonus",bonus},
                  {"watts",data.at("peak_power_watts").get<double>()+proto.value("idle_power_watts",0.)},
                  {"size",{proto.at("width"),proto.at("height")}},{"upgrades",modules(machine,data,recipe)},
-                 {"inventory",data.value("module_inventory",J(nullptr))},{"fluid_ports",proto.value("fluid_ports",J::array())},
+                 {"inventory",data.value("module_inventory",J(nullptr))},{"fluid_ports",proto.value("fluid_ports",J::array())},{"use_mirroring",proto.value("use_mirroring",false)},
                  {"machine_type",proto.value("type","assembling-machine")},{"electric",proto.at("electric")},{"ports",move(ports)}};
+            if(raw.contains("refill"))m["refill"]=raw.at("refill");
+            if(data.contains("input_inventory"))m["input_inventory"]=data.at("input_inventory");
             for(auto field:{"recipe_finished","circuit_reach"})if(proto.contains(field))m[field]=proto.at(field);
             if(quality(machine)!="normal")m["quality"]=quality(machine);
             if(data.contains("quality_modes"))m["quality_modes"]=data.at("quality_modes");
@@ -669,7 +679,7 @@ struct Reader {
                 auto name=str(value);
                 bool cold=snap.contains("hardware")&&snap.at("hardware").contains("worlds")&&
                     snap.at("hardware").at("worlds").contains(name)&&snap.at("hardware").at("worlds").at(name).value("heating",false);
-                if((!restricted||planets.contains(name))&&cold==heated)eligible.insert(name);
+                if((!restricted||planets.contains(name))&&(!heated||cold))eligible.insert(name);
             }
             ensure(!eligible.empty(),fcc::tr("所选设备和工序没有共同适用的地面","No common ground location for the chosen machines and steps"));
             planets=move(eligible);restricted=true;
@@ -685,7 +695,9 @@ struct Reader {
         if(infer&&restricted)doc["eligible_planets"]=planets;
         double process=utility(floor,"ingredients","custom-heat-power");
         double heating=utility(floor,"ingredients","custom-heating-power");
-        if(process>0||heating>0)doc["heat"]={{"process",process},{"heating",heating}};
+        bool cold=snap.contains("hardware")&&snap.at("hardware").contains("worlds")&&
+            snap.at("hardware").at("worlds").contains(planet)&&snap.at("hardware").at("worlds").at(planet).value("heating",false);
+        if(process>0||heating>0||cold)doc["heat"]={{"process",process},{"heating",heating}};
         if(!objectives.empty())doc["objectives"]=objectives;
         if(objectives.contains("custom-electric-power"))
             doc["grid_import"]=utility(floor,"ingredients","custom-electric-power");
@@ -697,7 +709,7 @@ struct Reader {
                 doc["nets"][key]["stack_size"]=size;
         for(auto k:{"hardware","construction","allowed_devices","adjustable","input_rules","input_layout","input_speed","delivery","surplus_output","outlet_reserves","limit","fixed_machines",
                     "regulation","signals","reserves","input_limits","optimize_beacons","optimization","freshness",
-                    "reliability","risk_horizon","stack_multipliers","belt_stacks","material_qualities","sort_qualities"})if(snap.contains(k))doc[k]=snap.at(k);
+                    "reliability","risk_horizon","production_horizon","space_preference","tile_work","inventory_recovery","stack_multipliers","belt_stacks","material_qualities","sort_qualities"})if(snap.contains(k))doc[k]=snap.at(k);
         return doc;
     }
 };
@@ -959,6 +971,9 @@ J lower(const J& snapshot){
         ensure(snapshot.at("schema")=="factorycc.production.v1",fcc::tr("需要生产 IR 或 Planner 快照","Expected production IR or a Planner snapshot"));
         ir=snapshot;
     }else{
+        if(snapshot.contains("schema_version")&&snapshot.at("schema_version")!=1)
+            throw Issue(Outcome::Unsupported,"SNAPSHOT_VERSION",
+                fcc::tr("无法读取该版本的规划快照，请用当前 Mod 重新采集。","Unsupported planner snapshot version. Capture it again with the current mod."));
         ensure(snapshot.contains("planner")&&snapshot.contains("recipes")&&snapshot.contains("evaluated"),
                fcc::tr("请导入包含配方和实测设备的 Planner 快照，或 FactoryCC 生产 IR","Import a Planner snapshot containing recipes and measured equipment, or FactoryCC production IR"));
         ir=Reader(snapshot).read();

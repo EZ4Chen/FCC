@@ -1,5 +1,6 @@
 #pragma once
 #include "search/state.hpp"
+#include "routing/directed_supply.hpp"
 
 namespace physical {
 template<class F>
@@ -32,7 +33,7 @@ struct PipelineExtent {
 // contacts are free passages for the router. Valves remain directed edges.
 struct FluidGraph {
     struct Contact {int node;const Socket* socket;};
-    struct Terminal {int node,machine;double rate;};
+    struct Terminal {int node,machine;double rate;int socket=-1;bool emitting=false;};
     vector<int> parent;
     vector<pair<int,int>> valves,joins;
     vector<Terminal> terminals;
@@ -89,8 +90,8 @@ struct FluidGraph {
                 if(!boxes.contains(port.box))boxes[port.box]=node(port.key);
                 int box=boxes.at(port.box);
                 if(port.accepts&&port.emits)machines.emplace_back(box,i,&port.pipeline.value());
-                int d=port.towardMachine(mod.size,m.turn);
-                Point q=m.origin+mod.face(port.slot,m.turn),inside=q+delta[d];
+                int d=port.towardMachine(mod.size,m.turn,m.mirrored);
+                Point q=m.origin+mod.face(port.slot,m.turn,m.mirrored),inside=q+delta[d];
                 if(auto it=tiles.find(q);it!=tiles.end()){
                     auto& a=s.assets[it->second];
                     if(port.pipe&&(a.name==p.hw.pipe||a.dir==d))
@@ -108,7 +109,9 @@ struct FluidGraph {
             }
             for(auto& pin:mod.pins)if(pin.fluid){
                 int box=boxes.at(mod.socket(pin.slot).box);
-                terminals.push_back({box,i,pin.amount*m.load});
+                auto chosen=s.boundMouths.find({i,pin.slot});
+                int slot=chosen==s.boundMouths.end()?pin.slot:chosen->second;
+                terminals.push_back({box,i,pin.amount*m.load,slot,pin.amount>0});
             }
         }
         for(auto& c:s.circuits)if(c.fluid&&(c.input||c.output)){
@@ -178,14 +181,14 @@ struct FluidGraph {
             const auto& users=p.feeds.at(key);
             vector<int> queue{start},members;
             set<int> visited;
-            set<fcc::sharing::Delivery> deliveries;
+            set<fcc::sharing::Claim> deliveries;
             for(size_t i=0;i<queue.size();++i){
                 int at=queue[i];
                 if(!visited.insert(at).second)continue;
                 if(outlets.contains(at))deliveries.insert(fcc::sharing::Delivery{key});
                 for(int next:edges[at])queue.push_back(next);
                 for(int id:loads[at]){
-                    deliveries.insert(users.at(p.owner[id]));
+                    deliveries.insert(s.serving(id,users.at(p.owner[id])));
                     members.push_back(id);
                 }
             }
@@ -199,6 +202,41 @@ struct FluidGraph {
                 result.insert(id);
             }
         }
+        return result;
+    }
+    // Use the same installed contacts as the nominal audit, before its
+    // reporting pass joins weak components. This tests capacity after a
+    // loss. It does not assert proportional pressure at a real machine.
+    map<string,DirectedSupply::Exposure> outages(const Problem& p){
+        struct Medium {
+            DirectedSupply network;
+            map<int,int> boxes;
+            vector<pair<int,int>> edges;
+            int box(int id){
+                auto [it,added]=boxes.emplace(id,int(boxes.size()));
+                if(added)network.add(-1,id,0,0);
+                return it->second;
+            }
+        };
+        map<string,Medium> media;
+        int inlet=-1;
+        for(auto& t:terminals){
+            auto& key=keys[t.node];
+            if(!p.feeds.contains(key)||p.retention.contains(key))continue;
+            auto& m=media[key];
+            int n=m.box(root(t.node));
+            if(t.rate>0)m.network.deposits.push_back({n,t.machine<0?inlet--:t.machine,-1,t.rate});
+            else if(t.rate<0)m.network.draws.push_back({n,t.machine,-1,-t.rate});
+        }
+        for(auto [a,b]:valves)if(auto it=media.find(keys[a]);it!=media.end()){
+            auto& m=it->second;
+            // As in the signed transport graph, both lookups can allocate IDs.
+            int receiver=m.box(root(b));
+            int sender=m.box(root(a));
+            m.edges.emplace_back(sender,receiver);
+        }
+        map<string,DirectedSupply::Exposure> result;
+        for(auto& [key,m]:media)result.emplace(key,m.network.hydraulic(m.edges));
         return result;
     }
     // A one-way port may serve several loads. Match only reachable pairs
@@ -215,9 +253,27 @@ struct FluidGraph {
         map<int,vector<int>> arrows;
         for(auto [a,b]:valves)arrows[root(a)].push_back(root(b));
         for(auto& t:terminals)t.node=root(t.node);
+        vector<pair<const Fill*,int>> entries;
+        for(auto& fill:s.fills)if(s.primingCount(fill.key)>1)
+            entries.emplace_back(&fill,root(pipes.at(s.circuits.at(fill.circuit).path.front())));
         // Weak components are for reporting. Reachability uses only the
         // directed graph above, even when a component balances in aggregate.
         for(auto [a,b]:valves)parent[root(a)]=root(b);
+        // Independent charges must not read the same stock. Trace from
+        // each injection point through directed sockets, not vice versa.
+        map<int,pair<int,set<int>>> primed;
+        for(auto [fill,segment]:entries){
+            int group=root(segment);
+            if(primed.contains(group))throw Blocked("shared priming header",-1,fill->key);
+            auto& [tank,reach]=primed[group];
+            tank=fill->tank+int(s.machines.size())+1;
+            vector<int> pending{segment};
+            while(!pending.empty()){
+                int at=pending.back();pending.pop_back();
+                if(reach.insert(at).second&&arrows.contains(at))
+                    for(int next:arrows.at(at))pending.push_back(next);
+            }
+        }
         struct Network {vector<Terminal> src,dst;int direct=0;};
         map<int,Network> networks;
         for(auto t:terminals){
@@ -237,6 +293,13 @@ struct FluidGraph {
             if(abs(supply-demand)>eps)throw Blocked("unbalanced fluid component",-1,key);
             if(!supply&&!demand)continue;
             report.push_back({{"key",key},{"machines",members},{"supply",supply},{"demand",demand},{"direct",net.direct}});
+            if(primed.contains(id)){
+                auto& [tank,known]=primed.at(id);
+                if(ranges::none_of(dst,[&](auto& t){return known.contains(t.node);}))
+                    throw Blocked("isolated priming header",-1,key);
+                report.back()["priming_tank"]=tank;
+                primed.erase(id);
+            }
             map<int,set<int>> reach;
             for(auto& t:src)if(!reach.contains(t.node)){
                 auto& known=reach[t.node];vector<int> queue{t.node};
@@ -276,6 +339,7 @@ struct FluidGraph {
             for(int i=0;i<int(src.size());++i)for(auto [j,q]:sent[i])if(q>1e-10)
                 flows.push_back({key,src[i].machine,dst[j].machine,q});
         }
+        if(!primed.empty())throw Blocked("unloaded priming header");
         return report;
     }
 };

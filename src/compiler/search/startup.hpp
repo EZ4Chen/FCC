@@ -34,6 +34,15 @@ inline set<pair<int,string>> chargeHeads(const Problem& p,const FactoryState& s)
             prior=m.first;
         }
     }
+    for(auto& supplied:s.suppliedByReturn)heads.erase(supplied);
+    for(auto& [key,id]:s.seedDestinations){
+        int first=p.module(id).first;
+        auto match=[&](const auto& h){return h.second==key&&p.module(h.first).first==first;};
+        require(ranges::count_if(heads,match)==1&&p.module(id).sharedCharge.contains(key)&&
+                !s.suppliedByReturn.contains({id,key}),"unfunded or ambiguous shared charge");
+        heads.erase(ranges::find_if(heads,match));
+        heads.emplace(id,key);
+    }
     return heads;
 }
 
@@ -85,9 +94,13 @@ inline void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,
         }
         if(slots>p.hw.providerSlots)throw Blocked(Conflict::Capacity,"storage bank capacity");
     }else require(s.provider<0&&s.providerMark<0&&s.roboports.empty(),"unexpected startup network");
-    auto fluids=p.primingFluids;
+    set<int> fluids;
+    for(auto& [key,_]:p.primingFluids){
+        require(s.primingCount(key)>0,"missing priming network");
+        for(int i=0;i<int(s.circuits.size());++i)if(s.circuits[i].key==key)fluids.insert(i);
+    }
     for(auto& c:s.fills){
-        require(fluids.erase(c.key)==1,"unknown or duplicate priming inlet");
+        require(fluids.erase(c.circuit)==1&&s.circuits[c.circuit].key==c.key,"unknown or duplicate priming inlet");
         auto& port=use(c.port,p.hw.pipe,c.key);
         auto& pump=use(c.pump,p.hw.pump,c.key);
         bool metered=ranges::find(s.tanks,c.tank)!=s.tanks.end();
@@ -101,9 +114,9 @@ inline void reviewStartup(const Problem& p,const FactoryState& s,set<int>& used,
         auto& vessel=p.hw.tank;
         double wire=hypot(tank.p.x+vessel.size*.5-latch.p.x-.5,tank.p.y+vessel.size*.5-latch.p.y-1.);
         require(wire<=min(vessel.wire,p.hw.controlWire)+eps&&p.hw.pumpWire>=1,"priming circuit wire reach");
-        auto it=ranges::find(s.circuits,c.key,&Circuit::key);
+        auto it=s.circuits.begin()+c.circuit;
         require(port.p.y==0&&pump.p==port.p+Point{0,1}&&pump.dir==2&&tank.p==port.p+Point{-vessel.socketX(0),3}&&
-                c.tap==tank.p+Point{vessel.socketX(8),vessel.size}&&c.threshold==p.primingCutoff(c.key)&&
+                c.tap==tank.p+Point{vessel.socketX(8),vessel.size}&&c.threshold==s.primingLevel(p,c.circuit)&&
                 it!=s.circuits.end()&&it->fluid&&ranges::any_of(it->path,[&](int id){return s.assets[id].p==c.tap;}),
                 "disconnected priming valve");
     }
@@ -182,8 +195,9 @@ inline J emitStartup(const Problem& p,const FactoryState& s,J& entities,int firs
         pump["control_behavior"]={{"circuit_enabled",true},{"circuit_condition",{{"first_signal",b},{"comparator",">"},{"constant",0}}}};
         connect(c.tank,1,c.indicator,1);connect(c.indicator,2,c.indicator,4);connect(c.pump,1,c.indicator,3);
         const auto& loop=p.loops.at(c.key);
+        int n=s.primingCount(c.key);
         startup.push_back({{"kind","fluid"},{"material",c.key},{"temperature",p.primingFluids.at(c.key)},
-            {"working",loop.working},{"margin",loop.lot},{"steps",loop.steps},{"wave",loop.wave},
+            {"working",1+(loop.working-1)/n},{"margin",loop.lot},{"steps",loop.steps},{"wave",1+(loop.wave-1)/n},
             {"port",first+c.port},{"direction",8},{"pump",first+c.pump},{"tank",first+c.tank},
             {"indicator",first+c.indicator},{"marker",first+c.marker},{"threshold",c.threshold}});
     }

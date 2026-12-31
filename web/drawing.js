@@ -175,7 +175,8 @@ export class Board{
     if(!this.scene||!this.w)return
     const physical=this.mode==='layout'
     const margin=physical?Math.min(this.w*.17,132):Math.min(48,this.w*.06)
-    const top=(this.w<640?114:82)+(physical&&this.scene.summary.startup?.length?16:0),bot=66
+    const paired=this.cv.classList.contains('pairCanvas')
+    const top=(paired?26:this.w<640?114:82)+(physical&&this.scene.summary.startup?.length?16:0),bot=paired?28:66
     this.s=this.scale=Math.max(.007,Math.min(physical?68:1.6,(this.w-2*margin)/this.scene.w,(this.h-top-bot)/this.scene.h))
     this.x=(this.w-this.s*this.scene.w)/2;this.y=(this.h-this.s*this.scene.h+top-bot)/2
     if(physical&&this.item==='@startup'){
@@ -309,7 +310,7 @@ export class Board{
         if(picked.kind==='splitter'){
           if(e.filter)lines.push(tr('筛选 ','Filter ')+label(e.filter.name)+(e.filter.quality?' · '+label(e.filter.quality):''))
           const flow=this.scene.summary.branch_flows.find(v=>v.splitter===id)
-          if(flow)lines.push(tr('流入 ','In ')+rate(flow.incoming)+tr(' · 优先支路 ',' · Priority ')+rate(flow.rate)+tr(' · 继续 ',' · Onward ')+rate(flow.onward))
+          if(flow)lines.push(tr('流入 ','In ')+rate(flow.incoming)+(flow.balanced?tr(' · 均分支路 ',' · Equal split '):tr(' · 优先支路 ',' · Priority '))+rate(flow.rate)+tr(' · 继续 ',' · Onward ')+rate(flow.onward))
         }
         if(picked.kind==='beacon'){
           lines.push(tr('影响 ','Covers ')+picked.links.length+tr(' 台机器 · ',' machines · ')+fmt(picked.spec.watts/1000)+' kW · '+e.quality)

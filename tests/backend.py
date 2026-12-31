@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -43,6 +44,7 @@ class Client:
         version = subprocess.check_output([self.app, '--version'], env=self.env, timeout=5, encoding='utf-8')
         self.version = dict(line.split(' ', 1) for line in version.splitlines() if ' ' in line)
         self.build = self.version['Build']
+        self.api = int(self.version['API'])
 
     def fetch(self, path, data=None, language='en'):
         conn = http.client.HTTPConnection(HOST, self.http, timeout=10)
@@ -63,30 +65,38 @@ class Client:
         return json.loads(self.fetch('/api', packet, language))
 
     def connect(self):
-        hello = self.call('hello', web_version=self.build)
-        check(hello.get('ok') and hello.get('session') and hello['build'] == self.build, hello.get('error'))
+        hello = self.call('hello', web_version=self.build, api=self.api)
+        check(hello.get('ok') and hello.get('session') and hello['build'] == self.build and hello['api'] == self.api, hello.get('error'))
         self.session = hello['session']
         return hello
 
-    def job(self, op, accept='static', **args):
+    def job(self, op, accept='static', *, timeout=10, **args):
         job = self.call(op, accept=accept, **args)
         check(job.get('job_id'), f'{op} not accepted: {job.get("error")}')
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = self.call('status', job_id=job['job_id'])
             check(result.get('state'), result.get('error', 'job status missing'))
             if result['state'] != 'running':
                 return result
-            time.sleep(.015)
+            time.sleep(.25 if timeout > 10 else .015)
         raise TimeoutError(op)
 
 
 @contextmanager
-def backend(app, *options, terminate=False):
-    with tempfile.TemporaryDirectory(prefix='fcc-') as profile:
+def backend(app, *options, terminate=False, preferences=None, state_home=None, cwd=None):
+    with tempfile.TemporaryDirectory(prefix='fcc-') as tmp:
+        profile = str(state_home or tmp)
+        if preferences is not None:
+            state = Path(profile)
+            if sys.platform == 'darwin':
+                state /= 'Library/Application Support'
+            folder = state / 'FactoryCC'
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'terminal.json').write_text(json.dumps(preferences), encoding='utf-8')
         client = Client(app, profile)
         client.cmd.extend(options)
-        with subprocess.Popen(client.cmd, env=client.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        with subprocess.Popen(client.cmd, cwd=cwd or tmp, env=client.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             banner = []
             reader = threading.Thread(target=lambda: banner.append(proc.stdout.readline()))
             reader.start()

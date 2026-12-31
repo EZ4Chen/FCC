@@ -1,5 +1,6 @@
 #pragma once
 #include "search/state.hpp"
+#include "routing/channel_assignment.hpp"
 
 namespace physical {
 // A grouped inlet supplies an equal share of the external contract. The
@@ -14,7 +15,6 @@ struct InletPlan {
     Ranges stations;
     static Ranges candidates(const Problem& p){
         Ranges result;
-        if(!p.centralized)return result;
         set<string> dedicated;
         for(auto& m:p.modules)for(auto& x:m.pins)if(!x.fluid&&p.boundary.at(x.key)>eps){
             if(x.amount>=0||p.retention.contains(x.key)||p.entry(x.key).through||
@@ -35,6 +35,25 @@ struct InletPlan {
     static int count(const Problem& p,const string& key,const map<string,int>& chosen){
         auto it=chosen.find(key);
         return it==chosen.end()?minimum(p,key,p.maxTier):it->second;
+    }
+    // A terminal can consume the entire boundary from several independent
+    // contacts. This is a proposal, not a lower bound on inlet count: a
+    // single serial belt with additional hands remains in the domain.
+    static map<string,int> parallel(const Problem& p,const Module& m,map<string,int> chosen){
+        auto ranges=candidates(p);
+        for(auto& pin:m.pins){
+            auto& key=pin.key;
+            auto it=ranges.find(key);
+            if(it==ranges.end()||it->second.machines!=1||pin.amount>=0)continue;
+            double rate=0;
+            for(auto& arm:p.hw.arms)if(!arm.full&&(!m.filtered.contains(key)||arm.filters))
+                rate=max(rate,p.hw.movingRate(arm,key,p.maxTier,true));
+            double q=p.boundary.at(key);
+            if(rate<=eps||q>rate*it->second.slots+eps)continue;
+            int n=int(ceil((q-eps)/rate));
+            if(n>count(p,key,chosen))chosen[key]=n;
+        }
+        return chosen;
     }
     // Priority proposals only. The partition cursor also covers integers
     // between and beyond these breaks, including jointly changed counts.
@@ -128,14 +147,74 @@ struct InletPlan {
             for(int i=0;i<m.count;++i)load[m.first+i]=i%width==width/2?tail:m.cap;
         }
     }
+    // Rebuild all rows from the same external contract. Only a selected
+    // whole withdrawal is fixed. Flexible rows share the *remaining* margins
+    // without inheriting any assignments made by the ordered proposal.
+    using Withdrawals=vector<pair<int,double>>;
+    bool allocate(const string& key,const Withdrawals& items,int n,double amount,bool local,SiteDomain& sites){
+        double target=amount/n,supplement=0;
+        if(local){
+            for(auto& [id,q]:items)supplement+=q;
+            supplement-=amount;
+        }
+        int columns=n+(supplement>eps);
+        if(columns<2||items.size()<2)return false;
+        bool whole=int(items.size())>=columns,any=false;
+        for(auto& [id,q]:items){
+            bool fits=q<=max(target,supplement)+eps;
+            whole&=fits;any|=fits;
+        }
+        if(!any)return false;
+        int mode=sites.choose({"intake:"+key,-1,0},whole?3:2);
+        if(!mode)return false;
+        vector<double> free(n,target);
+        if(columns>n)free.push_back(supplement);
+        vector<int> allowed(columns);
+        iota(allowed.begin(),allowed.end(),0);
+        bool all=mode==1&&whole;
+        optional<WholeChannels> domain;
+        if(all)domain.emplace(free,int(items.size()),[&](int i){
+            return ChannelAssignment::Row{items[i].second,allowed};
+        },eps);
+        Withdrawals flexible;
+        auto add=[&](int id,int j,double q){
+            shares[id][key].push_back({j<n?j:-1,q});
+            free[j]-=q;
+        };
+        for(int i=0;i<int(items.size());++i){
+            auto [id,q]=items[i];
+            vector<int> options;
+            if(all)options=domain->choices(i,q,allowed,free,eps);
+            else{
+                options.push_back(-1);
+                for(int j:allowed)if(q<=free[j]+eps)options.push_back(j);
+            }
+            if(options.empty())throw Blocked("indivisible intake prefix exceeds capacity",-1,key);
+            int j=options[sites.choose({"source:"+key,id,0},int(options.size()))];
+            if(j<0)flexible.emplace_back(id,q);
+            else add(id,j,q);
+        }
+        int j=0;
+        for(auto [id,q]:flexible)while(q>eps){
+            while(j<columns&&free[j]<=eps)++j;
+            if(j==columns)throw Blocked("intake residual exceeds capacity",-1,key);
+            double take=min(q,free[j]);
+            add(id,j,take);q-=take;
+        }
+        for(double q:free)if(abs(q)>eps)throw Blocked("unassigned intake quantity",-1,key);
+        return true;
+    }
+    InletPlan()=default;
     InletPlan(const Problem& p,const vector<double>& load,const vector<int>& order,
-              const map<string,int>& chosen,const string& material={},const vector<int>& priority={}){
+              const map<string,int>& chosen,const string& material={},const vector<int>& priority={},
+              SiteDomain* sites=nullptr){
         require(material.empty()==priority.empty()&&(p.centralized||priority.empty()),"invalid inlet grouping");
-        require(p.centralized||chosen.empty(),"distributed feed cannot specify grouped inlets");
         set<string> local;
         for(auto& m:p.modules)for(auto& x:m.pins)
             if(!x.fluid&&x.amount>0&&p.boundary.at(x.key)>eps)local.insert(x.key);
-        if(!p.centralized&&local.empty())return;
+        // An omitted distributed count retains free grouping by the router.
+        // An explicit count binds withdrawals, never the edge spacing.
+        if(!p.centralized&&chosen.empty()&&local.empty())return;
         stations=candidates(p);
         map<string,vector<pair<int,double>>> jobs;
         for(int id:order)for(auto& x:p.module(id).pins){
@@ -149,7 +228,7 @@ struct InletPlan {
             jobs[x.key].emplace_back(id,-x.amount*load[id]);
         }
         for(auto& [key,n]:chosen)
-            require(stations.contains(key)&&n>minimum(p,key,p.maxTier)&&n<=stations.at(key).slots,"invalid grouped inlet choice");
+            require(stations.contains(key)&&n>1&&n>=minimum(p,key,p.maxTier)+int(p.centralized)&&n<=stations.at(key).slots,"invalid grouped inlet choice");
         if(!priority.empty()){
             auto it=jobs.find(material);
             require(it!=jobs.end()&&it->second.size()==priority.size(),"unknown inlet grouping");
@@ -172,6 +251,7 @@ struct InletPlan {
             require(n>0&&amount/n<=cap+eps,"insufficient inlet capacity");
             counts[key]=n;
             double target=amount/n;
+            if(sites&&allocate(key,items,n,amount,local.contains(key),*sites))continue;
             // Prefer whole withdrawals in each bucket. Preserve station
             // order unless a complete withdrawal fits the gap further on.
             int inlet=0;

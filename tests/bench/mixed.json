@@ -1,0 +1,18 @@
+{
+  "mixed-spider": {
+    "targets": {"spidertron": 0.125},
+    "lines": [["spidertron", "assembling-machine-3"]],
+    "input_layout": "mixed",
+    "default_budget": 128
+  },
+  "mixed-fraction": {
+    "targets": {"transport-belt": 5},
+    "lines": [["transport-belt", "assembling-machine-1"]],
+    "input_layout": "mixed"
+  },
+  "mixed-saturated": {
+    "targets": {"electronic-circuit": 2.5},
+    "lines": [["electronic-circuit", "assembling-machine-1"]],
+    "input_layout": "mixed"
+  }
+}

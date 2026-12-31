@@ -15,10 +15,10 @@ function Get-FccDistribution([string]$BuildDir) {
     $source = Get-Content -LiteralPath 'mods/factorycc/info.json' -Raw -Encoding UTF8 | ConvertFrom-Json
     $id = Get-Content -LiteralPath "$BuildDir/generated/build.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($source.name -cne 'factorycc' -or $id.release -cne $source.version -or
-        $id.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+[-a-z0-9]*$') { throw 'Rebuild the current release first.' }
+        $id.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-f]{6})?$') { throw 'Rebuild the current release first.' }
     $folder = "$BuildDir/dist/Release/FactoryCC-$($id.version)"
     $manifest = Get-Content -LiteralPath "$folder/manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($id.version -cne $manifest.version -or $id.build -cne $manifest.build -or $id.commit -cne $manifest.commit) {
+    if ($id.api -ne $manifest.api -or $id.version -cne $manifest.version -or $id.build -cne $manifest.build -or $id.commit -cne $manifest.commit) {
         throw 'Backend manifest and build identity differ.'
     }
     $name = $manifest.backend.name
@@ -34,7 +34,7 @@ function Get-FccDistribution([string]$BuildDir) {
     try {
         $info = Read-FccZipText $zip "$root/info.json" | ConvertFrom-Json
         $lua = (Read-FccZipText $zip "$root/scripts/build.lua").Trim()
-        $expected = 'return {version="' + $id.version + '",release="' + $id.release + '",build="' + $id.build + '",commit="' + $id.commit + '"}'
+        $expected = 'return {version="' + $id.version + '",release="' + $id.release + '",build="' + $id.build + '",commit="' + $id.commit + '",api=' + $id.api + '}'
         if ($info.name -cne $source.name -or $info.version -cne $id.release -or $lua -cne $expected) {
             throw 'Mod and backend identities differ.'
         }
@@ -50,8 +50,7 @@ function Test-FccRelease($Identity) {
     if ($Identity.version -cne $Identity.release -or -not $Identity.commit) { return $false }
     $commit = git rev-parse HEAD
     if ($LASTEXITCODE -or $commit -cne $Identity.commit) { return $false }
-    $short = git rev-parse --short=7 HEAD
-    if ($LASTEXITCODE -or $Identity.build -cne "$($Identity.release)-0-g$short") { return $false }
+    if ($Identity.build -cne "$($Identity.release)-$($commit.Substring(0,16))") { return $false }
     $tags = git tag --points-at HEAD
     if ($LASTEXITCODE -or $tags -cnotcontains "v$($Identity.release)") { return $false }
     $changes = git status --porcelain --untracked-files=normal
@@ -104,7 +103,7 @@ try {
     if ($LASTEXITCODE) { throw 'Release artifact checks failed.' }
     $pair = Get-FccDistribution $dir
     $ready = Test-FccRelease $pair.Identity
-    Write-Output "FactoryCC $($pair.Identity.build) | $($pair.Path) | SHA256 $($pair.Hash)"
+    Write-Output "FactoryCC $($pair.Identity.version) | $($pair.Path) | SHA256 $($pair.Hash)"
     if (-not $Publish) { Write-Output "Preview only. Tagged release: $ready"; return }
     if (-not $ready) { throw 'Publishing requires a clean release built from the matching vX.Y.Z tag.' }
 

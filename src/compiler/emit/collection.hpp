@@ -84,6 +84,14 @@ inline J describeCollection(const Problem& p,const FactoryState& s,int first){
             {"trunks",entries.size()},{"filters",grid.filters.size()},{"merges",approaches.size()-grid.stages.size()},
             {"outlets",grid.outlets.size()},{"by_quality",separate}}}};
 }
+// The side belongs to the incoming stream. A hand reaches across the belt,
+// while an automatic outlet deposits on the near lane.
+inline int collectionLane(const Asset& inlet,Point from,bool handled){
+    auto v=delta[inlet.dir],offset=from-inlet.p;
+    int side=v.x*offset.y-v.y*offset.x;
+    require(side!=0&&!inlet.kind,"ambiguous mixed deposit");
+    return (side>0)^handled;
+}
 // Walk the installed tiles, including the two distinct faces of a splitter.
 // Neither the proposed order of filters nor the placement grid is evidence
 // that a product can actually reach its declared handoff.
@@ -125,10 +133,7 @@ inline void reviewCollection(const Problem& p,const FactoryState& s,set<int>& us
             for(auto& pin:m.pins)if(pin.amount>0)total+=pin.amount*m.cap;
             require(total<=p.hw.at(a.name).swings+eps,"mixed hand capacity exceeded");
         }
-        auto v=delta[inlet.dir],offset=from-inlet.p;
-        int side=v.x*offset.y-v.y*offset.x;
-        require(side!=0&&!inlet.kind,"ambiguous mixed deposit");
-        int lane=(side>0)^(arm>=0);
+        int lane=collectionLane(inlet,from,arm>=0);
         auto deliveries=productsOf(p,m,s.machines[machine].load);
         for(auto& [key,part]:deliveries.cargo){
             double rate=part.rate[0];

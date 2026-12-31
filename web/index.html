@@ -18,6 +18,7 @@
   </a>
   <span data-en="Connecting to local backend…" id="backend">连接本机服务…</span>
   <div class="grow"></div>
+  <button data-en="History" id="history" class="link" disabled><svg viewBox="0 0 20 20"><path d="M2 8a8 8 0 1 1 2 8M2 3v5h5M10 5v5l3 2"/></svg>蓝图历史</button>
   <button data-en="Example" type="button" id="sample" class="link">示例计划</button>
   <button data-en="Import plan" type="button" id="open" class="outline"><svg viewBox="0 0 20 20"><path d="M2 15V5h6l2 2h8v8zM10 10v6m-3-3 3 3 3-3"/></svg>导入计划</button>
   <input type="file" accept=".json,application/json" hidden id="file">
@@ -55,7 +56,7 @@
             <p data-en="Leave blank to reserve stock only for recirculating materials. Other products can feed machines directly and send the remainder out. Enter an amount to keep that much stock before dispatch." class="note">留空时，只为回流物料自动保留库存。普通物料可直接供给下游并外送余量。填写数量后，外送时会保留指定库存。</p>
             <div id="retentionRows"></div>
           </div>
-          <p data-en="FactoryCC recommends a feasible layout by balancing main area and resource gathering time." class="note">从满足生产计划的方案中，综合比较主体面积与建造采集工时，推荐一张蓝图。</p>
+          <p data-en="FactoryCC recommends a feasible layout by balancing main area and construction work." class="note">从满足生产计划的方案中，综合比较主体面积与建造工时，推荐一张蓝图。</p>
           <label data-en="Circuits">信号网络<select id="signals"><option data-en="None" value="none">无信号</option><option data-en="Minimal" value="minimal">最少信号</option><option data-en="Auto" value="auto">自动</option><option data-en="Strict" value="strong">强控制</option></select></label>
           <p data-en="None uses physical splits. Minimal reduces circuit wires. Auto balances competing demands. Strict also checks upstream branches. Inserters run freely when supply is ample." class="note">无信号要求纯物理分配。最少信号优先减少红绿线。自动平衡抢料，强控制还会检查上游分支。原料充足时放开抓取。</p>
           <label data-en="Output limit">末端限产<select id="regulation"><option data-en="Off" value="off">关闭</option><option data-en="Completion pulses" value="quota">按完工脉冲限产</option></select></label>
@@ -77,7 +78,7 @@
             <hr>
           </div>
           <label id="planetOption" data-en="Production planet (FP omitted location)" hidden>生产星球（FP 未导出地区）<select id="planet"></select></label>
-          <label data-en="Inlets">原料入口<select id="input_layout"><option data-en="Distributed · nearby" value="distributed">分散输入 · 就近供货</option><option data-en="Grouped · same material" value="centralized">集中输入 · 同料并排</option></select></label>
+          <label data-en="Inlets">原料入口<select id="input_layout"><option data-en="Distributed · nearby" value="distributed">分散输入 · 就近供货</option><option data-en="Grouped · same material" value="centralized">集中输入 · 同料并排</option><option data-en="Allow mixed inlets · one item per lane" value="mixed">允许混料 · 左右分带</option></select></label>
           <p id="gap" class="note"></p>
           <label data-en="Belt limit">单条入口带速上限<select id="input_speed"></select></label>
           <hr><h3 data-en="Input sides and limits">进料方向与供料上限</h3>
@@ -136,6 +137,7 @@
       <div class="viewbar">
         <div id="views" class="segments">
           <button data-en="Production" id="graph" aria-pressed="true">生产关系</button><button data-en="Layout" id="physical" aria-pressed="false" disabled>实体布局</button>
+          <button data-en="Side by side" id="compare" disabled>双图对照</button>
         </div>
         <label data-en="Power grid" id="gridOption" hidden class="check"><input type="checkbox" id="power">电网覆盖</label>
         <select data-en-aria-label="Highlight material" id="highlight" hidden aria-label="高亮物料"></select>
@@ -160,5 +162,32 @@
   <div id="details"></div>
 </dialog>
 <div id="toast" role="status" hidden></div>
+<dialog id="library" aria-labelledby="libraryTitle">
+  <div class="shelfHead">
+    <h2 id="libraryTitle"></h2>
+    <div class="grow"></div>
+    <button class="outline" id="historySave" disabled data-en="Export .txt">导出 .txt</button>
+    <button class="primary" id="historyCopy" disabled data-en="Copy blueprint">复制蓝图</button>
+    <button class="circle" id="historyClose" aria-label="关闭" data-en-aria-label="Close">×</button>
+  </div>
+  <div id="libraryBody">
+    <div id="shelf">
+      <div class="shelfFilter">
+        <input id="lookup" type="search" placeholder="名称、产物、版本或日期" data-en-placeholder="Name, product, version or date" aria-label="搜索历史蓝图" data-en-aria-label="Search history">
+        <button id="refreshHistory" class="circle" aria-label="刷新历史" data-en-aria-label="Refresh history" title="刷新历史" data-en-title="Refresh history">↻</button>
+      </div>
+      <div id="shelfList"></div>
+      <div id="shelfFoot"></div>
+    </div>
+    <div id="preview">
+      <div id="pairHead" hidden>
+        <h2 id="pairTitle"></h2>
+        <span id="pairInfo"></span>
+      </div>
+      <div id="pairMessage" role="status" hidden></div>
+      <div id="pair" hidden></div>
+    </div>
+  </div>
+</dialog>
 </body>
 </html>

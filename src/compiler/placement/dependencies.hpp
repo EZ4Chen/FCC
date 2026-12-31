@@ -12,7 +12,8 @@ namespace physical {
 // is one constraint, not n*(n-1)/2 pairwise decisions. The pins refer back
 // to the actual tracks. Never use the cut or its price as a cache key.
 struct Dependencies {
-    enum class Kind { Material, Inlet, Collection, Circuit, Route, Beacon, Power, Conflict, Control, Wire };
+    enum class Kind { Material, Inlet, Collection, Circuit, Route, Beacon, Power, Conflict, Control, Wire,
+                      Inventory, Arm, Lane };
     // The tap ordinal identifies a particular withdrawal even when the
     // track, owner and amount coincide. Circuit pins are in traversal order.
     // Control pins keep their direction and one-based entity/connector.
@@ -45,7 +46,8 @@ struct Dependencies {
         if(owners.empty())return;
         std::ranges::sort(owners);
         owners.erase(std::unique(owners.begin(),owners.end()),owners.end());
-        if(owners.size()<2&&!external&&kind!=Kind::Control)return;
+        if(owners.size()<2&&!external&&kind!=Kind::Control&&kind!=Kind::Inventory&&
+           kind!=Kind::Arm&&kind!=Kind::Lane)return;
         for(int i:owners)incident.at(i).push_back(int(factors.size()));
         factors.push_back({kind,std::move(key),std::move(pins),std::move(owners),external});
     }

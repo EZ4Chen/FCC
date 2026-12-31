@@ -17,6 +17,13 @@ def shared():
     return dict(deepcopy(cases['shared']['document']), hardware=fixture['hardware'])
 
 
+def without_splitters(doc):
+    serial = deepcopy(doc)
+    items = serial['hardware']['items']
+    serial['hardware']['items'] = {k: v for k, v in items.items() if v['kind'] != 'splitter'}
+    return serial
+
+
 def submit(server, doc, passes, **options):
     prep = server.call('prepare', document=json.dumps(doc))
     check(prep.get('snapshot_id'), prep.get('error'))
@@ -38,7 +45,10 @@ def mutate_export(layout, blueprint):
     if layout.get('feed_shares'):
         share = layout['feed_shares'][0]
         copy_for('debit sign')[share['debit']]['arithmetic_conditions']['second_constant'] = share['total']
-        copy_for('pulse vs hold')[share['arrivals']]['circuit_contents_read_mode'] = 1
+        copy_for('premature reset')[share['gate']]['decider_conditions']['conditions'][1]['constant'] -= 1
+        hands = share.get('withdrawals', share.get('deposits', []))
+        mode = 'circuit_hand_read_mode' if share['arrivals'] in hands else 'circuit_contents_read_mode'
+        copy_for('pulse vs hold')[share['arrivals']][mode] = 1
         copy_for('wrong quality')[share['credit']]['arithmetic_conditions']['first_signal']['quality'] = 'rare'
     else:
         r = layout['reserves'][0]['meters'][0]
@@ -80,15 +90,50 @@ def compile_plan(server, doc, passes=16, **options):
     if signal['links']:
         f = signal['feedback']
         check(f['scope'] == 'local_response' and f['max_ticks'] <= 240 and not f['violations']
-              and f['observed'] + f['inconclusive'] == f['actuators'] > 0, 'feedback mismatch ' + str(f))
+              and f['observed'] + f['inconclusive'] == f['actuators']
+              and f['actuators'] + f['static_only'] == signal['audit']['actuators'] > 0,
+              'feedback mismatch ' + str(f))
+        meters = view['layout'].get('transfer_limits', [])
+        outlets = [r for r in meters if 'source' not in r]
+        check(f['static_only'] == len(meters) - len(outlets), 'unexpected static-only actuator')
+        if outlets and len(outlets) == f['actuators']:
+            # The first gate opens on tick 1. Its pulse is sent on tick 2,
+            # and the balance recovers when t * increment > debit.
+            recovered = sum(r['debit'] // r['increment'] + 1 < f['max_ticks'] for r in outlets)
+            check(f['observed'] == recovered, 'outlet pulse recovery mismatch ' + str(f))
         if view['layout'].get('feed_shares'):
-            check(f['components'] == 1 and not f['inconclusive'], 'shared stock split into isolated loops')
-        if signal['audit']['clocks'] == 2 and not view['layout']['reserves']:
+            check(f['components'] == 1 + signal['audit']['clocks'] and not f['inconclusive'],
+                  'pickup loop or independent clock component lost')
+            if signal['mode'] == 'strong':
+                probe = f['shortage']
+                check(probe['arrivals'] >= 2 and probe['feeds'] and not probe['outside_envelope']
+                      and probe['max_deviation'] <= 1, 'settled delivery drifted ' + str(probe))
+        elif signal['audit']['clocks'] == 2 and not view['layout']['reserves']:
             check(f['components'] == 2, 'independent clock loops merged')
     controls = {e['entity_number']: e.get('control_behavior', {}) for e in blueprint['entities']}
     if len(sys.argv) > 2 and (view['layout'].get('feed_shares') or
                               any(len(r.get('meters', [])) == 2 for r in view['layout']['reserves'])):
         mutate_export(view['layout'], blueprint)
+    for path in view['layout']['paths']:
+        for fork in path.get('branches', []):
+            if not fork.get('balanced'):
+                continue
+            check(signal['audit']['balanced_forks'] > 0, 'no physical distribution audit')
+            check(any(b['balanced'] and b['splitter'] == fork['splitter']
+                      for b in result['summary']['branch_flows']), 'report lost balanced split')
+            if len(sys.argv) > 2:
+                samples = [dict(valid=True, name='balanced', blueprint=blueprint)]
+                for field, value in [('output_priority', 'left'), ('filter', 'iron-plate')]:
+                    copy = deepcopy(blueprint)
+                    copy['entities'][fork['splitter'] - 1][field] = value
+                    samples.append(dict(valid=False, name=field, blueprint=copy))
+                doc = dict(layout=view['layout'], samples=samples)
+                audit = subprocess.run([sys.argv[2]], input=json.dumps(doc), text=True, capture_output=True, timeout=5)
+                check(audit.returncode == 0, audit.stderr)
+    if options.get('regulation') == 'quota' and options.get('signals') == 'strong':
+        audit = signal['audit']
+        check(audit['quota_targets'] == audit['capacity_limited'] + audit['clocks'] == 2,
+              'terminal clocks and installed capacity did not cover both targets')
     return view['layout'], controls, blueprint.get('wires', [])
 
 
@@ -112,14 +157,63 @@ def withdrawals(server):
                                           input_layout='centralized')
         shares = layout.get('feed_shares', [])
         check(not layout['quota_wires'] and len(shares) == 2, 'a full-load terminal erased upstream sharing')
+        belt, = (p for p in layout['paths'] if p['key'] == 'mid')
+        first = min(belt['assets'].index(t[1]) for t in belt['taps'] if t[3] < 0)
         for share in shares:
+            check(belt['assets'].index(share['stock']) <= first, 'inaccessible tail cleared the common credit')
             check((share['item'], share['part'], share['total']) == ('mid', 1, 2)
                   and all(controls[i]['circuit_enabled'] for i in share['pickups']), 'wrong physical share')
-    # Swap headroom to the terminals. The same belt now needs no pickup meters.
+    # Swap headroom to the terminals. Their clocks cannot allocate a
+    # shortage on the upstream belt, even with saturated upstream rows.
     for row in doc['modules']:
         row['cycle'] = row['speed'] / (2 if row['id'].startswith('fin-') else 1)
-    layout, _, _ = compile_plan(server, doc, signals='strong', regulation='quota', input_layout='centralized')
-    check(not layout.get('feed_shares') and layout['quota_wires'], 'lost physical peak-rate exemption')
+    # An audited 1:1 fork can allocate the common inlet by itself. Also
+    # require the metered solution when no physical split is available.
+    serial = without_splitters(doc)
+    for request in (doc, serial):
+        layout, _, _ = compile_plan(server, request, signals='strong', regulation='quota',
+                                    input_layout='centralized')
+        check(layout['quota_wires'], 'proportional sharing replaced the completion ceiling')
+        belt, = (p for p in layout['paths'] if p['key'] == 'mid')
+        taps = [(asset, hand) for _, asset, hand, amount in belt['taps'] if amount < 0]
+        check(len(taps) == 2, 'missing common inlet pickup')
+        shares = layout.get('feed_shares', [])
+        if request is serial or shares:
+            check(len(shares) == 2 and all((s['item'], s['part'], s['total']) == ('mid', 1, 2) for s in shares)
+                  and sorted(i for s in shares for i in s['pickups']) == sorted(i for _, i in taps),
+                  'a completion ceiling replaced proportional sharing')
+        else:
+            fork, = belt.get('branches', [])
+            check(fork['balanced'] and fork['incoming'] == 2 and fork['rate'] == fork['onward'] == 1
+                  and sum(asset in fork['assets'] for asset, _ in taps) == 1
+                  and all(belt['assets'].index(asset) > belt['assets'].index(fork['splitter']) for asset, _ in taps),
+                  'completion clocks require separate equal pickup branches')
+    layout, _, _ = compile_plan(server, doc, signals='strong', regulation='quota', input_layout='centralized',
+                                input_rules={'mid': {'edge': 'left', 'through': True}})
+    local = {t[2] for p in layout['paths'] if p['key'] == 'mid' for t in p['taps'] if t[3] < 0}
+    check(any('continuation' in p for p in layout['ports']) and len(local) == 2 and
+          len(layout.get('feed_shares', [])) == 2 and
+          all(set(m.get('withdrawals', [])) == local for m in layout['feed_shares']),
+          'pass-through goods credited a local pickup')
+
+
+def balanced_fork(server):
+    # One producer, two goals and four separate pickup rows. A priority
+    # output or an unmetered serial route cannot witness this contract.
+    doc = shared()
+    for row in doc['modules'][1:]:
+        row.update(count=4, cycle=2.5)
+    layout, _, wires = compile_plan(server, doc, signals='none', limit=2)
+    mid, = (p for p in layout['paths'] if p['key'] == 'mid')
+    branch, = mid['branches']
+    check(branch['balanced'] and branch['rate'] == branch['onward'] == 1, 'wrong physical share')
+    check('output_priority' not in layout['entities'][branch['splitter'] - 1] and
+          not layout.get('feed_shares') and all(w[1] == 5 for w in wires), 'priority or redundant controller')
+    goals = [set(), set()]
+    for machine, asset, _, amount in mid['taps']:
+        if amount < 0:
+            goals[int(asset in branch['assets'])].add(layout['machines'][machine - 1][0])
+    check(all(len(group) == 1 for group in goals) and goals[0] != goals[1], 'fork cut a delivery in half')
 
 
 def fluid_plan():
@@ -160,8 +254,25 @@ def shared_outlet(server):
         if fluid:
             check(controls[2].get('read_recipe_finished'), 'an unbounded fluid draw stole the outlet')
         else:
+            if layout.get('feed_shares'):
+                share, = layout['feed_shares']
+                check((share['item'], share['part'], share['total']) == ('mid', 1, 2),
+                      'the installed controller omitted the belt outlet')
+            else:
+                path, = (p for p in layout['paths'] if p['key'] == 'mid')
+                fork, = path['branches']
+                outlet, = (p for p in layout['ports'] if p['item'] == 'mid' and p['role'] == 'output')
+                splitter = layout['entities'][fork['splitter'] - 1]
+                check(fork['balanced'] and 'output_priority' not in splitter and 'filter' not in splitter
+                      and fork['incoming'] == 2 and fork['rate'] == fork['onward'] == outlet['required_rate'] == 1
+                      and path['assets'][-1] == int(outlet['entity_id']) and 'continuation' not in outlet
+                      and [t[1] in fork['assets'] for t in path['taps'] if t[3] < 0] == [True],
+                      'an internal withdrawal bypassed the outlet split')
+            # The same external order must count in a serial controller
+            # when the available devices cannot implement a physical split.
+            layout, _, _ = compile_plan(server, without_splitters(doc), **options)
             shares = layout.get('feed_shares', [])
-            check(len(shares) == 1 and (shares[0]['part'], shares[0]['total']) == (1, 2),
+            check(len(shares) == 1 and (shares[0]['item'], shares[0]['part'], shares[0]['total']) == ('mid', 1, 2),
                   'the share denominator omitted the belt outlet')
         doc['modules'][1]['cycle'] = doc['modules'][1]['speed']
         layout, _, wires = compile_plan(server, doc, signals='none', **options)
@@ -294,6 +405,7 @@ if __name__ == '__main__':
     with backend(sys.argv[1]) as client:
         client.connect()
         withdrawals(client)
+        balanced_fork(client)
         shared_outlet(client)
         inventory(client)
         rate_limit(client)

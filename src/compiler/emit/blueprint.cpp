@@ -9,6 +9,7 @@
 
 #include <fcc/economy.hpp>
 #include <fcc/model/beacons.hpp>
+#include <fcc/model/rates.hpp>
 namespace fcc {
 namespace {
 J realized(const J& ir,const J& reply){
@@ -33,7 +34,7 @@ J realized(const J& ir,const J& reply){
         for(auto& k:keys){
             const auto& src=*original.at(str(k));
             auto matches=[&](const J& candidate){
-                for(auto field:{"machine","quality","size","upgrades","inventory","fluid_ports","bonus","electric","machine_type","ejection","silo","landing","heat","module_slots","exposure"})
+                for(auto field:{"machine","quality","size","upgrades","inventory","fluid_ports","use_mirroring","bonus","electric","machine_type","ejection","silo","landing","heat","module_slots","exposure"})
                     if(m.value(field,J(nullptr))!=candidate.value(field,J(nullptr)))return false;
                 int count=m.at("count");
                 if(count>=beacons::required(m,candidate.at("speed")))
@@ -92,6 +93,7 @@ void annotate(J& layout,Language target){
     auto mark=[&](int id,string text){
         layout.at("entities").at(id-1)["player_description"]=move(text);
     };
+    map<int,std::array<string,2>> inletLabels;
     for(auto& port:layout.at("ports"))if(port.contains("marker_id")){
         string note=localizedFormat("计划输入 {:.3f}/s","Planned input {:.3f}/s",port.at("required_rate").get<double>());
         if(port.contains("stack_height"))note+=localizedFormat(" · 入口堆叠 {} 层"," · Supply {} layers per belt stack",
@@ -101,8 +103,13 @@ void annotate(J& layout,Language target){
             note+=localizedFormat(" · 贯通 {:.3f}/s · 理论共 {} 座"," · Through belt {:.3f}/s · Up to {} factories",
                                   c.at("capacity").get<double>(),c.at("copies").get<int64_t>());
         }
-        mark(port.at("marker_id"),move(note));
+        if(port.contains("lane")){
+            auto& pair=inletLabels[port.at("marker_id").get<int>()];
+            pair[port.at("lane")=="left"?0:1]="[item="+str(port.at("item"))+"] "+note;
+        }else mark(port.at("marker_id"),move(note));
     }
+    for(auto& [marker,lanes]:inletLabels)
+        mark(marker,tr("顺带方向左侧 ","Left lane ")+lanes[0]+tr("\n顺带方向右侧 ","\nRight lane ")+lanes[1]);
     auto& network=layout.at("startup_network");
     if(!network.is_null())mark(network.at("marker"),
         tr("启动时将标记的物品放入相邻供货箱，在机器人指令平台放入 1 架物流机器人",
@@ -226,16 +233,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         validate(ir);
     }
     auto proof=audit(ir,hardware,layout,metrics);
-    if(ir.contains("hardware")&&ir.at("hardware").contains("locked")){
-        auto& locked=ir.at("hardware").at("locked");
-        // audit() matched the first entities to the planned machines. Players
-        // can supply those machines before unlocking their crafting recipes.
-        const auto& entities=layout.at("entities");
-        for(size_t i=layout.at("machines").size();i<entities.size();++i){
-            auto name=str(entities.at(i).at("name"));
-            if(locked.contains(name))throw Issue(Outcome::Infeasible,"TECH_REQUIRED",fcc::tr("当前阵营尚未解锁蓝图所需设备 ","A required blueprint entity is locked for this force: ")+name);
-        }
-    }
+    Catalog::checkEquipment(ir,layout);
     auto signal=wires(layout,false);
     const auto mode=ir.value("signals","auto");
     ensure(mode!="none"||signal.empty(),fcc::tr("无信号模式出现了信号线","Circuit wires found in a layout with circuits disabled"));
@@ -244,6 +242,7 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     string sig=signal.empty()?digest(layout.at("entities")):digest(J::array({layout.at("entities"),signal}));
     J stamp={{"sig",sig},{"area",metrics.at("area")},{"bill",metrics.at("bill")}};
     J placement={{"physical",decision}};
+    if(compiled.contains("transport"))placement["transport"]=compiled.at("transport");
     result.design={{"schema","factorycc.synthesis.v1"},{"production",source},{"placement",placement},{"options",J::object()},
                  {"verification",{{"design",digest(J::array({source,placement}))},{"result",stamp}}}};
     result.summary=stamp;
@@ -309,6 +308,8 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
     if(ir.contains("input_limits"))result.summary["input_limits"]=ir.at("input_limits");
     if(auto intake=boundary(ir,"consumption_target");!intake.empty())result.summary["consumption"]=move(intake);
     if(layout.contains("feed_shares"))result.summary["feed_shares"]=layout.at("feed_shares");
+    if(metrics.contains("service_analysis"))result.summary["service_analysis"]=metrics.at("service_analysis");
+    if(metrics.contains("delivery_timing"))result.summary["delivery_timing"]=metrics.at("delivery_timing");
     if(layout.contains("fluid_networks"))result.summary["fluid_networks"]=layout.at("fluid_networks");
     if(layout.contains("cleanup"))result.summary["cleanup"]=layout.at("cleanup");
     for(auto k:{"width","height","body_area","body_span","body_origin","occupied","material_span","power","utilization","topology"})result.summary[k]=metrics.at(k);
@@ -424,13 +425,41 @@ Result materialize(const J& source,const J& hardware,const J& decision,const J& 
         }
     }
     if(direct)result.summary["direct_transfers"]={{"count",direct},{"le_90",shortTurn},{"rate",directRate}};
+    for(auto& path:layout.at("paths"))if(path.contains("full_speed")){
+        auto stress=path.at("full_speed");
+        stress["key"]=path.at("key");
+        result.summary["full_speed_paths"].push_back(move(stress));
+    }
     J branches=J::array();
     for(auto& path:layout.at("paths"))if(path.contains("branches"))for(auto& b:path.at("branches")){
         J row={{"key",path.at("key")}};
         for(auto key:{"splitter","incoming","rate","onward"})row[key]=b.at(key);
+        row["balanced"]=b.value("balanced",false);
         branches.push_back(move(row));
     }
-    result.summary["branches"]=branches.size();
+    set<int> joins,shared;
+    for(auto& path:layout.at("paths"))if(path.contains("segments")){
+        map<int,int> indegree;
+        map<int,map<int,double>> outgoing;
+        for(auto& e:path.at("segments")){
+            int from=e.at(0),to=e.at(1);
+            if(++indegree[to]>1)joins.insert(to);
+            outgoing[from][e.at(2)]=e.at(4);
+        }
+        for(auto& [id,ports]:outgoing)if(ports.size()==2){
+            double a=ports.at(0),b=ports.at(1);
+            branches.push_back({{"key",path.at("key")},{"splitter",id},{"incoming",a+b},
+                                {"rate",b},{"onward",a},{"balanced",rates::atMost(a,b)&&rates::atMost(b,a)}});
+        }
+        for(auto& e:path.at("connections"))if(e.at("lane")>=0)
+            for(int id:e.at("assets"))shared.insert(id);
+    }
+    if(!joins.empty())result.summary["junction_merges"]=joins.size();
+    if(!shared.empty())result.summary["shared_passage_assets"]=shared.size();
+    // One physical fork can serve two independent lane ledgers.
+    set<int> physicalForks;
+    for(auto& b:branches)physicalForks.insert(b.at("splitter").get<int>());
+    result.summary["branches"]=physicalForks.size();
     result.summary["branch_flows"]=move(branches);
     map<pair<string,string>,vector<double>> groups;
     for(auto& p:result.summary["ports"])if(p.at("role")=="input"&&p.value("material_type","item")=="item"){

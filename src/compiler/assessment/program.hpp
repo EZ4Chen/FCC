@@ -27,10 +27,26 @@ struct Level {
     bool above;
 };
 struct Probe {
-    enum Kind { Stock, Clock, Share, Latch, Counter, Growth } kind=Stock;
+    enum Kind { Stock, Clock, Share, Latch, Counter, Growth, Outlet } kind=Stock;
     vector<Level> levels;
     optional<Signal> pulse;
     int memory=0,amount=0,increment=0,phase=0,arrival=0;
+    bool local=false,debited=false;
+};
+// Each source sees a different ordered list of possible withdrawals.
+// An unmetered outlet has no actuator but still has a physical position.
+struct FeedProbe {
+    struct Visit {
+        int ticks,arm;
+        size_t group;
+        int pulse;
+        vector<pair<int,bool>> forks; // root to leaf, true takes the side output
+    };
+    struct Input {int reader;double rate;vector<Visit> visits;};
+    Signal item;
+    vector<Input> inputs;
+    vector<double> fractions;
+    vector<int> gates;
 };
 struct Program {
     Conductors wires;
@@ -39,6 +55,7 @@ struct Program {
     map<int,set<int>> edges;
     set<int> actuators,logic;
     map<int,Probe> probes;
+    vector<FeedProbe> feeds;
     const J& behavior(int id)const{
         static const J empty=J::object();
         auto it=behaviors.find(id);

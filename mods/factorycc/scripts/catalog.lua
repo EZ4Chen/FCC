@@ -41,7 +41,8 @@ function Catalog.start()
   c.home=surface and surface.planet and surface.planet.name
   local storms=prototypes.mod_data["factorycc-worlds"].data
   for name,p in pairs(game.planets) do
-    c.worlds[name]={heating=p.prototype.entities_require_heating,lightning=storms[name]}
+    c.worlds[name]={heating=p.prototype.entities_require_heating,lightning=storms[name],
+      freezing=p.prototype.entities_require_heating and prototypes.utility_constants.freezing_temperature or nil}
   end
   c.hardware=Hardware.scan(c)
   c.construction=Construction.scan(c)
@@ -49,7 +50,8 @@ function Catalog.start()
   return c
 end
 
-function Catalog.project(c,force)
-  return Hardware.project(c,force),Construction.project(c,force)
+function Catalog.project(c,force,access)
+  local construction,locked=Construction.project(c,force,access)
+  return Hardware.project(c,force,access,locked),construction
 end
 return Catalog

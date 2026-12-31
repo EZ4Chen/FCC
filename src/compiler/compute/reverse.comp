@@ -1,0 +1,61 @@
+#version 450
+// One independent reverse traversal per workgroup. Only the monotone
+// integer labels are observable. Queue insertion order cannot break ties.
+layout(local_size_x=128) in;
+layout(binding=0,std430) coherent buffer Board { uint data[]; };
+layout(push_constant) uniform Params { int n,w,range,offsetWords; };
+shared uint sizeNext;
+int src,sink,heading,base,states,inputQ,outputQ;
+uint generation;
+bool wall(int p){return (data[p>>5]&(1u<<(p&31)))!=0;}
+bool valid(int p){return p==src||(p>=0&&p<n&&!wall(p)&&p!=sink);}
+uint crossing(int k){return uint(min(8*k+14,10*k));}
+void offer(int z,uint cost){
+    if(atomicMin(data[base+z],cost)<=cost)return;
+    if(atomicExchange(data[base+states+z],generation)==generation)return;
+    uint i=atomicAdd(sizeNext,1);
+    data[outputQ+i]=uint(z);
+}
+void back(int z){
+    int q=z/4,h=z%4;
+    if(q==src)return;
+    uint score=atomicAdd(data[base+z],0);
+    int step=h==0?-w:h==1?1:h==2?w:-1;
+    int p=q-step;
+    if(valid(p)){
+        offer(4*p+h,score+10);
+        offer(4*p+(h+1)%4,score+16);
+        offer(4*p+(h+3)%4,score+16);
+    }
+    if(q==sink&&h==heading)
+        for(int k=2;k<=range;k++)if(valid(q-k*step))offer(4*(q-k*step)+h,score+crossing(k));
+    if(p<0||p>=n||wall(p)||p==src||p==sink)return;
+    for(int k=3;k<=range+1;k++)if(valid(q-k*step))offer(4*(q-k*step)+h,score+crossing(k-1)+10);
+}
+void main(){
+    int job=int(gl_WorkGroupID.x),lane=int(gl_LocalInvocationID.x);
+    int pos=offsetWords+3*job;
+    src=int(data[pos]);sink=int(data[pos+1]);heading=int(data[pos+2]);
+    states=4*n;
+    base=offsetWords+3*int(gl_NumWorkGroups.x)+job*4*states;
+    inputQ=base+states*2; outputQ=inputQ+states;
+    if(lane==0)sizeNext=0;
+    for(int z=lane;z<states;z+=128){
+        data[base+z]=0x3fffffffu;
+        data[base+states+z]=0;
+    }
+    memoryBarrierBuffer();barrier();
+    generation=1;
+    if(lane<4&&(lane+2)%4!=heading)offer(4*sink+lane,0);
+    for(;;){
+        memoryBarrierBuffer();barrier();
+        uint count=sizeNext;
+        barrier();
+        if(count==0)break;
+        if(lane==0)sizeNext=0;
+        barrier();
+        int tmp=inputQ;inputQ=outputQ;outputQ=tmp;
+        generation++;
+        for(uint i=uint(lane);i<count;i+=128)back(int(data[inputQ+i]));
+    }
+}

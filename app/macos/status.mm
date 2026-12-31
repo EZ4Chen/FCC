@@ -30,7 +30,7 @@
             NSString *message=nil;
             int result=1;
             try {
-                result=fcc::run({"FactoryCC","--quiet"});
+            result=fcc::run({"FactoryCC"});
             }catch(const std::exception& e){
                 message=[NSString stringWithUTF8String:e.what()];
             }

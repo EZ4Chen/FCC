@@ -8,23 +8,12 @@ namespace physical {
 // leaving the larger bank there: stopping many arms at once amplifies
 // each pulse and can starve a small consumer between two full swings.
 inline map<int,int> freePickups(const Problem& p,const FactoryState& s,const Circuit& c){
-    auto it=p.feeds.find(c.key);
-    if(it==p.feeds.end()||c.fluid||c.through||c.output||p.retention.contains(c.key))return {};
-    struct Bank {int arms=0;double planned=0,peak=0;set<int> tracks;};
-    map<fcc::sharing::Delivery,Bank> groups;
-    for(int id:c.tracks)for(auto& tap:s.tracks[id].taps)if(tap.amount<0&&tap.machine>=0){
-        auto product=it->second.find(p.owner[tap.machine]);
-        if(product==it->second.end())continue;
-        auto& group=groups[product->second];
-        group.tracks.insert(id);
-        ++group.arms;
-        group.planned-=tap.amount;
-        group.peak+=peakRate(p,s,tap);
-    }
+    if(c.output||p.signalMode=="strong")return {};
+    auto plan=withdrawalPlan(p,s,c);
     map<int,int> savings;
-    if(groups.size()>1)for(auto& [_,group]:groups)
-        if(!fcc::rates::atMost(group.peak,group.planned))
-            for(int id:group.tracks)savings[id]=group.arms;
+    if(plan.demands.size()>1)for(auto& [_,group]:plan.demands)
+        if(p.signalMode=="auto"||!fcc::rates::atMost(group.peak,group.rate))
+            for(auto& w:group.withdrawals)savings[w.station]=int(group.withdrawals.size());
     return savings;
 }
 
@@ -51,6 +40,7 @@ struct ParentOrders {
 inline void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter,SupplyChoices* choices,
                        const ParentOrders& parent={}){
     for(auto& c:s.circuits)if(!c.fluid){
+        if(c.network)continue; // its precedence is the explicit port graph
         int n=int(c.tracks.size());
         // A single free-edge feed is already facing its chosen inlet.
         // Reversing just the pickup would turn the terminal into its own
@@ -76,6 +66,7 @@ inline void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter,
         OrderCursor domain;
         domain.inlet=c.input;domain.residual=c.output;domain.cap=cap;domain.tolerance=eps;
         domain.depositPrefix=c.laneSupply;
+        domain.variable=mixed&&!c.input&&!c.output&&variablePins(p,s,c.key,c.tracks);
         if(mixed)domain.planned=demand.planned;
         for(int id:c.tracks){
             auto& t=s.tracks[id];
@@ -86,11 +77,10 @@ inline void orderStops(const Problem& p,FactoryState& s,mt19937& rng,int jitter,
         };
         // Keep the other circuits as the first witness only. Their full
         // oriented cursors stay open under the new allocation.
-        if(parent.reuse(s,c)){defer();continue;}
+        if((choices&&choices->pendingOrders.contains(c.key))||parent.reuse(s,c)){defer();continue;}
         auto savings=freePickups(p,s,c);
-        // A shared meter needs a cut after the last deposit and before
-        // the first pickup. Ordinary serial supply has no such preference:
-        // opening a larger belt must not demote a short legal interleaving.
+        // A common cut saves deposit readers. Strong control meters both
+        // ends, so it gets no bonus for putting the biggest bank last.
         const bool preferPrefix=p.retention.contains(c.key)||!savings.empty()||
             (p.feeds.contains(c.key)&&(c.output>0||p.signalMode=="strong"));
         auto saved=[&](int id){auto it=savings.find(id);return it==savings.end()?0:it->second;};
@@ -227,7 +217,7 @@ inline void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
     for(int id:deposits){
         auto& t=s.tracks[id];
         double side[2]{};
-        for(auto& u:t.taps)if(u.amount>0)addDeposit(side,s,u,t.dir);
+        for(auto& u:t.taps)if(u.amount>0)addDeposit(side,p.hw,s,u,t.dir);
         loads.push_back({side[0],side[1],!t.ordered&&t.mate<0&&!t.sortedStart()});
     }
     auto flip=depositDirections(loads,p.hw.lane(c.key),eps);
@@ -239,35 +229,47 @@ inline void balanceDeposits(const Problem& p,FactoryState& s,Circuit& c){
 }
 inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expedited={}){
     for(auto& c:s.circuits)if(!c.fluid){
+        if(c.network){
+            for(int id:c.tracks){
+                auto& node=s.network->nodes.at(id);
+                s.tracks[id].endpoints(node.inputs()!=0,node.outputs()!=0);
+            }
+            continue;
+        }
         if(c.laneSupply){
             LaneSupply load;
             double combined=0;
             for(int id:c.tracks)for(auto& u:s.tracks[id].taps){
-                load.pass(s,u,s.tracks[id].dir);
+                load.pass(p.hw,s,u,s.tracks[id].dir);
                 combined=max(combined,load.remaining);
             }
             // Routing can turn at a tap. Reserve the possible merged
             // lane here, then size each tile from its installed direction.
-            c.tier=p.hw.tier(c.key,max(load.peak,min(combined,p.hw.lane(c.key))));
+            // A pure collector is checked again on the actual tile
+            // directions, including turns at taps. Only its busiest
+            // lane has to fit the outlet, never their sum on one side.
+            c.tier=p.hw.tier(c.key,c.output>0?load.peak:max(load.peak,min(combined,p.hw.lane(c.key))));
             if(c.tier>p.hw.count())throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
         }
         bool timed=expedited.contains(c.key);
+        if(timed&&p.retention.contains(c.key)&&!p.retention.at(c.key).grower.empty()){
+            // A net outlet and a circulation share a material key but
+            // shortening the former does not shorten the latter.
+            timed=ranges::any_of(c.tracks,[&](int id){
+                auto port=s.tracks[id].port;
+                return port==retention::Port::incoming||port==retention::Port::recycle;
+            });
+        }
         c.expedited=timed;
         if(timed)c.tier=c.input?p.maxTier:p.hw.count();
         if(c.laneSupply||timed){
             for(int id:c.tracks)s.tracks[id].tier=c.tier;
         }
         for(int i=0;i<int(c.tracks.size());i++){
-            auto& segment=s.tracks[c.tracks[i]];
-            if(segment.mate>=0)continue;
-            bool in=i>0||c.input>0,out=i+1<int(c.tracks.size())||c.output>0||c.through;
             // Catalyst return depends on the short path between these
             // pickups. An underground mouth may be much faster than the
             // row, leaving a slow arm no opportunity to recover its seed.
-            bool sideFed=segment.taps.front().sorted>=0;
-            segment.enterOnTap=in&&!segment.ordered&&!sideFed;
-            // A single stop cannot be owned by two independent searches.
-            segment.leaveOnTap=!sideFed&&!segment.ordered&&out&&(!in||segment.taps.size()>1);
+            s.tracks[c.tracks[i]].endpoints(i>0||c.input>0,i+1<int(c.tracks.size())||c.continues());
         }
         auto& t=s.tracks[c.tracks.back()];
         if(t.mate<0)continue;
@@ -278,20 +280,35 @@ inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expe
             t.tier=mate.tier=max(c.tier,d.tier);
         }
     }
+    // A two-material tail ends at the last common pickup. There is
+    // no continuation for an export, or for another station on either
+    // lane. Check the final allocation, not the initial set of taps.
+    for(auto& c:s.circuits)if(!c.fluid&&!c.network)for(int id:c.tracks){
+        auto& t=s.tracks[id];
+        if(t.bus>=0||t.mate<0||t.inletLane>=0)continue;
+        if(c.output>0||id!=c.tracks.back())
+            throw Blocked(Conflict::Interface,"mixed terminal cannot continue",-1,c.key);
+    }
     boundaryTargets(p,s,true);
 }
 // Prices are only a source of neighbouring memberships. The incumbent's
 // chain, branch and bus choices remain available to the physical search.
 inline void proposeGroups(const Problem& p,const FactoryState& s,const InternalStations& selected,SupplyChoices& choices){
     InternalStations paths;
-    for(auto& c:s.circuits)if(!c.fluid&&!c.input&&!c.output&&!selected.contains(c.key))
+    for(auto& c:s.circuits)if(!c.fluid&&!c.input&&choices.partitions.contains(c.key))
         paths[c.key].push_back(c.tracks);
     for(auto& [key,current]:paths){
         auto parent=membership(current);
         vector<int> ids;
         for(auto& g:parent)ids.insert(ids.end(),g.begin(),g.end());
         ranges::sort(ids);
-        if(ids.size()<4||!plainStations(p,s,key,ids))continue;
+        auto open=choices.partitions.find(key);
+        if(open==choices.partitions.end())continue;
+        open->second.skip.insert(parent);
+        if(open->second.outlet){
+            erase_if(choices.internal[key],[&](auto& proposal){return proposal.groups==parent;});
+            continue;
+        }
         auto rate=[&](int id){return s.tracks[id].rate();};
         auto reach=[&](int i,int j){
             auto& a=s.tracks[i].taps;
@@ -312,10 +329,21 @@ inline void proposeGroups(const Problem& p,const FactoryState& s,const InternalS
         constexpr size_t page=1u<<exactStops;
         size_t sources=ranges::count_if(ids,[&](int id){return rate(id)>0;});
         size_t sinks=ids.size()-sources;
-        if(sources<2||sinks<2)continue;
-        SupplyGroups nearby;
-        if(sources<=page/sinks)nearby=deliveryGroups(ids,rate,reach,eps);
+        if(p.feeds.contains(key)){
+            auto plan=withdrawalPlan(p,s,Circuit{key,false,0,ids,0.,0.});
+            for(auto& routes:plan.supports(max<size_t>(1,choices.limit)))
+                offer(SupplyPlan::groups(routes));
+        }
+        if(selected.contains(key)){
+            // Give substitutions preserving the current claims priority.
+            // A different partition will be rebound and checked as a whole.
+            if(sources<=page/sinks)offer(nearbySuppliers(parent,rate,reach));
+            continue;
+        }
+        SupplyGroups nearby,rotated;
+        if(sources<=page/sinks)nearby=deliveryGroups(ids,rate,reach,eps,&rotated);
         offer(nearby);
+        offer(rotated);
         if(ids.size()>page/ids.size())continue;
         // A serial parent has no pair of circuits to exchange yet. Project
         // its actual traversal onto the proposed components, so even that
@@ -335,5 +363,6 @@ inline void schedule(const Problem& p,FactoryState& s,mt19937& rng,int jitter,Su
                      const ParentOrders& parent={}){
     orderStops(p,s,rng,jitter,choices,parent);
     for(auto& c:s.circuits)if(c.laneSupply)balanceDeposits(p,s,c);
+    bindDestinations(p,s);
 }
 }

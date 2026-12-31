@@ -1,6 +1,7 @@
 local Snapshot = {}
 local capture_ports = require("scripts.fluid_ports")
 local Catalog = require("scripts.catalog")
+local Technology = require("scripts.technology")
 local function prepare_surface(s,machines,margin)
   s.generate_with_lab_tiles=true
   local function request(x,y,w,h)
@@ -365,7 +366,7 @@ local function native_process(tr,line,proto,quality)
       end
       heat={x=math.floor(proto.tile_width/2+socket.position[1]),y=math.floor(proto.tile_height/2+socket.position[2]),
         direction=socket.direction,minimum=thermal.min_working_temperature,maximum=thermal.max_temperature,
-        transfer=thermal.max_transfer*60}
+        specific_heat=thermal.specific_heat,gradient=thermal.min_temperature_gradient,transfer=thermal.max_transfer*60}
     end
     return {energy=1,heat=heat,ingredients={{type="fluid",name=input.name,amount=1}},
       products={{type="fluid",name=output.name,amount=input.heat_capacity/output.heat_capacity,temperature=goal}},
@@ -422,7 +423,7 @@ end
 
 -- A recipe grade can differ from both the installed machine and the
 -- grades on individual ports. Keep the actual game projection for each.
-local function recipe_modes(grades,recipe,operation,proto,chance,force)
+local function recipe_modes(grades,recipe,operation,proto,chance,roll_force)
   if #grades<2 or proto.type=="lab" then return end
   local modes={}
   for _,q in ipairs(grades) do
@@ -441,7 +442,7 @@ local function recipe_modes(grades,recipe,operation,proto,chance,force)
           local grade=operation and q.name or recipe.get_product_quality(i,q).name
           if proto.type=="container" then grade=spoil_quality(prototypes.item[recipe.ingredients[1].name],q) end
           bind(v.name,grade)
-          if chance>0 and v.affected_by_quality then rolls[v.name]=prototypes.quality[grade].get_roll_chances(chance,force) end
+          if chance>0 and v.affected_by_quality then rolls[v.name]=prototypes.quality[grade].get_roll_chances(chance,roll_force) end
         end
       end
       if valid and next(items) then modes[q.name]={items=items,rolls=next(rolls) and rolls or nil} end
@@ -450,12 +451,38 @@ local function recipe_modes(grades,recipe,operation,proto,chance,force)
   return next(modes) and modes or nil
 end
 
-function Snapshot.capture(packed, force, tr)
+-- Capture only for a local acceptance export. Neither planning mod is
+-- loaded on the separate evaluation map.
+local function bench_environment(force)
+  local env={mods={},game_version=script.active_mods.base,map_seed=game.surfaces[1].map_gen_settings.seed,
+    force={technologies={},bonuses={}},settings={startup={},global={}}}
+  for name,v in pairs(script.active_mods) do
+    if name~="factorycc" and name~="factoryplanner" then env.mods[name]=v end
+  end
+  for name,t in pairs(force.technologies) do
+    env.force.technologies[name]={level=t.level,researched=t.researched}
+  end
+  for _,key in ipairs{"inserter_stack_size_bonus","bulk_inserter_capacity_bonus","belt_stack_size_bonus"} do
+    env.force.bonuses[key]=force[key]
+  end
+  for scope,dest in pairs(env.settings) do
+    for name,v in pairs(scope=="startup" and settings.startup or settings.global) do
+      if not name:match("^factorycc") and not name:match("^factoryplanner") and not name:match("^fp%-") then
+        dest[name]=v.value
+      end
+    end
+  end
+  return env
+end
+
+function Snapshot.capture(packed, force, tr, preview, benchmark)
   if not packed or not packed.top_floor then error(tr("请先选中并求解 Factory Planner 工厂。","Select and solve a Factory Planner factory first."),0) end
   local catalog=Catalog.start()
+  local access=Technology.project(catalog,force,preview)
   storage.task_sequence=(storage.task_sequence or 0)+1
   local token=tostring(game.tick).."-"..force.index.."-"..storage.task_sequence
   local snapshot={schema_version=1,token=token,planner=packed,mods=script.active_mods,recipes={},evaluated={},fluids=catalog.fluids,item_stack_sizes={}}
+  snapshot.allow_unresearched=preview
   local surface=game.create_surface("factorio-bus-export-"..token,
     {width=0,height=0,autoplace_controls={},default_enable_all_autoplace_controls=false})
   -- Own the temporary surface before any chunk generation or tile edits can fail.
@@ -466,7 +493,7 @@ function Snapshot.capture(packed, force, tr)
     local measure=fields(tr,packed.top_floor,surface,catalog)
     local grades={}
     for _,name in ipairs(catalog.qualities) do
-      if name=="normal" or force.is_quality_unlocked(name) then grades[#grades+1]=prototypes.quality[name] end
+      if access.qualities[name] then grades[#grades+1]=prototypes.quality[name] end
     end
     if #grades>1 then snapshot.item_qualities={} end
     local function walk(floor,path)
@@ -476,7 +503,7 @@ function Snapshot.capture(packed, force, tr)
         elseif line.active~=false and line.machine.amount>0 then
           local name=line.recipe.proto.name
           local quality=line.machine.quality_proto and line.machine.quality_proto.name or "normal"
-          if quality~="normal" and not force.is_quality_unlocked(quality) then
+          if not access.qualities[quality] then
             error(tr("当前阵营尚未解锁设备品质 ","The force has not unlocked the machine quality: ")..quality,0)
           end
           local spec=catalog.entities[line.machine.proto.name]
@@ -493,8 +520,12 @@ function Snapshot.capture(packed, force, tr)
             products[#products+1]=p
           end
           if not operation then
-            snapshot.recipes[name]={name=name,energy=definition.energy,ingredients=definition.ingredients,products=products,special_mechanics=special,
-              blocked_property=Snapshot.blocked_property(recipe),enabled=force.recipes[name].enabled}
+            local u=prototypes.utility_constants
+            local refill={multiplier=recipe.overload_multiplier,extra=recipe.allow_inserter_overload,
+              factor=u.dynamic_recipe_overload_factor,minimum=u.minimum_recipe_overload_multiplier,
+              maximum=u.maximum_recipe_overload_multiplier}
+            snapshot.recipes[name]={name=name,energy=definition.energy,ingredients=definition.ingredients,products=products,special_mechanics=special,refill=refill,
+              blocked_property=Snapshot.blocked_property(recipe),enabled=access.enabled[name]==true}
           end
           local perishable={}
           local function record_item(id)
@@ -612,7 +643,7 @@ function Snapshot.capture(packed, force, tr)
           end
           local chance=math.max(0,effects.quality or 0)
           -- FP's unqualified balance uses the normal recipe as its basis.
-          local chances=chance>0 and prototypes.quality.normal.get_roll_chances(chance,force) or nil
+          local chances=chance>0 and prototypes.quality.normal.get_roll_chances(chance,access.roll_force) or nil
           local finished=false
           if proto.type=="assembling-machine" or proto.type=="furnace" then
             local behavior=machine.get_or_create_control_behavior()
@@ -621,47 +652,71 @@ function Snapshot.capture(packed, force, tr)
           snapshot.evaluated[here]={operation=operation,beacon=beacon,exposure=exposure,perishable=perishable,fuel=fuel,crafting_speed=speed,
             productivity_bonus=math.min(productivity,recipe.maximum_productivity or math.huge),research_bonus=research,
             quality_probability=chance,quality_chances=chances,planets=planets,module_slots=proto.module_inventory_size,
-            quality_modes=recipe_modes(grades,recipe,operation,proto,chance,force),
+            quality_modes=recipe_modes(grades,recipe,operation,proto,chance,access.roll_force),
             module_inventory=lab and defines.inventory.lab_modules or defines.inventory.crafter_modules,
             peak_power_watts=peak,joules_per_craft=peak*recipe.energy/speed,
             prototype={name=proto.name,quality=machine.quality.name,type=spec.type,width=spec.width,height=spec.height,idle_power_watts=drain,
               recipe_finished=finished,circuit_reach=proto.get_max_circuit_wire_distance(quality),
               silo=silo,ejection=eject and {math.floor(proto.tile_width/2+eject[1]),math.floor(proto.tile_height/2+eject[2])} or nil,
-              fluid_ports=ports,blueprint_modules=modules,electric=proto.electric_energy_source_prototype~=nil}}
+              use_mirroring=proto.use_mirroring or nil,fluid_ports=ports,blueprint_modules=modules,electric=proto.electric_energy_source_prototype~=nil}}
+          -- Only probe the disposable evaluator, after all effects have been read.
+          -- Crafter slots can hold more than a normal stack. The generic
+          -- inventory query counts other ingredients' slots too, and insert()
+          -- can also fill fuel/module slots. Count only the recipe input.
+          if not operation and proto.type=="assembling-machine" then
+            local inv=machine.get_inventory(defines.inventory.crafter_input)
+            if inv and inv.is_empty() then
+              local limits={slots=#inv,items={}}
+              for i,v in ipairs(recipe.ingredients) do
+                if v.type=="item" then
+                  local item={name=v.name,quality=recipe.get_ingredient_quality(i,"normal").name}
+                  local size=math.max(prototypes.item[v.name].stack_size,math.ceil(v.amount))
+                  local before=0
+                  while size<=2147483647 do
+                    machine.insert{name=item.name,quality=item.quality,count=size}
+                    local n=inv.get_item_count(item)
+                    if n==before then
+                      if n>0 then limits.items[v.name]=n end
+                      break
+                    end
+                    before=n
+                    size=size*2
+                  end
+                end
+              end
+              snapshot.evaluated[here].input_inventory=limits
+            end
+          end
           for _,t in ipairs(towers) do t.destroy() end
           machine.destroy()
         end
       end
     end
     walk(packed.top_floor,"floor")
-    snapshot.hardware,snapshot.construction=Catalog.project(catalog,force)
+    snapshot.hardware,snapshot.construction=Catalog.project(catalog,force,access)
+    if benchmark then snapshot.hardware.bench_environment=bench_environment(force) end
     local heat,frost=false,false
     for _,v in pairs(packed.top_floor.ingredients or {}) do
       heat=heat or v.proto.name=="custom-heat-power"
       frost=frost or v.proto.name=="custom-heating-power"
     end
+    -- The player can select another eligible surface after capture.
+    for _,world in pairs(snapshot.hardware.worlds or {}) do
+      frost=frost or world.heating
+    end
     if heat or frost then
-      local pipe
-      for name,p in pairs(snapshot.hardware.items) do
-        if p.kind=="heat-pipe" and not p.locked and p.size[1]==1 and p.size[2]==1 and
-          (not pipe or p.capacity>pipe.capacity or p.capacity==pipe.capacity and name<pipe.name) then
-          pipe={name=name,capacity=p.capacity,maximum=p.maximum,gradient=p.gradient,radius=p.radius}
-        end
-      end
-      if not pipe then error(tr("热力输入需要已解锁的四向热管。","Heat input requires an unlocked four-way heat pipe."),0) end
       local loads={}
       if frost then
         for name,e in pairs(catalog.entities) do
           if e.heating>0 then loads[name]=e.heating*60 end
         end
       end
-      snapshot.hardware.heat={pipe=pipe.name,capacity=pipe.capacity,maximum=pipe.maximum,
-        gradient=pipe.gradient,radius=pipe.radius,loads=loads}
+      snapshot.hardware.heat={loads=loads}
     end
   end)
   game.delete_surface(surface)
   if not ok then error(err,0) end
-  snapshot.signature=helpers.encode_string(helpers.table_to_json({planner=packed,mods=script.active_mods,recipes=snapshot.recipes,
+  snapshot.signature=helpers.encode_string(helpers.table_to_json({planner=packed,mods=script.active_mods,recipes=snapshot.recipes,allow_unresearched=preview,
     hardware=snapshot.hardware,evaluated=snapshot.evaluated,item_qualities=snapshot.item_qualities,construction=snapshot.construction}))
   return snapshot
 end

@@ -1,3 +1,4 @@
+local mod_gui=require("mod-gui")
 local Locale=require("scripts.locale")
 local Nav=require("scripts.navigation")
 local Plan=require("scripts.plan")
@@ -6,6 +7,7 @@ local Client=require("scripts.client")
 local Bench=require("scripts.workbench")
 local Form=require("scripts.form")
 local Diagnostics=require("scripts.diagnostics")
+local Technology=require("scripts.technology")
 local update_events
 local function state(player)
   storage.views=storage.views or {}
@@ -20,7 +22,11 @@ local function select_line(s,id)
 end
 local function refresh(player,s)
   local ok,g,packed,context=pcall(Plan.read,player,s)
-  if ok and g==s.g and context==s.context and not s.error then return false end
+  if ok and g==s.g and context==s.context and not s.error then
+    local c=Client.players[player.index]
+    -- Retry a failed capture/import on the same connection.
+    if not (c and c.session and not c.form and not Client.busy(c)) then return false end
+  end
   if not ok then
     local reason=tostring(g)
     if not s.g and s.error==reason then return false end
@@ -34,22 +40,22 @@ local function refresh(player,s)
   s.pan=false
   s.fit,s.cell=nil,nil
   Nav.reset(s)
-  Client.drop(player.index)
-  if s.error then Diagnostics.record(player.index,"read",s.error) end
   s.g=g
   s.packed=packed
   s.context=context
-  s.tab=1
+  if not g or s.tab~=4 then s.tab=1 end
   s.net=1
   select_line(s,1)
+  local synced,err=pcall(Client.sync,player,s)
+  if not synced then Client.error(Client.players[player.index],err) end
+  if s.error then Diagnostics.record(player.index,"read",s.error) end
   return true
 end
 local function redraw(player,s)
   UI[Locale.code(player)].draw(player,s)
   update_events()
-  -- A paused first handshake may already have a reply by the time this
-  -- screen is ready. Read the socket once, including after reopening it.
-  if s.tab==4 then Client.wake(player.index) end
+  -- A sync can also start on the graph page while FP has paused the game.
+  Client.wake(player.index)
 end
 local function open(player)
   redraw(player,state(player))
@@ -58,7 +64,7 @@ local function close(player)
   local c=Client.players[player.index]
   -- A closed handshake must not trigger a later scan. An accepted compile
   -- may finish while the player is building and be inspected on reopening.
-  if c and c.pending and not c.form then Client.drop(player.index)
+  if c and c.pending and c.pending.operation=="hello" then Client.drop(player.index)
   else Client.cancel_delivery(player.index) end
   UI[Locale.code(player)].close(player)
   update_events()
@@ -67,16 +73,21 @@ local function toggle(player)
   if player.gui.screen.fcc_main then close(player)
   else open(player) end
 end
+local function toolbar(player)
+  local old=player.gui.top.fcc_toggle
+  if old then old.destroy() end
+  local buttons=mod_gui.get_button_flow(player)
+  if not buttons.fcc_toggle then
+    buttons.add{type="sprite-button",name="fcc_toggle",sprite="fcc-logo",style=mod_gui.button_style,
+      tooltip={"fcc.toggle"},tags={fcc="toggle"}}
+  end
+end
 local function setup(player)
   -- Rebuild the derived graph from the saved import, without syncing FP.
   -- Saved display labels must never be reused as material role IDs.
   local s=storage.views and storage.views[player.index]
   if s and s.packed then s.g=Plan.parse(s.packed,Locale.text(player)) end
-  if not player.gui.top.fcc_toggle then
-    local b=player.gui.top.add{type="button",name="fcc_toggle",caption="FCC",tags={fcc="toggle"}}
-    b.style.width=62
-  end
-  player.gui.top.fcc_toggle.tooltip={"fcc.toggle"}
+  toolbar(player)
 end
 local function init()
   storage.views={}
@@ -118,7 +129,7 @@ local function click(event)
     return
   end
   if a=="export" then
-    local ok,msg=pcall(Client.export,player,s)
+    local ok,msg=pcall(Client.export,player,s,event.shift)
     if not ok then Diagnostics.record(player.index,"capture",msg,nil,{planner=s.packed,mods=script.active_mods}) UI[Locale.code(player)].status(player) end
     player.print("FactoryCC  "..tostring(msg),{game_state=false,color=ok and {0.58,0.92,0.64} or {1,0.55,0.45}})
     return
@@ -187,6 +198,15 @@ script.on_event({defines.events.on_research_finished,defines.events.on_research_
   local force=(event.force or event.destination or event.research.force).index
   storage.research_epoch=storage.research_epoch or {}
   storage.research_epoch[force]=(storage.research_epoch[force] or 0)+1
+end)
+-- This setting changes the captured catalogue, not the imported FP plan.
+-- Discard even in-flight deliveries and stay idle until the next connection.
+script.on_event(defines.events.on_runtime_mod_setting_changed,function(e)
+  if e.setting~=Technology.setting or not e.player_index then return end
+  local p=game.get_player(e.player_index)
+  Client.drop(e.player_index)
+  update_events()
+  if p and p.gui.screen.fcc_main then UI[Locale.code(p)].draw(p,state(p)) end
 end)
 script.on_event({defines.events.on_player_created,defines.events.on_player_joined_game},function(e) setup(game.get_player(e.player_index)) end)
 script.on_event(defines.events.on_player_locale_changed,function(e)
@@ -262,9 +282,10 @@ end
 local function restore()
   script.on_event(defines.events.on_tick,nil)
   for _,p in pairs(game.players) do
+    toolbar(p)
     if p.gui.screen.fcc_main then UI[Locale.code(p)].close(p) open(p) end
   end
 end
 script.on_load(function()
-  if storage.views and next(storage.views) then script.on_event(defines.events.on_tick,restore) end
+  if storage.views then script.on_event(defines.events.on_tick,restore) end
 end)

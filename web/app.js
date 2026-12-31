@@ -1,8 +1,10 @@
 import {locale,tr,localizePage} from './locale.js'
 import {Board,label,fmt,sides,rate} from './drawing.js'
+import {blueprintLibrary} from './history.js'
 
 localizePage()
-const client={version:'@display@',release:'@RELEASE@',build:'@build@',commit:'@commit@'}
+const requiredOps=['prepare','compile','status','verify','blueprint','disconnect','view','history','history_view']
+const client={api:@api@,version:'@display@',release:'@RELEASE@',build:'@build@',commit:'@commit@'}
 const $=id=>document.getElementById(id)
 const state={session:'',plan:null,source:null,job:null,result:null,view:null,edited:false,busy:false}
 const board=new Board($('canvas'),$('hover'),$('legend'),$('fit'))
@@ -100,15 +102,17 @@ function lock(busy){
   $('verify').disabled=busy||!state.session||!state.result||($('accept').value!=='static'&&state.view?.layout.ir.delivery==='chest')
   $('report').disabled=busy||!state.result
   $('physical').disabled=!state.view
+  $('compare').disabled=busy||!state.view
+  $('history').disabled=busy||!state.session
 }
 async function api(op,payload={},id=crypto.randomUUID()){
   const reply=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','Accept-Language':locale},
     body:JSON.stringify({v:1,player:1,session:state.session,request:id,body:{op,...payload}})})
   const response=await reply.json()
-  if(op==='hello'&&response.build!==client.build){
-    const backend=response.build||response.version||response.diagnostic?.backend||tr('未知','unknown')
-    const reason=tr('构建不匹配。后端 ','Build mismatch. Backend ')+backend+tr('，网页 ',', web client ')+client.build+tr('。请刷新网页并检查正在运行的后端。','. Refresh the page and check the running backend.')
-    $('backend').textContent=tr('后端构建不匹配','Build mismatch')
+  if(op==='hello'&&response.api!==client.api&&(response.ok||response.version||response.kind==='api')){
+    const reason=tr('接口不兼容，请刷新网页。后端 API ','Incompatible API. Refresh the page. Backend API ')+(response.api??'—')+
+      tr('，网页 API ',', web API ')+client.api
+    $('backend').textContent=tr('接口不兼容','Incompatible API')
     throw Object.assign(Error(reason),{diagnostic:response.diagnostic&&{...response.diagnostic,error:reason}})
   }
   if(!response.ok){
@@ -116,6 +120,15 @@ async function api(op,payload={},id=crypto.randomUUID()){
       state.session='';$('backend').textContent=tr('连接已过期 · 刷新后重新导入','Session expired · Refresh and reimport');$('backend').classList.remove('live')
     }
     throw Object.assign(Error(response.error||tr('请求失败','Request failed')),{diagnostic:response.diagnostic})
+  }
+  if(op==='hello'){
+    for(const [list,needs] of [[response.operations,requiredOps],[response.accepts,['static']],[response.guides,['off','cpu']]]){
+      for(const k of needs)if(!Array.isArray(list)||!list.includes(k))
+        throw Error(tr('后端缺少必要能力 ','Backend lacks required capability ')+k)
+    }
+    if(!response.session||!response.build)throw Error(tr('握手信息不完整','Incomplete handshake'))
+    response.accepts=Object.keys(modeName).filter(k=>response.accepts.includes(k))
+    response.guides=Object.keys(guideName).filter(k=>response.guides.includes(k))
   }
   return response
 }
@@ -153,6 +166,25 @@ function showInputs(plan,s){
     for(const [stock,v] of Object.entries(plan.accumulation))risk.append(node('p',
       tr('自动积累 ','Auto-accumulate ')+label(v.material)+' × '+v.batch+tr('。初始设置 ','. At the initial setting of ')+Number((100*v.target).toPrecision(12))+
       tr('% 时为 ','%, reserve space for ')+label(stock)+tr(' 预留至少 ',' · at least ')+v.required+tr(' 件空间。更改概率后按新值编译。',' items. The compiler recalculates the buffer when you change the probability.'),'note'))
+  }
+  if(s.space_preference){
+    const pref=node('label',tr('建设偏好','Construction preference')),menu=node('select')
+    menu.id='space_preference'
+    options(menu,[['resources',tr('节省资源','Save materials')],['balanced',tr('均衡','Balanced')],['compact',tr('节省空间','Save space')],['custom',tr('自定义地价','Custom land price')]],s.space_preference)
+    pref.append(menu)
+    const price=numeric(tr('每格等效工时（秒）','Machine-seconds per tile'),0,'','tile_work')
+    const recovery=numeric(tr('在途物资回收率（%）','In-transit stock recovered (%)'),0,100,'inventory_recovery')
+    recovery.lastChild.step=price.lastChild.step='any'
+    price.lastChild.value=s.tile_work??0
+    recovery.lastChild.value=+((s.inventory_recovery??1)*100).toPrecision(12)
+    menu.onchange=()=>{price.hidden=price.lastChild.disabled=menu.value!=='custom'}
+    menu.onchange()
+    risk.append(pref,price,recovery)
+  }
+  if(s.production_horizon!==undefined){
+    const row=numeric(tr('预计每次连续生产时长（秒）','Expected time per run (seconds)'),1,2147483647,'production_horizon')
+    row.lastChild.value=s.production_horizon
+    risk.append(row)
   }
   if(s.risk_horizon!==undefined){
     const row=numeric(tr('持续生产库存评估时长（秒）','Inventory assessment (seconds)'),1,86400,'risk_horizon')
@@ -266,7 +298,7 @@ function showDevices(plan,s){
   const arms=[]
   $('adjustable').onchange=()=>arms.forEach(update=>update())
   $('deviceRows').replaceChildren()
-  $('catalog').textContent=(state.source.hardware?tr('游戏实测目录','Measured in game'):tr('内置原型目录','Built-in catalog'))+' · '+plan.base+' · '+label(plan.planet)
+  $('catalog').textContent=(state.source.hardware?tr('游戏实测目录','Measured in game'):tr('内置原型目录','Built-in catalog'))+' · '+plan.base+' · '+label(s.planet)
   for(const [key,title] of Object.entries(categories)){
     const section=node('section');section.dataset.group=key
     section.append(node('h3',title))
@@ -297,6 +329,19 @@ function fill(){
   $('fixed').value=s.fixed_machines?'fixed':'resize'
   $('planetOption').hidden=!(p.eligible_planets?.length>1)
   options($('planet'),(p.eligible_planets??[p.planet]).map(k=>[k,label(k)]),s.planet)
+  const initial={options:p.options,defaults:p.defaults,rejected:p.rejected},chosen={}
+  $('deviceRows').onchange=event=>{
+    const group=event.target.closest('[data-group]')
+    if(group)chosen[group.dataset.group]=Array.from(group.querySelectorAll('input:checked'),box=>box.value)
+  }
+  $('planet').onchange=()=>{
+    const planet=$('planet').value
+    const profile=p.device_profiles?.find(v=>v.worlds.includes(planet))??initial
+    p.options=profile.options;p.defaults=profile.defaults;p.rejected=profile.rejected
+    const allowed_devices={...(profile===initial?s.allowed_devices:{}),...chosen}
+    showDevices(p,{planet,allowed_devices,adjustable:s.adjustable===undefined?undefined:$('adjustable').checked})
+    refresh()
+  }
   $('beaconOption').hidden=s.optimize_beacons===undefined
   $('optimizeBeacons').checked=!!s.optimize_beacons
   $('surplusBlock').hidden=!Object.keys(p.surplus||{}).length
@@ -365,7 +410,7 @@ function refresh(){
       k==='chests'?!chest:k==='tanks'?!meterFluid&&!guard&&!state.plan.liquid_guards:
       ['pipes','buried_pipes'].includes(k)?!state.plan.fluids:false
   }
-  $('gap').textContent=$('input_layout').value==='centralized'?tr('同料入口并排，同种物品按入口均分需求。同侧不同原料组之间至少留两格。','Group inlets by material and split demand evenly. Leave at least two tiles between different groups on the same edge.'):tr('同种原料可分散到多个入口，靠近各自机列。','Several inlets can supply the same material near each row.')
+  $('gap').textContent=$('input_layout').value==='mixed'?tr('允许两种原料从同一条带进入。按传送方向区分左右，入口标识依次列出左、右原料。','Two materials may share an inlet. Facing the direction of travel, supply the first signal on the left and the second on the right.'):$('input_layout').value==='centralized'?tr('同料入口并排，同种物品按入口均分需求。同侧不同原料组之间至少留两格。','Group inlets by material and split demand evenly. Leave at least two tiles between different groups on the same edge.'):tr('同种原料可分散到多个入口，靠近各自机列。','Several inlets can supply the same material near each row.')
   const rules=[...$('edges').querySelectorAll('select')].filter(c=>c.value)
   const axis=c=>['top','bottom'].includes(c.value.replace('+',''))
   const pass=rules.filter(c=>c.value.endsWith('+'))
@@ -385,6 +430,13 @@ function settings(){
     if(!(p>0&&p<100)){openTab('inputs');throw Error(tr('冷启动成功概率须大于 0 且小于 100%。','Cold start success must be greater than 0 and less than 100%.'))}
     f.reliability=p/100
   }
+  if($('space_preference')){
+    f.space_preference=$('space_preference').value
+    f.inventory_recovery=$('inventory_recovery').valueAsNumber/100
+    if(f.space_preference==='custom')f.tile_work=$('tile_work').valueAsNumber
+    else delete f.tile_work
+  }
+  if($('production_horizon'))f.production_horizon=$('production_horizon').valueAsNumber
   if($('risk_horizon'))f.risk_horizon=$('risk_horizon').valueAsNumber
   if(!$('beaconOption').hidden)f.optimize_beacons=$('optimizeBeacons').checked
   if(!$('surplusBlock').hidden&&$('surplus_output').value)f.surplus_output=$('surplus_output').value
@@ -475,7 +527,7 @@ function figures(){
     [tr('主体尺寸','Main size'),r.body_span.join(' × ')],
     [tr('主体面积','Main area'),fmt(r.body_area)+tr(' 格',' tiles')],
     [tr('完整蓝图 · ','Full · ')+fmt(r.area)+tr(' 格',' tiles'),r.width+' × '+r.height],
-    [tr('建造工时','Gathering time')+(r.construction.unpriced.length?tr(' · 已估',' · est.'):''),labor(r.construction)]
+    [tr('建造工时','Construction work')+(r.construction.unpriced.length?tr(' · 已估',' · est.'):''),labor(r.construction)]
   ]:[
     [tr('计划设备','Planned machines'),g.machines+tr(' 台','')],
     [tr('生产工序','Production steps'),g.steps+tr(' 组','')],
@@ -613,6 +665,7 @@ async function submit(verify){
   if(!r.assessment.passed)showError({diagnostic:r.diagnostic,message:tr('验收未通过','Acceptance failed')},r.assessment)
   figures();showSummary()
   if(!verify)setView('physical')
+  if(r.history_error)message(tr('已生成蓝图，无法写入历史记录。','Blueprint ready. Could not save history. ')+r.history_error,true)
   if(verify||!r.assessment.passed)report()
 }
 function dialog(title,...items){
@@ -642,23 +695,51 @@ function table(heads,rows){
 }
 const labor=(c,variable=false)=>!c.captured||!Object.keys(c.raw).length?tr('未估价','Unpriced'):
   fmt((variable?c.variable_us:c.total_us)/1e6)+tr(' 秒',' s')
-const reasons={no_catalog:tr('快照缺少建造配方','Snapshot lacks construction recipes'),no_placement:tr('缺少放置物品','Missing placeable item'),quality:tr('品质未估价','Quality not priced'),no_supply:tr('本星球无可用配方或采集路径','No recipe or gathering route on this planet')}
+const reasons={no_catalog:tr('快照缺少建造配方','Snapshot lacks construction recipes'),no_placement:tr('缺少放置物品','Missing placeable item'),quality:tr('品质未估价','Quality not priced'),no_supply:tr('未找到可用配方或采集路径','No available recipe or gathering route')}
 function constructionReport(r,nodes){
   const c=r.construction,b=r.selection,p=r.rated_power
   const modes={none:tr('无信号','None'),minimal:tr('最少信号','Minimal'),auto:tr('自动','Auto'),strong:tr('强控制','Strict')}
   nodes.push(node('p',tr('信号网络 · ','Circuits · ')+modes[r.signals.mode]+tr(' · 红绿线 ',' · Red/green wires ')+r.signals.links+tr(' 条','')))
   const feedback=r.signals.feedback
+  const audit=r.signals.audit,t=r.topology
+  if(audit?.rated_direct_sources)nodes.push(node('p',audit.rated_direct_sources+
+    tr(' 处直插共用出料库存，仅校验额定流量。要控制缺料分配，请选强控制。',' shared direct outputs checked at rated flow only. Use Strict for shortage control.'),'note'))
+  if(audit?.quota_targets)nodes.push(node('p',tr('末端限产 · 装机产能限制 ','Output limits · Capped by capacity ')+audit.capacity_limited+
+    tr(' 台 · 完工脉冲限制 ',' machines · By completion pulses ')+(audit.quota_targets-audit.capacity_limited)+tr(' 台',' machines')))
+  if(t?.holding_items!=null)nodes.push(node('p',tr('物流估算 · 在途 ','Transport estimate · In transit ')+fmt(t.moving_items)+
+    tr(' 件 · 分支到料时间差折合 ',' items · Branch delay equivalent ')+fmt(t.alignment_items)+tr(' 件',' items'),'note'))
+  if(t?.outage_fraction!=null)nodes.push(node('p',tr('单个供料点停供，按剩余供给等比缩减需求后，线路导致的最大额外缺口约占该物料计划需求的 ',
+    'With one source offline and demand scaled to remaining supply, routing alone can leave an estimated ')+
+    fmt(t.outage_fraction*100)+tr('%。','% of planned material demand unmet in the worst case.'),'note'))
+  if(t?.unprimed_fraction>0)nodes.push(node('p',tr('优先出口持续畅通时，最多有 ',
+    'While priority outputs accept every item, up to ')+fmt(t.unprimed_fraction*100)+
+    tr('% 的物料需求需等待优先支路积料。','% of demand for a material depends on the priority branch backing up.'),'note'))
+  const probe=feedback?.shortage
+  if(probe)nodes.push(node('p',tr('缺料检查 · 供料带 ','Shortage check · Feeds ')+probe.feeds+
+    tr(' · 每条单件到料次数 ',' · Isolated item pulses per feed ')+probe.arrivals+tr(' · 超出偏差范围 ',' · Outside tolerance ')+probe.outside_envelope+
+    tr(' · 未取走 ',' · Unclaimed ')+probe.unclaimed+tr(' 件 · 最长到达时间 ',' items · Longest travel ')+probe.longest_transit_ticks+' ticks'))
   if(feedback?.components)nodes.push(node('p',tr('局部反馈检查 · ','Local feedback · ')+feedback.components+
     tr(' 组回路 · 最长 ',' loops · up to ')+feedback.max_ticks+tr(' tick · 响应符合预期 ',' ticks · expected responses ')+
     feedback.observed+tr(' · 未判定 ',' · inconclusive ')+feedback.inconclusive+tr(' · 异常 ',' · unexpected ')+feedback.violations))
   nodes.push(node('h3',tr('综合推荐','Recommended')),
     node('p',tr('主体 ','Main area ')+fmt(r.body_area)+tr(' 格 · 布局用料 ',' tiles · Layout materials ')+labor(c,true)+tr(' · 全厂已估 ',' · Factory estimate ')+labor(c)))
-  if(b?.cost_loss!=null)nodes.push(node('p',tr('与本次可行方案的单项最低值相比，主体面积多 ','Compared with the best individual values, main area is up ')+fmt(100*b.area_loss)+tr('%，布局用料工时多 ','% and material gathering time is up ')+fmt(100*b.cost_loss)+tr('%。','%.'),'note'))
-  else if(b)nodes.push(node('p',c.captured?tr('各方案的用料工时无法比较，本次不计入评分。','Material gathering times cannot be compared and are excluded from the score.'):tr('快照缺少建造配方，无法比较工时。请从游戏重新导出。','Construction recipes missing. Export a new snapshot in the game to compare gathering times.'),'note'))
-  if(b?.shape_loss!=null&&r.shape?.target)nodes.push(node('p',tr('外形超出首选区间的扣分为 ','Shape penalty outside the preferred range is ')+fmt(100*b.shape_loss)+tr('%，与面积和可比的用料工时一起评分。','%. The score also considers area and comparable gathering times.'),'note'))
+  if(b?.economics){
+    const e=b.economics
+    nodes.push(node('p',(b.effective_seconds!=null?tr('动态评估','Dynamic estimate'):tr('静态估算','Static estimate'))+tr(' · 有效生产 ',' · Effective production ')+fmt(b.effective_seconds??b.estimated_effective_seconds)+' / '+fmt(e.horizon)+tr(' 秒',' s')))
+    nodes.push(node('p',tr('每格工时 ','Work per tile ')+fmt(e.site.seconds_per_tile)+tr(' 秒 · 实体占地 ',' s · Occupied ')+e.site.occupied_tiles+tr(' 格 · 最大临边空地 ',' tiles · Largest open edge rectangle ')+e.site.edge_tiles+tr(' 格',' tiles'),'note'))
+    nodes.push(node('p',tr('固体在途占用 ','In-transit solids ')+fmt(e.inventory_seconds)+tr(' 秒 · 预计回收 ',' s · Recoverable ')+fmt(e.inventory_recovered_seconds)+tr(' 秒',' s'),'note'))
+    if(b.work_per_effective_second!=null)nodes.push(node('p',tr('每有效生产秒的投入 ','Work per effective second ')+fmt(b.work_per_effective_second),'note'))
+    if(b.economic_scope==='known_work_only'||!e.inventory_complete)nodes.push(node('p',tr('有缺价项，仅统计已知工时。','Some prices are missing. Only known work is shown.'),'note'))
+    if(b.effective_seconds==null&&!e.forecast.complete)nodes.push(node('p',tr('仅覆盖可估计的交付路径。','Only modelled delivery paths are included.'),'note'))
+  }
+  if(b?.cost_loss!=null)nodes.push(node('p',tr('与本次可行方案的单项最低值相比，主体面积多 ','Compared with the best individual values, main area is up ')+fmt(100*b.area_loss)+tr('%，布局用料工时多 ','% and construction work is up ')+fmt(100*b.cost_loss)+tr('%。','%.'),'note'))
+  else if(b?.known_work_loss!=null)nodes.push(node('p',tr('缺价清单相同的方案中，已知制造工时比最低值多 ','Known manufacturing work above the minimum with the same unpriced bill ')+fmt(b.known_work_loss*100)+'%','note'))
+  else if(b)nodes.push(node('p',c.captured?tr('该方案缺少有效工时基准。','No work benchmark for this layout.'):tr('快照缺少建造配方，无法比较工时。请从游戏重新导出。','Construction recipes missing. Export a new snapshot in the game to compare construction work estimates.'),'note'))
+  if(b?.shape_loss!=null&&r.shape?.target)nodes.push(node('p',tr('外形超出首选区间的扣分为 ','Shape penalty outside the preferred range is ')+fmt(100*b.shape_loss)+tr('%，与面积和可比的用料工时一起评分。','%. The score also considers area and comparable construction work estimates.'),'note'))
   nodes.push(node('p',tr('电力设备额定合计 ','Total rated load ')+fmt(p.watts/1e6)+tr(' MW · 机器 ',' MW · Machines ')+fmt(p.machines/1e6)+tr(' MW · 插件塔 ',' MW · Beacons ')+fmt(p.beacons/1e6)+tr(' MW · 物流与控制 ',' MW · Transport and control ')+fmt(p.logistics/1e6)+' MW'),
-    node('p',tr('额定负载单列，未折入工时。','Rated load is listed separately from gathering time. ')+(p.unrated?tr('缺少 ','Missing power ratings for ')+count(p.unrated,' 个控制器','controller')+tr('的功率。','.'):''),'note'))
-  if(c.captured)nodes.push(node('p',tr('按 ','Based on ')+label(c.planet)+tr(' 可用配方和标准采集设备计算，单位为设备工作秒。布局用料包含插件塔、塔内插件、进出料和电网。',' recipes and standard gathering equipment, in machine-seconds. Layout materials include beacons, beacon modules, transport and power. ')+
+    node('p',tr('额定负载单列，未折入工时。','Rated load is listed separately from construction work. ')+(p.unrated?tr('缺少 ','Missing power ratings for ')+count(p.unrated,' 个控制器','controller')+tr('的功率。','.'):''),'note'))
+  if(c.processing_us>0)nodes.push(node('p',tr('全厂已估工时 · 采集 ','Estimated factory work · Extraction ')+fmt(c.extraction_us/1e6)+tr(' 秒 · 加工及回收 ',' s · Processing and recycling ')+fmt(c.processing_us/1e6)+tr(' 秒',' s'),'note'))
+  if(c.captured)nodes.push(node('p',tr('按各星球可用配方和标准设备的采集、加工与回收工时计算，单位为设备工作秒，不计星际运输。布局用料包含插件塔、塔内插件、进出料和电网。','Work covers extraction, crafting and recycling across planets in machine-seconds, excluding interplanetary transport. Layout materials include beacons, beacon modules, transport and power. ')+
     (r.beacons?.joint?tr('联合优化还计入机器和机内插件。','Joint optimization also counts machines and their modules.'):tr('机器与机内插件仅计入全厂清单。','Machines and their modules count only toward the factory total.')),'note'))
   if(r.sizing?.changes?.length){
     const part=v=>label(v.name)+(v.quality==='normal'?'':' · '+label(v.quality))
@@ -667,13 +748,17 @@ function constructionReport(r,nodes){
       table([tr('定级前','Before sizing'),tr('实际安装','Installed'),tr('实体数','Entities')],
         r.sizing.changes.map(v=>[part(v.from),part(v.to),fmt(v.count)])),
       node('p',us==null?tr('调整前后的未估价项目不同或缺少建造数据，仅列数量。','Only quantities are shown because prices are missing or unpriced items differ.'):
-        (us<0?tr('增加采集工时 ','Added gathering time '):tr('节省采集工时 ','Gathering time saved '))+fmt(Math.abs(us)/1e6)+tr(' 秒',' s'),'note'))
+        (us<0?tr('增加建造工时 ','Added construction work '):tr('节省建造工时 ','Construction work saved '))+fmt(Math.abs(us)/1e6)+tr(' 秒',' s'),'note'))
   }
   if(c.unpriced.length)nodes.push(node('h3',tr('未估价 · ','Unpriced · ')+count(c.unpriced.length,' 种','type')),
     table([tr('物品','Item'),tr('品质','Quality'),tr('数量','Quantity'),tr('原因','Reason')],c.unpriced.map(v=>[label(v.name),v.quality,v.count,reasons[v.reason]])))
   for(const [title,head,rows] of [
     [tr('基础资源','Raw resources'),[tr('原料','Input'),tr('预计用量','Estimated amount')],Object.entries(c.raw).map(([k,v])=>[label(k.slice(k.indexOf('/')+1)),fmt(v)])],
-    [tr('标准采集工时','Standard gathering time'),[tr('来源','Source'),tr('设备','Equipment'),tr('工作秒','Work seconds')],c.sources.map(v=>[label(v.source.split('/').slice(2).join('/')),label(v.device),fmt(v.seconds)])],
+    [tr('建造工时明细','Construction work'),[tr('来源','Source'),tr('设备','Equipment'),tr('工作秒','Work seconds')],c.sources.map(v=>{
+      const parts=v.source.split('/')
+      const source=parts[0]==='craft'?label(parts[1])+' · '+parts[2]:label(parts.slice(2).join('/'))
+      return [source,label(v.device)+(v.module?' · '+label(v.module):''),fmt(v.seconds)]
+    })],
     [tr('建造清单','Bill of materials'),[tr('物品','Item'),tr('品质','Quality'),tr('数量','Quantity')],c.items.map(v=>[label(v.name),v.quality,v.count])]
   ]){
     if(!rows.length)continue
@@ -687,7 +772,7 @@ function report(){
   const last=assessment.attempts.at(-1),stats=last.static
   const author=state.view.design.compiler
   const nodes=[node('p',(assessment.passed?tr('通过 · ','Passed · '):tr('未通过 · ','Failed · '))+modeName[assessment.mode]+' · '+fmt(assessment.elapsed_ms)+' ms'),
-    node('p',tr('编译构建 ','Compiler build ')+(author?.build||tr('未记录','Not recorded'))+tr(' · 复核构建 ',' · Verification build ')+assessment.compiler.build,'note'),
+    node('p',tr('编译版本 ','Compiler version ')+(author?.version||tr('未记录','Not recorded'))+tr(' · 复核版本 ',' · Verification version ')+assessment.compiler.version,'note'),
     table([tr('对外输出','Outputs'),tr('目标 / 秒','Target / s'),tr('副产物 / 秒','Byproduct / s'),tr('合计核对 / 秒','Total checked / s')],Object.entries(r.targets).map(([name,q])=>{const extra=r.surplus?.[name]||0;return [label(name),fmt(q-extra),fmt(extra),fmt(stats.outputs[name])]})),
     node('p',tr('按装机负载逐台核对配方、燃料、供需与实际供货路径。最大流量残差 ','Recipes, fuel, supply, demand and routes checked by installed machine load. Maximum flow residual ')+stats.max_residual.toExponential(2)+tr('/s。','/s.'),'note')]
   if(r.consumption)nodes.push(table([tr('原料','Input'),tr('净消耗目标 / 秒','Net intake target / s'),tr('核对 / 秒','Checked / s')],
@@ -775,11 +860,48 @@ function report(){
       node('p',tr('按停料阈值、箱容量或带位估算。两种极端情况仅用于比较，冷启动没有预填库存。','Based on cutoff thresholds, chest capacity or belt slots. Extremes are for comparison. Cold starts have no prefilled inventory.'),'note'))
     for(const t of v.covariance)nodes.push(node('p',label(t.a)+tr(' 与 ',' and ')+label(t.b)+tr(' 每次常规完工的协方差为 ',' have covariance per regular craft of ')+fmt(t.normal)+tr('。','.')))
   }
+  if(r.delivery_timing){
+    const t=r.delivery_timing
+    nodes.push(node('h3',tr('多级物流估算','Production and transport estimates')))
+    if(t.truncated)nodes.push(node('p',tr('达到事件上限，未使用部分结果选型。','Event limit reached. Partial results were excluded from ranking.'),'note'))
+    else{
+      nodes.push(node('p',tr('从空线启动。第 ','From empty, after ')+fmt(t.warmup_seconds)+tr(' 秒起观察 ',' s of warm-up, observed for ')+fmt(t.window_seconds)+
+        tr(' 秒。缺料时各入口均按计划的 ',' s. Limited input is ')+fmt(100*t.supply_fraction)+tr('% 供料。仅为估算，实际产量以游戏为准。','% of plan. Actual output may vary.'),'note'),
+        table([tr('产物','Product'),tr('首件（秒）','First (s)'),tr('目标 / 秒','Target / s'),tr('满供 / 秒','Full / s'),tr('缺料 / 秒','Limited / s'),tr('满供成品库存变化','Finished stock change at full supply')],
+          Object.entries(t.nominal.deliveries).map(([k,v])=>[label(k),v.first_seconds==null?'—':fmt(v.first_seconds),fmt(v.reference_per_second),
+            fmt(v.delivered_per_second),fmt(t.limited.deliveries[k].delivered_per_second),fmt(v.unshipped_change)])),
+        node('p',t.recovered_by_seconds!=null?tr('恢复满供后 ','Within ')+fmt(t.recovered_by_seconds)+
+          tr(' 秒内，所有出口至少有一个共同窗口达到目标。',' s of restoring supply all outlets met their targets in the same window.'):
+          tr('恢复供料后的观察期内，未见所有出口同时达标。','No window met all targets after supply was restored.'),'note'))
+      const pair=t.nominal.adjacent
+      if(pair){
+        const status={
+          balanced:tr('两段均达标，库存收支平衡。','Both windows met their targets with balanced inventory.'),
+          window_shift:tr('交付跨窗，合计达标，库存收支平衡。','Deliveries crossed the window boundary. Combined targets were met with balanced inventory.'),
+          below_both:tr('同一产物连续两段未达标。','The same product missed its target in both windows.'),
+          unsettled:tr('尚不能确认供需稳定。','Steady flow is still uncertain.')
+        }
+        nodes.push(node('p',tr('满供最低交付率 ','Lowest full-supply delivery ')+fmt(100*t.nominal.minimum_fulfillment)+
+          tr('%，连同前一段共 ','%. Including the preceding window, over ')+fmt(pair.duration_seconds)+
+          tr(' 秒为 ',' s it was ')+fmt(100*pair.minimum_fulfillment)+tr('%。','%. ')+status[pair.status],'note'))
+        if(pair.status==='below_both'&&pair.split_wait_material)nodes.push(node('p',label(pair.split_wait_material)+
+          tr('　两段都出现同一库存的一个出口多取、另一个少取。少取的一侧也有机器等料。',
+            '  In both windows, one outlet drew more than planned and another drew less from the same inventory. A machine on the latter route also waited for this item.'),'note'))
+        const short=Object.entries(t.nominal.deliveries).filter(([,v])=>v.window_deficit>0)
+        if(short.length)nodes.push(table([tr('产物','Product'),tr('本段交付','Delivered'),tr('机械臂持有量变化','In hands Δ'),
+          tr('带上变化','On belts Δ'),tr('机内变化','In machines Δ'),tr('箱内变化','In chests Δ')],short.map(([k,v])=>
+          [label(k),fmt(v.window_delivered),fmt(v.hand_change),fmt(v.belt_change),fmt(v.machine_change),fmt(v.store_change)])))
+      }
+    }
+  }
   if(r.simulation){
     const t=r.simulation,u=r.runtime_selection
     nodes.push(node('h3',tr('离散事件模拟 · ','Discrete event simulation · ')+t.seconds+tr(' 秒',' s')),
       node('p',count(t.machines,' 台设备','machine')+tr('，种子 ',', seed ')+t.seed+tr('，',', ')+count(t.events,' 个事件','event')+tr('。','. ')+(t.requires_charge?tr('仅投入声明的启动量。','Only the declared initial charge was added. '):tr('从空线启动。','Started empty. '))+
         tr('按物料汇总库存和在途量，假定清理口畅通。样本不能替代实机验收。','Inventory and items in transit are pooled by material. Removal outlets are assumed clear. Samples cannot replace in-game acceptance.'),'note'))
+    const cold=t.phases?.[0]?.startup_observation
+    if(cold)nodes.push(node('p',tr('启动观察 · ','Startup observation · ')+fmt(cold.seconds)+tr(' 秒时完成首批的机器数 ',' s, machines with first batch completed ')+cold.machines_finished+' / '+t.machines))
+    if(t.effective_loss_seconds!=null)nodes.push(node('p',tr('按交付缺口折算 · 启动损失 ','Equivalent delivery loss · Startup ')+fmt(t.startup_loss_seconds)+tr(' 秒，稳态损失 ',' s, steady operation ')+fmt(t.steady_loss_seconds)+tr(' 秒。',' s.')))
     if(t.truncated)nodes.push(node('p',tr('达到事件上限，已排除未跑完的样本。计划 ','Event limit reached. Incomplete samples excluded. Planned ')+t.requested+tr(' 次，完成 ',', completed ')+t.trials+tr(' 次。','. ')))
     if(t.first_batch_seconds!=null)nodes.push(node('p',tr('自动积累首批原料平均用时 ','Mean time to accumulate the first charge: ')+fmt(t.first_batch_seconds)+tr(' 秒。',' s. ')))
     nodes.push(node('p',t.steady+' / '+count(t.trials,' 次','sample')+tr('进入持续观察',' reached steady observation')+(t.ramp_seconds!=null?tr('，平均准备时间 ',', mean preparation time ')+fmt(t.ramp_seconds)+tr(' 秒。',' s. '):tr('。','.'))+
@@ -790,7 +912,20 @@ function report(){
     if(t.restart?.hatch_risk)nodes.push(node('p',tr('停机试验出现孵化风险，无法确认安全恢复。','The pause exposed a hatching risk. Safe recovery is unverified.'),'warn'))
     if(t.restart)nodes.push(node('p',tr('另测暂停取料 ','Additional pickup pause of ')+fmt(t.restart.pause_seconds)+tr(' 秒。',' s. ')+
       (t.restart.truncated?tr('未完成恢复观察。','Recovery observation incomplete.'):tr('过期约 ','About ')+fmt(t.restart.expired)+tr(' 件，恢复需求后',' items expired. When demand resumed, ')+(t.restart.restarted?tr('已重新取料。','pickup restarted.'):tr('未观察到全部恢复。','full recovery was not observed.')))))
-    if(u)nodes.push(node('p',tr('复核 ','Checked ')+count(u.compared.length,' 个候选','candidate')+tr('。','. ')+(u.changed?tr('按启动和库存表现调整了推荐。','Recommendation adjusted for startup and inventory.'):tr('保留面积和工时综合推荐。','Kept the area and gathering time recommendation.')),'note'))
+    if(u?.compared?.some(x=>x.pools)){
+      const why={selected:tr('已选用','Selected'),incomplete_observation:tr('观察未完成','Incomplete observation'),incomplete_reference:tr('基准观察未完成','Incomplete reference'),
+        risk_regression:tr('运行风险增加','Higher risk'),different_evidence:tr('观察条件不同','Different conditions'),economic_tradeoff:tr('综合代价更高','Higher combined cost'),
+        no_dynamic_gain:tr('未改善交付','No delivery gain'),safer_alternative:tr('另有更稳定的方案','Safer alternative'),lower_combined_loss:tr('另有综合损失更低的方案','Lower combined loss elsewhere')}
+      for(const x of u.compared){
+        const loss=x.steady_loss_seconds!=null?tr('稳态损失 ','Steady loss ')+fmt(x.steady_loss_seconds)+' s · ':''
+        const probe=x.startup_observation
+        const start=x.ramp_seconds!=null?tr('准备 ','Ready in ')+fmt(x.ramp_seconds)+' s · ':
+          probe?tr('启动观察 ','Startup observation ')+fmt(probe.seconds)+' s · '+count(probe.machines_finished,' 台已完工','machine with a completed batch','machines with a completed batch')+' · ':''
+        const reason=x.worse?.length===1&&x.worse[0]==='steady_loss_seconds'?tr('稳态交付缺口更大','Larger steady delivery deficit'):why[x.reason]
+        nodes.push(node('p',tr('候选 ','Candidate ')+x.id+' · '+x.pools+tr(' 个回流库存区 · ',' return pools · ')+x.body_area+tr(' 格 · ',' tiles · ')+start+loss+(reason||'')))
+      }
+    }
+    if(u)nodes.push(node('p',tr('复核 ','Checked ')+count(u.compared.length,' 个候选','candidate')+tr('。','. ')+(u.changed?tr('按启动和库存表现调整了推荐。','Recommendation adjusted for startup and inventory.'):tr('保留面积和工时综合推荐。','Kept the area and construction work recommendation.')),'note'))
   }
   constructionReport(r,nodes)
   if(r.retention?.length){
@@ -823,6 +958,8 @@ function report(){
     nodes.push(node('h3',tr('物料带布局','Belt layout')),
       node('p',fmt(t.steps)+tr(' 格路径 · ',' tiles of travel · ')+fmt(t.turns)+tr(' 处转弯 · ',' turns · ')+fmt(t.underground_pairs)+tr(' 对地下带',' underground pairs')),
       node('p',count(t.internal_belts,' 条厂内独立带路','internal belt circuit')+' · '+count(t.trunks,' 条分支主干','trunk')+' · '+count(t.takeoffs,' 处取料口','takeoff'),'note'))
+    if(t.shared_belt_assets)nodes.push(node('p',tr('两种物料分左右两侧共用 ','Two ingredients share ')+fmt(t.shared_belt_assets)+
+      tr(' 个传送带实体，建造清单只计一次。',' belt entities on opposite lanes. Each is counted once in construction.'),'note'))
   }
   if(r.beacons){
     const b=r.beacons
@@ -841,10 +978,14 @@ function report(){
   const metered=ports.some(v=>v.measured_rate!=null)
   const side=v=>sides[v.edge]+(!v.row?'':['left','right'].includes(v.edge)
     ?tr(' · 第 '+v.row+' 行',' · row '+v.row)
-    :tr(' · 第 '+v.column+' 列',' · column '+v.column))
-  if(ports.length)nodes.push(node('h3',tr('原料入口','Material inlets')),table([tr('原料','Input'),tr('进料边','Entry side'),tr('计划 / 秒','Planned / s'),...(metered?[tr('实测 / 秒','Measured / s')]:[]),tr('单带运量','Belt capacity'),tr('续接','Continuation')],
+    :tr(' · 第 '+v.column+' 列',' · column '+v.column))+(v.lane==='left'?tr(' · 左带道',' · left lane'):v.lane==='right'?tr(' · 右带道',' · right lane'):'')
+  if(ports.length)nodes.push(node('h3',tr('原料入口','Material inlets')),table([tr('原料','Input'),tr('进料边','Entry side'),tr('计划 / 秒','Planned / s'),...(metered?[tr('实测 / 秒','Measured / s')]:[]),tr('入口运量','Inlet capacity'),tr('续接','Continuation')],
     ports.map(v=>[label(v.net??v.item),side(v),fmt(v.required_rate),...(metered?[v.measured_rate!=null?fmt(v.measured_rate):'—']:[]),v.capacity?fmt(v.capacity)+(v.stack_height?tr('（',' (')+v.stack_height+tr(' 层）',' layers)'):''):tr('管道','Pipe'),
       v.continuation?sides[v.continuation.edge]+tr('出 · ',' out · ')+v.continuation.copies+tr(' 座',' copies'):'—'])))
+  for(const v of ports)if(v.full_speed_draw!=null){
+    const excess=v.full_speed_excess>1e-7?tr('，超过入口运力 ',', exceeding inlet capacity by ')+fmt(v.full_speed_excess)+'/s':''
+    nodes.push(node('p',label(v.net??v.item)+' · '+side(v)+tr(' · 按当前分配同时满速取料约 ',' · Estimated draw at simultaneous full speed ')+fmt(v.full_speed_draw)+'/s'+excess))
+  }
   if(r.adjustable_arms)nodes.push(node('p',tr('可调机械臂 ','Adjustable inserters: ')+r.adjustable_arms+tr(' 只，转角 ≤90° 的有 ',', of which ≤90°: ')+r.arms_le_90+tr(' 只，其中 ≤45° 的有 ',', including ≤45°: ')+r.arms_le_45+tr(' 只。','.')))
   if(r.direct_transfers){
     const d=r.direct_transfers
@@ -879,8 +1020,8 @@ function report(){
   if(r.reserves.length)nodes.push(node('h3',tr('库存反馈','Inventory feedback')),...r.reserves.map(v=>node('p',
     label(v.fluid)+tr(' · 读数高于 ',' · Above ')+fmt(v.minimum)+tr(' 时允许 ',', allow ')+v.consumers.length+tr(' 台设备消耗余量',' machines to use surplus')+
     (v.meters?.length?tr('，其中 ',', of which ')+v.meters.length+tr(' 台还按计划加工速率取料。',' also draw at the planned rate.'):''))))
-  const branches=r.branch_flows.map(b=>[label(b.key),b.splitter,fmt(b.incoming),fmt(b.rate),fmt(b.onward)])
-  if(branches.length)nodes.push(node('h3',tr('分流器负载 / 秒','Splitter load / s')),table([tr('物料','Material'),tr('实体','Entity'),tr('流入','Incoming'),tr('优先支路','Priority branch'),tr('继续供给','Onward')],branches))
+  const branches=r.branch_flows.map(b=>[label(b.key),b.splitter,b.balanced?tr('均分','Equal split'):tr('支路优先','Branch priority'),fmt(b.incoming),fmt(b.rate),fmt(b.onward)])
+  if(branches.length)nodes.push(node('h3',tr('分流器负载 / 秒','Splitter load / s')),table([tr('物料','Material'),tr('实体','Entity'),tr('分配','Policy'),tr('流入','Incoming'),tr('支路','Branch'),tr('继续供给','Onward')],branches))
   if(assessment.mode!=='static'&&last[assessment.mode]){
     nodes.push(node('h3',modeName[assessment.mode]))
     for(const [i,v] of assessment.attempts.entries()){
@@ -942,10 +1083,10 @@ async function blueprint(){
   if(reply.result_id!==result_id||!reply.code.startsWith('0'))throw Error(tr('蓝图与本次结果不一致','Blueprint does not match this result'))
   return reply.code
 }
-function download(text,ext,name=$('title').textContent){
+function download(text,ext,name=$('title').textContent,version=client.version){
   const a=node('a')
   const url=URL.createObjectURL(new Blob([text],{type:ext.endsWith('txt')?'text/plain':'application/json'}))
-  a.href=url;a.download=name.replace(/[\\/:*?"<>|]/g,'_')+'-FCC-'+client.build+ext
+  a.href=url;a.download=(name+'-FCC-'+version).replace(/[\\/:*?"<>|]/g,'_')+ext
   a.click();setTimeout(()=>URL.revokeObjectURL(url),4000)
 }
 function save(){
@@ -990,6 +1131,9 @@ $('accept').onchange=()=>lock(state.busy)
 $('reset').onclick=()=>{fill();change();notify(tr('已还原导入时的编译设置','Restored the imported settings'))}
 $('tabs').onclick=e=>{if(e.target.dataset.tab)openTab(e.target.dataset.tab)}
 $('physical').onclick=()=>setView('physical')
+const library=blueprintLibrary({api,download})
+$('history').onclick=()=>library.open()
+$('compare').onclick=()=>library.current(state.plan,state.view.layout,state.result,deliverable()?blueprint:null)
 $('graph').onclick=()=>setView('graph')
 $('less').onclick=()=>board.zoom(.8)
 $('more').onclick=()=>board.zoom(1.25)
@@ -1013,9 +1157,11 @@ window.addEventListener('dragover',e=>{e.preventDefault();if(!state.busy)$('drop
 window.addEventListener('dragleave',e=>{if(!e.relatedTarget)$('drop').hidden=true})
 window.addEventListener('drop',e=>{e.preventDefault();$('drop').hidden=true;if(!state.busy)guard(()=>read(e.dataTransfer.files[0]))})
 guard(async()=>{
-  state.cap=await api('hello',{web_version:client.build})
+  state.cap=await api('hello',{web_version:client.build,api:client.api,requires:requiredOps})
   state.session=state.cap.session
   $('backend').textContent=tr('本机服务已连接 · C++ ','Local backend connected · C++ ')+state.cap.version;$('backend').classList.add('live')
-  $('backend').title='FactoryCC '+state.cap.build+'\n'+state.cap.commit
-  await example()
+  $('backend').title='API '+client.api+'\nFactoryCC '+state.cap.build+'\nWeb '+client.build+'\n'+state.cap.commit
+  const saved=/^#history(?:\/([a-f0-9]{32}))?$/.exec(location.hash)
+  if(saved)await library.open(saved[1])
+  else await example()
 })

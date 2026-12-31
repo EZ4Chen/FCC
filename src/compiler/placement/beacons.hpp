@@ -1,5 +1,7 @@
 #pragma once
 #include "placement/coverage.hpp"
+#include "search/measure.hpp"
+#include "../reuse.hpp"
 
 namespace physical {
 // Origins are the top-left occupied tile, not blueprint centres. Two
@@ -18,6 +20,9 @@ using BeaconExclusions=map<int,set<pair<int,int>>>;
 template<class Bank>
 inline bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mixed,const BeaconExclusions& avoid){
     if(p.beacons.empty())return true;
+    auto* stats=BeaconWork::active;
+    Timer timer(stats?&stats->search:nullptr);
+    if(stats)++stats->searches;
     const int n=int(bank.devices.size());
     vector<int> need;
     set<int> kinds;
@@ -49,7 +54,7 @@ inline bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mix
             if(t.bypass!=Point{})fixed.insert(u.p+t.bypass);
         }
         for(auto q:t.manifold)fixed.insert(q);
-        if(t.mate>=0){fixed.insert(t.feed);fixed.insert(t.feed+delta[t.entry]);}
+        if(t.mate>=0&&t.inletLane<0){fixed.insert(t.feed);fixed.insert(t.feed+delta[t.entry]);}
         if(t.dir<0||t.taps.empty())continue;
         Point d=delta[t.dir],a=t.taps.front().p,z=t.taps.back().p;
         int length=(z.x-a.x)*d.x+(z.y-a.y)*d.y;
@@ -168,7 +173,7 @@ inline bool coverBank(const Problem& p,Bank& bank,bool align,int stripX,bool mix
     for(auto& t:bank.tracks){
         for(auto& u:t.taps)u.p=u.p-origin;
         for(auto& q:t.manifold)q=q-origin;
-        if(t.mate>=0)t.feed=t.feed-origin;
+        if(t.mate>=0&&t.inletLane<0)t.feed=t.feed-origin;
     }
     for(auto& u:bank.deposits)u.p=u.p-origin;
     for(auto& c:bank.charges)for(auto& a:c.equipment)a.p=a.p-origin;
@@ -253,19 +258,33 @@ struct Field {
     int asset;
     vector<int> receivers;
 };
-inline vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,vector<Field>* fields=nullptr){
+inline vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,vector<Field>* fields=nullptr,int* singles=nullptr){
+    auto* stats=BeaconWork::active;
+    Timer timer(stats?&stats->fields:nullptr);
+    if(stats)++stats->queries;
     vector<Module::Field> count(s.machines.size());
     // Prune by the actual placed X interval before testing rectangles.
     // This is also used on unsuccessful trials, before detailed routing.
-    vector<pair<int,int>> byX;
-    byX.reserve(count.size());
-    int widest=0;
-    for(int i=0;i<int(count.size());++i){
-        if(p.module(i).thermal||p.module(i).maturation)continue;
-        byX.emplace_back(s.machines[i].origin.x,i);
-        widest=max(widest,p.module(i).size);
+    vector<pair<int,int>> local;
+    auto& byX=stats&&fcc::reuseEnabled()?stats->columns:local;
+    int widest=0,eligible=0;
+    auto receiver=[&](int i){return !p.module(i).thermal&&!p.module(i).maturation;};
+    for(int i=0;i<int(count.size());++i)if(receiver(i)){
+        ++eligible;widest=max(widest,p.module(i).size);
     }
-    ranges::sort(byX);
+    // The sorted index depends only on receiver IDs and their relative X.
+    // Re-read Y, extents, tower type, pitch and all field effects below.
+    int origin=s.machines.empty()?0:s.machines.front().origin.x;
+    auto x=[&](int i){return s.machines[i].origin.x-origin;};
+    if(stats&&eligible&&int(byX.size())==eligible&&ranges::all_of(byX,[&](auto entry){
+        auto [col,i]=entry;
+        return i<int(count.size())&&receiver(i)&&x(i)==col;
+    }))++stats->indexHits;
+    else{
+        byX.clear();byX.reserve(eligible);
+        for(int i=0;i<int(count.size());++i)if(receiver(i))byX.emplace_back(x(i),i);
+        ranges::sort(byX);
+    }
     Point pitch=p.repeatAxis==0?Point{0,s.height}:Point{s.width,0};
     int copies=p.repeatAxis<0?0:1;
     for(int id=0;id<int(s.assets.size());++id){
@@ -277,8 +296,8 @@ inline vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,v
         int hits=0;
         for(int k=-copies;k<=copies;++k){
             Point q=a.p+pitch*k;
-            auto first=ranges::lower_bound(byX,pair{q.x-b.radius-widest+1,0});
-            for(auto it=first;it!=byX.end()&&it->first<q.x+b.side+b.radius;++it){
+            auto first=ranges::lower_bound(byX,pair{q.x-origin-b.radius-widest+1,0});
+            for(auto it=first;it!=byX.end()&&it->first<q.x-origin+b.side+b.radius;++it){
                 int i=it->second;
                 auto& m=p.module(i);
                 if(!illuminates(q,b,s.machines[i].origin,m.extent(s.machines[i].turn)))continue;
@@ -291,19 +310,22 @@ inline vector<Module::Field> beaconHits(const Problem& p,const FactoryState& s,v
             }
         }
         if(!hits)throw Blocked(Conflict::Beacon,"unused beacon");
+        if(singles&&hits==1)++*singles;
     }
     for(auto& field:count)ranges::sort(field);
     return count;
 }
 
-inline void checkBeacons(const Problem& p,const FactoryState& s){
-    if(p.beacons.empty())return;
-    auto count=beaconHits(p,s);
+inline int checkBeacons(const Problem& p,const FactoryState& s){
+    if(p.beacons.empty())return 0;
+    int singles=0;
+    auto count=beaconHits(p,s,nullptr,&singles);
     for(int i=0;i<int(count.size());++i){
         auto& m=p.module(i);
         if(int(count[i].size())!=s.machines[i].coverage(m)||m.effect(count[i])!=s.machines[i].rating(m))
             throw Blocked(Conflict::Beacon,"beacon coverage",-1,m.key);
     }
+    return singles;
 }
 
 // Before routing, only row equipment and startup sites have asset IDs.
@@ -467,7 +489,7 @@ inline bool sharePickup(const Problem& p,FactoryState& s,Track& t,int index,cons
 // Resolve cross-row contacts before scheduling. Extra speed is capacity,
 // never additional material demand. Each tap retains its assigned workload.
 inline void bindBeacons(const Problem& p,FactoryState& s){
-    if(!p.optimizeBeacons)return checkBeacons(p,s);
+    if(!p.optimizeBeacons){checkBeacons(p,s);return;}
     vector<Field> fields;
     auto count=beaconHits(p,s,&fields);
     auto supports=[&](int i,const Module::Field& hits){
@@ -496,7 +518,11 @@ inline void bindBeacons(const Problem& p,FactoryState& s){
     vector<bool> changed(count.size());
     for(int i=0;i<int(count.size());++i){
         auto& m=p.module(i);
-        if(!supports(i,count[i]))throw Blocked(Conflict::Beacon,"beacon interference",-1,m.key);
+        if(!supports(i,count[i])){
+            Blocked failure(Conflict::Beacon,"beacon interference",s.machines[i].bank,m.key);
+            failure.fieldReceiver=i;
+            throw failure;
+        }
         auto& machine=s.machines[i];
         if(int(count[i].size())==machine.coverage(m)&&!machine.actual&&
            (count[i].empty()||(count[i].front()==m.beacon&&count[i].back()==m.beacon)))continue;
@@ -509,15 +535,25 @@ inline void bindBeacons(const Problem& p,FactoryState& s){
         if(tap.machine<0||tap.arm<0||!changed[tap.machine])continue;
         auto& arm=s.assets.at(tap.arm);
         double peak=peakRate(p,s,tap);
-        bool intake=t.mate<0&&tap.amount<0&&p.boundary.at(t.key)>0;
+        bool intake=t.mate<0&&t.bus<0&&tap.amount<0&&p.boundary.at(t.key)>0;
         if(arm.movingRate(p.hw,t.key,intake?p.maxTier:p.hw.count(),intake)+eps>=peak)continue;
-        if(t.mate>=0||p.hw.at(arm.name).full)throw Blocked(Conflict::Capacity,"shared arm capacity",t.group,t.key);
+        if(t.mate>=0||p.hw.at(arm.name).full){
+            Blocked failure(Conflict::Capacity,"shared arm capacity",t.group,t.key);
+            failure.fieldReceiver=tap.machine;
+            failure.requiredRate=peak;failure.availableRate=arm.movingRate(p.hw,t.key,intake?p.maxTier:p.hw.count(),intake);
+            throw failure;
+        }
         auto choices=receiverArms(p,p.module(tap.machine),arm,t.key,intake);
+        if(t.bus>=0){
+            erase_if(choices,[&](auto& v){return !p.hw.at(v.second.name).filters;});
+            if(choices.empty())throw Blocked(Conflict::Interface,"no filtered bus pickup",t.group,t.key);
+        }
         auto it=ranges::find_if(choices,[&](auto& v){return v.first+eps>=peak;});
         if(it==choices.end()){
             auto best=ranges::max_element(choices,{},&pair<double,Asset>::first);
             if(best->first*2+eps>=peak&&sharePickup(p,s,t,j,best->second)){++j;continue;}
             Blocked failure(Conflict::Capacity,"mixed coverage arm capacity",t.group,t.key);
+            failure.fieldReceiver=tap.machine;
             failure.requiredRate=peak;failure.availableRate=best->first;
             throw failure;
         }

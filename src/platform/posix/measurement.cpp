@@ -12,17 +12,14 @@ extern char** environ;
 
 namespace fcc {
 bool Evaluation::available()const{
-    return !root.empty()&&fs::is_regular_file(root/".venv/bin/python")&&
-           access((root/".venv/bin/python").c_str(),X_OK)==0&&
-           fs::is_regular_file(root/"FactoryCC/tools/measure_closed.py")&&
-           fs::is_regular_file(root/"FactoryBench/evaluator/blueprint.py");
+    return !root.empty()&&fs::is_regular_file(root/"FactoryBench")&&access((root/"FactoryBench").c_str(),X_OK)==0;
 }
 optional<int> platform::runMeasurement(const fs::path& root,const fs::path& folder,
                                       stop_token stop,Clock::time_point deadline){
     checkStop(stop);
     if(Clock::now()>=deadline)return nullopt;
-    auto python=root/".venv/bin/python";
-    vector<string> args{python.string(),"-X","utf8","-B","-m","FactoryCC","tool","measure_closed",folder.string()};
+    auto executable=root/"FactoryBench";
+    vector<string> args{executable.string(),"verify",folder.string()};
     vector<char*> argv;
     for(auto& arg:args)argv.push_back(arg.data());
     argv.push_back(nullptr);
@@ -40,7 +37,7 @@ optional<int> platform::runMeasurement(const fs::path& root,const fs::path& fold
     check(posix_spawnattr_setpgroup(&attributes,0));
     check(posix_spawnattr_setflags(&attributes,POSIX_SPAWN_SETPGROUP));
     pid_t child{};
-    check(posix_spawn(&child,python.c_str(),&files,&attributes,argv.data(),environ));
+    check(posix_spawn(&child,executable.c_str(),&files,&attributes,argv.data(),environ));
     int status{};
     for(;;){
         auto rc=waitpid(child,&status,WNOHANG);

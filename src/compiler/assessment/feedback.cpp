@@ -7,6 +7,7 @@ namespace fcc::signals {
 namespace {
 using Graph=map<int,set<int>>;
 using IDs=vector<int>;
+constexpr int shortageArrivals=60;
 
 // Electrical edges point from a writer to the instructions reading its
 // signal. Close the loop through physical effects and installed shipments.
@@ -32,6 +33,9 @@ Graph causal(const Program& p,const J& layout){
 // before this step. A material-only cycle does not trigger a signal run.
 vector<IDs> loops(const Program& p,const J& layout){
     Graph g=causal(p,layout),back;
+    set<int> handMeters;
+    if(layout.contains("transfer_limits"))for(auto& r:layout.at("transfer_limits"))
+        if(r.contains("source"))handMeters.insert(r.at("actuator").get<int>());
     for(auto& [i,next]:g)for(int j:next)back[j].insert(i);
     IDs order;
     set<int> seen;
@@ -58,7 +62,9 @@ vector<IDs> loops(const Program& p,const J& layout){
         if(members.size()==1&&!g[start].contains(start))continue;
         set<int> inside(members.begin(),members.end());
         IDs targets;
-        for(int id:members)if(p.actuators.contains(id)&&ranges::any_of(back[id],[&](int src){
+        // A hand meter needs a held-stack waveform, not a belt pulse.
+        // Leave it static-only until that stimulus can be represented.
+        for(int id:members)if(p.actuators.contains(id)&&!handMeters.contains(id)&&ranges::any_of(back[id],[&](int src){
             return inside.contains(src)&&p.edges.contains(src)&&p.edges.at(src).contains(id);
         }))targets.push_back(id);
         if(!targets.empty()){
@@ -195,9 +201,9 @@ struct Local {
             }
             if(v.pulse)slot(id,*v.pulse);
             if(v.arrival)slot(v.arrival,*v.pulse);
-            if(v.kind==Probe::Clock){
+            if(v.kind==Probe::Clock||v.kind==Probe::Outlet){
                 int ticks=1+(v.amount-1)/v.increment;
-                length=max(length,min(60,ticks+6)); // at most one second per phase
+                length=max(length,min(54,ticks)+6); // at most one second per phase
             }
         }
     }
@@ -206,6 +212,55 @@ struct Local {
         int pulse=-1;
         int64_t credit=0;
     };
+    // Send isolated unit pulses in source-rate order. Advance the real
+    // circuit between physically reachable pickups. After a fixed point
+    // the rest of an empty transit interval has exactly the same state.
+    double shortage(const FeedProbe& feed,int& stranded,int& longest)const{
+        State x(slots.size()),next(x);
+        vector<int> counts(feed.fractions.size());
+        vector<double> owing(feed.inputs.size());
+        map<int,bool> alternate;
+        double supply=0,worst=0;
+        for(auto& input:feed.inputs)supply+=input.rate;
+        auto advance=[&](int ticks){
+            while(ticks-->0){
+                ranges::fill(next,0);
+                for(auto& step:steps)step.step(x,next);
+                if(next==x)break;
+                x.swap(next);
+            }
+        };
+        for(int n=0;n<shortageArrivals;++n){
+            for(size_t i=0;i<owing.size();++i)owing[i]+=feed.inputs[i].rate;
+            auto selected=ranges::max_element(owing);
+            auto& source=feed.inputs[selected-owing.begin()];
+            *selected-=supply;
+            if(source.reader)x[address(source.reader,feed.item)]=1;
+            int elapsed=0;
+            bool taken=false;
+            map<int,bool> chosen;
+            for(auto& pickup:source.visits){
+                bool reachable=true;
+                for(auto [id,side]:pickup.forks){
+                    auto [turn,first]=chosen.emplace(id,alternate[id]);
+                    if(first)alternate[id]=!turn->second;
+                    if(turn->second!=side){reachable=false;break;}
+                }
+                if(!reachable)continue;
+                advance(pickup.ticks-elapsed);elapsed=pickup.ticks;
+                if(pickup.arm&&!commands.at(pickup.arm).enabled(x))continue;
+                if(pickup.pulse)x[address(pickup.pulse,feed.item)]=1;
+                ++counts[pickup.group];taken=true;
+                break;
+            }
+            longest=max(longest,elapsed);
+            if(!taken)++stranded;
+            for(size_t k=0;k<counts.size();++k)
+                worst=max(worst,abs(counts[k]-(n+1)*feed.fractions[k]));
+            advance(2);
+        }
+        return worst;
+    }
     J run(){
         State x(slots.size()),next(x);
         map<int,Observation> results;
@@ -219,9 +274,9 @@ struct Local {
                 auto& obs=results[id];
                 // A single acknowledged action. Held hands stay high for
                 // two ticks, which must not buy a second startup charge.
-                if(v.pulse&&obs.pulse>=0&&(t==obs.pulse||(t==obs.pulse+1&&
+                if(v.pulse&&!v.local&&obs.pulse>=0&&(t==obs.pulse||(t==obs.pulse+1&&
                     (v.kind==Probe::Counter||v.kind==Probe::Growth))))x[address(id,*v.pulse)]=1;
-                if(v.arrival&&phase==2&&k==0)x[address(v.arrival,*v.pulse)]=1;
+                if(v.arrival&&(phase==2||(v.local&&phase==0))&&k==0)x[address(v.arrival,*v.pulse)]=1;
             }
             for(auto& [id,cmd]:commands){
                 auto& v=p.probes.at(id);
@@ -230,7 +285,16 @@ struct Local {
                 if(on){
                     obs.fired=true;
                     if(v.pulse&&obs.pulse<0)obs.pulse=t+1;
-                    if(phase>=2&&k>=2&&(v.kind!=Probe::Clock||t>obs.pulse+2))obs.recovered=true;
+                    if(phase>=2&&k>=2&&((v.kind!=Probe::Clock&&v.kind!=Probe::Outlet)||t>obs.pulse+2))obs.recovered=true;
+                }
+                if(v.kind==Probe::Outlet){
+                    // One item crosses on the first permitted tick. Its
+                    // multiplier takes one tick, then the saturating
+                    // balance becomes visible to the gate one tick later.
+                    obs.violation|=x[address(v.memory,{"virtual","signal-Z"})]!=obs.credit||
+                                   on!=(obs.credit>0);
+                    bool charged=obs.pulse>=0&&t==obs.pulse+1;
+                    obs.credit=min(v.amount,wrap(obs.credit+v.increment-int64_t(charged)*v.amount));
                 }
                 if(v.kind==Probe::Clock){
                     // Independently compare against the accounting law.
@@ -246,11 +310,19 @@ struct Local {
                 if(k!=length-1)continue;
                 switch(v.kind){
                 case Probe::Share:
+                    if(v.local){
+                        // A withdrawal emits one common credit and only
+                        // its own group's debit, even on a through belt.
+                        int expected=phase%2?0:v.increment-(v.debited?v.amount:0);
+                        obs.violation|=on!=(expected>=0)||x[address(v.memory,{"virtual","signal-X"})]!=expected;
+                        break;
+                    }
                     // No arrival before the first pick. A full tail clears
                     // debt, then exactly one new arrival credits the counter.
                     obs.violation|=on!=(phase!=0);
                     if(phase==2)obs.violation|=x[address(v.memory,{"virtual","signal-X"})]!=v.increment;
                     break;
+                case Probe::Outlet:break; // compared on every tick above
                 case Probe::Clock:
                     if(!v.levels.empty()&&phase%2==0)obs.violation|=on;
                     break;
@@ -301,8 +373,23 @@ J feedback(const Program& p,const J& layout){
         mismatch+=sample.at("violations").get<int>();
         if(sample.contains("unresolved")||sample.contains("mismatch"))issues.push_back(move(sample));
     }
-    return {{"scope","local_response"},{"components",components.size()},{"actuators",active},
+    J result={{"scope","local_response"},{"components",components.size()},{"actuators",active},
             {"static_only",p.actuators.size()-active},{"max_ticks",maxTicks},{"observed",observed},
             {"inconclusive",unresolved},{"violations",mismatch},{"details",move(issues)}};
+    if(!p.feeds.empty()){
+        double worst=0;
+        int outside=0,stranded=0,longest=0;
+        for(auto& feed:p.feeds){
+            auto error=Local(p,feed.gates,incoming).shortage(feed,stranded,longest);
+            worst=max(worst,error);
+            // Each open meter can lead by one settled item. By flow
+            // conservation the opposing group can lag by their sum.
+            if(error>double(feed.fractions.size()-1)+1e-8)++outside;
+        }
+        result["shortage"]={{"scope","directed_unit_pulses"},{"feeds",p.feeds.size()},
+            {"unclaimed",stranded},{"longest_transit_ticks",longest},
+            {"arrivals",shortageArrivals},{"max_deviation",worst},{"outside_envelope",outside}};
+    }
+    return result;
 }
 }

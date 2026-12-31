@@ -1,4 +1,4 @@
-"""Exercise POSIX process lifetime without launching a game or measuring a factory."""
+"""Exercise the native CLI contract and process lifetime without launching a game."""
 import json
 import os
 from pathlib import Path
@@ -9,26 +9,36 @@ from backend import backend, check
 
 
 def exercise(app, workspace):
-    python = workspace / '.venv/bin/python'
-    python.parent.mkdir(parents=True)
-    python.symlink_to(sys.executable)
-    for name in ('FactoryCC/tools/measure_closed.py', 'FactoryBench/evaluator/blueprint.py'):
-        marker = workspace / name
-        marker.parent.mkdir(parents=True)
-        marker.touch()
-    (workspace / 'FactoryCC/__main__.py').write_text('''
-import json, os, sys, time
+    worker = workspace / 'FactoryBench'
+    worker.write_text('''#!/usr/bin/env python3
+import hashlib, json, os, sys, time
 from pathlib import Path
-assert sys.argv[1:3] == ['tool', 'measure_closed']
-folder = Path(sys.argv[3])
-assert json.loads((folder / 'request.json').read_bytes())['code'].startswith('0')
+assert len(sys.argv) == 3 and sys.argv[1] == 'verify'
+folder = Path(sys.argv[2])
+raw = (folder / 'request.json').read_bytes()
+data = json.loads(raw)
+assert data['schema'] == 'factorybench.acceptance.v1' and data['assessment']['mode'] == 'warm'
+assert data['identity']['blueprint_digest'] == hashlib.sha256(data['blueprint'].encode()).hexdigest()
+assert data['production']['targets'] and data['equipment']['installed'] and data['boundary']['ports']
+assert data['environment']['map_seed'] == 1
 assert os.getpgrp() == os.getpid()
+if Path('stale').exists():
+    report = dict(schema='factorybench.report.v1', identity=data['identity'], mode='warm',
+                  request_digest='0' * 64, verdict='passed', passed=True, windows=[{}, {}, {}])
+    (folder / 'report.json').write_text(json.dumps(report))
+    sys.exit(0)
 Path('started').write_text(json.dumps([os.getpid(), str(folder)]))
 time.sleep(5)
 ''')
+    worker.chmod(0o700)
     with backend(app, '--fb', workspace, '--fb-timeout', '1', terminate=True) as server:
         server.connect()
-        plan = server.call('prepare', document=server.fetch('/example.json').decode())
+        snapshot = json.loads(server.fetch('/example.json'))
+        base = snapshot['mods']['base']
+        snapshot['hardware']['bench_environment'] = {
+            'game_version': base, 'mods': {'base': base}, 'map_seed': 1,
+            'force': {'technologies': {}}, 'settings': {}}
+        plan = server.call('prepare', document=json.dumps(snapshot))
         settings = plan['settings']
         settings['fixed_machines'] = True
         settings['optimization'] = dict(mode='manual', workers=1, islands=1, rounds=0, passes=32, samples=2, seed=1)
@@ -44,6 +54,9 @@ time.sleep(5)
             pass
         else:
             raise AssertionError('Child still alive after timeout')
+        (workspace / 'stale').touch()
+        stale = server.job('verify', accept='warm', result_id=job['result_id'])
+        check('does not match the request' in stale.get('error', ''), stale.get('error'))
         check(server.call('health')['ok'], 'Backend stopped with the worker')
 
 

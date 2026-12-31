@@ -3,6 +3,7 @@
 
 namespace fcc {
 J measurementLayout(const Result& result);
+J measurementContract(const Result& result);
 struct Evaluation {
     fs::path root;
     chrono::seconds timeout{chrono::minutes(30)};
