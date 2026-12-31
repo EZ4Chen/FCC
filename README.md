@@ -6,7 +6,7 @@
 
 [下载后端](https://github.com/EZ4Chen/FCC/releases/latest) · [游戏 Mod](https://mods.factorio.com/mod/factorycc) · [从源码构建](#从源码构建) · [工程结构](docs/architecture.md) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
-**[0.2.8 更新说明](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.8)**　新增 Linux x64 后端。游戏默认离线，需要编译时再连接。新版改善了固定机器规划的布线、直插和厂内分组供料。升级时请退出旧后端，同时更新 Mod 和后端，再重新同步 FP 规划。
+**[0.2.8 正式版](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.8)**　日常使用请下载正式版。**[0.2.9 开发版说明与已知问题 / Preview notes](docs/preview-0.2.9.md)**　测试时请配套更新后端和 Mod，然后重新同步 FP 规划。
 
 **中英文自动切换。** 游戏跟随每位玩家的 Factorio 语言，离线网页跟随浏览器，Windows 安装器跟随显示语言，命令行手册跟随系统语言环境。中文环境显示简体中文，其他语言环境显示英文。
 
