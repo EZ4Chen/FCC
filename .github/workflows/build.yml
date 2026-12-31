@@ -33,7 +33,7 @@ jobs:
         include:
           - { runner: windows-2022, preset: win-x64 }
           - { runner: ubuntu-22.04, preset: linux-x64 }
-          - { runner: macos-26, preset: macos-universal }
+          - { runner: macos-26, preset: macos-arm64 }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -64,10 +64,12 @@ jobs:
         with:
           name: ${{ matrix.preset }}
           path: |
-            build/artifacts/${{ matrix.preset }}/*.json
+            build/artifacts/${{ matrix.preset }}/manifest.json
+            build/artifacts/${{ matrix.preset }}/*-Release.json
             build/artifacts/${{ matrix.preset }}/*.zip
-            build/artifacts/${{ matrix.preset }}/*.tar.gz
-            build/artifacts/${{ matrix.preset }}/*.sha256
+            build/artifacts/${{ matrix.preset }}/*.sh
+            build/artifacts/${{ matrix.preset }}/*.sh.sha256
+            build/artifacts/${{ matrix.preset }}/*.zip.sha256
           if-no-files-found: error
 
   replay:
@@ -78,16 +80,15 @@ jobs:
         include:
           - { runner: windows-2022, preset: win-x64 }
           - { runner: ubuntu-22.04, preset: linux-x64 }
-          - { runner: macos-26, preset: macos-universal }
-          - { runner: macos-26-intel, preset: macos-universal }
+          - { runner: macos-26, preset: macos-arm64 }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
       - uses: actions/download-artifact@v8
         with: { path: build/artifacts }
-      - name: Test extracted native binary and replay the three sets of designs
-        run: python -B tests/packages.py --test ${{ matrix.preset }} --replay win-x64 linux-x64 macos-universal
+      - name: Test packaged backend and replay the three sets of designs
+        run: python -B tests/packages.py --test ${{ matrix.preset }} --replay win-x64 linux-x64 macos-arm64
 
   assemble:
     needs: replay

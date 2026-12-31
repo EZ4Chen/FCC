@@ -2,7 +2,7 @@
 
 把 [Factory Planner](https://mods.factorio.com/mod/factoryplanner) 已经算好的生产计划变成可以粘贴的《异星工厂》蓝图。FCC 根据配方、设备、插件和目标产量安排机器，铺设传送带与管道，布置电杆，再检查连接与供需。你可以先在离线网页试用示例，也可以在单人游戏里直接拿取蓝图。
 
-**Windows x64 · Linux x64 · macOS Universal（待真机验收）** · **Factorio 2.1.22+（2.1 系列）** · **Factory Planner 2.1.19+** · **中文 / English**
+**Windows x64 · Linux x64 · macOS arm64（开发版）** · **Factorio 2.1.22+（2.1 系列）** · **Factory Planner 2.1.19+** · **中文 / English**
 
 [下载后端](https://github.com/EZ4Chen/FCC/releases/latest) · [游戏 Mod](https://mods.factorio.com/mod/factorycc) · [从源码构建](#从源码构建) · [工程结构](docs/architecture.md) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
@@ -14,13 +14,12 @@
 
 [**Windows x64 · 0.2.8 ZIP**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.8/FactoryCC-Backend-0.2.8-win-x64.zip) · [**Linux x64 · 0.2.8 tar.gz**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.8/FactoryCC-Backend-0.2.8-linux-x64.tar.gz)
 
-Windows 和 Linux 共用一份 [`factorycc_0.2.8.zip`](https://mods.factorio.com/mod/factorycc)。请将后端解压到新目录。Windows 版已内置引擎，无需复制旧版 `factorycc.dll`。macOS 目标仍待真机验收，本次仅提供源码。
+Windows 和 Linux 共用一份 [`factorycc_0.2.8.zip`](https://mods.factorio.com/mod/factorycc)。请将后端解压到新目录。Windows 版已内置引擎，无需复制旧版 `factorycc.dll`。0.2.8 未提供 macOS 下载。
 
 | 平台 | 游戏后端 | 离线网页命令 |
 | --- | --- | --- |
 | Windows x64 | 双击 `FactoryCC.exe` | `.\FactoryCC.exe --web` |
 | Linux x64，glibc 2.35 起 | 解压 `tar.gz`，运行 `./FactoryCC` | `./FactoryCC --web` |
-| macOS 14 起，Apple 芯片与 Intel | 打开 `FactoryCC.app`，从菜单栏 FCC 退出 | `./FactoryCC.app/Contents/MacOS/FactoryCC --web` |
 
 Linux 和 macOS 使用 CPU。Windows 的 CUDA 构建也可在没有独立显卡的电脑上使用。在游戏的「搜索 → 粗布线」或网页的「计算」中可以关闭引导、选择 CPU 或选择 CUDA。仅在本机 NVIDIA 显卡和驱动能够加载内核时显示 CUDA 选项。CUDA 加速粗布线的批量反向距离计算，布局、详细布线和静态复核仍由 CPU 处理。小任务用 CPU 可能更快。
 
@@ -28,7 +27,7 @@ Linux 和 macOS 使用 CPU。Windows 的 CUDA 构建也可在没有独立显卡�
 
 ## 0.2.9 开发版的交互终端
 
-双击 Windows 后端或在 Linux 终端运行 `./FactoryCC`。开场标题收至左上角后，在顶部菜单选择「总览」，点击「开启网页」或按 W 打开本地网页。关闭 HTTP 不影响游戏连接。「设置」可更改端口、语言、配色、开场动画、浏览器、编译通知、空闲退出、日志和蓝图保存选项。后端 UDP 端口默认 18433，修改后请重启后端，在游戏中把「每位玩家 → FactoryCC 后端 UDP 端口」改成同一个数再重新连接。游戏启动参数仍使用另一个端口。
+Windows 解压后双击后端。Linux x64 和 macOS 14+（仅 Apple 芯片）分别下载对应的单文件 `.sh`，在终端运行 `sh 文件名.sh`，无需解压。开场标题收至左上角后，在顶部菜单选择「总览」，点击「开启网页」或按 W 打开本地网页。关闭 HTTP 不影响游戏连接。「设置」可更改端口、语言、配色、开场动画、浏览器、编译通知、空闲退出、日志和蓝图保存选项。后端 UDP 端口默认 18433，修改后请重启后端，在游戏中把「每位玩家 → FactoryCC 后端 UDP 端口」改成同一个数再重新连接。游戏启动参数仍使用另一个端口。
 
 Windows 双击打开独立窗口，默认使用内置像素字体，拖动厂标或顶栏空白处可移动窗口。运行 `FactoryCC.exe --window` 使用常规字体，`--pixel` 使用内置像素字体，`--tui` 留在原终端。「设置」中可切换默认字体、导出字体或检查正式版更新。开发版默认关闭自动检查。首次从旧握手升级到 API 1 时，请同时替换 Mod 和后端，重启游戏并刷新网页。此后 API 相同、所需功能齐全的不同构建可以连接。
 
@@ -99,7 +98,7 @@ Windows 双击打开独立窗口，默认使用内置像素字体，拖动厂标
 | `cpu-dev` | Windows x64，Visual Studio 2022 C++ 桌面开发和 Windows SDK |
 | `win-x64` | 同上，另需含 `nvcc`、`cuobjdump` 的 CUDA Toolkit |
 | `linux-x64` | Linux x64，Ninja，GCC 13+。打包基准为 Ubuntu 22.04 和 GCC 14 |
-| `macos-universal` | macOS，Ninja，支持 C++20 的 Xcode 26 工具链和 macOS SDK |
+| `macos-arm64` | macOS，Ninja，支持 C++20 的 Xcode 26 工具链和 macOS SDK |
 
 在项目根目录执行以下命令，按平台替换全部 `cpu-dev`。Linux 并存多个 GCC 版本时，先在终端设置 `export CC=gcc-14 CXX=g++-14`。
 
@@ -110,7 +109,7 @@ ctest --preset cpu-dev
 cpack --config build/cpu-dev/CPackConfig.cmake -C Release -B build/artifacts/cpu-dev
 ```
 
-从 `build/<预设>/dist/Release/FactoryCC-<版本标识>/` 取后端、Mod 与 `manifest.json`。开发版带六位短码，例如 `0.2.9-a13fc8`。正式版只显示发布号。完整构建号用于定位源码，API 和可用功能决定能否连接，悬停 FCC 标题或运行后端的 `--version` 可查看详情。内部测试包附同构建的 Mod。正式包按系统分发后端，Mod 另行提供。可用 `cmake -P cmake/BuildMod.cmake` 单独生成 Mod。跨系统打包见[开发与复核](CONTRIBUTING.md#共用一个-mod)。
+从 `build/<预设>/dist/Release/FactoryCC-<版本标识>/` 取后端、Mod 与 `manifest.json`。开发版带六位短码，例如 `0.2.9-a13fc8`。正式版只显示发布号。完整构建号用于定位源码，API 和可用功能决定能否连接，悬停 FCC 标题或运行后端的 `--version` 可查看详情。Windows 内部测试 ZIP 附同构建的 Mod。Linux 和 macOS 的 `.sh` 只含后端，需另取同构建的 Mod。正式包按系统分发后端，Mod 另行提供。可用 `cmake -P cmake/BuildMod.cmake` 单独生成 Mod。跨系统打包见[开发与复核](CONTRIBUTING.md#共用一个-mod)。
 
 **源码归档**　[下载 0.2.8 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.8.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
 
@@ -125,8 +124,8 @@ Download FactoryCC 0.2.8 for [Windows x64](https://github.com/EZ4Chen/FCC/releas
 - **In game** — Enable FactoryCC and Factory Planner. Add `--enable-lua-udp 18434` to Factorio’s launch options once. Press **Ctrl + Shift + F** and select **Import FP plan** to browse offline. For compilation, start the local backend, then select **Connect** in FCC. **Disconnect** releases the session and keeps the imported plan.
 - **Help** — Read the [English guide](docs/guide-en.md) or run `.\FactoryCC.exe --readme`. Use `.\FactoryCC.exe --licenses` for third-party notices.
 
-- **Platforms** — Both backends use the same mod. On Linux x64 (glibc 2.35+), extract the archive and run `./FactoryCC`. The macOS 14+ universal target is available from source pending native testing. See the [English guide](docs/guide-en.md) for the commands.
-- **Build** — Install CMake 3.24+ and Python 3.9+ for tests. Use preset `cpu-dev` or `win-x64` on Windows with Visual Studio 2022, `linux-x64` with GCC 13+ and Ninja, or `macos-universal` with Xcode 26 and Ninja. Only `win-x64` needs the CUDA Toolkit. Configure, build and test with the [commands above](#从源码构建).
+- **Platforms** — Both backends use the same mod. On Linux x64 (glibc 2.35+), extract the archive and run `./FactoryCC`. For 0.2.9 previews on Linux x64 or macOS 14+ (Apple silicon only), run `sh filename.sh` and install the shared Mod separately. See the [English guide](docs/guide-en.md) for the commands.
+- **Build** — Install CMake 3.24+ and Python 3.9+ for tests. Use preset `cpu-dev` or `win-x64` on Windows with Visual Studio 2022, `linux-x64` with GCC 13+ and Ninja, or `macos-arm64` with Xcode 26 and Ninja. Only `win-x64` needs the CUDA Toolkit. Configure, build and test with the [commands above](#从源码构建).
 
 ## 许可证
 

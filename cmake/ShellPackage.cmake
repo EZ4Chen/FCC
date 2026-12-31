@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.24)
+# Archive only the verified backend. Keep the complete signed bundle on macOS.
+file(READ "${CPACK_FCC_STAGE}/manifest.json" manifest)
+string(JSON program GET "${manifest}" backend name)
+string(REGEX MATCH "^[^/]+" entry "${program}")
+set(payload "${CPACK_TOPLEVEL_DIRECTORY}/backend.tar.gz")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar czf "${payload}" --format=gnutar "${entry}"
+  WORKING_DIRECTORY "${CPACK_FCC_STAGE}" COMMAND_ERROR_IS_FATAL ANY)
+file(SIZE "${payload}" size)
+file(SHA256 "${payload}" digest)
+string(JSON platform GET "${manifest}" platform)
+if(platform STREQUAL "macos")
+  set(checksum "/usr/bin/shasum -a 256")
+else()
+  set(checksum "sha256sum")
+endif()
+set(header "${CPACK_TOPLEVEL_DIRECTORY}/launcher")
+configure_file("${CMAKE_CURRENT_LIST_DIR}/launcher.sh.in" "${header}" @ONLY NEWLINE_STYLE LF)
+set(package "${CPACK_TOPLEVEL_DIRECTORY}/${CPACK_PACKAGE_FILE_NAME}.sh")
+execute_process(COMMAND /bin/cat "${header}" "${payload}" OUTPUT_FILE "${package}"
+  COMMAND_ERROR_IS_FATAL ANY)
+file(CHMOD "${package}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+set(CPACK_EXTERNAL_BUILT_PACKAGES "${package}")

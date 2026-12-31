@@ -4,7 +4,7 @@
 
 ## 如何试用
 
-1. 退出旧后端。解压对应系统的后端包，把随包的 `factorycc_0.2.9.zip` 原样放入测试环境的 mods 目录。各平台共用一份 Mod。
+1. 退出旧后端。Windows 解压 ZIP。Linux x64 和 macOS 14+（仅 Apple 芯片）在终端运行 `sh 文件名.sh`。把配套的 `factorycc_0.2.9.zip` 原样放入测试环境的 mods 目录。各平台共用一份 Mod。
 2. 重启游戏和后端，在 FCC 中重新同步 Factory Planner 规划。如果还在使用旧网页，请刷新。旧版 0.2.8 没有 API 协商，首次升级必须同时更换两端。
 3. 在连接诊断里核对完整构建号。试用后如需返回 0.2.8，请成套换回旧后端和 Mod。
 
@@ -19,12 +19,12 @@
 
 - 固定历史集的独立进料案例可能触发 `invalid output join`。共享进料和插件塔的编译耗时、部分分支布局面积高于 0.2.8。
 - 插件塔避让和分支布局邻域仍有搜索测试未通过。回流的冷启动时间可能估计偏短。关闭严格限产时，取整后的机器可能超产。
-- 本轮为 CPU 联测。macOS 真机验收尚未完成。详见[使用手册](guide.md)和[验收边界](factorybench.md)。
+- 本轮为 CPU 联测。macOS 未公证，仍待游戏内验收。详见[使用手册](guide.md)和[验收边界](factorybench.md)。
 
 ## English
 
-This local CPU preview has not passed release acceptance. Keep 0.2.8 for regular play. Close the old backend, extract the package for your system and copy the included Mod ZIP unchanged into a test profile. Restart the game and backend, refresh any old browser tab and sync the plan again. Upgrade or revert both components together.
+This local CPU preview has not passed release acceptance. Keep 0.2.8 for regular play. Close the old backend, extract the Windows ZIP or run `sh filename.sh` on Linux x64 or macOS 14+ (Apple silicon only). Copy the matching Mod ZIP unchanged into a test profile. Restart the game and backend, refresh any old browser tab and sync the plan again. Upgrade or revert both components together.
 
 The preview adds an interactive terminal, history, diagnostics, configurable ports and budgets, optional planning ahead of research, and two-material belt inputs. The compiler compares supply layouts, estimates manufacturing and startup costs and checks delivery timing. Estimates do not guarantee sustained throughput.
 
-Known issues include an invalid output join on an independent-feed case, longer compilation for some shared feeds and beacon layouts, and larger footprints for some branches. Two search checks still fail. Return loops may take longer to start than estimated. Production may exceed targets when strict regulation is off. macOS hardware validation is pending. See the [English guide](guide-en.md).
+Known issues include an invalid output join on an independent-feed case, longer compilation for some shared feeds and beacon layouts, and larger footprints for some branches. Two search checks still fail. Return loops may take longer to start than estimated. Production may exceed targets when strict regulation is off. The Mac build is not notarized and still needs in-game testing. See the [English guide](guide-en.md).

@@ -6,15 +6,15 @@ FactoryCC 把已求解的 Factory Planner 计划编成可粘贴的 Factorio 蓝�
 
 ## 启动本机后端
 
-解压系统对应的包，在程序所在目录操作。游戏模式和网页模式各自按需启动。
+Windows 先解压 ZIP。Linux 和 macOS 在下载目录打开终端，把下表的 `文件名.sh` 换成对应平台的实际文件名，不用手动解压。游戏模式和网页模式各自按需启动。
 
 | 平台 | 连接游戏 | 使用网页 |
 | --- | --- | --- |
 | Windows x64 | 双击 `FactoryCC.exe` | `.\FactoryCC.exe --web` |
-| Linux x64，glibc 2.35 起 | 用 `tar -xzf` 解压后执行 `./FactoryCC` | `./FactoryCC --web` |
-| macOS 14 起，Apple 芯片和 Intel | 打开 `FactoryCC.app`，菜单栏显示 FCC | `./FactoryCC.app/Contents/MacOS/FactoryCC --web` |
+| Linux x64，glibc 2.35 起 | `sh 文件名.sh` | `sh 文件名.sh --web` |
+| macOS 14 起，仅 Apple 芯片 | `sh 文件名.sh` | `sh 文件名.sh --web` |
 
-Windows 包可使用 CPU 和可选 CUDA。Linux 和 macOS 包使用 CPU。macOS 测试包仅作临时签名，未做 Apple 公证，当前仍待真机验收。网页未自动打开时，访问 `http://127.0.0.1:18432/`。
+Windows 包可使用 CPU 和可选 CUDA。Linux 和 macOS 包使用 CPU。macOS 测试包仅作临时签名，未做 Apple 公证。网页未自动打开时，访问 `http://127.0.0.1:18432/`。
 
 把网页命令中的 `--web` 换成 `--version` 可查看构建号、API 版本、提交、运行平台与编译时 CUDA 配置，换成 `--readme` 查看本说明，换成 `--licenses` 查看第三方许可。编译时界面显示耗时、试排次数和已完成批次。搜索结束后仍需复核蓝图。
 
@@ -73,7 +73,7 @@ Windows 包可使用 CPU 和可选 CUDA。Linux 和 macOS 包使用 CPU。macOS 
 
 1. 在 Steam → 库 → 异星工厂 → 属性 → 通用 → 启动选项里添加 `--enable-lua-udp 18434`，然后重启游戏。若曾设置 `"...\FactoryCC.exe" --launch %command%`，请用这个 UDP 选项替换旧的 FCC 启动命令，保留其他游戏参数。继续使用 `--launch` 仍会随游戏启动后端。
 2. 启用配套的 FactoryCC 和 Factory Planner 2.1.19 或更高版本。平时可以只运行游戏，需要编译时再按上表启动后端。
-3. 关闭 FCC 窗口会保留已提交的编译任务。用完先拿取蓝图或导出所需的诊断，再点「断开」。断开会停止本次任务并清除编译缓存和结果，保留已导入的 FP 规划与设备偏好。命令行后端按 **Ctrl+C** 退出。macOS 桌面版从菜单栏 FCC 选择「退出 FactoryCC」。
+3. 关闭 FCC 窗口会保留已提交的编译任务。用完先拿取蓝图或导出所需的诊断，再点「断开」。断开会停止本次任务并清除编译缓存和结果，保留已导入的 FP 规划与设备偏好。命令行后端按 **Ctrl+C** 退出。
 
 Windows 上也可运行 `.\FactoryCC.exe --install` 将程序安装到 `%LOCALAPPDATA%\FactoryCC` 并复制 UDP 启动选项。安装器不会改写 Steam 配置或存档。使用安装器更新时先退出旧程序，再从新版目录运行安装命令，同时更新 Mod。
 
@@ -87,7 +87,7 @@ Windows 上也可运行 `.\FactoryCC.exe --install` 将程序安装到 `%LOCALAP
 
 ## 终端与蓝图历史
 
-双击 Windows 后端可打开独立窗口。菜单和窗口按钮共用一条顶栏，拖动厂标或顶栏空白处可移动窗口，双击可最大化或还原。也可在已有终端运行 `FactoryCC --tui`。字符流用一秒拼出标题，随后标题缩成 FCC，移到左上角的同时，当前页面逐行显示。开场期间游戏服务已可连接。可在「设置」中预览或关闭动画。在总览下方点击最近的蓝图，或按 ↑↓ 选择、Enter 查看详情。按 1–5 切换页面，Tab 移动焦点，Enter 确认，Esc 返回总览，Ctrl+C 退出。编译期间退出需要确认，按 Esc 可继续编译。输入框内的按键用于编辑。macOS 从访达启动时使用菜单栏，在终端执行 `./FactoryCC.app/Contents/MacOS/FactoryCC --tui` 可打开交互界面。
+双击 Windows 后端可打开独立窗口。菜单和窗口按钮共用一条顶栏，拖动厂标或顶栏空白处可移动窗口，双击可最大化或还原。也可在已有终端运行 `FactoryCC --tui`。字符流用一秒拼出标题，随后标题缩成 FCC，移到左上角的同时，当前页面逐行显示。开场期间游戏服务已可连接。可在「设置」中预览或关闭动画。在总览下方点击最近的蓝图，或按 ↑↓ 选择、Enter 查看详情。按 1–5 切换页面，Tab 移动焦点，Enter 确认，Esc 返回总览，Ctrl+C 退出。编译期间退出需要确认，按 Esc 可继续编译。输入框内的按键用于编辑。Linux 和 macOS 可执行 `sh 文件名.sh --tui` 打开交互界面。
 
 - **总览**默认只启动游戏服务。按 W 或点击「开启网页」，默认在浏览器中打开本机网页。关闭 HTTP 不会断开游戏。直接运行 `--web` 可以单独使用网页。
 - **编译中**显示已消耗的试排次数、可行方案数和最小主体占地变化。进度条按预算计数，剩余时间取决于布线难度。缩略图展示当前占地最小的候选，最终交付还会考虑建设费用等目标。停止任务前会提示确认，已保存的历史不受影响。

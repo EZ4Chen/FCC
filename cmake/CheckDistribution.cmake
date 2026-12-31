@@ -45,15 +45,14 @@ if(NOT os STREQUAL OS OR NOT arch STREQUAL ARCH OR (GPU AND NOT gpu) OR (gpu AND
 endif()
 if(BUNDLE)
   get_filename_component(app_name "${BUNDLE}" NAME)
-  execute_process(COMMAND /usr/bin/lipo "${folder}/${exe}" -verify_arch arm64 x86_64
+  execute_process(COMMAND /usr/bin/lipo "${folder}/${exe}" -archs
+    OUTPUT_VARIABLE slices OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY)
   execute_process(COMMAND /usr/bin/codesign --verify --strict --all-architectures "${folder}/${app_name}"
     COMMAND_ERROR_IS_FATAL ANY)
-  # Package identity describes the universal file, the process reports its running slice.
-  if(NOT text MATCHES "Platform macos (x86_64|arm64)\n")
-    message(FATAL_ERROR "Unknown running macOS architecture")
+  if(NOT slices STREQUAL "arm64")
+    message(FATAL_ERROR "Expected only arm64, got ${slices}")
   endif()
-  set(arch "${CMAKE_MATCH_1}")
 endif()
 set(cuda false)
 if(gpu)

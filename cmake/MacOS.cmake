@@ -1,9 +1,9 @@
 enable_language(OBJCXX)
 set(fcc_os "macos")
-set(fcc_arch "universal")
-set(fcc_target "macos-universal")
-if(NOT ("arm64" IN_LIST CMAKE_OSX_ARCHITECTURES AND "x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES))
-  message(FATAL_ERROR "Use the macos-universal preset for the arm64 and x86_64 app.")
+set(fcc_arch "arm64")
+set(fcc_target "macos-arm64")
+if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+  message(FATAL_ERROR "Use the macos-arm64 preset for Apple silicon.")
 endif()
 find_library(FCC_APPKIT AppKit REQUIRED)
 
@@ -17,7 +17,7 @@ function(fcc_macos_bundle)
     OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES OBJCXX_EXTENSIONS NO)
   # Local and CI bundles are ad-hoc signed. No distribution credentials are used.
   add_custom_command(TARGET FactoryCC POST_BUILD
-    COMMAND /usr/bin/lipo "$<TARGET_FILE:FactoryCC>" -verify_arch arm64 x86_64
+    COMMAND /usr/bin/lipo "$<TARGET_FILE:FactoryCC>" -verify_arch arm64
     COMMAND /usr/bin/codesign --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:FactoryCC>"
     COMMAND /usr/bin/codesign --verify --strict --all-architectures "$<TARGET_BUNDLE_DIR:FactoryCC>"
     VERBATIM)

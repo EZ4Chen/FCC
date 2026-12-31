@@ -3,8 +3,9 @@
 #include <fcc/model/probability.hpp>
 #include <fcc/model/rates.hpp>
 #include <fcc/model/retention.hpp>
-#include <charconv>
 #include <format>
+#include <locale>
+#include <sstream>
 
 namespace fcc {
 namespace {
@@ -147,9 +148,16 @@ struct Reader {
         if(at==string::npos||fluid(name)||kinds.contains(name))return name;
         string key=name.substr(0,at);
         double t=0;
-        auto end=name.data()+name.size();
-        auto [ptr,ec]=from_chars(name.data()+at+1,end,t);
-        ensure(!key.empty()&&ptr==end&&ec==errc()&&fluid(key),fcc::tr("无法识别 Planner 流体或温度 ","Unknown Planner fluid or temperature: ")+name);
+        // FP uses a decimal point regardless of the player's locale. Older
+        // macOS targets lack floating-point from_chars. Keep its strict
+        // whole-token syntax and reject nonzero values rounded to zero.
+        auto suffix=name.substr(at+1);
+        istringstream input(suffix);
+        input.imbue(locale::classic());
+        input>>noskipws>>t;
+        bool underflow=t==0&&suffix.find_first_of("123456789")<suffix.find_first_of("eE");
+        ensure(!key.empty()&&!suffix.starts_with('+')&&input&&input.eof()&&isfinite(t)&&!underflow&&fluid(key),
+               fcc::tr("无法识别 Planner 流体或温度 ","Unknown Planner fluid or temperature: ")+name);
         return temperature(key,t);
     }
     static double utility(const J& node,const string& field,const string& key){

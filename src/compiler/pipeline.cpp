@@ -172,7 +172,7 @@ J compareAllocation(Result& result,const J& row,RuntimeBook& book,int& remaining
             // One additional net item can compensate at most one deferred
             // local item. Never reward starving every local consumer.
             auto delta=[&](const char* field){
-                return q.at("pool").at(field).get<double>()-reference.at("pool").at(field).get<double>();
+                return q.at("pool").at(field).template get<double>()-reference.at("pool").at(field).template get<double>();
             };
             double gain=delta("net_growth"),service=delta("local_use");
             if(gain<0||gain+service<=0||q.at("pool").at("local_use")<=0){
@@ -397,7 +397,7 @@ void compareRuntime(Result& result,size_t& chosen,const J& search,const vector<c
         if(!noWorse(q,current)){
             row["reason"]="risk_regression";
             if(current.contains("minimum_window_delivery")&&
-               q.value("minimum_window_delivery",0.)+1.e-8<current.at("minimum_window_delivery").get<double>())
+               q.value("minimum_window_delivery",0.)+1.e-8<current.at("minimum_window_delivery").template get<double>())
                 row["worse"].push_back("minimum_window_delivery");
             if(q.at("steady")<current.at("steady"))row["worse"].push_back("steady");
             for(auto k:{"shortage","blocked","spoiled","pending","steady_loss_seconds"})
@@ -557,8 +557,8 @@ void compareDelivery(Result& next,size_t& chosen,const vector<const J*>& rows,co
             for(auto& [k,output]:summary.at("delivery_timing").at("nominal").at("deliveries").items()){
                 double rate=output.at("reference_per_second");
                 if(rate<=0||!output.contains("cumulative_deficit"))return;
-                double start=max(0.,output.at("cumulative_deficit").get<double>()/rate);
-                deficit=max(deficit,min(1.,(start+(duration-horizon)*max(0.,1.-output.at("fulfilled_fraction").get<double>()))/duration));
+                double start=max(0.,output.at("cumulative_deficit").template get<double>()/rate);
+                deficit=max(deficit,min(1.,(start+(duration-horizon)*max(0.,1.-output.at("fulfilled_fraction").template get<double>()))/duration));
             }
             bool comparable=options[row.id].residual()==initial.residual();
             auto value=balance.observed(options[row.id],initial,deficit);

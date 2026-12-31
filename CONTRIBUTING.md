@@ -56,17 +56,17 @@ FactoryBench 独立开发，FCC 只维护采集、请求、进程与报告复核
 
 ## 三平台构建与复核
 
-[三平台完整工作流](.github/workflows/build.yml)仅允许手动触发，权限为仓库只读。它只生成构建产物。正式发布仍需单独执行。Windows 的 `win-x64` 包含 CUDA，Linux 在 Ubuntu 22.04 上用 GCC 14 构建，macOS 使用 [Xcode](https://developer.apple.com/xcode/cpp/) 和 Ninja 同时构建两种架构。两种 Mac 分别运行同一份解压后的应用。每个平台的测试只读取仓库内的固定规划，使用临时用户目录与回环端口。
+[三平台完整工作流](.github/workflows/build.yml)仅允许手动触发，权限为仓库只读。它只生成构建产物。正式发布仍需单独执行。Windows 的 `win-x64` 包含 CUDA，Linux 在 Ubuntu 22.04 上用 GCC 14 构建，macOS 使用 [Xcode](https://developer.apple.com/xcode/cpp/) 和 Ninja 仅构建 arm64。每个平台的测试只读取仓库内的固定规划，使用临时用户目录与回环端口。
 
 1. 用同一提交生成一次 Mod。正式构建需要对应标签，内部联测使用未标记的提交。将输出目录的三个文件复制到各机的 `build/artifacts/mod/`，用 `-DFCC_MOD_BUNDLE:PATH=<本机 build/artifacts/mod 的绝对路径>` 配置对应预设。执行 README 的构建、CTest 和 CPack 命令。打包目录为 `build/artifacts/<预设>/`。
-2. 在各自系统运行 `python -B tests/packages.py --stage <预设>`，写入清单、回归记录与可重放设计。交换各预设目录下的压缩包、校验文件与 JSON，保持目录结构。macOS 使用相同的 `macos-universal` 目录。
-3. 在每个目标平台使用 `python -B tests/packages.py --test <预设> --replay win-x64 linux-x64 macos-universal`。仅本机联测时可只列出已有设计。脚本解压到临时目录，检查文件清单、摘要、执行权限、程序报告的平台、HTTP 和 UDP。Windows 静默安装到临时目录。Linux 核对动态库及 glibc 版本。macOS 核对双架构、应用信息和临时签名。
+2. 在各自系统运行 `python -B tests/packages.py --stage <预设>`，写入清单、回归记录与可重放设计。交换各预设目录下的 Windows ZIP 或 Unix 单文件 `.sh`、校验文件与测试 JSON，保持目录结构。
+3. 在每个目标平台使用 `python -B tests/packages.py --test <预设> --replay win-x64 linux-x64 macos-arm64`。仅本机联测时可只列出已有设计。脚本解压到临时目录，检查文件清单、摘要、执行权限、程序报告的平台、HTTP 和 UDP。Windows 静默安装到临时目录。Linux 核对动态库及 glibc 版本。macOS 核对仅含 arm64、应用信息和临时签名。
 4. 各机独立搜索保持同一规划、预算、拒绝理由、面积与用料约束。搜索路径允许不同。同一份已保存设计跨平台重放时，生产合同和决策必须通过后端复核，物理签名及蓝图字符串的 SHA-256 必须一致。该检查只覆盖生成和静态复核。冷启动与持续达产需另做游戏验收。
-5. 全部通过后，用 `python -B tests/packages.py --collect build/verified` 汇总三个后端、同一份 Mod 与 `SHA256SUMS.txt`。输出目录必须是新目录，避免混入旧包。内部包附带相同的 Mod，正式版后端包只含本机程序。
+5. 全部通过后，用 `python -B tests/packages.py --collect build/verified` 汇总三个后端、同一份 Mod 与 `SHA256SUMS.txt`。输出目录必须是新目录，避免混入旧包。仅 Windows 内部 ZIP 同时附带 Mod。
 
 仅验收 Windows 和 Linux 时，在两台系统上分别使用 `--replay win-x64 linux-x64`。两端通过后执行 `python -B tests/packages.py --collect build/verified --platforms win-x64 linux-x64`。省略 `--platforms` 时仍要求三个平台齐全。GitHub Actions 保持三平台验证。
 
-`macos-universal` 生成带菜单栏入口的 `FactoryCC.app`。临时签名用于本地测试，发布前仍需在真实 Apple 芯片和 Intel 环境核查 Finder 首次启动、退出、网页与游戏连接，确认签名和公证安排。CI 不访问开发者证书或 Mod 站密钥。
+Linux 和 macOS 的 CPack 脚本把已复核的后端封装为一个 `.sh`。运行时校验并解包到私有临时目录，退出时清理。macOS 内嵌临时签名的 arm64 应用，发布前需核查 Apple 芯片上的终端启动、退出、网页与游戏连接，确认签名和公证安排。CI 不访问开发者证书或 Mod 站密钥。
 
 ## 发布到 Factorio Mod Portal
 

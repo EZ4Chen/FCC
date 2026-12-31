@@ -6,15 +6,15 @@ The mod follows each player's Factorio language. The web app follows the browser
 
 ## Start the local backend
 
-Use the same Mod ZIP for all three systems. Extract the backend for your system. Run the commands from the extracted folder.
+Use the same Mod ZIP for all three systems. Extract the Windows ZIP. On Linux or macOS, open a terminal in the download folder and replace `filename.sh` with the actual name of the script for your platform.
 
 | Platform | Connect to the game | Open the web app |
 | --- | --- | --- |
 | Windows x64 | Double-click `FactoryCC.exe` | `.\FactoryCC.exe --web` |
-| Linux x64, glibc 2.35+ | Extract with `tar -xzf` and run `./FactoryCC` | `./FactoryCC --web` |
-| macOS 14+, Apple silicon and Intel | Open `FactoryCC.app` and look for FCC in the menu bar | `./FactoryCC.app/Contents/MacOS/FactoryCC --web` |
+| Linux x64, glibc 2.35+ | `sh filename.sh` | `sh filename.sh --web` |
+| macOS 14+, Apple silicon only | `sh filename.sh` | `sh filename.sh --web` |
 
-Linux and macOS use CPU routing. Windows builds can include CUDA. Development Mac bundles use ad hoc signatures and have no Apple notarization. Native Mac testing is pending.
+Linux and macOS use CPU routing. Windows builds can include CUDA. Development Mac bundles use ad hoc signatures and have no Apple notarization.
 
 Replace `--web` with `--version` to see the build ID, API version, commit, platform and compiled CUDA support. Use `--readme` for this guide or `--licenses` for third-party notices.
 
@@ -28,7 +28,7 @@ Replace `--web` with `--version` to see the build ID, API version, commit, platf
 
 ## Terminal and blueprint history
 
-Double-click FactoryCC on Windows to open a window with navigation and window controls in one bar. Drag the logo or the empty part of the bar to move the window. Double-click either area to maximize or restore it. Run `FactoryCC --tui` to stay in your terminal. Click the top menu or use 1–5 to change pages, Tab to move focus, Enter to confirm, Esc to return and Ctrl+C to quit. If a job is running, confirm to stop it or press Esc to keep compiling. Typing in a text field edits its value. A one-second character stream builds the title, which then contracts to FCC. As the letters move to the upper left, the current page appears line by line. The game can connect during the intro. Preview or disable it in Settings. Click a recent blueprint below the connection summary, or use the arrow keys and Enter for details. Finder opens the macOS menu bar app. Run `./FactoryCC.app/Contents/MacOS/FactoryCC --tui` for the terminal interface.
+Double-click FactoryCC on Windows to open a window with navigation and window controls in one bar. Drag the logo or the empty part of the bar to move the window. Double-click either area to maximize or restore it. Run `FactoryCC --tui` to stay in your terminal. Click the top menu or use 1–5 to change pages, Tab to move focus, Enter to confirm, Esc to return and Ctrl+C to quit. If a job is running, confirm to stop it or press Esc to keep compiling. Typing in a text field edits its value. A one-second character stream builds the title, which then contracts to FCC. As the letters move to the upper left, the current page appears line by line. The game can connect during the intro. Preview or disable it in Settings. Click a recent blueprint below the connection summary, or use the arrow keys and Enter for details. On macOS and Linux, run `sh filename.sh --tui` for the terminal interface.
 
 - **Overview** starts the game service. Press W or select **Start web** to launch the local web interface. By default, your browser opens automatically. Stopping HTTP keeps the game connected. Use `--web` to start the web interface alone.
 - **During compilation** the bar shows the share of the trial budget used. Runtime depends on routing complexity. The chart and preview track the smallest feasible footprint seen so far. Final selection also considers construction costs and other objectives. Stopping a job requires confirmation and preserves existing history.
@@ -72,7 +72,7 @@ Add `--enable-lua-udp 18434` to **Steam → Library → Factorio → Properties 
 
 For other installations, append the same option to the Factorio shortcut. If you already use a Lua UDP port, keep it as long as it differs from the backend port. The backend defaults to UDP 18433. Change the port in **Settings** and restart the backend, or use `--udp <port>` for one run. In Factorio, set **Settings → Mod settings → Per player → FactoryCC backend UDP port** to the same backend port, then disconnect and reconnect. The game's `--enable-lua-udp` number must remain separate.
 
-You can run the extracted program directly. On Windows, the optional `.\FactoryCC.exe --install` command installs the executable in `%LOCALAPPDATA%\FactoryCC` and offers to copy the UDP option. To update the installation, close the old backend and run the installer from the new package. Update the mod at the same time.
+On Windows, the optional `.\FactoryCC.exe --install` command installs the executable in `%LOCALAPPDATA%\FactoryCC` and offers to copy the UDP option. To update the installation, close the old backend and run the installer from the new package. Update the mod at the same time.
 
 ### Import and compile
 
@@ -195,4 +195,4 @@ Use the `FCC-…` ID to find a record in `%LOCALAPPDATA%\FactoryCC\logs`. The ba
 
 **Export diagnostic report** saves a file under `script-output\factorycc\reports` in the game or downloads it from the web app. Inspect the file before sharing. It may contain the production plan, mods, equipment and settings. Import a report with a complete snapshot in the matching web app to reproduce the problem.
 
-Closing the web tab or game panel leaves a manually started backend running. Export any results you need, then press **Ctrl+C** in the terminal or choose **Quit FactoryCC** from the FCC menu on macOS.
+Closing the web tab or game panel leaves a manually started backend running. Export any results you need, then press **Ctrl+C** in the terminal.
