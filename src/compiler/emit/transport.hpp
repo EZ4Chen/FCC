@@ -24,7 +24,14 @@ struct InstalledSupply : SupplyGraph {
             return it->second;
         };
         for(auto [id,node]:fluid.pipes)assets[node]=id;
-        for(auto [from,to]:fluid.valves)graph.connect(volume(from),volume(to),{Medium::Pipe});
+        // Node IDs are part of the signed decision. Intern the receiver
+        // before the sender on first contact, independently of the order
+        // in which a compiler evaluates function arguments.
+        for(auto [from,to]:fluid.valves){
+            int receiver=volume(to);
+            int sender=volume(from);
+            graph.connect(sender,receiver,{Medium::Pipe});
+        }
         for(auto& terminal:fluid.terminals){
             int at=volume(terminal.node);
             if(terminal.machine<0){

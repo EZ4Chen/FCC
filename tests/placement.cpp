@@ -1204,6 +1204,23 @@ void exercise(const J& hw){
             }
         }
         auto compact=run(connected);
+        // Compare the serialized order, not just a same-compiler round trip.
+        auto checkVolumeOrder=[](const fcc::Result& result){
+            fcc::production::Graph graph(result.design.at("production"));
+            auto t=fcc::logistics::Decision::read(graph,result.design.at("placement").at("transport"),true);
+            std::set<int> seen;
+            int last=-1;
+            for(auto& arc:t.arcs){
+                if(arc.channel.medium!=fcc::logistics::Medium::Pipe||
+                   t.nodes.at(arc.from).port>=0||t.nodes.at(arc.to).port>=0)continue;
+                for(int id:{arc.to,arc.from})if(seen.insert(id).second){
+                    check(id>last,"fluid volume IDs must follow receiver-first discovery");
+                    last=id;
+                }
+            }
+            check(seen.size()>=2,"missing directed fluid connection");
+        };
+        checkVolumeOrder(compact);
         int steamNets=0,waterNets=0;
         for(auto& n:compact.summary.at("fluid_networks")){
             if(n.at("key")=="steam"){
@@ -1228,6 +1245,7 @@ void exercise(const J& hw){
               fixedFeed.summary.at("fluid_networks").size()==7,"fluid header inlet or power placement regressed");
         for(auto& f:connected["modules"][1]["fluid_ports"])f["flow_direction"]="input";
         auto valves=run(connected);
+        checkVolumeOrder(valves);
         for(auto& n:valves.summary.at("fluid_networks"))if(n.at("key")=="steam")
             check(n.at("direct")==0,"used an input-only box as a through connection");
         for(auto& f:connected["modules"][1]["fluid_ports"])f["minimum_temperature"]=166.;

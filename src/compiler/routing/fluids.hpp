@@ -230,7 +230,10 @@ struct FluidGraph {
         }
         for(auto [a,b]:valves)if(auto it=media.find(keys[a]);it!=media.end()){
             auto& m=it->second;
-            m.edges.emplace_back(m.box(root(a)),m.box(root(b)));
+            // As in the signed transport graph, both lookups can allocate IDs.
+            int receiver=m.box(root(b));
+            int sender=m.box(root(a));
+            m.edges.emplace_back(sender,receiver);
         }
         map<string,DirectedSupply::Exposure> result;
         for(auto& [key,m]:media)result.emplace(key,m.network.hydraulic(m.edges));
