@@ -558,7 +558,9 @@ inline auto forksAt(const SupplyBranches& sites,int station){
     return ranges::subrange(sites.lower_bound({station,INT_MIN}),sites.upper_bound({station,0}));
 }
 struct Routing {
-    struct Leg {int src,dst,begin,end;};
+    // A displaced belt retains its resolved endpoint contract. A station
+    // number alone cannot encode the approach to a shared outlet.
+    struct Leg {int src,dst,begin,end;optional<Request> request={};};
     vector<Leg> legs;
     map<string,int> contention;
     RouteExchange exchange;
@@ -575,8 +577,9 @@ struct Routing {
 // between proposals.
 template<class Steps>
 inline void installPaths(const Problem& p,FactoryState& s,const Board& b,
-                  const vector<Crossing>& gaps,Steps steps,int count,
+                  const vector<Crossing>& gaps,Steps steps,const vector<Request>& jobs,
                   const RouteFeedback& feedback,Routing& report,const SupplyBranches& forks,const PipePassages& passages){
+    const int count=int(jobs.size());
     passages.install(p,s,b,steps,count);
     map<int,Crossing> openings;
     for(auto& gap:gaps)if(gap.level)openings.emplace(gap.first,gap);
@@ -620,9 +623,13 @@ inline void installPaths(const Problem& p,FactoryState& s,const Board& b,
             auto [src,dst]=feedback.links.at(job);
             if(length&&src>=0&&s.tracks[src].leaveOnTap)s.tracks[src].taps.back().routedTier=leg.front().level;
             if(length&&dst>=0&&s.tracks[dst].enterOnTap)s.tracks[dst].taps.front().routedTier=leg.back().level;
+            auto request=jobs.at(job);
             if(src>=0&&length>0&&s.tracks[src].leaveOnTap&&s.tracks[src].taps.size()==1&&
-               s.assets[begin].dir==(s.tracks[src].dir+2)%4)s.tracks[src].dir=s.assets[begin].dir;
-            report.legs.push_back({src,dst,begin,int(s.assets.size())});
+               s.assets[begin].dir==(s.tracks[src].dir+2)%4){
+                s.tracks[src].dir=s.assets[begin].dir;
+                request.h=s.tracks[src].dir;
+            }
+            report.legs.push_back({src,dst,begin,int(s.assets.size()),request});
             if(length>report.length){report.worst=group;report.length=length;report.net=c.key;}
             ++job;
         };
@@ -891,7 +898,7 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
             Routing trial;
             FactoryState next=s;
             auto tiles=[&](int j)->const vector<Step>&{return paths.at(j).tiles;};
-            installPaths(p,next,b,open,tiles,int(paths.size()),feedback,trial,forks,passages);
+            installPaths(p,next,b,open,tiles,jobs,feedback,trial,forks,passages);
             return visit(move(next),move(trial),leg);
         };
         QuoteRoutes ordinary=[&](auto& paths,auto& open,int leg){
@@ -952,7 +959,7 @@ inline Routing route(const Problem& p,FactoryState& s,Board& b,RouteFeedback& fe
         int begin=job?ends.at(job-1):0;
         return span<const Step>(steps.data()+begin,ends.at(job)-begin);
     };
-    installPaths(p,s,b,gaps,tiles,int(jobs.size()),feedback,report,forks,passages);
+    installPaths(p,s,b,gaps,tiles,jobs,feedback,report,forks,passages);
     return report;
 }
 }

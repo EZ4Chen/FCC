@@ -33,8 +33,9 @@ Graph causal(const Program& p,const J& layout){
 // before this step. A material-only cycle does not trigger a signal run.
 vector<IDs> loops(const Program& p,const J& layout){
     Graph g=causal(p,layout),back;
-    set<int> transfer;
-    if(layout.contains("transfer_limits"))for(auto& r:layout.at("transfer_limits"))transfer.insert(r.at("actuator").get<int>());
+    set<int> handMeters;
+    if(layout.contains("transfer_limits"))for(auto& r:layout.at("transfer_limits"))
+        if(r.contains("source"))handMeters.insert(r.at("actuator").get<int>());
     for(auto& [i,next]:g)for(int j:next)back[j].insert(i);
     IDs order;
     set<int> seen;
@@ -61,9 +62,9 @@ vector<IDs> loops(const Program& p,const J& layout){
         if(members.size()==1&&!g[start].contains(start))continue;
         set<int> inside(members.begin(),members.end());
         IDs targets;
-        // A rate counter without a pulse stimulus is static-only. Its
-        // actual transfer history is verified independently by FB.
-        for(int id:members)if(p.actuators.contains(id)&&!transfer.contains(id)&&ranges::any_of(back[id],[&](int src){
+        // A hand meter needs a held-stack waveform, not a belt pulse.
+        // Leave it static-only until that stimulus can be represented.
+        for(int id:members)if(p.actuators.contains(id)&&!handMeters.contains(id)&&ranges::any_of(back[id],[&](int src){
             return inside.contains(src)&&p.edges.contains(src)&&p.edges.at(src).contains(id);
         }))targets.push_back(id);
         if(!targets.empty()){
@@ -200,9 +201,9 @@ struct Local {
             }
             if(v.pulse)slot(id,*v.pulse);
             if(v.arrival)slot(v.arrival,*v.pulse);
-            if(v.kind==Probe::Clock){
+            if(v.kind==Probe::Clock||v.kind==Probe::Outlet){
                 int ticks=1+(v.amount-1)/v.increment;
-                length=max(length,min(60,ticks+6)); // at most one second per phase
+                length=max(length,min(54,ticks)+6); // at most one second per phase
             }
         }
     }
@@ -284,7 +285,16 @@ struct Local {
                 if(on){
                     obs.fired=true;
                     if(v.pulse&&obs.pulse<0)obs.pulse=t+1;
-                    if(phase>=2&&k>=2&&(v.kind!=Probe::Clock||t>obs.pulse+2))obs.recovered=true;
+                    if(phase>=2&&k>=2&&((v.kind!=Probe::Clock&&v.kind!=Probe::Outlet)||t>obs.pulse+2))obs.recovered=true;
+                }
+                if(v.kind==Probe::Outlet){
+                    // One item crosses on the first permitted tick. Its
+                    // multiplier takes one tick, then the saturating
+                    // balance becomes visible to the gate one tick later.
+                    obs.violation|=x[address(v.memory,{"virtual","signal-Z"})]!=obs.credit||
+                                   on!=(obs.credit>0);
+                    bool charged=obs.pulse>=0&&t==obs.pulse+1;
+                    obs.credit=min(v.amount,wrap(obs.credit+v.increment-int64_t(charged)*v.amount));
                 }
                 if(v.kind==Probe::Clock){
                     // Independently compare against the accounting law.
@@ -312,6 +322,7 @@ struct Local {
                     obs.violation|=on!=(phase!=0);
                     if(phase==2)obs.violation|=x[address(v.memory,{"virtual","signal-X"})]!=v.increment;
                     break;
+                case Probe::Outlet:break; // compared on every tick above
                 case Probe::Clock:
                     if(!v.levels.empty()&&phase%2==0)obs.violation|=on;
                     break;

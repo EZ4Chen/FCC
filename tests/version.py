@@ -84,7 +84,19 @@ def exercise(server, info):
     check(limit['code'] == 'AREA_LIMIT' and limit['context']['attempts'] == 0, 'Site limit did not stop search')
     del search['max_area']
     search['passes'] = 1
-    expect('exhausted', 'search_exhausted')
+    partial = expect('done', 'success')
+    profile = server.call('view', result_id=partial['result_id'])['profile']
+    branches = profile['branches']
+    check(profile['attempts'] == 1 and branches['partial_delivery'] and branches['budget_limited']
+          and branches['incomplete'] and not branches['sampled'], 'Partial sample counted as a closed branch')
+    verified = server.job('verify', result_id=partial['result_id'])
+    check(verified['state'] == 'done' and verified['summary']['sig'] == partial['summary']['sig'],
+          'Budget-limited solution did not replay')
+    # Exclude the sole installation while retaining a site above the proven lower bound.
+    search['max_area'] = partial['summary']['body_area'] - 1
+    exhausted = expect('exhausted', 'search_exhausted')
+    check(exhausted['diagnostic']['context']['attempts'] == 1, 'Search did not use its single trial')
+    del search['max_area']
     search['passes'] = 32
     expect('done', 'success')
 

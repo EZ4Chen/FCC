@@ -422,7 +422,7 @@ inline J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,Transpor
     TransportDemand local;
     if(!demand)demand=&local;
     auto audit=review(p,t.s,t.wires,demand,traffic);
-    require(audit.score==t.value&&audit.balance.version==t.s.version,"stale audit");
+    if(!(audit.score==t.value&&audit.balance.version==t.s.version))throw logic_error("stale audit");
     const auto& g=audit.footprint;
     int poles=0,powerCost=0;
     map<string,int> installed;
@@ -477,10 +477,11 @@ inline J check(const Problem& p,const Trial& t,SearchWork* work=nullptr,Transpor
     if(t.value.beacons)result["tower_count"]=t.value.beacons;
     if(p.optimizeBeacons)result["machine_count"]=p.owner.size();
     if(!t.s.powerPrototype.empty())result["power"]["prototype"]=t.s.powerPrototype;
-    if(t.forks.probes){
+    if(t.forks.probes||!t.forks.rejected.empty()){
         const auto& q=t.forks;
         result["branching"]={{"probes",q.probes},{"legal",q.legal},{"serial_bill",q.serial},
             {"saving",q.serial-t.value.bill},{"splitters",q.sites.size()},{"retained",q.retained}};
+        if(!q.rejected.empty())result["branching"]["rejected_edits"]=q.rejected;
     }
     if(t.routed.exchange.probes){
         const auto& q=t.routed.exchange;
@@ -1113,11 +1114,18 @@ struct Arrangement : LayoutDecision {
     // Try a bounded set of prioritized leaves on the unchanged physical
     // design. A rejected proposal never mutates the baseline. Replay uses
     // only the recorded sites and does not repeat the candidate search.
-    void branch(const Problem& p,Trial raw,Trial& selected,LocalFrontier* local,LocalFrontier* alternative,ChannelWork* work)const{
+    void branch(const Problem& p,Trial raw,Trial& selected,LocalFrontier* local,LocalFrontier* alternative,
+                ChannelWork* work,ForkReport* inherited=nullptr)const{
         auto fixed=move(selected.forks.sites);
         ForkReport report;
         report.serial=selected.value.bill;
         const bool replay=!fixed.empty();
+        // Inherited sites are fixed for this probe, but remain optional
+        // for its serial parent. Only an explicit replay is mandatory.
+        auto auditEdit=[&](const Trial& t,const vector<ForkSite>& edit){
+            if(inherited)return inherited->validate(false,fixed,[&]{return check(p,t);});
+            return report.validate(replay,edit,[&]{return check(p,t);});
+        };
         require(replay||local,"splitter search needs a local frontier");
         require(fixed.size()<=raw.s.tracks.size(),"too many splitter decisions");
         if(local)compactEntry(p,selected);
@@ -1160,7 +1168,9 @@ struct Arrangement : LayoutDecision {
                 Trial evaluated=routed;
                 finish(p,evaluated);
                 if(local)compactEntry(p,evaluated);
-                auto metrics=check(p,evaluated);
+                auto audit=auditEdit(evaluated,{site});
+                if(!audit)return;
+                auto& metrics=*audit;
                 ++report.legal;
                 int retained=int(count(window.removed.begin(),window.removed.end(),false));
                 if(!replay&&!improves(evaluated,metrics)){
@@ -1211,7 +1221,9 @@ struct Arrangement : LayoutDecision {
                         }
                         finish(p,candidate);
                         if(local)compactEntry(p,candidate);
-                        auto metrics=check(p,candidate);
+                        auto audit=auditEdit(candidate,sites);
+                        if(!audit)return;
+                        auto& metrics=*audit;
                         ++report.legal;
                         int untouched=int(count(window.removed.begin(),window.removed.end(),false));
                         if(!replay&&(alternative||!improves(candidate,metrics))){
@@ -1367,10 +1379,14 @@ struct Arrangement : LayoutDecision {
                 auto inheritedTrial=trial;
                 inheritedTrial.forks.sites=*inherited;
                 try{
-                    branch(p,move(*raw),inheritedTrial,nullptr,nullptr,counter);
+                    ++trial.forks.probes;
+                    trial.forks.serial=trial.value.bill;
+                    branch(p,move(*raw),inheritedTrial,nullptr,nullptr,counter,&trial.forks);
                     compactEntry(p,inheritedTrial);
-                    auto metrics=check(p,inheritedTrial);
-                    local->offer(move(inheritedTrial),metrics);
+                    if(auto metrics=trial.forks.validate(false,*inherited,[&]{return check(p,inheritedTrial);})){
+                        ++trial.forks.legal;
+                        local->offer(move(inheritedTrial),*metrics);
+                    }
                 }catch(const Blocked&){}
             }else branch(p,move(*raw),trial,local,alternative,counter);
         }

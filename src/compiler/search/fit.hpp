@@ -1240,10 +1240,21 @@ struct Neighborhood {
     }
 };
 
+// A collision can precede the construction of any route request. Only a
+// live tower occupying the contested cell is evidence for reopening cover.
+const Asset* blockingBeacon(const Trial& trial,const RouteFeedback& fb){
+    if(auto& tile=fb.exits.tile)for(auto r:{tile->held,tile->requested}){
+        if(r.kind!=Reservation::Device||r.id<0||r.id>=int(trial.s.assets.size()))continue;
+        auto& asset=trial.s.assets[r.id];
+        if(asset.beacon>=0)return &asset;
+    }
+    return nullptr;
+}
+
 // Reopen the cover of a blocked bank, keeping its required effects. Each
 // proposal withdraws one real tower site, closest to the conflict first.
 optional<Remap> changeCover(const Arrangement& d,const Mapping& m,const Trial& trial,
-                            const RouteFeedback& fb,int group){
+                            const RouteFeedback& fb,int group,const Asset* hit){
     set<int> groups;
     if(group>=0)groups.insert(group);
     auto add=[&](int track){
@@ -1257,6 +1268,7 @@ optional<Remap> changeCover(const Arrangement& d,const Mapping& m,const Trial& t
         auto& b=m.banks[i];
         for(auto& a:b.assets)if(a.beacon>=0){
             auto& tower=m.p.beacons[a.beacon];
+            if(hit&&(hit->beacon!=a.beacon||hit->p!=b.placed(m.p,a,d.floor.poses.at(i)).p))continue;
             int cost=0;
             if(!fb.hot.empty()||trial.grid.gap){
                 auto pos=b.placed(m.p,a,d.floor.poses.at(i)).p+Point{tower.side/2,tower.side/2};
@@ -3142,8 +3154,10 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
             }
             // Moving a bank tests the original supply topology. A serial
             // layout at the same coordinates is a different decision.
-            if(!rebuild&&(geometryMove||anchor||controlProbe))
+            if(!rebuild&&(geometryMove||anchor||controlProbe)){
                 trial.forks.sites=(geometryMove?*motionSource->center:*parent).forks;
+                if(geometryMove&&!trial.forks.sites.empty())event["inherited_forks"]=trial.forks.sites;
+            }
             // The reservation registered this exact plan. Only its own
             // continuation may reuse that entry in the same generation.
             if(!seen.insert(d.decisions(trial.forks.sites).dump()).second&&
@@ -3936,13 +3950,15 @@ void refine(const Problem& p,const Settings& cfg,int limit,int island,int genera
                 }
                 choices->focus(d.partition,nets);
             }
-            if(cfg.feedback&&mapped&&choices&&!p.beacons.empty()&&(init||shrinking)&&
-               (e.conflict==Conflict::Beacon||(e.conflict==Conflict::Capacity&&e.requiredRate>0&&e.group>=0)||
+            const auto* hitTower=blockingBeacon(trial,fb);
+            if(cfg.feedback&&mapped&&choices&&!p.beacons.empty()&&(init||shrinking||hitTower)&&
+               (hitTower||e.conflict==Conflict::Beacon||(e.conflict==Conflict::Capacity&&e.requiredRate>0&&e.group>=0)||
                 !fb.exits.ids.empty()||fb.failure.job>=0||
                 fb.failure.excess>0||trial.grid.gap)){
                 auto& m=cache.rows(p,d.depth,d.opposed,d.gap,d.partition);
                 if(!choices->cover||d.floor.area()<choices->cover->plan.floor.area()){
-                    if(auto moveCover=changeCover(d,m,trial,fb,e.group)){
+                    if(auto moveCover=changeCover(d,m,trial,fb,e.group,hitTower)){
+                        if(hitTower)event["blocked_beacon"]=hitTower->p;
                         event["cover_change"]=moveCover->plan.partition.avoid;
                         choices->cover=move(moveCover);
                         if(!request&&choices->empty(p)&&version+cfg.samples<=stop)

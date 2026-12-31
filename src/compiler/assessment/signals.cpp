@@ -318,6 +318,12 @@ struct Audit {
             }
             check(arithmetic(cost,signal,"*",z,{id})==-debit,cost,"outlet pulse");
             test(id,actuator(id),z,">",0,{cap});
+            auto& probe=p.probes[id];
+            probe.kind=Probe::Outlet;
+            probe.memory=cap;
+            probe.pulse=signal;
+            probe.increment=inc;
+            probe.amount=debit;
             auto port=ranges::find_if(layout.at("ports"),[&](auto& v){
                 return v.at("role")=="output"&&v.at("item")==key&&v.at("entity_id")==to_string(id);
             });

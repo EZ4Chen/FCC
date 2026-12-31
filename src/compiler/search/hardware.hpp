@@ -109,7 +109,8 @@ struct Blocked : runtime_error {
     Blocked(string reason,int g=-1,string k=""):runtime_error(reason),group(g),net(k){}
     Blocked(Conflict type,string reason,int g=-1,string k=""):Blocked(move(reason),g,move(k)){conflict=type;}
 };
-inline void require(bool ok,string_view msg){if(!ok)throw runtime_error(string(msg));}
+struct PhysicalViolation : runtime_error {using runtime_error::runtime_error;};
+inline void require(bool ok,string_view msg){if(!ok)throw PhysicalViolation(string(msg));}
 
 using fcc::PipelineBox;
 

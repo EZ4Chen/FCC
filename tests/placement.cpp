@@ -250,6 +250,22 @@ void localization(const J& example){
     auto replay=compiler.verify(zh.design,"static",progress);
     check(replay.code==en.code&&replay.layout==en.layout,"cross-language replay changed the blueprint");
 }
+void speculativeForks(){
+    using namespace physical;
+    ForkReport report;
+    report.sites.push_back({0,{2,2},1,1,false});
+    const auto prefix=J(report.sites);
+    std::vector<ForkSite> edit{{1,{4,4},1,-1,false}};
+    auto invalid=[]()->J{require(false,"bad port");return {};};
+    check(!report.validate(false,edit,invalid)&&J(report.sites)==prefix&&
+          report.rejected.at(0).at("prefix")==prefix&&report.rejected.at(0).at("edit")==J(edit)&&
+          report.rejected.at(0).at("reason")=="bad port","speculative rejection damaged the parent");
+    bool rejected=false,propagated=false;
+    try{report.validate(true,edit,invalid);}catch(const PhysicalViolation&){rejected=true;}
+    try{report.validate(false,edit,[]()->J{throw std::runtime_error("solver");});}
+    catch(const std::runtime_error&){propagated=true;}
+    check(rejected&&propagated&&report.rejected.size()==1,"replay or solver error was suppressed");
+}
 void releaseWitnesses(){
     using physical::services::ReleaseGraph;
     ReleaseGraph graph;
@@ -1812,11 +1828,44 @@ void exercise(const J& hw){
     auto priced=run(steel);
     auto& cost=priced.summary.at("construction");
     auto& plant=priced.summary.at("beacons");
-    check(plant.at("machines")==8&&plant.at("count")==5&&plant.at("modules")==10&&
+    auto purchased=[&](const char* name){
+        int total=0;
+        for(auto& row:cost.at("items"))if(row.at("name")==name&&row.at("quality")=="normal")
+            total+=row.at("count").get<int>();
+        return total;
+    };
+    int machines=priced.summary.at("machines"),towerCount=plant.at("count");
+    check(machines>0&&towerCount>0&&plant.at("machines")==machines&&plant.at("modules")==2*towerCount&&
+          purchased("electric-furnace")==machines&&purchased("beacon")==towerCount&&
+          purchased("productivity-module-3")==2*machines&&purchased("speed-module-3")==2*towerCount&&
           cost.at("total_us")>0&&cost.at("total_us")==cost.at("variable_us")&&cost.at("variable_unpriced").empty(),
           "machine and beacon purchases must include both module inventories");
-    check(priced.summary.at("rated_power").at("machines")==4*(1128660+1230000)&&
+    auto& steelLine=plant.at("lines").at(0);
+    int receivers=0,watts=0;
+    double capacity=0;
+    for(auto& group:steelLine.at("coverage")){
+        int n=group.at("machines");
+        auto& reading=curve.at(group.at("hits").get<int>());
+        receivers+=n;
+        watts+=n*reading.at("watts").get<int>();
+        capacity+=n*reading.at("speed").get<double>()/16.;
+    }
+    check(receivers==machines&&priced.summary.at("rated_power").at("machines")==watts&&
+          capacity>=rate&&fcc::nearly(steelLine.at("capacity"),capacity)&&fcc::nearly(steelLine.at("planned"),rate)&&
           fcc::nearly(priced.summary.at("targets").at("steel-plate"),rate*1.2),"wrong coverage power or productivity");
+    // The compact alternative must still be generated and verifiable
+    // even when manufacturing cost selects a different installation.
+    test::Physical fieldCase(steel);
+    auto fieldSearch=fieldCase.search();
+    bool compactField=false;
+    for(auto& point:fieldSearch.at("frontier"))if(point.at("machine_count")==8&&point.at("tower_count")==5){
+        auto witness=fieldCase.replay(point.at("placement"));
+        compactField=witness.summary.at("beacons").at("modules")==10&&
+                     witness.summary.at("rated_power").at("machines")==4*(1128660+1230000)&&
+                     fcc::nearly(witness.summary.at("targets").at("steel-plate"),rate*1.2);
+        if(compactField)break;
+    }
+    check(compactField,"lost the compact eight-furnace installation");
     auto tight=steel;
     tight["optimization"].update(J{{"max_area",304},{"rounds",0},{"workers",2},{"guide","off"}});
     auto first=run(tight);
@@ -1884,6 +1933,7 @@ int main(){
         heatBalance();
         thermalSweeps();
         heatComponents(example);
+        speculativeForks();
         releaseWitnesses();
         pairedService(example);
         signalDomain();

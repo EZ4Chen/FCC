@@ -17,8 +17,8 @@
 
 ## 已知问题
 
-- 固定历史集的独立进料案例可能触发 `invalid output join`。共享进料和插件塔的编译耗时、部分分支布局面积高于 0.2.8。
-- 插件塔避让和分支布局邻域仍有搜索测试未通过。回流的冷启动时间可能估计偏短。关闭严格限产时，取整后的机器可能超产。
+- 共享进料和插件塔的编译耗时、部分分支布局面积高于 0.2.8。
+- 回流的冷启动时间可能估计偏短。关闭严格限产时，取整后的机器可能超产。
 - 本轮为 CPU 联测。macOS 未公证，仍待游戏内验收。详见[使用手册](guide.md)和[验收边界](factorybench.md)。
 
 ## English
@@ -27,4 +27,4 @@ This local CPU preview has not passed release acceptance. Keep 0.2.8 for regular
 
 The preview adds an interactive terminal, history, diagnostics, configurable ports and budgets, optional planning ahead of research, and two-material belt inputs. The compiler compares supply layouts, estimates manufacturing and startup costs and checks delivery timing. Estimates do not guarantee sustained throughput.
 
-Known issues include an invalid output join on an independent-feed case, longer compilation for some shared feeds and beacon layouts, and larger footprints for some branches. Two search checks still fail. Return loops may take longer to start than estimated. Production may exceed targets when strict regulation is off. The Mac build is not notarized and still needs in-game testing. See the [English guide](guide-en.md).
+Some shared feeds and beacon layouts take longer to compile, and some branches occupy more space than in 0.2.8. Return loops may take longer to start than estimated. Production may exceed targets when strict regulation is off. The Mac build is not notarized and still needs in-game testing. See the [English guide](guide-en.md).

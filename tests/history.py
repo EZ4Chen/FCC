@@ -27,9 +27,14 @@ def measure(server, case, fixture, designs):
     if not plan.get('snapshot_id'):
         return failed('prepare', plan)
     settings = plan['settings']
+    # The immutable historical inputs predate the manufacturing model.
+    pinned = dict(case['settings'])
+    if case.get('priced'):
+        pinned = dict(space_preference='balanced', tile_work=0, inventory_recovery=1,
+                      production_horizon=3600) | pinned
     for name, value in settings.items():
-        check(name in case['settings'] or value == 0, f'Unpinned backend setting {name}')
-    settings.update(case['settings'])
+        check(name in pinned or value == 0, f'Unpinned backend setting {name}')
+    settings.update(pinned)
     job = server.job('compile', snapshot_id=plan['snapshot_id'], settings=settings)
     if job['state'] != 'done':
         return failed('compile', job)

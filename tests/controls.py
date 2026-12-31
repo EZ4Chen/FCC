@@ -90,7 +90,17 @@ def compile_plan(server, doc, passes=16, **options):
     if signal['links']:
         f = signal['feedback']
         check(f['scope'] == 'local_response' and f['max_ticks'] <= 240 and not f['violations']
-              and f['observed'] + f['inconclusive'] == f['actuators'] > 0, 'feedback mismatch ' + str(f))
+              and f['observed'] + f['inconclusive'] == f['actuators']
+              and f['actuators'] + f['static_only'] == signal['audit']['actuators'] > 0,
+              'feedback mismatch ' + str(f))
+        meters = view['layout'].get('transfer_limits', [])
+        outlets = [r for r in meters if 'source' not in r]
+        check(f['static_only'] == len(meters) - len(outlets), 'unexpected static-only actuator')
+        if outlets and len(outlets) == f['actuators']:
+            # The first gate opens on tick 1. Its pulse is sent on tick 2,
+            # and the balance recovers when t * increment > debit.
+            recovered = sum(r['debit'] // r['increment'] + 1 < f['max_ticks'] for r in outlets)
+            check(f['observed'] == recovered, 'outlet pulse recovery mismatch ' + str(f))
         if view['layout'].get('feed_shares'):
             check(f['components'] == 1 + signal['audit']['clocks'] and not f['inconclusive'],
                   'pickup loop or independent clock component lost')

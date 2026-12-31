@@ -27,6 +27,18 @@ struct SupplyCut {
 struct ForkReport {
     vector<ForkSite> sites;
     int probes=0,legal=0,serial=0,retained=0;
+    J rejected;
+    // Only a speculative edit can be discarded. The parent's audit,
+    // explicit replay and solver/resource errors must still fail loudly.
+    template<class Inspect>
+    optional<J> validate(bool replay,const vector<ForkSite>& edit,Inspect inspect){
+        try{return inspect();}
+        catch(const PhysicalViolation& e){
+            if(replay)throw;
+            rejected.push_back({{"probe",probes},{"prefix",sites},{"edit",edit},{"reason",e.what()}});
+            return {};
+        }
+    }
 };
 
 // An inlet and a local deposit can both feed a trunk. Only real consumer
@@ -121,6 +133,7 @@ inline vector<MovableLeg> obstructing(const FactoryState& s,const Routing& routi
     vector<MovableLeg> options(1); // Always try the unchanged surroundings first.
     for(int j=0;j<int(routing.legs.size());++j){
         auto& r=routing.legs[j];
+        if(!r.request)continue; // collection and network edges have their own routing domains
         int pressure=0;
         for(int id=r.begin+1;id+1<r.end;++id){
             auto z=s.assets[id].p;
@@ -376,10 +389,12 @@ struct BranchWindow:FrozenWindow {
                         request(v.takeoff(),v.dir,head,direction)};
         if(release.job>=0){
             auto& c=s.circuits[release.circuit];
-            Point a=s.assets[c.path[release.begin]].p,b=s.assets[c.path[release.end-1]].p;
-            int h=release.src<0?c.inward:s.tracks[release.src].dir;
-            int end=release.dst<0?c.inward:s.tracks[release.dst].heading();
-            jobs.push_back({fixed.index(a),h,fixed.index(b),end,c.tier,p.hw.count(),-1,0,0});
+            const auto& original=routing.legs.at(release.job).request.value();
+            const auto& a=s.assets.at(c.path.at(release.begin));
+            const auto& b=s.assets.at(c.path.at(release.end-1));
+            if(original.a!=fixed.index(a.p)||original.b!=fixed.index(b.p)||original.end!=b.dir)
+                throw Blocked("stale displaced belt endpoints");
+            jobs.push_back(original);
         }
         int ends[4]{},stats[4]{};
         Congestion feedback;
@@ -400,7 +415,7 @@ struct BranchWindow:FrozenWindow {
                 auto& name=p.hw.belts.at(step.level).type(step.kind);
                 path.push_back(next.add(fixed.point(step.cell),name,step.dir,step.kind,key));
             }
-            routing.legs.push_back({src,dst,begin,int(next.assets.size())});
+            routing.legs.push_back({src,dst,begin,int(next.assets.size()),jobs.at(job)});
         };
         auto& belt=p.hw.belts.at(grade);
         vector<int> spine;

@@ -27,7 +27,7 @@ struct Level {
     bool above;
 };
 struct Probe {
-    enum Kind { Stock, Clock, Share, Latch, Counter, Growth } kind=Stock;
+    enum Kind { Stock, Clock, Share, Latch, Counter, Growth, Outlet } kind=Stock;
     vector<Level> levels;
     optional<Signal> pulse;
     int memory=0,amount=0,increment=0,phase=0,arrival=0;

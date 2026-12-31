@@ -337,22 +337,42 @@ void inheritedForks(J ir){
     ir["input_rules"]={{"iron-plate",{{"edge","left"},{"through",true}}}};
     auto search=Physical(ir).search();
     map<tuple<int,int,int>,const J*> layouts;
-    for(auto& point:search.at("archive"))
+    for(auto& point:search.at("archive"))if(!point.contains("local_variant"))
         layouts[{point.at("generation"),point.at("island"),point.at("version")}]=&point.at("placement");
-    int retained=0;
+    Physical plant(ir);
+    bool inherited=false,retained=false;
     for(auto& e:search.at("trace")){
         if(!e.contains("origin")||!e.contains("moved"))continue;
         auto& source=e.at("origin");
         auto from=layouts.find({source.at(0),e.at("island"),source.at(1)});
         auto to=layouts.find({e.at("generation"),e.at("island"),e.at("version")});
-        if(from==layouts.end()||to==layouts.end())continue;
-        for(auto key:{"forks","supply_fork"}){
+        if(from==layouts.end())continue;
+        auto& parent=*from->second;
+        if(parent.contains("forks")){
+            ensure(e.at("inherited_forks")==parent.at("forks"),"bank motion discarded the parent's fork");
+            inherited=true;
+            // A sampled shift can collide with its splitter. Independently
+            // replay a one-tile neighbor of the same bank with all supply
+            // decisions fixed. This adds no candidate to the search.
+            for(auto [axis,step]:{pair{0,-1},pair{0,1},pair{1,-1},pair{1,1}}){
+                if(retained)break;
+                auto neighbor=parent;
+                auto& coord=neighbor["poses"].at(e.at("moved").get<int>()).at(axis);
+                coord=coord.get<int>()+step;
+                try{
+                    auto saved=plant.replay(neighbor);
+                    ensure(saved.design.at("placement").at("physical")==neighbor,"neighbor silently rebuilt");
+                    retained=true;
+                }catch(const invalid_argument&){ /* occupied or outside the site */ }
+            }
+        }
+        if(to==layouts.end())continue;
+        for(auto key:{"forks","supply_fork","supply_bus"}){
             ensure(from->second->value(key,J{})==to->second->value(key,J{}),
                    "bank movement silently changed the supply topology");
         }
-        retained+=from->second->contains("forks");
     }
-    ensure(retained>0,"missing neighbor of a branched layout");
+    ensure(inherited&&retained,"missing neighbor of a branched layout");
 }
 void boundedSites(const J& example){
     for(int area:{323,342}){
@@ -371,7 +391,9 @@ void boundedSites(const J& example){
             auto& archive=experiment.at("archive");
             auto changed=ranges::find_if(archive,[](const J& a){return a.at("placement").contains("avoid_beacons");});
             ensure(changed!=archive.end()&&experiment.at("attempts")<=128&&
-                   ranges::any_of(experiment.at("trace"),[](const J& e){return e.contains("cover_change");}),
+                   ranges::any_of(experiment.at("trace"),[](const J& e){
+                       return e.contains("cover_change")&&e.contains("blocked_beacon")&&e.contains("tile_conflict");
+                   }),
                    "blocked route did not reopen local beacon coverage");
             J plan=changed->at("placement");
             towers.replay(plan);
@@ -382,20 +404,20 @@ void boundedSites(const J& example){
         }
         auto& witness=free.design.at("placement").at("physical");
         const int required=free.summary.at("body_area");
-        ensure(required<=area&&limited.replay(witness).summary.at("body_area")==required,
-               "limiting the site changed a saved layout");
-        if(area==323){
-            // The winning layout can change. Test both sides of its actual
-            // limit as well as the fixed historical bound.
-            for(int bound:set<int>{322,required-1,required}){
-                ir["optimization"]["max_area"]=bound;
-                bool rejected=false;
-                try{
-                    auto result=Physical(ir).replay(witness);
-                    ensure(result.summary.at("body_area")==required,"replay silently resized a saved layout");
-                }catch(const invalid_argument&){rejected=true;}
-                ensure(rejected==(bound<required),"replay did not apply the body limit");
-            }
+        // A cost-optimal unrestricted layout can be larger than the
+        // historical site. Replay both witnesses against their actual limits.
+        auto fit=limited.replay(bounded.design.at("placement").at("physical"));
+        ensure(fit.code==bounded.code&&fit.summary.at("body_area")==bounded.summary.at("body_area"),
+               "site-constrained layout changed on replay");
+        for(int bound:set<int>{area-1,area,required-1,required}){
+            ir["optimization"]["max_area"]=bound;
+            bool rejected=false;
+            try{
+                auto result=Physical(ir).replay(witness);
+                ensure(result.summary.at("body_area")==required&&result.code==free.code,
+                       "replay silently changed a saved layout");
+            }catch(const invalid_argument&){rejected=true;}
+            ensure(rejected==(bound<required),"replay did not apply the body limit");
         }
     }
     auto ir=inserters(example.at("hardware"));
@@ -589,6 +611,16 @@ void neighborhoods(const J& example){
     inheritedForks(ir);
     localAlternatives(ir);
     pricedMoves(ir);
+    // Keeping the parent on a bad edit must not mask broken outlet
+    // approaches. Exercise the same bounded search and inspect its probes.
+    auto joined=Physical(ir).search();
+    int probes=0;
+    for(auto& e:joined.at("trace"))if(e.value("outlet_joins",0)>0&&e.contains("branching")){
+        auto& branch=e.at("branching");
+        probes+=branch.at("probes").get<int>();
+        ensure(!branch.contains("rejected_edits"),"local reroute violated the installed outlet contract");
+    }
+    ensure(probes>0&&joined.at("attempts")<=128,"missing shared-outlet reroute probes");
     auto priced=run(ir);
     ensure(priced.summary.at("body_area")<=260&&priced.summary.at("construction").at("variable_us")<=1595147863,
            "lost the priced improvement");
