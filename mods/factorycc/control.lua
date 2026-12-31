@@ -22,7 +22,11 @@ local function select_line(s,id)
 end
 local function refresh(player,s)
   local ok,g,packed,context=pcall(Plan.read,player,s)
-  if ok and g==s.g and context==s.context and not s.error then return false end
+  if ok and g==s.g and context==s.context and not s.error then
+    local c=Client.players[player.index]
+    -- Retry a failed capture/import on the same connection.
+    if not (c and c.session and not c.form and not Client.busy(c)) then return false end
+  end
   if not ok then
     local reason=tostring(g)
     if not s.g and s.error==reason then return false end
@@ -36,22 +40,22 @@ local function refresh(player,s)
   s.pan=false
   s.fit,s.cell=nil,nil
   Nav.reset(s)
-  Client.drop(player.index)
-  if s.error then Diagnostics.record(player.index,"read",s.error) end
   s.g=g
   s.packed=packed
   s.context=context
-  s.tab=1
+  if not g or s.tab~=4 then s.tab=1 end
   s.net=1
   select_line(s,1)
+  local synced,err=pcall(Client.sync,player,s)
+  if not synced then Client.error(Client.players[player.index],err) end
+  if s.error then Diagnostics.record(player.index,"read",s.error) end
   return true
 end
 local function redraw(player,s)
   UI[Locale.code(player)].draw(player,s)
   update_events()
-  -- A paused first handshake may already have a reply by the time this
-  -- screen is ready. Read the socket once, including after reopening it.
-  if s.tab==4 then Client.wake(player.index) end
+  -- A sync can also start on the graph page while FP has paused the game.
+  Client.wake(player.index)
 end
 local function open(player)
   redraw(player,state(player))
@@ -60,7 +64,7 @@ local function close(player)
   local c=Client.players[player.index]
   -- A closed handshake must not trigger a later scan. An accepted compile
   -- may finish while the player is building and be inspected on reopening.
-  if c and c.pending and not c.form then Client.drop(player.index)
+  if c and c.pending and c.pending.operation=="hello" then Client.drop(player.index)
   else Client.cancel_delivery(player.index) end
   UI[Locale.code(player)].close(player)
   update_events()

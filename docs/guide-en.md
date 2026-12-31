@@ -78,7 +78,7 @@ On Windows, the optional `.\FactoryCC.exe --install` command installs the execut
 
 ### Import and compile
 
-Select a solved factory in Factory Planner. Press **Ctrl + Shift + F** or enter `/fcc`. Select **Import FP plan**. Select **Sync FP plan** after editing the factory or switching plans. Sync preserves equipment and layout preferences but clears plan-specific inlet rules and the previous result when the plan changes.
+Select a solved factory in Factory Planner. Press **Ctrl + Shift + F** or enter `/fcc`. Select **Import FP plan**. Select **Sync FP plan** after editing the factory or switching plans. Sync sends changes over the existing connection. Offline sync stays local. Sync preserves equipment and layout preferences but clears plan-specific inlet rules and the previous result when the plan changes.
 
 The graph works without a backend. Multiplayer is read-only. Single-player supports snapshot export and local compilation. **Export snapshot** writes a JSON file in `script-output\factorycc` under the Factorio user data directory. Export a fresh snapshot after a game or mod update so FCC can measure the current equipment.
 

@@ -31,9 +31,15 @@ local ui={draw=function() screen.fcc_main={} end,close=function() screen.fcc_mai
 package.loaded["scripts.ui"]={en=ui}
 package.loaded["scripts.build"]={version="short",build="test",api=1}
 local sent,captures,clears={},0,0
+local graph,packedPlan,context={},{},"test"
+local captureError
 package.loaded["scripts.plan"]={
-  read=function() return {},{},"test" end,context=function() return "test" end,
-  capture=function(_,_,bench) captures=captures+1 return {token=tostring(captures),bench=bench} end
+  read=function() return graph,packedPlan,context end,context=function() return context end,
+  capture=function(_,s,bench)
+    if captureError then error("capture failed") end
+    captures=captures+1
+    return {token=tostring(captures),bench=bench,planner=s.packed}
+  end
 }
 package.loaded["scripts.catalog"]={clear=function() clears=clears+1 end}
 local transport={page_size=1,setting="port",bind=noop,pump=noop,poll=noop,
@@ -41,9 +47,9 @@ local transport={page_size=1,setting="port",bind=noop,pump=noop,poll=noop,
   stage=function(_,body,size,port)
     assert(port==2)
     if body.op=="hello" then assert(body.api==1 and #body.requires==6) end
-    return {operation=body.op,page_size=size or 1}
+    return {operation=body.op,page_size=size or 1,body=body}
   end,
-  begin=function(_,r) sent[#sent+1]=r.operation return r end,
+  begin=function(session,r) sent[#sent+1]=r.operation r.session=session return r end,
   receive=function(_,e) return e end}
 package.loaded["scripts.transport"]=transport
 dofile("mods/factorycc/control.lua")
@@ -148,5 +154,59 @@ click("export",nil,true)
 assert(saved["factorycc/bench-4-short.json"].bench and client.players[1].snapshot==session)
 click("export")
 assert(saved["factorycc/planner-3-short.json"]==session and not session.bench and captures==4)
+receive{ok=true,snapshot_id="p3",options={},settings={},supplies={},defaults={},graph={}}
+local previous=client.players[1]
+previous.result={result_id="old"}
+previous.devices={belts={}}
+previous.tab="report"
+local n=#sent
+click("sync")
+assert(#sent==n and previous.result and captures==4)
+idle()
+
+-- Sync replaces the plan on the original endpoint, even while paused.
+player.mod_settings.port.value=3
+graph,packedPlan={},{}
+click("sync")
+local c=client.players[1]
+assert(c and c.session=="s3" and c.port==2 and #sent==n+1 and sent[#sent]=="prepare",
+       "synchronization disconnected the live session")
+assert(c.pending.session=="s3" and c.snapshot.planner==packedPlan and c.backend_build=="other")
+assert(not c.form and not c.devices and not c.result and not c.last_compile)
+assert(view.tab==4)
+-- While a transfer is running, the newest plan wins without concurrent prepares.
+graph,packedPlan={},{}
+click("sync")
+graph,packedPlan={},{}
+click("sync")
+assert(#sent==n+1 and not client.players[1].snapshot)
+receive{ok=true,snapshot_id="obsolete",options={},settings={},supplies={},defaults={},graph={}}
+c=client.players[1]
+assert(#sent==n+2 and not c.form and c.pending.session=="s3" and c.snapshot.planner==packedPlan)
+click("close")
+receive{ok=true,snapshot_id="p4",options={},settings={},supplies={},defaults={},graph={}}
+idle()
+click("toggle")
+assert(c.form.snapshot_id=="p4" and c.tab=="layout")
+require("scripts.form").en.settings=function() return {} end
+click("cc_compile")
+assert(c.pending.session=="s3" and c.pending.body.snapshot_id=="p4")
+receive{ok=true,job_id="job4"}
+click("tab",1)
+context="new research"
+captureError=true
+click("sync")
+idle()
+assert(client.players[1].session=="s3" and client.players[1].error and not client.players[1].poll_at)
+captureError=false
+click("sync")
+assert(client.players[1].pending.session=="s3" and sent[#sent]=="prepare")
+receive{ok=false,kind="session",error="expired"}
+idle()
+assert(not client.players[1].session and client.players[1].status=="offline")
+graph,packedPlan={},{}
+local before=#sent
+click("sync")
+assert(#sent==before)
 click("cc_disconnect")
 idle()

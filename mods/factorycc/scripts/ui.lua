@@ -446,7 +446,7 @@ return Locale.view(function(tr,lang)
     local action=frame.header.session
     local attached=c and (c.session or c.pending)
     local s=storage.views and storage.views[player.index]
-    action.visible=not game.is_multiplayer() and s~=nil and s.packed~=nil and (s.tab~=4 or attached~=nil)
+    action.visible=not game.is_multiplayer() and (attached~=nil or (s~=nil and s.packed~=nil and s.tab~=4))
     action.caption=attached and tr("断开","Disconnect") or tr("连接后端","Connect")
     action.tags={fcc=attached and "cc_disconnect" or "cc_connect"}
     action.tooltip=attached and tr("停止本次任务并释放编译缓存，保留导入的 FP 规划和偏好。","Stop this task and release the compilation cache. The imported FP plan and preferences are kept.") or
@@ -525,7 +525,7 @@ return Locale.view(function(tr,lang)
       b.enabled=not game.is_multiplayer()
       if not b.enabled then b.tooltip=tr("本机编译仅支持单人游戏。","Local compilation requires single-player.") end
     end
-    button(bar,g and tr("同步 FP 规划","Sync FP plan") or tr("导入 FP 规划","Import FP plan"),"sync",nil,tr("读取 Factory Planner 当前工厂。修改或切换工厂后，请手动同步。计划变化时保留设备和布局偏好，重置进料规则和旧蓝图。","Read the current factory from Factory Planner. Sync after edits or switching factories. Changed plans retain equipment and layout preferences but reset inlet rules and blueprints."),"fcc_import")
+    button(bar,g and tr("同步 FP 规划","Sync FP plan") or tr("导入 FP 规划","Import FP plan"),"sync",nil,tr("读取 Factory Planner 当前工厂。已连接时自动提交变更，离线时仅更新产线图。计划变化时保留设备和布局偏好，重置进料规则和旧蓝图。","Read the current Factory Planner factory. Sync sends changes over the existing connection or updates only the graph when offline. Changed plans keep equipment and layout preferences but clear inlet rules and old blueprints."),"fcc_import")
     if g then
       local tabs=row(body)
       for i,text in ipairs{tr("产线图","Graph"),tr("机器组","Machines"),tr("物料供需","Materials")} do

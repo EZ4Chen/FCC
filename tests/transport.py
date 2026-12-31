@@ -125,6 +125,11 @@ def exercise(server, build):
         saved = server.call("history_view", id=result["history_id"])
         check(saved["record"]["source"] == "game" and saved["code"] == bp["code"],
               "game result differs from local web preview")
+        updated = send(sid, "sync", "prepare", snapshot=example)
+        check(updated["ok"] and updated["snapshot_id"] != plan["snapshot_id"], "session did not replace its plan")
+        check(not send(sid, "old-output", "blueprint", result_id=result["result_id"])["ok"], "stale blueprint")
+        check(not send(sid, "old-input", "compile", **payload)["ok"], "stale snapshot")
+        payload["snapshot_id"] = updated["snapshot_id"]
         check(send(sid, "run2", "compile", **payload)["ok"], "second job")
         check(send(sid, "close", "disconnect")["ok"], "disconnect owner")
         old = send(sid, "stale", "status", job_id=job["job_id"])

@@ -63,6 +63,40 @@ local function capture(player,s,benchmark)
   if not ok then error(data,0) end
   return data
 end
+local function prepare(player,s,c)
+  require_plan(player,s)
+  c.capturing=true
+  c.capture_input={planner=s.packed,mods=script.active_mods}
+  c.snapshot=capture(player,s)
+  c.capturing,c.capture_input=nil,nil
+  request(c,{op="prepare",snapshot=c.snapshot})
+end
+-- A new FP plan owns a fresh form, snapshot and job state. Only the
+-- negotiated connection survives. Offline imports never open a session.
+function C.sync(player,s)
+  local index=player.index
+  local old=C.players[index]
+  D.last[index]=nil
+  if not old then return end
+  if not old.session then
+    -- A pending hello has not captured anything yet and will read s on reply.
+    if not (s.packed and old.pending and old.pending.operation=="hello") then C.players[index]=nil end
+    return
+  end
+  local c={index=index,session=old.session,port=old.port,game_port=old.game_port,
+    frame_message=old.frame_message,page_size=old.page_size,backend=old.backend,
+    backend_build=old.backend_build,backend_api=old.backend_api,platform=old.platform,
+    architecture=old.architecture,accepts=old.accepts,guides=old.guides,cuda=old.cuda,status=old.status}
+  C.players[index]=c
+  if old.pending and old.pending.operation=="prepare" then
+    -- The backend serializes imports per session. Drain this transfer but
+    -- never install its form. Multiple edits coalesce into one new upload.
+    c.pending=old.pending
+    c.resync=true
+  elseif s.packed then
+    prepare(player,s,c)
+  end
+end
 function C.export(player,s,benchmark)
   local tr=Locale.text(player)
   if game.is_multiplayer() then error(tr("导出编译快照仅支持单人游戏。","Compilation snapshots can only be exported in single-player."),0) end
@@ -215,6 +249,11 @@ local function finish(player,s,c,p)
   c.pending=nil
   c.status=p.kind=="timeout" and "offline" or p.kind=="protocol" and "unsupported" or
     p.kind=="busy" and "busy" or "online"
+  if c.resync and p.kind~="session" then
+    c.resync=nil
+    if s.packed then prepare(player,s,c) end
+    return true
+  end
   if op=="hello" and p.kind~="timeout" then
     local backend=p.version or p.diagnostic and p.diagnostic.backend or p.build
     if type(backend)~="string" then backend=nil end
@@ -266,12 +305,7 @@ local function finish(player,s,c,p)
     c.guides=supported(p.guides,{"off","cpu","cuda"})
     -- Do not touch prototypes or serialize the factory until the local
     -- compiler has confirmed the API, operations and session.
-    require_plan(player,s)
-    c.capturing=true
-    c.capture_input={planner=s.packed,mods=script.active_mods}
-    c.snapshot=capture(player,s)
-    c.capturing,c.capture_input=nil,nil
-    request(c,{op="prepare",snapshot=c.snapshot})
+    prepare(player,s,c)
   elseif op=="prepare" then
     check_id(tr,p.snapshot_id)
     if not (p.options and p.settings and p.supplies and p.defaults and p.graph) then
@@ -292,7 +326,7 @@ local function finish(player,s,c,p)
   elseif op=="blueprint" then
     if p.result_id~=c.result.result_id or type(p.code)~="string" then error(tr("蓝图与所选结果不符。","The blueprint does not match the selected result."),0) end
     if s.tab~=4 or not player.gui.screen.fcc_main then return false end
-    -- Importing a new plan drops the old client and download. Also
+    -- Importing a new plan invalidates the old download. Also
     -- reject a changed research/force context while this one was in flight.
     require_plan(player,s)
     deliver(player,p.code)
