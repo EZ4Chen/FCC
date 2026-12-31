@@ -13,6 +13,8 @@ if(FCC_LUA)
   set_tests_properties(mod.hardware mod.idle mod.transport PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 endif()
 find_package(Python3 3.9 COMPONENTS Interpreter REQUIRED)
+add_test(NAME app.source_identity COMMAND "${Python3_EXECUTABLE}" -B
+  "${CMAKE_CURRENT_SOURCE_DIR}/source_identity.py" "${CMAKE_COMMAND}")
 foreach(name IN ITEMS version transport archive)
   add_test(NAME app.${name} COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/${name}.py"
     "$<TARGET_FILE:FactoryCC>" "${generated}/build.json")

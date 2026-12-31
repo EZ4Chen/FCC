@@ -36,9 +36,11 @@ if(changes OR NOT commit)
   file(GLOB_RECURSE inputs RELATIVE "${ROOT}" "${ROOT}/app/*" "${ROOT}/cmake/*"
     "${ROOT}/include/*" "${ROOT}/mods/factorycc/*" "${ROOT}/resources/*"
     "${ROOT}/src/*" "${ROOT}/tests/*" "${ROOT}/web/*" "${ROOT}/docs/*")
+  list(FILTER inputs EXCLUDE REGEX "/__pycache__/|[.]py[co]$")
+  include("${CMAKE_CURRENT_LIST_DIR}/SourceHash.cmake")
   set(manifest "")
   foreach(path IN ITEMS CMakeLists.txt CMakePresets.json LICENSE ${inputs})
-    file(SHA256 "${ROOT}/${path}" hash)
+    fcc_source_hash("${ROOT}/${path}" hash)
     string(APPEND manifest "${hash}  ${path}\n")
   endforeach()
   string(SHA256 fingerprint "${manifest}")
