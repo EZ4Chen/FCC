@@ -275,7 +275,7 @@ struct PairedRows {
         for(int i=0;i<int(s.assets.size());i++)board.claim(s.assets[i].p,i);
         Timer wiring(work?&work->power:nullptr);
         trial.wires=power(p,s,board,trial.grid,spaced?GridPolicy::Cover:GridPolicy::Local,prune);
-        heating::route(p,s,board);
+        if(p.heat||p.lightning)finishSite(p,trial,board);
         PowerGrid{p,s,board,{},trial.grid}.sizePoles(trial.wires,trial.sizing);
         trial.value=score(p,s);
     }
@@ -443,18 +443,18 @@ void pairedCandidates(const Problem& p,const Settings& cfg,int limit,Batch& resu
     bool ready=Batch::sampleStatus(summary,cfg,version,version,local.size(),identities.size(),complete);
     if(!ready)summary["pending"]="paired rows";
     trace.push_back(move(summary));
-    if(!ready)return;
+    auto& archive=ready?result.closed:result.partial;
     for(auto& group:local){
         auto& candidate=group.main;
         auto& variants=group.variants;
         for(auto& v:variants){
             v.metrics["version"]=candidate.metrics.at("version");
-            result.closed.push_back(move(v));
+            archive.push_back(move(v));
         }
         auto e=candidate.metrics;
         e["phase"]="validated";e["samples"]=local.size();e["request"]="paired rows";
         trace.push_back(move(e));
-        result.closed.push_back(move(candidate));
+        archive.push_back(move(candidate));
     }
 }
 

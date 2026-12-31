@@ -8,6 +8,7 @@
 #include "search/regions.hpp"
 #include "search/transport_graph.hpp"
 #include "assessment/signals.hpp"
+#include "placement/manifolds.hpp"
 
 namespace {
 using namespace fcc;
@@ -445,6 +446,132 @@ void independentDeliveries(const J& hw){
     check(true);
     ir["modules"][0].update(J{{"count",1},{"cycle",.375}});
     check(false);
+    for(string mode:{"auto","strong","none"}){
+        using namespace physical;
+        ir["signals"]=mode;
+        if(mode=="none")ir["regulation"]="off";
+        Physical fixture(ir);
+        Hardware kit(fixture.hardware,fixture.ir);
+        Problem p(fixture.ir,kit);
+        SiteDomain order;
+        order.requested[{"paced:mid",0,1}]=1;
+        auto links=Netlist::contacts(p,order);
+        ensure((links.size()==2)==(mode=="auto"),"clock permissions ignored on shared inventory");
+        if(links.empty())continue;
+        Partition part;
+        part.directOrder=order.used;
+        part.handoffs=set<Handoff>{{"mid",0,1}};
+        Netlist net(p,part);
+        ensure(net.carried.at("mid")==1&&net.rate(p,0,"mid")==1,"clocked split lost its residual");
+        Mapping map(p,p.limit,false,2,part);
+        Arrangement d;
+        d.depth=p.limit;d.effort=5;d.partition=part;
+        d.floor.width=40;d.floor.height=46;
+        for(int i=0;i<int(map.banks.size());++i)d.floor.poses.push_back({{10,7+i*18},0});
+        mt19937 rng(0);
+        d.plan(map,rng,0);
+        Trial trial;
+        RouteFeedback feedback;
+        d.prepare(map,trial,1);
+        d.realize(p,trial,feedback);
+        auto& clocks=trial.s.controls;
+        ensure(clocks.size()==2&&clocks.at(1).pulses==1&&clocks.at(2).pulses==1,
+               "missing completion obligations on split");
+        fixture.replay(d.decisions(trial.forks.sites));
+    }
+}
+void contactObligations(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    auto wet=smallRow("source","water","mid"),sink=smallRow("receiver","mid","out");
+    wet["ports"].push_back(pin("other",1));
+    wet["fluid_ports"]=J::array({J{{"direction",0},{"role","input"},{"flow_direction","input"},
+                                   {"index",1},{"x",1.5},{"y",-.5}}});
+    sink["size"]={2,4};
+    ir["modules"]={wet,sink};
+    ir["nets"]={{"water",{{"kind","fluid"},{"supply",1.},{"demand",0},{"temperature",25}}},
+                {"mid",item()},{"other",item(0,1)},{"out",item(0,1)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    SiteDomain order;
+    ensure(Netlist::contacts(p,order).empty()&&order.last.contains({"pin-domain",0,0}),
+           "extended endpoints replaced the original proposal");
+    Arrangement d;
+    d.partition.directOrder[{"pin-domain",0,0}]=1;
+    PartitionDomain::reorderEdges(p,d);
+    ensure(d.partition.handoffs==set<Handoff>{{"mid",0,1}},"mixed machine excluded from graph");
+    for(int turn:{0,1}){
+        auto part=d.partition;
+        if(turn)part.sites[{"contact-turn",1,0}]=turn;
+        Mapping map(p,p.limit,false,2,part);
+        auto& b=map.banks.at(0);
+        ensure(map.banks.size()==1&&b.direct.size()==1&&b.tracks.size()==3,"lost residual interfaces");
+        auto& arm=b.assets.at(b.direct.front().arm);
+        ensure(kit.at(arm.name).filters>0,"unfiltered direct coproduct");
+        auto& device=b.devices.at(1).second;
+        auto q=arm.drop(kit)-device.origin,extent=p.module(1).extent(device.turn);
+        ensure(device.turn==turn&&q.x>=0&&q.y>=0&&q.x<extent.x&&q.y<extent.y,"wrong rectangular endpoint");
+        auto fluid=ranges::find(b.tracks,string("water"),&Track::key);
+        ensure(fluid!=b.tracks.end()&&fluid->dir<0&&fluid->taps.front().arm<0&&fluid->taps.front().p!=arm.p,
+               "fluid approach consumed as a hand");
+        ensure(map.siteDomain.used==part.sites,"contact choices did not round trip");
+        auto placed=d;
+        placed.depth=p.limit;placed.effort=5;placed.partition=part;
+        placed.floor.width=b.size.x+14;placed.floor.height=b.size.y+14;
+        placed.floor.poses={{{7,7},0}};
+        mt19937 rng(0);
+        placed.plan(map,rng,0);
+        Trial trial;
+        RouteFeedback feedback;
+        placed.prepare(map,trial,1);
+        placed.realize(p,trial,feedback);
+        auto result=fixture.replay(placed.decisions(trial.forks.sites));
+        ensure(result.summary.at("targets")==J{{"other",1.},{"out",1.}},"coproduct lost after routing");
+        if(!turn){
+            part.sites[{"stops:out",1,0}]=1;
+            Mapping split(p,p.limit,false,2,part);
+            int stops=0;
+            double total=0;
+            for(auto& track:split.banks.front().tracks)if(track.key=="out"){
+                ++stops;total+=track.rate();
+            }
+            ensure(stops==2&&abs(total-1)<eps&&split.siteDomain.used==part.sites,
+                   "reopening a stop changed the gross output");
+        }
+    }
+    Blocked blocked(Conflict::Interface,"stroke");
+    blocked.owners={0,1};
+    auto scope=blocked.dependencies({{{"contact",1,0},2},{{"tap:other",0,0},1},{{"perimeter",4,0},1}});
+    ensure(scope.size()==2&&!scope.contains({"perimeter",4,0}),"conflict widened to an unrelated component");
+}
+void deliveryComplement(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    auto supply=smallRow("supply","feed","x");
+    supply.update(J{{"count",2},{"crafts",2.}});
+    ir["modules"]={supply,smallRow("user","x","out")};
+    ir["nets"]={{"feed",item(2)},{"x",item(0,1)},{"out",item(0,1)}};
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    FactoryState s;
+    s.width=32;s.height=18;
+    for(int id=0;id<3;++id){
+        s.machines.push_back({{},0,1.});
+        s.assets.push_back({{1,id},kit.pick("x",1.,1).arm->name,0,0,"x"});
+        s.tracks.push_back({"x",id,1,1,{{id,{0,id},id==2?-1.:1.,id}}});
+    }
+    s.circuits={{"x",false,1,{0,2},0,0},{"x",false,1,{1},0,1}};
+    auto graph=TransportSearch::capture(p,s,{"x"});
+    ensure(graph->station[1]<0&&graph->edges("x").size()==1,"delivery froze the internal route");
+    graph->explicitKeys.insert("x");
+    auto internal=graph->project();
+    ensure(internal.links.size()==1,"external discharge became an internal source");
+    s.circuits.clear();
+    allocate(p,s,0,{}, {},nullptr,{}, {},nullptr,internal);
+    ensure(s.circuits.size()==2&&s.circuits.front().network&&s.circuits.back().output==1&&
+           s.circuits.back().tracks==vector<int>{1},"unaccounted delivery complement");
 }
 void fractionalSupply(const J& hw){
     using namespace physical;
@@ -676,6 +803,34 @@ void sharedGoalMix(){
     graph.attribute(order,graph.obligations);
     ensure(graph.separated(order)&&graph.forks.size()==2,"a shared goal excluded legal half splits");
 }
+void residualTransfers(){
+    using namespace physical;
+    // Three sources of two and two consumers of three have no nontrivial
+    // independent partition. The middle segment carries one unit.
+    TrunkWalk walk{{},{},4.};
+    auto put=[&](int x,double q){
+        SupplyStop stop;stop.source=q>0;stop.tap(q);
+        walk.stops.push_back({int(walk.stops.size()),{x,0},{x,0},stop});
+    };
+    put(0,2);put(20,2);put(3,-3);put(2,2);put(21,-3);
+    SupplyChoices choices{1};
+    vector<int> original{0,1,2,3,4};
+    auto better=walk.propose(choices);
+    ensure(ranges::is_permutation(original,better)&&walk.score(better)<walk.score(original),
+           "a nonzero regional balance blocked a shorter trunk");
+    ensure(!isfinite(walk.score({0,1,3,2,4}))&&!isfinite(walk.score({0,2,1,3,4})),
+           "a trunk borrowed unavailable throughput or capacity");
+    walk.planned[9]=6;walk.stops[4].flow.peaks[9]=5;
+    ensure(!isfinite(walk.score(original)),"last injection ignored downstream peak");
+    // A blocked nearest walk must leave the original order available.
+    TrunkWalk dead{{},{},3.};
+    for(auto q:{2.,-2.,3.,-3.}){
+        SupplyStop stop;stop.source=q>0;stop.tap(q);
+        int i=int(dead.stops.size());
+        dead.stops.push_back({i,{i,0},{i,0},stop});
+    }
+    ensure(dead.propose(choices)==vector<int>{0,1,2,3},"a feasible incumbent was discarded");
+}
 void downstreamInjection(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -825,6 +980,26 @@ void pooledJunction(const J& hw){
     try{BeltNetwork locked(p,s,plan);}catch(const Blocked& e){blocked=e.conflict==Conflict::Capacity;}
     ensure(blocked,"the initial 2/2 forces a dead branch");
     auto original=s;
+    {
+        auto local=s;
+        local.tracks[4].intakeOrder=1;
+        local.circuits={{"x",false,1,{0,4},0,0},{"x",false,1,{1,2,3},0,0}};
+        auto graph=TransportSearch::capture(p,local,{"x"});
+        ensure(graph->station[4]<0&&graph->station[0]<0&&graph->edges("x").size()==2,
+               "pinned receiver froze an independent route or lost its source");
+        auto pinned=graph->graph.service.front();
+        graph->release({"x"});
+        ensure(!pinned.empty()&&!graph->graph.service.front().empty()&&graph->edges("x").empty(),
+               "rewiring a local circuit removed a fixed service");
+        PortPlan part;
+        part.links={{1,0,2,0},{2,0,3,0}};
+        local.circuits.clear();
+        allocate(p,local,0,{}, {},nullptr,{}, {},nullptr,part);
+        ensure(local.circuits.size()==2&&local.circuits[0].network&&!local.circuits[1].network&&
+               local.circuits[1].tracks==vector<int>{0,4},"residual stations lost or used twice");
+        auto restored=TransportSearch::capture(p,local,{"x"});
+        ensure(restored->project()==part,"projected protected stations into editable network");
+    }
     plan.pooled.insert("x");
     auto replay=PortPlan::read(plan.encode(),s.width*s.height);
     ensure(plan==replay,"lost shared inventory decision");
@@ -1416,6 +1591,73 @@ void jointIntakes(const J& hw){
     ensure(inspect(replay,false)==inspect(partial,false),"intake replay changed the prefix");
 }
 
+void terminalReservations(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    ir["input_layout"]="distributed";
+    ir["modules"]=J::array();
+    // Three rows compete for two disjoint mixed tails. The third row
+    // must be able to use independent contacts without changing demand.
+    for(auto key:{"a","b","c","d"})ir["nets"][key]=item(1.5);
+    for(auto output:{"x","y","z"}){
+        auto row=smallRow(output,"a",output);
+        row.update(J{{"crafts",.5},{"count",2},{"cycle",3.}});
+        for(auto key:{"b","c","d"})row["ports"].push_back(pin(key,-1));
+        ir["modules"].push_back(row);
+        ir["nets"][output]=item(0,.5);
+    }
+    Physical fixture(ir);
+    Hardware kit(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,kit);
+    Mapping m(p,p.limit);
+    map<string,double> totals;
+    set<string> tails;
+    for(auto& b:m.banks)for(auto& t:b.tracks){
+        if(t.mate>=0)ensure(tails.insert(t.key).second,"reused a reserved terminal");
+        totals[t.key]+=t.rate();
+    }
+    for(auto& [key,rate]:p.boundary)ensure(nearly(totals[key],-rate),"regrouping changed a delivery");
+    auto released=ranges::find_if(m.alternatives,[](auto& a){
+        return a.kind==Alternative::ReleaseLanes;
+    });
+    ensure(tails.size()==4&&released!=m.alternatives.end(),"no backtrack to an earlier competing owner");
+    Partition alt;
+    alt.faces[released->first]=released->mode;
+    Mapping changed(p,p.limit,false,2,alt);
+    set<int> stations;
+    for(auto& b:changed.banks)for(auto& t:b.tracks)if(t.mate>=0)
+        for(auto& tap:t.taps)stations.insert(tap.machine);
+    ensure(!stations.contains(released->first)&&stations.contains(5),"terminal reservation did not move");
+    // Two individually capable far hands cannot be replaced by one
+    // hand when their combined swing time exceeds one second.
+    for(auto& arm:kit.arms)if(arm.covers(2)){
+        arm.hand=1;
+        arm.swings=.4;
+    }
+    ensure(!Asset::sharedPickup(kit,2,"a",-.25,"b",-.25).arm,"fixture still has a shared far hand");
+    Mapping separate(p,p.limit);
+    ensure(ranges::any_of(separate.banks,[](auto& bank){
+        return ranges::any_of(bank.tracks,[&](auto& t){
+            return t.mate>=0&&t.taps.front().arm!=bank.tracks[t.mate].taps.front().arm;
+        });
+    }),"no filtered two-hand assignment");
+    // A tower to the right of a receiver is blocking the next bank.
+    // A budget miss cannot partially move the floor.
+    p.beacons.push_back({"beacon","normal",3,3,1000,{}});
+    m.banks.clear();m.banks.resize(3);
+    for(int i=0;i<3;++i){
+        m.banks[i].size={3,3};
+        m.banks[i].devices.push_back({i,{{0,0},0,.25}});
+    }
+    m.banks[0].size.x=6;
+    m.banks[0].assets.emplace_back(Point{3,0},"beacon",0,0,"");
+    m.banks[0].assets.back().beacon=0;
+    Floorplan f{12,3,{{{0,0},0},{{6,0},0},{{9,0},0}}};
+    auto original=f.poses;
+    ensure(!separateFields(f,m,44)&&f.poses==original&&f.width==12,"partial field movement");
+    ensure(separateFields(f,m,45)&&f.width==15&&f.poses[1].pos.x==9&&f.poses[2].pos.x==12&&
+           !separateFields(f,m,45),"incorrect propagated field clearance");
+}
 void terminalPairs(const J& hw){
     using namespace physical;
     auto ir=smallPlant(hw);
@@ -1812,6 +2054,9 @@ void physicalGrouping(const J& hw){
     ensure(!splitLongBanks(m,original,0,length)&&splitLongBanks(m,original,0,length-1),
            "an envelope that fits the requested span took an opening window");
     Mapping split(p,next->depth,next->opposed,next->gap,next->partition);
+    DeliverySpace deliveries;
+    Floorplanner site(split,2,deliveries,false,false);
+    ensure(site.priceCorridors()>0,"an inlet trunk with several banks has no placement price");
     set<int> ids;
     for(auto& bank:split.banks)for(auto& [id,_]:bank.devices)
         ensure(ids.insert(id).second,"split installed a machine twice");
@@ -1855,6 +2100,53 @@ void physicalGrouping(const J& hw){
     ensure(closeInteriorGap(floor,m)&&floor.poses[0].pos.x==0&&floor.poses[1].pos.x==x-7&&
            floor.width==x+right.x-7&&!closeInteriorGap(floor,m),
            "interior compaction crossed a rotated bank or removed the service aisle");
+}
+void sharedPipeRows(const J& hw){
+    using namespace physical;
+    auto ir=smallPlant(hw);
+    auto row=smallRow("convert","feed","product");
+    row["count"]=2;row["crafts"]=2.;
+    row["fluid_ports"]={
+        {{"direction",0},{"role","input"},{"flow_direction","input"},{"index",1},{"x",1.5},{"y",-.5}},
+        {{"direction",0},{"role","output"},{"flow_direction","output"},{"index",2},{"x",1.5},{"y",3.5}}};
+    ir["modules"]=J::array({row});
+    ir["nets"]={{"feed",{{"kind","fluid"},{"supply",2.},{"demand",0},{"temperature",25}}},
+                {"product",{{"kind","fluid"},{"supply",0},{"demand",2.},{"temperature",25}}}};
+    Physical fixture(ir);
+    Hardware hardware(fixture.hardware,fixture.ir);
+    Problem p(fixture.ir,hardware);
+    Trial t;
+    auto& s=t.s;
+    s.width=12;s.height=10;
+    s.machines={{{2,4},0,1.},{{6,4},0,1.}};
+    // The first pickup is also the point where the external pipe surfaces.
+    for(int k:{0,1}){
+        string key=k?"product":"feed";
+        auto& c=s.circuits.emplace_back(Circuit{key,true,0,{},k?0.:2.,k?2.:0.});
+        c.boundary=k?Point{11,7}:Point{0,3};
+        c.span=2;
+        auto place=[&](Point q,int d=-1){
+            c.path.push_back(s.add(q,d<0?hardware.pipe:hardware.buried,max(0,d),0,key));
+        };
+        if(!k){place({0,3},3);place({2,3},1);}
+        else place(c.boundary);
+        for(int i:{0,1}){
+            Point q{3+4*i,k?7:3};
+            place(q);
+            c.tracks.push_back(int(s.tracks.size()));
+            s.tracks.push_back({key,i,-1,0,{{i,q,k?1.:-1.,-1}}});
+        }
+    }
+    s.pipeStart=int(s.assets.size());
+    manifolds::Domain domain(p,s);
+    ensure(domain.pinned.contains(0)&&domain.ports.size()==4,"boundary removed a shared row");
+    auto original=t;
+    manifolds::Forest f(p,s,domain,0);
+    ensure(f.decision.at("strips").size()==2,"missing parallel pipe headers");
+    f.compact(t);
+    manifolds::replay(p,original,f.decision);
+    ensure(original.s.assets.size()==s.assets.size()&&s.tracks[0].taps[0].p==Point{3,3},
+           "pipe replay moved the inlet");
 }
 void pipelineExtent(const J& hw){
     using namespace physical;
@@ -2290,12 +2582,15 @@ int main(){
         contactSupports(hw);
         partitionChoices(hw);
         independentDeliveries(hw);
+        contactObligations(hw);
+        deliveryComplement(hw);
         fractionalSupply(hw);
         sharedOutlet(hw);
         inventoryCircuits(hw);
         inventoryDestinations(hw);
         inventoryRatios(hw);
         sharedGoalMix();
+        residualTransfers();
         downstreamInjection(hw);
         pooledJunction(hw);
         constrainedJunction(hw);
@@ -2304,6 +2599,7 @@ int main(){
         fixedSplits(hw);
         laneChoices(hw);
         terminalPairs(hw);
+        terminalReservations(hw);
         jointIntakes(hw);
         sharedFace(hw);
         outletConflicts(hw);
@@ -2311,6 +2607,7 @@ int main(){
         simultaneousMotion(hw);
         physicalGrouping(hw);
         pipelineExtent(hw);
+        sharedPipeRows(hw);
         powerDetour(hw);
         powerChoices(hw);
         localChoices(hw);

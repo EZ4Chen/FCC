@@ -131,16 +131,19 @@ void checkSharedPickup(const Result& result,int part,int total){
 }
 // A separate gear feed is legal only when no steel pickup can draw
 // from that same path. A shared feed must still carry the exact counter.
-void checkOpenPickup(const Result& result,double steelRate){
+void checkIronPickup(const Result& result,double steelRate,double limit=0){
     const auto& layout=result.layout;
-    // Both measured gear machines are legal without an intake limit.
+    // An intake limit constrains total flow, not the number of inlets.
     // Derive the exact ratio from the chosen productivity and fixed targets.
     int choice=result.design.at("placement").at("physical").at("equipment").back();
     ensure(choice==0||choice==1,"unlisted gear equipment");
     double need=2*1.5/(choice?1.2:1.),iron=steelRate*5+need;
-    ensure(!result.summary.contains("input_limits")&&nearly(result.summary.at("inputs").at("iron-plate"),iron)&&
+    if(limit>0)
+        ensure(nearly(result.summary.at("input_limits").at("iron-plate"),limit)&&iron<=limit,"changed iron intake limit");
+    else ensure(!result.summary.contains("input_limits"),"added an unrequested iron limit");
+    ensure(nearly(result.summary.at("inputs").at("iron-plate"),iron)&&
            nearly(result.summary.at("targets").at("iron-gear-wheel"),1.5)&&
-           nearly(result.summary.at("targets").at("steel-plate"),steelRate),"changed the open supply contract");
+           nearly(result.summary.at("targets").at("steel-plate"),steelRate),"changed the iron supply contract");
     bool served=false;
     double delivered=0;
     for(auto& path:layout.at("paths"))if(path.at("key")=="iron-plate"){
@@ -150,7 +153,7 @@ void checkOpenPickup(const Result& result,double steelRate){
         for(auto& tap:path.at("taps")){
             int id=tap.at(0);
             double q=-tap.at(3).get<double>();
-            ensure(id>0&&q>0,"unexpected storage or deposit on an open iron supply");
+            ensure(id>0&&q>0,"unexpected storage or deposit on an iron supply");
             flow+=q;
             if(layout.at("machines").at(id-1).at(0)=="gear"){
                 gear=true;rate+=q;pickups.insert(tap.at(2).get<int>());
@@ -202,11 +205,11 @@ void limitedEquipment(const J& example){
         ensure(search.at("attempts")>0&&search.at("attempts")<=128&&
                ranges::count_if(search.at("trace"),[](const J& e){return e.value("error","")=="input limit";})==1,
                "charged one input violation for each furnace count");
-        checkSharedPickup(result,5,n==3?59:77);
+        checkIronPickup(result,n*rate,iron-.25);
         ir.erase("input_limits");
         ir["input_speed"]=n==3?30:45;
         auto open=run(ir);
-        checkOpenPickup(open,n*rate);
+        checkIronPickup(open,n*rate);
         Physical branch(ir);
         auto details=branch.search();
         ensure(details.at("attempts")<=128,"control search exceeded the original budget");
@@ -215,15 +218,16 @@ void limitedEquipment(const J& example){
             return a.at("generation")>0&&a.at("placement").value("grid","")=="cover";
         });
         ensure(joint!=rowsChecked.end(),"the equipment budget starved control and power placement");
-        checkOpenPickup(branch.replay(joint->at("placement")),n*rate);
+        checkIronPickup(branch.replay(joint->at("placement")),n*rate);
         auto serial=ir;
         serial["optimization"]["workers"]=1;
         auto repeat=Physical(serial).search();
-        ensure(repeat.at("archive")==rowsChecked&&repeat.at("trace")==details.at("trace"),
+        ensure(repeat.at("archive")==rowsChecked&&repeat.at("trace")==details.at("trace")&&
+               repeat.at("frontier")==details.at("frontier"),
                "equipment allocation depended on worker completion order");
         if(n==3){
             ir["input_speed"]=45;
-            checkOpenPickup(run(ir),n*rate);
+            checkIronPickup(run(ir),n*rate);
         }
     }
 }
@@ -293,18 +297,14 @@ void sampling(const J& example){
            "confused attempts, successful reviews and distinct layouts");
     // Requiring every attempt to succeed leaves no budget for a conflict.
     demo["optimization"]["samples"]=32;
-    auto failed=Physical(demo).search();
-    ensure(failed.at("frontier").empty()&&failed.at("attempts")==32&&
-           failed.at("feasible_seen")>=19&&failed.at("unique_layouts")>=14,"lost the incomplete branch");
-    try{run(demo);}catch(const Issue& e){
-        if(e.code!="INSUFFICIENT_SAMPLES")throw;
-        auto& branch=e.details.at("closest_branch");
-        ensure(branch.at("feasible_seen")==failed.at("feasible_seen")&&
-               branch.at("unique_layouts")==failed.at("unique_layouts")&&branch.at("required")==32&&
-               branch.at("budget_exhausted")==true,"misleading closure diagnosis");
-        return;
-    }
-    throw runtime_error("published an incomplete sample");
+    auto partial=Physical(demo).search();
+    ensure(!partial.at("frontier").empty()&&partial.at("attempts")==32&&
+           partial.at("feasible_seen")>=19&&partial.at("unique_layouts")>=14&&
+           ranges::any_of(partial.at("trace"),[](auto& e){
+               return e.value("phase","")=="incomplete"&&e.at("required")==32&&
+                      e.at("feasible_seen")>0&&!e.at("samples_met").template get<bool>();
+           }),"lost a reviewed layout or fabricated sample completion");
+    ensure(!run(demo).code.empty(),"partial search failed to deliver a blueprint");
 }
 void blockedExit(const J& hw){
     auto ir=inserters(hw);
@@ -439,7 +439,42 @@ void localAlternatives(J ir){
     set<string> checked;
     for(auto& row:archive)if(row.contains("local_variant")){
         auto& base=*samples.at(id(row));
-        ensure(base.at("partition")==row.at("partition")&&base.at("unpriced_key")==row.at("unpriced_key")&&
+        bool joint=row.at("local_variant")=="service_joint";
+        if(joint||row.at("local_variant")=="service_route"||row.at("local_variant")=="independent_route"){
+            const auto& plan=row.at("placement");
+            bool frozen=joint||row.at("local_variant")=="service_route";
+            auto key=frozen?"service_leg":"route_leg";
+            ensure(row.at("partition")==base.at("partition")&&
+                   (frozen?plan.at(key)>=0:plan.at(key)<-2),"invalid route exchange identity");
+            auto verified=p.replay(plan);
+            for(auto field:{"body_area","variable_us","power","sizing","topology"})
+                ensure(verified.metrics.at(field)==row.at(field),"facility route changed during verification");
+            auto invalid=plan;
+            invalid[key]=INT_MAX;
+            bool blocked=false;
+            try{p.replay(invalid);}catch(const invalid_argument&){blocked=true;}
+            ensure(blocked,"unknown alternative route accepted");
+            if(joint){
+                invalid=plan;
+                invalid["service_release"]["jobs"]=J::array();
+                blocked=false;
+                try{p.replay(invalid);}catch(const invalid_argument&){blocked=true;}
+                ensure(blocked,"invalid release accepted");
+            }
+            continue;
+        }
+        bool services=row.at("local_variant")=="services";
+        if(services){
+            // A service exchange strictly reduces the electrical installation
+            // on this non-thermal site. Its parent may itself be a route edit.
+            auto plan=row.at("placement");
+            ensure(plan.erase("services")==1,"missing service edit");
+            auto parent=ranges::find_if(archive,[&](const J& r){return id(r)==id(row)&&r.at("placement")==plan;});
+            ensure(parent!=archive.end()&&parent->at("partition")==row.at("partition")&&
+                   parent->at("power").at("poles")>row.at("power").at("poles")&&
+                   parent->at("variable_us")>=row.at("variable_us")&&parent->at("body_area")>=row.at("body_area"),
+                   "unrelated or non-improving electrical exchange");
+        }else ensure(base.at("partition")==row.at("partition")&&base.at("unpriced_key")==row.at("unpriced_key")&&
                ((base.at("body_area")<row.at("body_area")&&base.at("variable_us")>row.at("variable_us"))||
                 (base.at("body_area")>row.at("body_area")&&base.at("variable_us")<row.at("variable_us"))),
                "archived a redundant or unrelated local option");
@@ -447,6 +482,20 @@ void localAlternatives(J ir){
         auto metrics=invokePhysical(p.ir,p.hardware,plan,true).at("metrics");
         for(auto key:{"body_area","bill","variable_us","unpriced_key"})
             ensure(metrics.at(key)==row.at(key),"local alternative changed during replay");
+        if(services){
+            p.replay(plan);
+            auto invalid=plan;
+            invalid["services"]["poles"][0][0]=INT_MAX;
+            bool blocked=false;
+            try{p.replay(invalid);}catch(const invalid_argument&){blocked=true;}
+            ensure(blocked,"unknown pole accepted during service replay");
+            invalid=plan;
+            invalid["services"]["poles"][0][1][0]=INT_MAX;
+            blocked=false;
+            try{p.replay(invalid);}catch(const invalid_argument&){blocked=true;}
+            ensure(blocked,"off-board pole accepted during service replay");
+            continue;
+        }
         if(!checked.insert(str(row.at("local_variant"))).second)continue;
         p.replay(plan);
         if(plan.contains("route_leg")){
@@ -669,10 +718,11 @@ void sharedArmBudget(const J& hw){
     ir["optimization"]["samples"]=8;
     ir["optimization"]["passes"]=16;
     auto incomplete=Physical(ir).search();
-    ensure(incomplete.at("paired_valid")==0&&ranges::any_of(incomplete.at("trace"),[](auto& e){
+    ensure(incomplete.at("paired_valid")==0&&incomplete.at("branches").at("sampled")>0&&
+           incomplete.at("branches").at("partial_delivery")==false&&ranges::any_of(incomplete.at("trace"),[](auto& e){
         return e.value("family","")=="paired rows"&&e.at("samples_met")==false&&
                e.at("feasible_seen")>0&&e.at("feasible_seen")<e.at("required");
-    }),"published an undersampled topology");
+    }),"partial rows displaced a completed search or inflated sample count");
     belts.erase(2);
     ir["optimization"]["samples"]=2;
     for(auto size:{J{1,2},J{2,1}}){
@@ -736,15 +786,13 @@ void automaticSearch(const J& example){
                "search work disagrees with the routing profile");
         vector<economy::Candidate> eligible;
         for(auto& v:a.at("archive"))if(v.value("eligible",false))
-            eligible.push_back({v.at("body_area"),{v.at("variable_us"),str(v.at("unpriced_key"))},
-                                v.at("area"),v.value("tower_count",0),v.value("machine_count",0),v.at("shape_loss"),
-                                economy::routeOrder(v),v.at("topology").at("infrastructure"),economy::holding(v)});
+            eligible.push_back(economy::Candidate::installed(v));
         if(!eligible.empty()){
             auto selected=economy::select(eligible);
             auto& best=eligible[selected.winner];
             auto& last=allocation.at("rounds").back();
             ensure(last.at("best_area")==best.body&&last.at("best_variable_us")==
-                   (selected.balance.priced()?J(best.effort.us):J(nullptr)),
+                   (best.effort.unknown.empty()&&best.effort.us?J(best.effort.us):J(nullptr)),
                    "budget feedback and delivery used different construction objectives");
         }
         if(strength=="standard"){
@@ -1767,6 +1815,35 @@ void transferChoices(const J& hw){
     ensure(combined.at("attempts")<=64&&both!=combined.at("archive").end(),"could not combine two independent transfer choices");
     pair.replay(both->at("placement"));
 }
+void mixedTransfers(const J& hw){
+    // The precursor is internal. The finished product needs more direct
+    // drops than the remaining perimeter, even on the fastest belt.
+    auto ir=plant(hw);
+    ir["fixed_machines"]=true;
+    ir["allowed_devices"]={{"arms",{"bulk-inserter"}},{"buffers",{"wooden-chest"}}};
+    auto upstream=device(3,1.2,0,375000),press=upstream;
+    upstream.update(J{{"id","up"},{"recipe","feed"},{"cycle",1},{"crafts",3.6},{"count",3},
+                       {"ports",{pin("ore",-10),pin("feed",10)}}});
+    press.update(J{{"id","down"},{"recipe","press"},{"cycle",1},{"crafts",1.2},{"count",1},
+                    {"ports",{pin("feed",-30),pin("product",120)}}});
+    ir["modules"]=J::array({upstream,press});
+    ir["nets"]={{"ore",item(36)},{"feed",item()},{"product",item(0,144)}};
+    auto result=run(ir);
+    int boxes=0;
+    for(auto& e:result.layout.at("entities"))boxes+=e.at("name")=="wooden-chest";
+    ensure(boxes>0&&result.layout.at("startup").empty()&&result.summary.at("targets").at("product")==144&&
+           result.summary.at("machines")==4&&result.profile.at("attempts")<=128,
+           "mixed direct and staged transfers lost the internal feed or changed the plan");
+    ir["allowed_devices"]["belts"]={"fast-transport-belt"};
+    try{run(ir);}catch(const Issue& e){
+        ensure(e.code=="NO_LAYOUT"&&e.outcome==Outcome::SearchExhausted&&
+               e.details.at("failure_scope")=="interface_candidates"&&e.details.at("routes")==0&&
+               e.details.at("interface_failures")==e.details.at("attempts"),
+               "interface search reported a physical impossibility or a routing failure");
+        return;
+    }
+    throw runtime_error("unexpected single-tier interface witness, revisit diagnostic fixture");
+}
 void transferBounds(const J& hw){
     auto ir=plant(hw);
     ir["fixed_machines"]=true;
@@ -1779,6 +1856,7 @@ void transferBounds(const J& hw){
     auto check=[&](const J& plan){
         try{run(plan);}catch(const Issue& e){
             ensure(e.outcome==Outcome::Infeasible&&e.code=="TRANSFER_CAPACITY"&&e.details.at("attempts")==0&&
+                   e.details.at("failure_scope")=="physical_bound"&&
                    e.details.at("required_positions")>e.details.at("available_positions"),
                    "missing pre-search transfer proof");
             return;
@@ -1865,13 +1943,10 @@ void equipment(const J& hw){
     // Even without a catalogue there are two distinct counts to consider.
     auto limited=pair;
     limited["optimization"].update(J{{"islands",1},{"rounds",0},{"passes",1},{"max_area",90}});
-    try{
-        run(limited);
-        throw runtime_error("an unreviewed count contributed to the sample");
-    }catch(const Issue& e){
-        ensure(e.code=="INSUFFICIENT_SAMPLES"&&e.details.at("equipment_limited")==true&&
-               e.details.at("feasible_seen")==1,"a partial count search lost the incomplete branch");
-    }
+    auto one=run(limited);
+    ensure(one.profile.at("equipment_limited")==true&&one.profile.at("feasible_seen")==1&&
+           one.profile.at("branches").at("partial_delivery")==true&&
+           !one.code.empty(),"partial count search must preserve exactly one review");
     limited["optimization"]["passes"]=2;
     ensure(run(limited).profile.at("equipment_limited")==true,"silently omitted the other line count");
     limited["optimization"]["passes"]=4;
@@ -2055,6 +2130,7 @@ int main(){
         shortFaces(example);
         transferChoices(example.at("hardware"));
         transferBounds(example.at("hardware"));
+        mixedTransfers(example.at("hardware"));
         equipment(example.at("hardware"));
         intermediateCounts(example.at("hardware"));
         directCapacity(example.at("hardware"));

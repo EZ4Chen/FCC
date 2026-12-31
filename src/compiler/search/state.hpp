@@ -8,6 +8,7 @@
 #include <fcc/model/logistics.hpp>
 #include <fcc/model/rates.hpp>
 #include <fcc/model/retention.hpp>
+#include <fcc/model/cycle_regions.hpp>
 #include <fcc/model/sharing.hpp>
 #include <ranges>
 #include <random>
@@ -83,8 +84,9 @@ struct Socket {
     bool fits(const Socket& other)const{
         return ranges::any_of(categories,[&](auto& k){return ranges::find(other.categories,k)!=other.categories.end();});
     }
-    int towardMachine(int size,int turn)const{
-        return (array{2,0,1,3}[slot/size]+turn)%4;
+    int towardMachine(int size,int turn,bool mirror=false)const{
+        int d=array{2,0,1,3}[slot/size];
+        return ((mirror?(4-d):d)+turn)%4;
     }
 };
 inline J upgradeRequests(const J& machine){
@@ -114,13 +116,16 @@ struct Module {
     bool finished=false,thermal=false,launch=false,landing=false;
     optional<Point> ejection;
     optional<Point> heatSocket;
-    double workingTemperature=0;
+    double workingTemperature=0,heatSpecific=0,heatGradient=0;
     Point extent(int turn)const{return turn%2?Point{dimensions.y,dimensions.x}:dimensions;}
     bool squareRow()const{return dimensions.x==dimensions.y&&size>1;}
-    Point face(int slot,int turn)const{
+    bool mirrorable=false;
+    Point face(int slot,int turn,bool mirror=false)const{
         int k=slot%size;
         Point faces[4]={{k,-1},{k,dimensions.y},{-1,k},{dimensions.x,k}};
-        return rotateBy(faces[slot/size],turn)-corner(dimensions,turn);
+        auto q=faces[slot/size];
+        if(mirror)q.x=dimensions.x-1-q.x;
+        return rotateBy(q,turn)-corner(dimensions,turn);
     }
     double crafts,cap,bonus,watts;
     struct Reading {double cap,watts;bool operator==(const Reading&)const=default;};
@@ -341,6 +346,7 @@ struct Problem {
     fcc::economy::Bill machinePurchases;
     vector<Reserve> reserves;
     retention::Loops loops;
+    retention::CycleDomains cycles;
     retention::Rules retention,localFuel;
     fcc::sharing::Destinations destinations;
     fcc::sharing::Feeds feeds;
@@ -360,6 +366,10 @@ struct Problem {
     };
     map<string,Life> perish;
     bool stochastic=false;
+    double productionHorizon=3600,landPrice=0,stockRecovery=1;
+    string landMode="balanced";
+    fcc::economy::Bill fixedPlant;
+    map<string,double> orders,external;
     set<string> limitedInputs;
     set<string> tightInputs;
     // Boundary balance includes both requested and incidental production.
@@ -380,10 +390,10 @@ struct Problem {
     }
     bool topSurplus=false;
     int limit, maxTier;
-    bool lightning,inventory,quota,centralized;
+    bool lightning,inventory,quota,centralized,mixedInputs;
     struct HeatSupply {
-        double process=0,heating=0,capacity=0,maximum=0,gradient=0;
-        int radius=0;
+        double process=0,heating=0,freezing=0;
+        bool cold=false;
         map<string,double> loads;
     };
     optional<HeatSupply> heat;
@@ -410,6 +420,7 @@ struct Problem {
     double fixtureRating=0;
     Problem(const J& ir,const Hardware& profile,const string& boxKey={}):
         hw(profile),moves(profile),production(ir),loops(retention::circulation(production)),
+        cycles(retention::cycleDomains(production,loops)),
         retention(retention::derive(ir,loops)),feeds(fcc::sharing::feeds(ir,retention,destinations)){
         if(!hw.buffers.empty()){
             auto selected=boxKey.empty()?hw.buffers.begin():ranges::find(hw.buffers,boxKey,&Hardware::Chest::name);
@@ -417,18 +428,37 @@ struct Problem {
             buffer=*selected;
         }else require(boxKey.empty(),"unexpected transfer chest");
         if(ir.contains("optimization"))maxArea=ir.at("optimization").value("max_area",maxArea);
+        productionHorizon=ir.value("production_horizon",3600.);
+        landMode=ir.value("space_preference",string("balanced"));
+        stockRecovery=ir.value("inventory_recovery",1.);
+        if(landMode=="custom")landPrice=ir.value("tile_work",0.);
+        else if(landMode!="resources"&&hw.construction.captured()){
+            // The price of a tile refers to an installed one-tile carrier
+            // in the allowed catalogue, independent of sampled layouts.
+            for(size_t i=1;i<hw.belts.size();++i){
+                auto& name=hw.belts[i].name;
+                auto work=hw.construction.evaluate({{{hw.prototype(name),hw.quality(name),true},1}});
+                if(!work.us||!work.unknown.empty())continue;
+                double price=work.us/1e6;
+                if(!landPrice||(landMode=="compact"?price>landPrice:price<landPrice))landPrice=price;
+            }
+        }
         optimizeBeacons=fcc::beacons::optimize(ir);
         bool joint=optimizeBeacons&&!ir.value("fixed_machines",true);
         auto inletLayout=ir.value("input_layout",string("distributed"));
-        require(inletLayout=="distributed"||inletLayout=="centralized","invalid input layout");
+        mixedInputs=inletLayout=="mixed";
+        require(inletLayout=="distributed"||inletLayout=="centralized"||mixedInputs,"invalid input layout");
         centralized=inletLayout=="centralized";
-        lightning=hw.lightningRange>0;
+        lightning=!hw.attractors.empty();
         if(ir.contains("heat")){
             auto& h=heat.emplace();
             h.process=ir.at("heat").at("process");h.heating=ir.at("heat").at("heating");
-            h.capacity=hw.heatCapacity;h.maximum=hw.heatMaximum;h.gradient=hw.heatGradient;
-            if(h.heating>0){
-                h.radius=hw.heatingRadius;
+            const auto& catalog=ir.at("hardware");
+            auto world=ir.at("planet").get<string>();
+            h.cold=catalog.contains("worlds")&&catalog.at("worlds").contains(world)&&
+                   catalog.at("worlds").at(world).value("heating",false);
+            if(h.cold){
+                h.freezing=catalog.at("worlds").at(world).at("freezing");
                 h.loads=ir.at("hardware").at("heat").at("loads").get<map<string,double>>();
             }
         }
@@ -449,6 +479,8 @@ struct Problem {
             if(n.contains("quality"))itemGrades.emplace(k,n.at("quality").get<string>());
             if(n.contains("prototype"))fluidNames.emplace(k,n.at("prototype").get<string>());
             if(n.contains("temperature"))fluidTemperatures.emplace(k,n.at("temperature").get<double>());
+            if(n.at("demand")>0)orders[k]=n.at("demand");
+            if(n.at("supply")>0)external[k]=n.at("supply");
             boundary[k]=n.at("supply").get<double>()-n.at("demand").get<double>();
             if(n.contains("spoil")){
                 auto& life=n.at("spoil");
@@ -493,6 +525,7 @@ struct Problem {
             const auto& step=production.steps.at(modules.size());
             Module m{};
             m.bonus=v.at("bonus");
+            m.mirrorable=v.value("use_mirroring",false);
             m.key=step.id;m.name=v.at("machine");m.recipe=v.at("recipe");
             m.quality=v.value("quality","normal");
             m.recipeQuality=v.value("recipe_quality","normal");
@@ -507,6 +540,7 @@ struct Problem {
                 auto& socket=v.at("heat");
                 m.heatSocket=Point{socket.at("x"),socket.at("y")}+delta[socket.at("direction").get<int>()/4];
                 m.workingTemperature=socket.at("minimum");
+                m.heatSpecific=socket.at("specific_heat");m.heatGradient=socket.at("gradient");
             }
             m.maturation=kind=="container";
             m.launch=v.contains("silo")&&v.at("silo").contains("payload");
@@ -525,10 +559,9 @@ struct Problem {
             m.watts=v.at("watts");
             fixtureRating+=m.watts*m.count;
             m.requests=upgradeRequests(v);
-            if(joint){
-                machinePurchases[{m.name,m.quality,true}]+=m.count;
-                for(int i=0;i<m.count;++i)fcc::economy::addModules(machinePurchases,m.requests);
-            }
+            auto& purchases=joint?machinePurchases:fixedPlant;
+            purchases[{m.name,m.quality,true}]+=m.count;
+            for(int i=0;i<m.count;++i)fcc::economy::addModules(purchases,m.requests);
             if(v.contains("beacon")){
                 auto& b=v.at("beacon");
                 Beacon spec{b.at("name"),b.at("quality"),b.at("size").at(0),b.at("radius"),b.at("watts"),upgradeRequests(b)};
@@ -775,6 +808,21 @@ struct Problem {
         return level;
     }
     const Module& module(int i)const{return modules.at(owner.at(i));}
+    const retention::CycleDomain& domain(const retention::CycleRegion& r)const{
+        return cycles.at(loops.at(r.anchor).component);
+    }
+    vector<int> cells(const retention::CycleRegion& r)const{
+        vector<int> labels(owner.size(),-1);
+        if(r.anchor.empty())return labels;
+        auto& d=domain(r);
+        require(d.admits(r),"invalid circulation region");
+        for(int i:d.rows){
+            auto& op=production.steps.at(i);
+            for(int id=op.first;id<op.first+op.count;++id)
+                labels.at(id)=d.cell(op,id,r.parts);
+        }
+        return labels;
+    }
     // A direct transfer cancels equal flow on two internal pins. A net
     // export stays on the residual network. Imports have their own inlet
     // assignment, and a controlled inventory must see its gross flow.
@@ -804,8 +852,7 @@ struct Problem {
             return !fcc::rates::atMost(m.cap*m.count,m.crafts);
         });
     }
-    // Staging requires a terminal transfer on every pin. A net consumed
-    // inside the plant cannot also be a dedicated boundary transfer.
+    // A fully staged bank dedicates every pin to a boundary transfer.
     bool canStage(const Module& m)const{
         if(centralized||inventory||!m.draw.empty()||!m.charge.empty())return false;
         bool boxes=m.ejection||m.maturation;
@@ -821,7 +868,17 @@ struct Problem {
     bool usesTransferBoxes()const{
         if(ranges::any_of(retention,[](auto& rule){return !rule.second.fluid;}))return true;
         return ranges::any_of(modules,[&](auto& m){
-            return m.ejection||(!requester&&!m.charge.empty())||canStage(m);
+            if(m.ejection||(!requester&&!m.charge.empty())||canStage(m))return true;
+            // A mixed bank may stage just a terminal output. One belt
+            // arm that can already serve the entire export needs no relay.
+            return ranges::any_of(m.pins,[&](auto& pin){
+                if(pin.fluid||pin.amount<=0||boundary.at(pin.key)>=0||hw.layers(pin.key)>1)return false;
+                double q=-boundary.at(pin.key);
+                return ranges::none_of(hw.arms,[&](auto& a){
+                    return hw.usable(a,pin.key,1,m.filtered.contains(pin.key),1)&&
+                           hw.movingRate(a,pin.key,hw.count(),false)+eps>=q;
+                });
+            });
         });
     }
     // The current chest already passed the startup capacity checks. A
@@ -851,6 +908,7 @@ struct Machine {
     int hits=-1;
     optional<Module::Reading> actual;
     int bank=-1;
+    bool mirrored=false;
     int coverage(const Module& m)const{return hits<0?m.beaconCount:hits;}
     Module::Reading rating(const Module& m)const{return actual?*actual:m.atCoverage(hits);}
     double capacity(const Module& m)const{return rating(m).cap;}
@@ -1004,6 +1062,11 @@ struct Track {
     // The two tiles next to the pickups are its underground mouths.
     bool underArms=false;
     bool separateInlet=false,separateOutlet=false;
+    // Mixed from the boundary: the lane is relative to belt travel and
+    // survives turns. No side-loading junction or second feed is installed.
+    int inletLane=-1;
+    int inletOffset=0; // staggered filtered pickups share the earliest contact
+    int bus=-1,visitRank=0; // external two-lane route across independent rows
     bool tunnel(Point a,Point z)const{return underArms&&distance(a,z)>=4;}
     double rate()const{double v=0;for(auto& t:taps)v+=t.amount;return v;}
     bool sortedStart()const{return separateOutlet&&!taps.empty()&&taps.front().sorted>=0;}
@@ -1016,14 +1079,17 @@ struct Track {
         // A single stop cannot belong to two independent route searches.
         leaveOnTap=free&&out&&(!in||taps.size()>1);
     }
-    Point start()const{return mate>=0?feed:enterOnTap||sortedStart()?taps.front().p:taps.front().p-delta[dir];}
-    int heading()const{return mate<0?dir:entry;}
+    Point start()const{return inletLane>=0?taps.front().p-delta[dir]*inletOffset:mate>=0?feed:enterOnTap||sortedStart()?taps.front().p:taps.front().p-delta[dir];}
+    int heading()const{return mate<0||inletLane>=0?dir:entry;}
+    LaneUse laneUse(int id)const{
+        return inletLane>=0?LaneUse{id,mate,inletLane}:LaneUse::pair(id,mate,dir,entry);
+    }
     // Different arms can be staggered on a common pair of lanes. Both
     // logical paths occupy the suffix up to the last physical pickup.
     Point lastPickup(const vector<Track>& tracks)const{
         auto end=taps.back().p;
         if(mate<0)return end;
-        auto other=tracks.at(mate).taps.back().p,head=feed+delta[entry];
+        auto other=tracks.at(mate).taps.back().p,head=inletLane>=0?start():feed+delta[entry];
         return distance(head,other)>distance(head,end)?other:end;
     }
     bool selective(const vector<Track>& tracks,const Tap& tap)const{
@@ -1084,7 +1150,30 @@ struct Circuit {
     // A topological service order does not imply a serial belt.
     bool network=false;
     vector<int> terminals;
+    int inletOwner=-1; // second material references the first circuit's physical path
+    int peerTrack=-1;
+    vector<int> itinerary;
+    // Two same-material runs may enter opposite sides of one outlet.
+    // Each supply remains accountable up to the shared two-tile suffix.
+    int outletPeer=-1;
+    bool secondOutlet=false;
+    int approachDir()const{return outletPeer<0?inward:(inward+(secondOutlet?3:1))%4;}
+    Point approach()const{return boundary-delta[approachDir()]-(outletPeer<0?Point{}:delta[inward]);}
+    const vector<int>& physicalStops()const{return itinerary.empty()?tracks:itinerary;}
 };
+// Keep the splitter and its geometry common. A branch in the flow graph
+// addresses only the subsequence that withdraws this particular material.
+inline pair<int,int> projectLeaf(const Circuit& c,int id,int count){
+    if(c.itinerary.empty())return {id,count};
+    auto start=ranges::find(c.itinerary,id);
+    if(count<1||c.itinerary.end()-start<count)throw Blocked("invalid mixed span");
+    int first=-1,n=0;
+    for(auto it=start;it!=start+count;++it)if(ranges::find(c.tracks,*it)!=c.tracks.end()){
+        if(!n++)first=*it;
+    }
+    if(!n)throw Blocked("unfiltered branch needs a consumer on each lane");
+    return {first,n};
+}
 using fcc::logistics::Shipment;
 // A mixed leg joins two independently placed terminals. In the mapping
 // src/dst identify banks and from/to are local asset indices. Once bound,
@@ -1168,6 +1257,13 @@ struct FeedMeter {
     FeedShare share;
     int credit,debit,gate;
 };
+// A time budget belongs to one physical transfer, never to an item name.
+struct RateControl {
+    string key;
+    int source,increment,debit;
+    vector<int> nodes; // first is the actuator, followed by its local logic
+    vector<array<int,4>> links; // local node, connector, local node, connector
+};
 
 // Survives bank renumbering on the next placement. Peak is the busiest
 // installed cut of this material, including any reserved through traffic.
@@ -1199,6 +1295,7 @@ struct Fill {
     string key;
     int port,pump,tank,indicator,marker,threshold;
     Point tap;
+    int circuit=-1;
 };
 struct Cleanup {
     int machine=-1,source=-1,arm=-1;
@@ -1209,6 +1306,7 @@ struct BeltNetwork;
 struct InstalledNetwork;
 struct FactoryState {
     int version=0,width=0,height=0;
+    retention::CycleRegion region;
     fcc::sharing::Consumers destinations;
     fcc::sharing::Claim serving(int id,const fcc::sharing::Claim& declared)const{
         return {declared,destinations,id};
@@ -1240,18 +1338,58 @@ struct FactoryState {
     vector<Tap> deposits;
     Point anchor{};
     string powerPrototype;
+    set<int> pacedConsumers;
     map<int,MachineControl> controls;
     bool paced(int id)const{
         auto it=controls.find(id);
         return it!=controls.end()&&it->second.pulses>0;
     }
-    map<string,array<int,2>> growth; // completion counter and outlet gate
+    // The material is a contract key, the pool is a physical decision.
+    // Zero denotes the original shared store, including its parallel taps.
+    map<int,int> pools;
+    set<pair<int,string>> suppliedByReturn;
+    map<string,int> seedDestinations;
+    map<string,vector<int>> pickupPriority;
+    set<string> localCaps;
+    // A post-route control decision. The empty map keeps the installed policy.
+    map<string,bool> expansion; // reserve growth, optionally prefetch at the leading pickup
+    bool meterRefill=false;
+    map<string,set<int>> freshConsumers; // producers routed straight to ordinary users
+    set<int> greenLoops; // box asset ids whose loop and stock colours are exchanged
+    map<int,int> loopReaders; // box -> readable belt asset on the same unbranched line
+    bool routeSignals=false;
+    int signalRepairs=0;
+    int pool(int box)const{
+        auto i=pools.find(box);
+        return i==pools.end()?0:i->second;
+    }
+    map<pair<string,int>,array<int,2>> growth; // completion counter and outlet gate
     vector<FeedMeter> meters;
+    vector<RateControl> transferLimits;
     vector<array<int,4>> meterWires; // asset, connector, asset, connector
     vector<Charge> charges;
     int provider=-1,providerMark=-1;
     vector<int> roboports;
+    bool directionalPipes=false;
+    // Everything before this cut is a fixed terminal, boundary or meter.
+    // Later pipe IDs are disposable only through their circuit's path.
+    int pipeStart=-1;
+    map<pair<int,int>,int> boundMouths; // (machine, recipe socket) -> installed box contact
+    bool jointServices=false;
     vector<Fill> fills;
+    int primingCount(const string& key)const{
+        return int(ranges::count(circuits,key,&Circuit::key));
+    }
+    int primingLevel(const Problem& p,int index)const{
+        const auto& key=circuits.at(index).key;
+        const int n=primingCount(key),total=p.primingCutoff(key);
+        const int rank=int(count_if(circuits.begin(),circuits.begin()+index,[&](auto& c){return c.key==key;}));
+        int level=total/n+(rank<total%n);
+        auto& loop=p.loops.at(key);
+        if(level<(loop.working-1)/n+1+loop.lot)
+            throw Blocked("insufficient independent startup reserve",-1,key);
+        return level;
+    }
     vector<int> tanks; // One asset per reserve, in contract order.
     vector<array<int,3>> signals; // Two entity numbers and the red/green connector.
     int lanes(int d)const{return (d%2!=0)?height:width;}
@@ -1346,7 +1484,7 @@ struct Footprint {
             if(i==omit)continue;
             auto& a=s.assets[i];
             bool logistics=!input[i]&&a.name!=p.hw.marker&&!p.hw.twoTiles(a.name)
-                          &&a.name!=p.hw.attractor&&!p.hw.pole(a.name);
+                          &&!p.hw.attractors.contains(a.name)&&!p.hw.pole(a.name);
             auto add=[&](Point q,int n){
                 occupied.include(q,n);
                 if(!input[i])body.include(q,n);
@@ -1358,6 +1496,21 @@ struct Footprint {
         }
     }
 };
+// A single gated surplus source is an ordinary supply boundary on its
+// downstream face. Neither the incoming cut nor the measured withdrawal
+// belt can acquire a fork without changing the reader domain.
+inline bool releasedTree(const FactoryState& s,const Circuit& c){
+    if(c.input||c.output||c.through||c.tracks.size()<2)return false;
+    auto& source=s.tracks[c.tracks.front()];
+    if(source.port!=retention::Port::internal||source.taps.size()!=1||
+       source.taps.front().buffer<0||source.taps.front().amount<=0)return false;
+    return ranges::all_of(c.tracks|views::drop(1),[&](int id){
+        auto& t=s.tracks[id];
+        return t.port==retention::Port::none&&!t.taps.empty()&&ranges::all_of(t.taps,[](auto& u){
+            return u.machine>=0&&u.buffer<0&&u.amount<0;
+        });
+    });
+}
 inline int installedBill(const Problem& p,const FactoryState& s){
     int bill=0;for(auto& a:s.assets)bill+=p.hw.prices.at(a.name);
     return bill;

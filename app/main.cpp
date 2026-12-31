@@ -35,6 +35,7 @@ int run(const vector<string>& argv){
                 <<resource("FCC_COPYING")<<"\ncpp-httplib\n"<<resource("FCC_LICENSE_HTTPLIB")<<"\nnlohmann/json\n"
                 <<resource("FCC_LICENSE_JSON")<<"\nPicoSHA2\n"<<resource("FCC_LICENSE_PICOSHA2")
                 <<"\ncppcodec\n"<<resource("FCC_LICENSE_CPPCODEC")<<"\nzlib\n"<<resource("FCC_LICENSE_ZLIB")
+                <<"\nHiGHS 1.11.0\n"<<resource("FCC_LICENSE_HIGHS")
                 <<"\nFTXUI 6.1.9\n"<<resource("FCC_LICENSE_FTXUI")
                 <<"\nFusion Pixel 12px Mono zh-Hans\n"<<resource("FCC_LICENSE_PIXEL");
 #ifdef FCC_CUDA
@@ -109,11 +110,14 @@ int run(const vector<string>& argv){
     const bool interactive=!opts.quiet&&!web&&!companion&&!tui;
     ensure(!(opts.window&&opts.pixel)&&(!(opts.window||opts.pixel)||interactive),
            tr("请单独启动 --window 或 --pixel。","Use --window or --pixel on its own in interactive mode."));
-    if(interactive&&!opts.window){
+    if(interactive){
         // Select the host before applying its font. The desktop preference
         // must never pull an attached terminal or pipe into a window.
-        opts.window=opts.pixel||launchedFromDesktop();
-        opts.pixel=opts.window&&(opts.pixel||opts.settings.pixelWindow);
+        const bool desktop=launchedFromDesktop();
+        if(!opts.window){
+            opts.window=opts.pixel||desktop;
+            opts.pixel=opts.window&&(opts.pixel||opts.settings.pixelWindow);
+        }
     }
 #endif
     if(!opts.quiet&&!opts.window)desktopConsole(true);

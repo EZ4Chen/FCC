@@ -8,6 +8,8 @@ void validatePrefs(const Preferences& p){
     ensure(one(p.locale,{"auto","zh","en"}),tr("无效的终端语言","Invalid terminal language"));
     ensure(one(p.theme,{"classic","amber","green"}),tr("无效的配色主题","Invalid color theme"));
     ensure(one(p.logLevel,{"errors","normal","verbose"}),tr("无效的日志级别","Invalid log level"));
+    ensure((!p.autoTrialLimit||p.autoTrialLimit>=8)&&p.eventLimit>=0,
+           tr("自动试排上限请填 0 或至少 8，事件上限须非负","Use 0 or at least 8 trials and a non-negative event limit"));
     ensure(p.idleMinutes>=0&&p.historyLimit>=0,tr("数量和分钟数不能为负数","Counts and minutes cannot be negative"));
     ensure(p.historyDir.find_first_of("\r\n\0",0,3)==string::npos,tr("无效的历史目录","Invalid history directory"));
 }
@@ -41,6 +43,8 @@ Preferences readPreferences(){
         p.locale=str(data.at("locale"));
         p.historyDir=data.value("history_dir",p.historyDir);
         if(data.contains("history_limit"))p.historyLimit=nonnegativeNumber(data.at("history_limit").dump());
+        if(data.contains("auto_trial_limit"))p.autoTrialLimit=nonnegativeNumber(data.at("auto_trial_limit").dump());
+        if(data.contains("event_limit"))p.eventLimit=nonnegativeNumber(data.at("event_limit").dump());
         if(data.contains("idle_minutes"))p.idleMinutes=nonnegativeNumber(data.at("idle_minutes").dump());
         p.openBrowser=data.value("open_browser",p.openBrowser);
         p.notifications=data.value("notifications",p.notifications);
@@ -70,6 +74,7 @@ void savePreferences(const Preferences& p){
     validatePrefs(p);
     saveJson(file(),J{{"schema","factorycc.terminal.v1"},{"udp",p.udp},{"http",p.http},{"archive",p.archive},{"animation",p.animation},{"locale",p.locale},
         {"history_dir",p.historyDir},{"history_limit",p.historyLimit},{"open_browser",p.openBrowser},
+        {"auto_trial_limit",p.autoTrialLimit},{"event_limit",p.eventLimit},
         {"notifications",p.notifications},{"idle_minutes",p.idleMinutes},{"log_level",p.logLevel},{"theme",p.theme},
         {"auto_updates",p.autoUpdates},{"pixel_window",p.pixelWindow}});
 }

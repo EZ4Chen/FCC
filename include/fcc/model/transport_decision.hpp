@@ -52,8 +52,11 @@ struct Decision {
             check(n.device==-1||valid(n.device));
             check(n.inventory==-1||(valid(n.inventory)&&t.resources[n.inventory].function==Function::Inventory));
         }
-        std::set<std::tuple<int,bool,int>> sockets;
-        auto bind=[&](int node,int port,bool out){
+        // A socket can face one physical belt. Two channels on that
+        // belt must name the same resource and distinct physical sides.
+        struct Socket {int resource;Lane lane;bool paired=false;};
+        std::map<std::tuple<int,bool,int>,Socket> sockets;
+        auto bind=[&](int node,int port,bool out,const Channel& channel){
             auto& n=t.nodes.at(node);
             int id=n.device;
             if(n.machine>=0&&t.contract.materials.at(n.material).fluid){check(port>=-1);return;}
@@ -67,7 +70,14 @@ struct Decision {
             }
             if(v.function==Function::Selector){check(port==0||port==1);return;}
             if(v.function!=Function::Distributor){check(port==-1);return;}
-            check(port>=0&&port<(out?v.outputs:v.inputs)&&sockets.emplace(id,out,port).second);
+            check(port>=0&&port<(out?v.outputs:v.inputs));
+            auto [it,fresh]=sockets.try_emplace({id,out,port},Socket{channel.resource,channel.lane});
+            if(!fresh){
+                auto& first=it->second;
+                check(!first.paired&&first.resource>=0&&first.resource==channel.resource&&
+                      first.lane!=Lane::Unbound&&channel.lane!=Lane::Unbound&&first.lane!=channel.lane);
+                first.paired=true;
+            }
         };
         std::map<std::pair<int,Lane>,int> sides;
         std::vector<size_t> counts(t.nodes.size());
@@ -78,8 +88,8 @@ struct Decision {
             check(unsigned(c.medium)<=unsigned(Medium::Pipe)&&unsigned(c.lane)<=unsigned(Lane::B));
             t.endpoints(a.from,a.to,c);
             check(t.nodes[a.from].exits.at(counts[a.from]++)==i);
-            bind(a.from,c.outlet,true);
-            bind(a.to,c.inlet,false);
+            bind(a.from,c.outlet,true,c);
+            bind(a.to,c.inlet,false,c);
             if(c.resource==-1){check(c.lane==Lane::Unbound);continue;}
             check(valid(c.resource));
             auto kind=t.resources[c.resource].function;

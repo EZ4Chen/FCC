@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Board { uint data[]; };
+layout(push_constant) uniform Params { int n,w,range,offsetWords; };
+bool clearCell(int p){
+    return p>=0 && p<n && (data[p>>5] & (1u<<(p&31)))==0;
+}
+void main(){
+    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128;
+    if(i>=uint(n)*4u*uint((range+30)/32))return;
+    int p=int(i)%n,h=(int(i)/n)%4;
+    int step=h==0?-w:h==1?1:h==2?w:-1;
+    int first=2+32*(int(i)/n/4);
+    uint mask=0;
+    int u=p+step*first;
+    bool open=clearCell(u);
+    for(int k=0;k<32 && first+k<=range;k++){
+        u+=step;
+        bool after=clearCell(u);
+        if(open && after)mask|=1u<<k;
+        open=after;
+    }
+    data[offsetWords+i]=mask;
+}

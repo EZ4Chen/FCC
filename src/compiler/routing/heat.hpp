@@ -1,5 +1,6 @@
 #pragma once
-#include "placement/place.hpp"
+#include "routing/thermal_balance.hpp"
+#include "reuse.hpp"
 
 namespace physical::heating {
 
@@ -15,13 +16,13 @@ struct Load {
         for(int x=max(0,lo.x);x<=min(s.width-1,hi.x);++x)f(Point{x,y});
     }
 };
-inline vector<Load> loads(const Problem& p,const FactoryState& s){
+inline vector<Load> loads(const Problem& p,const FactoryState& s,int radius){
     const auto& h=*p.heat;
     vector<Load> out;
-    Point margin{h.radius,h.radius},unit{1,1};
+    Point margin{radius,radius},unit{1,1};
     auto warm=[&](const string& name,int entity,Point a,Point z){
         auto it=h.loads.find(name);
-        if(it!=h.loads.end())out.push_back({a-margin,z+margin,it->second,30.,entity,false});
+        if(it!=h.loads.end())out.push_back({a-margin,z+margin,it->second,h.freezing,entity,false});
     };
     for(int i=0;i<int(s.machines.size());++i){
         auto& m=p.module(i);
@@ -42,21 +43,18 @@ inline vector<Load> loads(const Problem& p,const FactoryState& s){
     return out;
 }
 
-// Grow from accessible edges. Each new run becomes a zero-distance
-// source. Use another edge only if the existing pipes cannot reach a load.
-inline void route(const Problem& p,FactoryState& s,Board& b,bool planning=false){
-    if(!p.heat)return;
-    auto demand=loads(p,s);
+inline void grow(const Problem& p,FactoryState& s,Board& b,const string& pipeName,int reach,bool planning,bool branch){
+    auto demand=loads(p,s,reach);
     if(planning){
         // A dedicated terminal's tap cannot move once its arm is placed.
         // Shared supplies and returns still need room for a through route.
-        Point radius{p.heat->radius,p.heat->radius};
+        Point radius{reach,reach};
         for(auto& t:s.tracks)for(auto& tap:t.taps)if(tap.machine>=0&&abs(tap.amount+p.boundary.at(t.key))<=eps)
-            demand.push_back({tap.p-radius,tap.p+radius,0,30.,tap.machine+1,false});
+            demand.push_back({tap.p-radius,tap.p+radius,0,p.heat->freezing,tap.machine+1,false});
     }
     vector<int> cost(b.n,INT_MAX),previous(b.n,-1);
     vector<bool> pipe(b.n);
-    for(auto& a:s.assets)if(a.name==p.hw.heatPipe)pipe[b.index(a.p)]=true;
+    for(auto& a:s.assets)if(a.name==pipeName)pipe[b.index(a.p)]=true;
     deque<int> queue;
     auto push=[&](int i,int parent,int distance){
         if((pipe[i]||!b.wall[i])&&cost[i]>distance){
@@ -65,7 +63,7 @@ inline void route(const Problem& p,FactoryState& s,Board& b,bool planning=false)
     };
     for(int d=0;d<4;d++)if(p.repeatAxis!=d%2)
         for(int i=0;i<s.lanes(d);i++){
-            int u=b.index(s.edge(d,i));push(u,-1,pipe[u]?0:b.n);
+            int u=b.index(s.edge(d,i));push(u,-1,pipe[u]?0:branch?1:b.n);
         }
     auto expand=[&](){
         while(!queue.empty()){
@@ -79,8 +77,12 @@ inline void route(const Problem& p,FactoryState& s,Board& b,bool planning=false)
         int ways=0;
         demand[i].each(s,[&](Point q){ways+=cost[b.index(q)]!=INT_MAX;});
         if(!ways){
-            auto n=demand[i].entity-1;
-            throw Blocked("heat coverage",-1,n<int(s.machines.size())?p.module(n).name:s.assets.at(n-s.machines.size()).name);
+            int n=demand[i].entity-1,first=int(s.machines.size());
+            Blocked blocked("heat coverage",-1,n<first?p.module(n).name:s.assets.at(n-first).name);
+            if(n<first)blocked.thermalMachine=n;
+            else for(auto& track:s.tracks)for(auto& tap:track.taps)
+                if(tap.arm==n-first&&tap.machine>=0)blocked.thermalMachine=tap.machine;
+            throw blocked;
         }
         order.emplace_back(ways,i);
     }
@@ -94,7 +96,7 @@ inline void route(const Problem& p,FactoryState& s,Board& b,bool planning=false)
         for(int at=best;at>=0&&cost[at]>0;at=previous[at]){
             if(!pipe[at]){
                 auto q=b.point(at);
-                b.claim(q,s.add(q,p.hw.heatPipe));pipe[at]=true;
+                b.claim(q,s.add(q,pipeName));pipe[at]=true;
             }
             cost[at]=0;queue.push_back(at);
         }
@@ -102,63 +104,111 @@ inline void route(const Problem& p,FactoryState& s,Board& b,bool planning=false)
     }
 }
 
-// Reconstruct components from installed tiles. Diagonal contact warms a
-// machine, but only cardinal neighbours conduct between heat pipes.
-inline J review(const Problem& p,const FactoryState& s,set<int>* used=nullptr){
+// Rebuild from actual asset IDs. A diagonal neighbour may warm an
+// entity, but only cardinal neighbours can transmit power between pipes.
+inline J review(const Problem& p,const FactoryState& s,set<int>* used=nullptr,ThermalWork* stats=nullptr){
     if(!p.heat)return nullptr;
     const auto& h=*p.heat;
     map<Point,int> ids;
     int first=int(s.machines.size())+1;
-    for(int i=0;i<int(s.assets.size());++i)if(auto& a=s.assets[i];a.name==p.hw.heatPipe){
+    string pipe;
+    for(int i=0;i<int(s.assets.size());++i)if(auto& a=s.assets[i];p.hw.thermal.contains(a.name)){
         require(ids.emplace(a.p,i).second&&(!used||used->insert(i).second),"duplicate heat pipe");
+        require(pipe.empty()||pipe==a.name,"mixed thermal profiles");
+        pipe=a.name;
     }
-    struct Supply {
-        Point inlet;
-        int edge=0;
-        double watts=0,minimum=0;
-        int served=0;
-    };
-    vector<Supply> supplies;
-    map<Point,pair<int,int>> network;
-    for(auto& [at,id]:ids)if(!network.contains(at)){
-        int d=0;
-        while(d<4&&(p.repeatAxis==d%2||edgeDistance(at,d,s.width,s.height)))++d;
-        if(d==4)continue;
-        int index=int(supplies.size());
-        supplies.push_back({at,d});
-        network[at]={index,0};
-        deque<Point> queue{at};
-        while(!queue.empty()){
-            Point u=queue.front();queue.pop_front();
-            for(auto dir:delta){
-                Point v=u+dir;
-                if(ids.contains(v)&&network.emplace(v,pair{index,network.at(u).second+1}).second)queue.push_back(v);
+    if(pipe.empty()){
+        if(!loads(p,s,0).empty())throw Blocked("heat coverage");
+        return {{"process_watts",0.},{"heating_watts",0.},{"planned_heating_watts",h.heating},
+                {"watts",0.},{"pipes",0},{"inlets",J::array()}};
+    }
+    const auto& spec=p.hw.thermal.at(pipe);
+    Network net{{},{},spec};
+    for(auto& [at,id]:ids){
+        int edge=-1;
+        for(int d=0;d<4;++d)if(p.repeatAxis!=d%2&&!edgeDistance(at,d,s.width,s.height)){edge=d;break;}
+        net.nodes.push_back({at,first+id,edge});
+        id=int(net.nodes.size())-1;
+    }
+    for(auto& u:net.nodes)for(auto dir:delta)
+        if(auto it=ids.find(u.at+dir);it!=ids.end())u.links.push_back(it->second);
+    auto demand=loads(p,s,spec.radius);
+    ThermalTrace trace;
+    auto estimate=[&](bool multiple)->J{
+        net.connect(multiple);
+        double heating=0,process=0;
+        for(auto& load:demand){
+            int best=-1;
+            load.each(s,[&](Point q){
+                if(auto it=ids.find(q);it!=ids.end()){
+                    int id=it->second;
+                    auto rank=[&](int i){return pair{net.nodes[i].depth,net.nodes[i].load};};
+                    if(best<0||rank(id)<rank(best))best=id;
+                }
+            });
+            if(best<0)throw Blocked("heat coverage");
+            auto& u=net.nodes[best];
+            double minimum=load.minimum;
+            if(load.process){
+                auto& m=p.module(load.entity-1);
+                minimum+=max(spec.gradient,m.heatGradient)+load.watts*4/(60*min(spec.specific,m.heatSpecific));
             }
+            u.load+=load.watts;++u.served;
+            u.minimum=max(u.minimum,minimum);
+            (load.process?process:heating)+=load.watts;
         }
+        if(abs(process-h.process)>1.e-5*max(1.,h.process))throw Blocked("heat balance");
+        auto result=net.solve(fcc::reuseEnabled()?&trace:nullptr,multiple,stats);
+        return {{"process_watts",process},{"heating_watts",heating},{"planned_heating_watts",h.heating},
+                {"watts",heating+process},{"pipes",ids.size()},{"inlets",move(result.inlets)},
+                {"model","steady_estimate"},{"converged",result.converged},
+                {"balance_error_watts",result.residual},{"peak_watts",result.peak}};
+    };
+    J single;
+    try{single=estimate(false);}
+    catch(const Blocked& e){
+        if(e.conflict!=Conflict::Capacity)throw;
+        return estimate(true);
     }
-    if(ids.empty()||network.size()!=ids.size())throw Blocked("heat connection");
-    double heating=0,process=0;
-    for(auto& load:loads(p,s)){
-        int closest=INT_MAX,group=-1;
-        load.each(s,[&](Point q){
-            if(auto it=network.find(q);it!=network.end()&&it->second.second<closest){
-                group=it->second.first;closest=it->second.second;
+    if(single.at("converged")==true)return single;
+    try{
+        auto shared=estimate(true);
+        if(shared.at("balance_error_watts")<single.at("balance_error_watts"))return shared;
+    }catch(const Blocked& e){
+        if(e.conflict!=Conflict::Capacity)throw;
+    }
+    return single;
+}
+
+// The reservation and the finished plan use the same physical tile size.
+// Compare whole installed bills. The original connected-first route and
+// the nearest-boundary proposal both compete, with no fixed inlet count.
+inline void route(const Problem& p,FactoryState& s,Board& b,bool planning=false){
+    if(!p.heat)return;
+    optional<FactoryState> selected;
+    optional<Board> occupied;
+    optional<Score> best;
+    bool resolved=false;
+    optional<Blocked> error;
+    for(auto& [name,spec]:p.hw.thermal)for(bool branch:{false,true}){
+        auto candidate=s;
+        auto space=b;
+        for(auto& a:candidate.assets)if(p.hw.thermal.contains(a.name))a.name=name;
+        try{
+            grow(p,candidate,space,name,spec.radius,planning,branch);
+            bool ok=planning||review(p,candidate).value("converged",true);
+            // Before belt routing, marker paths are still empty and no
+            // finished body bounds exist. Compare the reserved bill only.
+            auto cost=planning?score(p,candidate,0):score(p,candidate);
+            if(!best||(ok&&!resolved)||(ok==resolved&&cost<*best)){
+                selected=move(candidate);occupied=move(space);best=move(cost);resolved=ok;
             }
-        });
-        if(group<0)throw Blocked("heat coverage");
-        auto& supply=supplies[group];
-        supply.watts+=load.watts;++supply.served;
-        supply.minimum=max(supply.minimum,load.minimum+(closest+int(load.process))*h.gradient);
-        (load.process?process:heating)+=load.watts;
+        }catch(const Blocked& e){error=e;}
     }
-    if(abs(process-h.process)>1.e-5*max(1.,h.process))throw Blocked("heat balance");
-    J inlets=J::array();
-    for(auto& source:supplies){
-        if(!source.served||source.watts>h.capacity+eps||source.minimum>=h.maximum)throw Blocked(Conflict::Capacity,"heat capacity");
-        inlets.push_back({{"entity_id",first+ids.at(source.inlet)},{"edge",edgeName[source.edge]},
-                          {"watts",source.watts},{"minimum_temperature",source.minimum},{"served",source.served}});
+    if(!selected){
+        if(error)throw *error;
+        throw Blocked("heat connection");
     }
-    return {{"process_watts",process},{"heating_watts",heating},{"planned_heating_watts",h.heating},
-            {"watts",heating+process},{"pipes",ids.size()},{"inlets",move(inlets)}};
+    s=move(*selected);b=move(*occupied);
 }
 }

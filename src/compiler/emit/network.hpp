@@ -39,7 +39,8 @@ inline void reviewNetwork(const Problem& p,const FactoryState& s,const Board& bo
         }
         for(int id:c.tracks)for(auto& t:s.tracks.at(id).taps){
             int tile=at(t.p);
-            require(rank.contains(tile)&&!pass.devices.contains(tile)&&!pass.lanes.contains(tile),
+            require(rank.contains(tile)&&!pass.devices.contains(tile)&&
+                    pass.lanes.contains(tile)==(net.nodes.at(id).items.size()>1),
                     "misplaced network contact");
             taps[tile]+=t.amount;
         }

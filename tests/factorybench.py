@@ -11,6 +11,7 @@ import sys
 import zipfile
 
 from backend import backend, check, ROOT
+from schedule_risk import predict
 
 FIXTURES = ROOT / 'tests' / 'bench'
 EXE = '.exe' if os.name == 'nt' else ''
@@ -83,6 +84,9 @@ def static_check(args, name, view, code, signature):
     check(request['blueprint'] == code and identity['design_id'] == signature and
           identity['blueprint_digest'] == sha256(code.encode()).hexdigest(), 'Replayed blueprint changed')
     (folder / 'request.json').write_bytes(raw)
+    # Freeze S5 before the first FB observation. No selection or scoring feedback.
+    prediction = predict(json.loads(view['document']), request)
+    save(folder / 'prediction.json', prediction)
     done = subprocess.run([args.fb / ('FactoryBench' + EXE), 'verify', folder], stdout=subprocess.PIPE, timeout=180)
     report = read(folder / 'report.json')
     check(report['schema'] == 'factorybench.report.v1' and
@@ -95,7 +99,7 @@ def static_check(args, name, view, code, signature):
               report['environment']['map_seed'] == request['environment']['map_seed'] == args.map_seed
               and all(report['environment']['mods'].get(k) == v for k, v in request['environment']['mods'].items()),
               'Static evidence or environment mismatch')
-    return report, request
+    return report, request, prediction
 
 
 def outcome(report):
@@ -147,11 +151,12 @@ def exercise(args, server, name, case, snapshot):
     settings = plan['settings']
     settings.update(fixed_machines=True, input_layout=case.get('input_layout', 'distributed'), limit=12,
                     signals=case.get('signals', 'auto'), regulation='off', delivery='belt')
-    # Preserve the 40-trial bounded historical circuit comparison. All other
-    # cases have one fixed 32-trial budget, regardless of the FB verdict.
-    opt = settings['optimization'] = dict(mode='manual', workers=2, islands=1, rounds=0, samples=2,
-                                         auto_workers=False, auto_limit=False, feedback=True, shape='auto',
-                                         intensity='standard', seed=42, guide='off', passes=case.get('passes', 32))
+    # Preserve each original search budget regardless of the FB verdict.
+    opt = dict(mode='manual', workers=2, islands=1, rounds=0, samples=2,
+               auto_workers=False, auto_limit=False, feedback=True, shape='auto',
+               intensity='standard', seed=42, guide='off', passes=case.get('passes', 32))
+    if not case.get('default_budget'):
+        settings['optimization'] = opt
     if 'max_area' in case:
         opt['max_area'] = case['max_area']
     job = server.job('compile', snapshot_id=plan['snapshot_id'], settings=settings)
@@ -161,16 +166,25 @@ def exercise(args, server, name, case, snapshot):
     view = server.call('view', result_id=key)
     code = server.call('blueprint', result_id=key)['code']
     profile = view['profile']
-    check(profile['attempts'] <= opt['passes'] and summary['targets'] == case['targets'],
+    check(profile['attempts'] <= case.get('default_budget', opt['passes']) and summary['targets'] == case['targets'],
           f'{name}: changed search budget or production targets')
-    static, request = static_check(args, name, view, code, summary['sig'])
+    static, request, prediction = static_check(args, name, view, code, summary['sig'])
     # Keep all replays in the private run directory, out of source control.
     (args.work / name / 'design.json').write_text(view['document'], encoding='utf-8')
     row = dict(stage='static', settings=settings, sig=summary['sig'], blueprint_digest=static['identity']['blueprint_digest'],
                area=summary['body_area'], entities=summary['entities'], branches=summary['branches'],
                direct=summary.get('direct_transfers', {}).get('count', 0),
                search={k: profile[k] for k in ('attempts', 'valid', 'unique_layouts', 'routes', 'total_ms')},
-               independent=outcome(static), checks_passed=static['passed'])
+               independent=outcome(static), checks_passed=static['passed'],
+               scheduling={k: v for k, v in prediction.items() if k in ('status', 'outlets', 'reason')})
+    if case.get('input_layout') == 'mixed':
+        paired = [p for p in request['boundary']['ports'] if 'lane' in p]
+        check(paired and all(n == 2 for n in Counter(p['entity'] for p in paired).values()),
+              'Missing paired boundary in mixed regression')
+        row['service_analysis'] = summary['service_analysis']
+        check(all(any(j['entity'] == p['entity'] and j['material'] == p['material'] and
+                      j['kind'] == p['lane'] + '_lane' for j in request['service']['junctions']) for p in paired),
+              'Boundary lane lacks matching service')
     measured = {'verdict': 'not_run'}
     if name in args.run:
         # Verify ONE existing result. Never let the dynamic verdict select or compile a different design.
@@ -188,6 +202,9 @@ def exercise(args, server, name, case, snapshot):
             if recorded['verdict'] == 'passed':
                 check(len(recorded.get('windows', [])) == 3 and recorded['static']['fixed'] == 1 and
                       recorded['environment']['map_seed'] == args.map_seed, 'Incomplete runtime evidence')
+                if case.get('input_layout') == 'mixed':
+                    check(all(f"{p['entity']}/{p['lane']}" in w['inlets']
+                              for w in recorded['windows'] for p in paired), 'Missing lane measurements')
         else:
             measured = dict(verdict='error', reason=run.get('error', 'Missing run evidence'))
         row['stage'] = mode
@@ -199,17 +216,18 @@ def exercise(args, server, name, case, snapshot):
 
 def main():
     cases = read(FIXTURES / 'cases.json')
+    optional = read(FIXTURES / 'mixed.json')
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('app', 'game', 'fb', 'fp', 'work'):
         parser.add_argument('--' + name, required=True, type=lambda value: Path(value).resolve())
     parser.add_argument('--mod', type=Path, help='matching FCC Mod zip (default: build tree)')
     parser.add_argument('--map-seed', type=int, default=1, help='seed for both captures and all FB measurements')
-    parser.add_argument('--case', action='append', choices=cases, help='select one case, repeatable')
-    parser.add_argument('--run', action='append', choices=cases, default=[], help='also run the real measurement for this case')
+    parser.add_argument('--case', action='append', choices=cases.keys() | optional.keys(), help='select one case, repeatable')
+    parser.add_argument('--run', action='append', choices=cases.keys() | optional.keys(), default=[], help='also run the real measurement for this case')
     args = parser.parse_args()
     check(0 <= args.map_seed < 2**32, 'Invalid Factorio map seed')
     if args.case:
-        cases = {name: cases[name] for name in args.case}
+        cases = {name: (cases | optional)[name] for name in args.case}
     check(set(args.run) <= cases.keys(), '--run must be in the selected cases')
     if not args.mod:
         bundle = args.app.parents[2] / 'mod'

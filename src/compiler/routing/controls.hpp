@@ -51,6 +51,7 @@ inline map<int,MachineControl> machineControls(const Problem& p,const FactorySta
         }
     }
     shared.insert(p.deliveryLimits.begin(),p.deliveryLimits.end());
+    shared.insert(s.pacedConsumers.begin(),s.pacedConsumers.end());
     for(int id:shared){
         auto& m=p.module(id);
         auto& machine=s.machines[id];

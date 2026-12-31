@@ -12,6 +12,7 @@
 #include <cmath>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -66,7 +67,7 @@ struct SiteDomain {
 struct Alternative {
     int first;
     string mode;
-    enum Kind { Transfer, Faces, Sockets, Inlets, Offset } kind=Transfer;
+    enum Kind { Transfer, Faces, Sockets, Inlets, Offset, ReleaseLanes } kind=Transfer;
     vector<int> slots;
     map<string,int> inlets;
     optional<DirectOffset> contact;
@@ -79,10 +80,27 @@ struct Blocked : runtime_error {
     vector<int> stations;
     int first=-1, count=0;
     int release=-1; // receiver, or the first receiver on a whole failed row
+    int thermalMachine=-1; // owner of a heat load isolated by this particular placement
     int directSource=-1; // known only for a particular conflicting hand
+    bool terminalMatching=false; // no matching for this particular continuous face
+    vector<int> terminalBundles;
+    int fieldReceiver=-1;
     vector<Alternative> alternatives;
     vector<int> boundaries;
     SiteChoices sites;
+    // Stable machine ids only. Track and bank ids die on a remap.
+    // This slice orders sibling proposals, it is never an infeasibility cut.
+    set<int> owners;
+    SiteChoices dependencies(const SiteChoices& domain)const{
+        SiteChoices result;
+        for(auto& [axis,last]:domain){
+            auto& [kind,id,slot]=axis;
+            if(owners.contains(id)||(id>=0&&(id==first||id==release||id==directSource||id==fieldReceiver||
+               id==thermalMachine))||(!net.empty()&&kind.ends_with(":"+net)))
+                result.emplace(axis,last);
+        }
+        return result;
+    }
     double requiredRate=0,availableRate=0;
     // A reader on the transport path and a placeable circuit device
     // depend on different decisions, even if both report the same tile.
@@ -206,10 +224,12 @@ struct Hardware {
     vector<Pole> poles;
     map<string,int> splitters;
     map<string,int> grades,prices;
-    string marker,constant,arithmetic,decider,pump,heatPipe,attractor,provider,requester,hub,robot;
-    double lightningRange=0,arithmeticWire=0,constantWire=0;
-    double heatCapacity=0,heatMaximum=0,heatGradient=0;
-    int heatingRadius=0;
+    string marker,constant,arithmetic,decider,pump,provider,requester,hub,robot;
+    double arithmeticWire=0,constantWire=0;
+    struct Attractor {int size;double radius;};
+    struct Thermal {double capacity,maximum,gradient,specific;int radius;};
+    map<string,Attractor> attractors;
+    map<string,Thermal> thermal;
     map<string,double> controlWatts;
     string pipe,buried,chest;
     int chestSide=1,chestSlots=0;
@@ -241,13 +261,14 @@ struct Hardware {
     map<string,int> beaconSides;
     int side(const string& name)const{
         if(auto it=beaconSides.find(name);it!=beaconSides.end())return it->second;
+        if(auto it=attractors.find(name);it!=attractors.end())return it->second.size;
         if(name==hub)return hubSize;
         if(name==chest)return chestSide;
         if(auto post=pole(name))return post->size;
         return name==tank.name?tank.size:1;
     }
     bool poweredPort(const string& name)const{
-        return arm(name)!=nullptr||beaconSides.contains(name)||name==pump||name==decider||name==hub;
+        return arm(name)!=nullptr||beaconSides.contains(name)||name==pump||name==decider||name==hub||attractors.contains(name);
     }
     int pipeReach=0;
     optional<PipelineBox> pipeBox,buriedBox,tankBox;
@@ -430,10 +451,13 @@ struct Hardware {
                 provider=name;providerSlots=v.at("slots");
                 require(providerSlots>0,"empty provider chest");
             }else if(kind=="lightning-attractor"){
-                attractor=name;lightningRange=v.at("radius");
+                int side=v.at("size").at(0);
+                require(fcc::geometry::fits(side,side)&&v.at("size")==J{side,side},"invalid lightning footprint");
+                attractors.emplace(name,Attractor{side,v.at("radius")});
+                continue;
             }else if(kind=="heat-pipe"){
-                heatPipe=name;heatCapacity=v.at("capacity");heatMaximum=v.at("maximum");
-                heatGradient=v.at("gradient");heatingRadius=v.value("radius",0);
+                thermal.emplace(name,Thermal{v.at("capacity"),v.at("maximum"),v.at("gradient"),
+                    v.at("specific_heat"),int(floor(v.value("radius",0.)))});
             }else{
                 auto wire=v.value("wire",0.);
                 if(kind=="constant-combinator"){

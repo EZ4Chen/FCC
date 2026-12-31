@@ -312,7 +312,8 @@ void junctionPlant(const J& hardware){
             }
         }
         test::Physical fixture(ir);
-        if(divided){
+        bool extended=keys.size()==2&&sites.size()>4;
+        if(divided&&!extended){
             auto search=fixture.search();
             portCoverage(label,search.at("profile"));
             ensure(search.at("attempts")<=ir.at("optimization").at("passes"),"extra junction budget");
@@ -326,7 +327,7 @@ void junctionPlant(const J& hardware){
                 }
             }
         }
-        if(divided&&!tiers&&junctions.size()==2){
+        if(divided&&!tiers&&junctions.size()==2&&!extended){
             // Separate D2 exercise. Use the real successful batch path,
             // not a manually copied prefix or extra trials on the witness.
             auto multi=ir;
@@ -381,11 +382,50 @@ void junctionPlant(const J& hardware){
         }
         ensure(ranges::find(tracks,-1)==tracks.end(),"unbound junction station");
         bool mixed=keys.size()==2;
+        if(keys.size()==3){
+            // One material changes partners. Only a real selector can
+            // release the first peer, even when its nominal balance is zero.
+            auto state=d.stations(m);
+            auto t=TransportSearch::open(p,state,keys);
+            t.explicitKeys=keys;
+            auto& belt=hw.belts.at(1);
+            auto channel=[&](int from,int to){
+                return t.belt(t.station.at(tracks[from]),0,t.station.at(tracks[to]),0);
+            };
+            int a=channel(0,3),b=channel(1,4),c=channel(2,5);
+            t.share(a,b,{{16,18},1,0,belt.name},{{22,18},1,1,belt.splitter,1,"other"});
+            auto suffix=t.edges("mid");
+            auto onward=ranges::find_if(suffix,[&](int e){
+                return t.graph.arcs.at(e).to==t.station.at(tracks[3]);
+            });
+            ensure(onward!=suffix.end(),"cannot reopen a separated channel");
+            t.share(*onward,c,{{31,18},1,0,belt.name},{{38,18},1,1,belt.splitter,1,"third"});
+            d.network=t.project();
+            auto typed=BeltNetwork(p,state,d.network);
+            ensure(typed.nodes.at(~0).items.contains("other")&&typed.nodes.at(~2).items.contains("third"),
+                   "lost a lane partner");
+            auto bad=d.network;
+            bad.devices[1].filter="third";
+            bool rejected=false;
+            try{BeltNetwork invalid(p,state,bad);}catch(const Blocked&){rejected=true;}
+            ensure(rejected,"unreachable filter accepted");
+            mt19937 random(0);
+            d.plan(m,random,0);
+            d.orient(m,[&](int id,set<int>& flipped,int local){
+                if(reverse.contains(id)&&reverse.at(id))flipped.insert(local);
+                else flipped.erase(local);
+            });
+            auto built=fixture.replay(d.decisions());
+            ensure(built.metrics.at("verified"),"partner exchange failed verification");
+            cout<<label<<" verified\n";
+            return;
+        }
         for(int x:junctions){
             bool join=mixed&&d.network.devices.empty();
             auto& belt=hw.belts.at(parallel?2:1);
             d.network.devices.push_back({{x,18},1,join?0:1,join?belt.name:belt.splitter,
-                                         mixed&&!join?1:-1,mixed&&!join?"other":""});
+                                         mixed&&!join&&d.network.devices.size()==1?1:-1,
+                                         mixed&&!join&&d.network.devices.size()==1?"other":""});
         }
         auto node=[&](int i){return i<0?i:tracks.at(i);};
         using Edge=array<int,4>;
@@ -399,6 +439,49 @@ void junctionPlant(const J& hardware){
             }
         }
         mt19937 rng(0);
+        if(extended){
+            auto state=d.stations(m);
+            auto original=d.network;
+            JointChoices::Trial trial;
+            PortSketch::extend(p,state,d.network,trial,{});
+            ensure(original==d.network&&!trial.opened.empty(),"lost short share or missing extended candidate");
+            trial={};trial.path={1};
+            PortSketch::extend(p,state,d.network,trial,{});
+            ensure(original!=d.network,"no shared section edit");
+            auto witness=BeltNetwork(p,state,d.network);
+            bool fork=junctions.size()>2;
+            int at=fork?~1:tracks[2];
+            auto& junction=witness.nodes.at(at);
+            ensure(junction.items.size()==2&&junction.outputs()==1+int(fork),"lanes missing on shared node");
+            auto& input=witness.streams.at(junction.in[0]);
+            auto& output=witness.streams.at(junction.out[0]);
+            ensure(input.at("mid").rate==2&&output.at("mid").rate==1&&
+                   input.at("other").rate==1+int(fork)&&output.at("other").rate==1,
+                   "pickup or fork destroyed a channel");
+            state.network=make_shared<BeltNetwork>(witness);
+            auto captured=TransportSearch::capture(p,state,keys);
+            ensure(captured->project()==d.network&&captured->coupled({"mid"})==keys,
+                   "shared channels changed on recapture");
+            d.plan(m,rng,0);
+            d.orient(m,[&](int id,set<int>& flipped,int local){
+                if(auto it=reverse.find(id);it!=reverse.end()){
+                    if(it->second)flipped.insert(local);
+                    else flipped.erase(local);
+                }
+            });
+            auto built=fixture.replay(d.decisions());
+            if(!fork){
+                bool filtered=false;
+                for(auto& path:built.layout.at("paths"))if(path.at("key")=="mid")
+                    for(auto& tap:path.at("taps"))if(tap[0]==3){
+                        auto& hand=built.layout.at("entities").at(tap[2].get<int>()-1);
+                        filtered=hand.value("use_filters",false)&&hand.at("filters")[0].at("name")=="mid";
+                    }
+                ensure(filtered,"unfiltered pickup on continuing shared belt");
+            }
+            cout<<label<<" extended and verified\n";
+            return;
+        }
         if(sites.size()==4&&keys.size()==1&&ranges::count(sites,1,&Station::rate)==2){
             auto offers=PortMove::offers(m,0);
             auto shared=ranges::find(offers,PortMove::Shared,&PortMove::mode);
@@ -604,7 +687,7 @@ void junctionPlant(const J& hardware){
             RouteFeedback feedback;
             d.prepare(m,trial,0);d.realize(p,trial,feedback);
             TransportDemand loads;
-            review(p,trial.s,trial.wires,&loads);
+            auto audit=review(p,trial.s,trial.wires,&loads);
             auto& join=d.network.devices.front();auto& separator=d.network.devices.back();
             for(int i:{0,1}){
                 auto& source=sites[i];auto& sink=sites[i+2];
@@ -629,7 +712,7 @@ void junctionPlant(const J& hardware){
                     for(auto& e:trial.s.installed->passages.at(c.key).segments)count(e.from,e.to);
                 }else for(size_t j=1;j<c.path.size();++j)count(c.path[j-1],c.path[j]);
             }
-            auto metrics=transportMetrics(p,trial.s);
+            auto metrics=transportMetrics(p,trial.s,audit.singleBeacons);
             ensure(metrics.at("steps")==steps&&metrics.at("turns")==turns&&metrics.at("underground_pairs")==tunnels,
                    "shared segment reported twice");
             auto installed=make_shared<InstalledNetwork>(*trial.s.installed);
@@ -706,6 +789,13 @@ void junctionPlant(const J& hardware){
         {{0,0,~0,0,10,2},{~0,0,~1,0,5,1},{~0,1,~1,1,5,1},{~1,0,1,0,10,2}});
     run("A6 shared lanes",{{11,13,1},{11,24,1,"other"},{42,13,-1},{42,24,-1,"other"}},{20,33},
         {{0,0,~0,0,1},{1,0,~0,1,1},{~0,0,~1,0,1},{~1,0,2,0,1},{~1,1,3,0,1}});
+    run("change lane partner",{{9,11,1},{9,26,1,"other"},{24,8,1,"third"},{46,11,-1},
+        {26,29,-1,"other"},{46,26,-1,"third"}},{},{});
+    run("shared withdrawal",{{10,13,2},{10,24,1,"other"},{26,18,-1},{44,13,-1},{44,24,-1,"other"}},
+        {18,35},{{0,0,~0,0,2},{1,0,~0,1,1},{~0,0,~1,0,1},{~1,0,2,0,2},{2,0,3,0,1},{~1,1,4,0,1}});
+    run("shared fork",{{9,12,2},{9,25,2,"other"},{42,6,-1},{42,24,-1},{42,13,-1,"other"},{42,31,-1,"other"}},
+        {16,24,33,37},{{0,0,~0,0,2},{1,0,~0,1,2},{~0,0,~1,0,2},{~1,0,~2,0,2},{~1,1,~3,0,2},
+        {~2,0,2,0,1},{~2,1,3,0,1},{~3,0,4,0,1},{~3,1,5,0,1}});
     run("local contact speed",{{10,18,5},{25,18,5},{43,18,-10}},{},
         {{0,0,1,0,5,1},{1,0,2,0,10,2}});
     run("metered merge",{{11,13,1},{11,24,1},{32,18,-1},{43,18,-1}},{21},

@@ -85,7 +85,11 @@ inline SupplyPlan::Regions takeoffs(const Circuit& c){
     return leaves;
 }
 inline bool equalTakeoffs(const Problem& p,const FactoryState& s,const Circuit& c){
-    return !c.branches.empty()&&!c.through&&withdrawalPlan(p,s,c).equalCuts(c.tracks,takeoffs(c));
+    if(c.branches.empty()||c.through||!withdrawalPlan(p,s,c).equalCuts(c.tracks,takeoffs(c)))return false;
+    if(c.itinerary.empty())return true;
+    for(auto& peer:s.circuits)if(peer.peerTrack==c.tracks.back())
+        return withdrawalPlan(p,s,peer).equalCuts(peer.tracks,takeoffs(peer));
+    return false;
 }
 inline Distribution allocation(const SupplyPlan& plan,const Circuit& c,const string& mode){
     return plan.control(c.tracks,takeoffs(c),mode);
@@ -176,6 +180,20 @@ struct BeltCut {
         return min(c.tier,p.hw.tier(c.key,lane));
     }
 };
+// Conditional envelope for an internal serial belt. Each station serves
+// its planned rate plus [0, spare]. At the cut, extra flow must be both
+// produced on the left and absorbed on the right. This does not bound
+// transients when a consumer stalls, so retain the independent peak design.
+struct ServiceCut {
+    double flow=0,extraSupply=0,extraDraw=0;
+    void pass(double signedRate,double peak){
+        flow+=signedRate;
+        double spare=max(0.,peak-abs(signedRate));
+        if(signedRate>0)extraSupply+=spare;
+        else extraDraw-=spare;
+    }
+    double upper()const{return max(0.,flow)+max(0.,min(extraSupply,extraDraw));}
+};
 // Lane identities survive turns and paired underground mouths. A pickup may
 // take either side. Past it neither lane can exceed its previous load or
 // the remaining combined flow. Only use this envelope on deposits followed
@@ -241,7 +259,7 @@ inline Balance solve_static(ProductionView v){
     auto boundary=p.boundary;
     // Relay stock is not external supply or delivery. Carry its producer
     // identities across the storage cut for the independent shipment audit.
-    map<string,deque<pair<int,double>>> stock;
+    map<pair<string,int>,deque<pair<int,double>>> stock;
     vector<map<string,double>> required(s.machines.size());
     vector<bool> seen(s.tracks.size());
     vector<map<string,double>> returns(s.machines.size());
@@ -298,7 +316,7 @@ inline Balance solve_static(ProductionView v){
             result.shipments.insert(result.shipments.end(),witness.begin(),witness.end());
             continue;
         }
-        double cap=p.hw.capacity(c.key,c.tier,(c.input>0&&!sharedInlet(s,c))||c.opposedOutput||c.laneSupply);
+        double cap=p.hw.capacity(c.key,c.tier,(c.input>0&&!sharedInlet(s,c)&&s.tracks[c.tracks.front()].inletLane<0)||c.opposedOutput||c.laneSupply);
         LaneSupply lanes;
         if(c.fluid){
             // A connected pipe is a shared volume. The ordering used by the
@@ -320,14 +338,15 @@ inline Balance solve_static(ProductionView v){
         }
         double level=0;
         deque<pair<int,double>> sources;
-        auto apply=[&](int i,double rate,int group,bool buffered=false){
+        auto apply=[&](int i,double rate,int group,int box=-1){
+            bool buffered=box>=0;
             level+=rate;
             if(!c.fluid&&level>cap+eps)throw Blocked(Conflict::Capacity,"lane capacity",group,c.key);
             if(c.through&&level>c.input+eps)throw Blocked(Conflict::Capacity,"through belt capacity",group,c.key);
             if(level< -eps)throw Blocked("unsupplied consumer",group,c.key);
             if(!c.fluid)result.peak=max(result.peak,level/cap);
             if(buffered&&rate>0){
-                auto& stored=stock[c.key];
+                auto& stored=stock[{c.key,s.pool(box)}];
                 while(rate>1.e-10&&!stored.empty()){
                     auto& [from,remaining]=stored.front();
                     double q=min(rate,remaining);
@@ -342,7 +361,7 @@ inline Balance solve_static(ProductionView v){
             while(rate< -1e-10&&!sources.empty()){
                 auto& [from,remaining]=sources.front();
                 double q=min(-rate,remaining);
-                if(buffered)stock[c.key].emplace_back(from,q);
+                if(buffered)stock[{c.key,s.pool(box)}].emplace_back(from,q);
                 else result.shipments.push_back({c.key,from,i,q});
                 rate+=q;remaining-=q;
                 if(remaining<1e-10)sources.pop_front();
@@ -383,7 +402,7 @@ inline Balance solve_static(ProductionView v){
                 }
                 if(!c.fluid){
                     auto& arm=s.assets.at(tap.arm);
-                    double armRate=arm.movingRate(p.hw,t.key,t.tier,c.input>0&&t.mate<0&&tap.amount<0);
+                    double armRate=arm.movingRate(p.hw,t.key,t.tier,c.input>0&&t.mate<0&&t.bus<0&&tap.amount<0);
                     double needed=tap.machine>=0&&s.machines.at(tap.machine).hits>=0?peakRate(p,s,tap):abs(tap.amount);
                     if(needed>armRate+eps)throw Blocked(Conflict::Capacity,"inserter capacity",t.group,t.key);
                 }
@@ -393,7 +412,7 @@ inline Balance solve_static(ProductionView v){
                     if(!t.ordered&&tap.amount<0&&p.module(tap.machine).draw.contains(t.key))
                         returns.at(tap.machine).at(t.key)+=tap.amount;
                 }
-                apply(tap.machine,tap.amount,t.group,tap.buffer>=0);
+                apply(tap.machine,tap.amount,t.group,tap.buffer);
             }
         }
         apply(-1,-c.output,-1);
@@ -675,7 +694,7 @@ inline vector<int> interleave(const Problem& p,FactoryState& s,const string& key
     throw error;
 }
 inline int inletDirection(const Problem& p,const string& key,const Track& head){
-    if(!p.centralized&&p.repeatAxis<0&&!p.entries.contains(key)&&head.entry>=0&&head.mate<0)return head.entry;
+    if(!p.centralized&&p.repeatAxis<0&&!p.entries.contains(key)&&head.entry>=0&&head.mate<0&&head.bus<0)return head.entry;
     return p.entry(key).dir;
 }
 // Price contiguous groups of complete withdrawals on this floor. Opening
@@ -730,18 +749,62 @@ inline vector<int> pricedInlets(const Problem& p,const FactoryState& s,const str
 // The first pass allocates supply. Once the order and orientation of the
 // stops are known, project their real access points onto the requested edges.
 inline void boundaryTargets(const Problem& p,FactoryState& s,bool scheduled){
+    // Logical material circuits keep separate balances. Only the physical
+    // mouth and the maze request are shared, including their belt grade.
+    if(p.mixedInputs){
+        map<int,int> owners;
+        for(int i=0;i<int(s.circuits.size());++i){
+            auto& c=s.circuits[i];
+            c.inletOwner=c.peerTrack=-1;
+            c.itinerary.clear();
+            if(!c.input||c.fluid)continue;
+            int id=c.tracks.front();
+            auto& t=s.tracks[id];
+            if(t.inletLane<0)continue;
+            if((t.bus<0&&c.tracks.size()!=1)||c.network||c.output||p.entry(c.key).through||
+               ranges::any_of(c.tracks,[&](int k){return s.tracks[k].bus!=t.bus;}))
+                throw Blocked(Conflict::Interface,"inconsistent mixed inlet",-1,c.key);
+            auto it=owners.find(t.bus>=0?~t.bus:t.mate);
+            if(it==owners.end()){owners.emplace(t.bus>=0?~t.bus:id,i);continue;}
+            c.inletOwner=it->second;
+            auto& other=s.circuits[it->second];
+            if(p.entry(c.key).dir!=p.entry(other.key).dir)
+                throw Blocked(Conflict::Interface,"incompatible inlet edges",-1,c.key);
+            int grade=max({c.tier,other.tier,p.hw.tier(c.key,c.input),p.hw.tier(other.key,other.input)});
+            if(grade>p.maxTier)throw Blocked(Conflict::Capacity,"mixed lane capacity",-1,c.key);
+            c.tier=other.tier=grade;
+            if(t.bus<0)t.tier=s.tracks[t.mate].tier=grade;
+            else{
+                if(other.key==c.key||s.tracks[other.tracks.front()].inletLane==t.inletLane)
+                    throw Blocked(Conflict::Interface,"split mixed inlet",-1,c.key);
+                c.peerTrack=other.tracks.back();other.peerTrack=c.tracks.back();
+                size_t a=0,b=0;
+                while(a<c.tracks.size()||b<other.tracks.size()){
+                    bool take=b==other.tracks.size()||(a<c.tracks.size()&&
+                        s.tracks[c.tracks[a]].visitRank<s.tracks[other.tracks[b]].visitRank);
+                    int stop=take?c.tracks[a++]:other.tracks[b++];
+                    other.itinerary.push_back(stop);
+                    s.tracks[stop].tier=grade;
+                }
+                c.itinerary=other.itinerary;
+                if(scheduled)for(int k:c.itinerary)s.tracks[k].endpoints(true,k!=c.itinerary.back());
+            }
+            owners.erase(it);
+        }
+        if(!owners.empty())throw Blocked(Conflict::Interface,"unmatched boundary lane");
+    }
     for(bool input:{false,true}){
         array<vector<Circuit*>,4> edges;
         for(auto& c:s.circuits)if((input?c.input:c.output)>0){
             auto rule=p.entry(c.key);
             c.inward=input?inletDirection(p,c.key,s.tracks.at(c.tracks.front())):p.outDir(c.key);
             c.through=input&&rule.through;
-            edges[input?c.inward:(c.inward+2)%4].push_back(&c);
+            if(c.inletOwner<0&&!c.secondOutlet)edges[input?c.inward:(c.inward+2)%4].push_back(&c);
         }
         for(int d=0;d<4;++d)if(!edges[d].empty()){
             auto& side=edges[d];
             auto target=[&](Circuit* c){
-                auto& t=s.tracks[input?c->tracks.front():c->tracks.back()];
+                auto& t=s.tracks[input?c->physicalStops().front():c->tracks.back()];
                 Point q=!scheduled||c->fluid?t.taps.front().p:input?t.start():t.end();
                 return laneAt(q,d);
             };
@@ -787,6 +850,16 @@ inline void boundaryTargets(const Problem& p,FactoryState& s,bool scheduled){
                 side[i]->boundary=s.edge(d,last);
                 if(!input&&scheduled)side[i]->range={lo,end,pitch};
             }
+        }
+    }
+    for(auto& c:s.circuits){
+        if(c.inletOwner>=0)c.boundary=s.circuits.at(c.inletOwner).boundary;
+        if(c.secondOutlet){
+            auto& peer=s.circuits.at(c.outletPeer);
+            c.boundary=peer.boundary;
+            int tier=p.hw.tier(c.key,max(c.output,peer.output));
+            if(tier>p.hw.count())throw Blocked(Conflict::Capacity,"shared outlet lane capacity",-1,c.key);
+            c.tier=peer.tier=max({tier,c.tier,peer.tier});
         }
     }
 }
@@ -839,6 +912,99 @@ inline bool plainStations(const Problem& p,const FactoryState& s,const string& k
         return plainStation(t)&&(!exporting||t.mate<0);
     });
 }
+// Spatial proposals for a shared, directed trunk. A station boundary is
+// allowed to carry a nonzero remainder: the following leg must transport
+// it. No item is cloned and no new inlet is introduced at a region edge.
+struct TrunkWalk {
+    struct Stop {int id;Point enter,leave;SupplyStop flow;};
+    vector<Stop> stops;
+    map<int,double> planned;
+    double cap;
+
+    // Charge both a connection and its carried load in lane units. This is
+    // a priority only. An invalid proposal never rules out another order.
+    double score(const vector<int>& path)const{
+        double level=0,cost=0;
+        int prev=-1,last=-1;
+        for(int i=0;i<int(path.size());++i){
+            auto& u=stops[path[i]];
+            if(!u.flow.fits(level,cap,eps,i+1==int(path.size())))return INFINITY;
+            if(prev>=0)cost+=distance(stops[prev].leave,u.enter)*(1.+level/cap);
+            level+=u.flow.amount;
+            if(u.flow.source)last=i;
+            prev=path[i];
+        }
+        if(abs(level)>eps||!tailFits(int(path.size()),[&](int i)->const SupplyStop&{
+            return stops[path[i]].flow;
+        },[&](int i){return int(i>last);},planned,0.,cap,eps))return INFINITY;
+        return cost;
+    }
+    vector<int> propose(SupplyChoices& choices)const{
+        int n=int(stops.size());
+        vector<int> path(n);
+        iota(path.begin(),path.end(),0);
+        double best=score(path);
+        // Visit a nearby admissible consumer or producer, even if local
+        // stock is not zero. For equal distances leave a lighter cut.
+        auto walk=path;
+        double level=0;
+        for(int i=0;i<n;++i){
+            int pick=-1;
+            pair<double,double> nearest{INFINITY,INFINITY};
+            for(int j=i;j<n;++j){
+                auto& u=stops[walk[j]];
+                if(!u.flow.fits(level,cap,eps,i+1==n))continue;
+                double d=i?distance(stops[walk[i-1]].leave,u.enter):0;
+                pair value{d,level+u.flow.amount};
+                if(value<nearest){nearest=value;pick=j;}
+            }
+            if(pick<0)break;
+            swap(walk[i],walk[pick]);
+            level+=stops[walk[i]].flow.amount;
+            if(i+1==n){
+                double cost=score(walk);
+                if(cost<best){best=cost;path=move(walk);++choices.walks;}
+            }
+        }
+        // Equal net quantities preserve all other prefix levels. Check
+        // the two internal profiles and the last-source cut by requiring
+        // identical stop statistics. Only four incident links can change.
+        vector<double> load(n);
+        for(int i=0;i<n;++i)load[i]=(i?load[i-1]:0.)+stops[path[i]].flow.amount;
+        auto arc=[&](int i){
+            return i<0||i+1>=n?0.:distance(stops[path[i]].leave,stops[path[i+1]].enter)*(1.+load[i]/cap);
+        };
+        if(isfinite(best))for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
+            if(stops[path[i]].flow!=stops[path[j]].flow)continue;
+            auto around=[&]{return arc(i-1)+arc(i)+(j==i+1?0.:arc(j-1))+arc(j);};
+            double prior=around();
+            swap(path[i],path[j]);
+            if(around()+eps<prior)++choices.exchanges;
+            else swap(path[i],path[j]);
+        }
+        vector<int> result;
+        for(int i:path)result.push_back(stops[i].id);
+        return result;
+    }
+};
+
+// Use the same move on a new packing and on a measured incumbent. Explicit
+// junctions, quotas and paired endpoints retain their own precedence rules.
+inline vector<int> shorterTrunk(const Problem& p,const FactoryState& s,const string& key,
+                                const vector<int>& tracks,SupplyChoices& choices){
+    if(tracks.size()<=exactStops||p.boundary.at(key)!=0||!plainStations(p,s,key,tracks)||
+       ranges::any_of(tracks,[&](int id){return s.tracks[id].mate>=0;}))return {};
+    Withdrawals claims(p,s,tracks);
+    TrunkWalk walk{{},claims.planned,p.hw.lane(key)};
+    for(int id:tracks){
+        auto& t=s.tracks[id];
+        walk.stops.push_back({id,t.start(),t.end(),claims.station(id,t.rate()>0)});
+    }
+    auto next=walk.propose(choices);
+    if(next==tracks)return {};
+    return next;
+}
+
 inline bool variablePins(const Problem& p,const FactoryState& s,const string& key,const vector<int>& ids){
     InventoryUse use;
     return p.boundary.at(key)==0&&!p.retention.contains(key)&&
@@ -920,6 +1086,35 @@ inline SupplyGroups outletProposal(const FactoryState& s,const vector<int>& orde
     return membership(move(groups));
 }
 
+// A region suggests disjoint stations, never fractional ownership of a
+// pipe mouth, belt, arm or direct transfer. Recheck the realized loads:
+// rounding and direct contacts can invalidate nominally identical copies.
+inline SupplyGroups cycleStations(const Problem& p,const FactoryState& s,const string& key,
+                                  const vector<int>& ids,const vector<int>& labels){
+    if(!s.region.local.contains(key)||p.boundary.at(key)!=0||p.retention.contains(key))return {};
+    SupplyGroups groups(s.region.parts);
+    for(auto& d:s.direct)if(d.flow.key==key&&
+       (d.flow.from<0||d.flow.to<0||labels.at(d.flow.from)!=labels.at(d.flow.to)))return {};
+    for(int id:ids){
+        int cell=-1;
+        for(auto& t:s.tracks[id].taps){
+            if(t.machine<0||labels.at(t.machine)<0)return {};
+            if(cell>=0&&cell!=labels[t.machine])return {};
+            cell=labels[t.machine];
+        }
+        if(cell<0)return {};
+        groups[cell].push_back(id);
+    }
+    for(auto& group:groups){
+        double added=0,taken=0;
+        for(int id:group)for(auto& tap:s.tracks[id].taps)
+            (tap.amount>0?added:taken)+=tap.amount;
+        if(added<=0||taken>=0||abs(added+taken)>eps)return {};
+        if(p.primingFluids.contains(key)&&abs(added-p.loops.at(key).rate/s.region.parts)>eps)
+            return {};
+    }
+    return groups;
+}
 inline void allocate(const Problem& p,FactoryState& s,int variant,const map<string,int>& inletCounts={},
               const ExternalStations& selected={},SupplyChoices* choices=nullptr,const vector<vector<int>>& chains={},
               const InternalStations& internal={},InternalStations* resolved=nullptr,const PortPlan& network={}){
@@ -928,6 +1123,8 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
     size_t applied=0,assigned=0;
     map<string,vector<int>> nets;
     for(int j=0;j<int(s.tracks.size());++j)nets[s.tracks[j].key].push_back(j);
+    vector<int> cells;
+    if(!s.region.local.empty())cells=p.cells(s.region);
     // Ownership and gross quantities are already fixed at these stations.
     // Open every eligible dimension before *any* material is traversed.
     // Failure of the first serial interleaving must not hide a joint cut.
@@ -966,14 +1163,15 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             auto& track=s.tracks[id];
             for(auto& tap:track.taps)if(tap.arm>=0){
                 auto& arm=s.assets.at(tap.arm);
-                const bool both=inlet&&track.mate<0&&tap.amount<0;
+                const bool both=inlet&&track.mate<0&&track.bus<0&&tap.amount<0;
                 const double peak=peakRate(p,s,tap);
                 if(track.mate<0&&tap.machine>=0&&tap.relay<0&&tap.buffer<0&&
                    arm.movingRate(p.hw,k,ceiling,both)+eps<peak){
                     // A different route or exposure can change the required
                     // speed. Re-evaluate the installed stroke before giving up.
                     auto options=receiverArms(p,p.module(tap.machine),arm,k,both);
-                    for(auto& [rate,choice]:options)if(rate+eps>=peak&&choice.movingRate(p.hw,k,ceiling,both)+eps>=peak){
+                    for(auto& [rate,choice]:options)if(rate+eps>=peak&&
+                        (track.bus<0||p.hw.at(choice.name).filters>0)&&choice.movingRate(p.hw,k,ceiling,both)+eps>=peak){
                         arm=move(choice);break;
                     }
                 }
@@ -983,7 +1181,12 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
         };
         if(explicitPorts){
             auto& stops=s.network->stations.at(k);
-            if(!ranges::is_permutation(ids,stops))throw Blocked("missing network station",-1,k);
+            // The installed graph proves zero net flow on its own stations.
+            // Bind the complement with the original outside obligation. No
+            // stop, inventory share or boundary may silently disappear.
+            auto removed=erase_if(ids,[&](int id){return s.network->nodes.contains(id);});
+            if(removed!=stops.size()||(ids.empty()&&boundary!=0))
+                throw Blocked("missing network station",-1,k);
             int grade=1;
             for(int id:stops){
                 int tier=max(s.network->nodes.at(id).tier,tapGrade(id,false,p.hw.count()));
@@ -993,7 +1196,8 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             }
             auto& c=s.circuits.emplace_back(Circuit{k,false,grade,stops,0.,0.,{},{}});
             c.network=true;
-            continue;
+            if(ids.empty())continue;
+            variable=variablePins(p,s,k,ids);
         }
         vector<int> src,dst;
         for(int id:ids){
@@ -1044,6 +1248,13 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
                 // Check both prefix balances and the installed tap speeds.
                 if(!pathFits(p,s,k,tracks))projectPaths(p,s,k,{tracks},p.hw.lane(k));
             }
+            if(choices&&choices->spatial&&chains.empty()&&!input&&!output){
+                auto next=shorterTrunk(p,s,k,tracks,*choices);
+                if(!next.empty()){
+                    choices->orders.push_back({0,move(tracks)});
+                    tracks=move(next);
+                }
+            }
             double peak=input,total=input;
             vector<int> sinks;
             int last=-1;
@@ -1065,7 +1276,20 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
                 for(int j=last+1;j<int(tracks.size());++j)
                     tail+=demand.add(demand.station(tracks[j],false),installed);
                 double cap=input&&p.entry(k).through?input:p.hw.capacity(k,ceiling);
-                if(tail>cap+eps)throw Blocked(Conflict::Capacity,"downstream peak capacity",-1,k);
+                if(tail>cap+eps){
+                    Blocked e(Conflict::Capacity,"downstream peak capacity",-1,k);
+                    e.requiredRate=tail;e.availableRate=cap;
+                    // The witness concerns this order only. Moving the last
+                    // deposit or splitting a withdrawal can both change it.
+                    e.stations.assign(tracks.begin()+last,tracks.end());
+                    size_t largest=0;
+                    for(int id:e.stations){
+                        auto& t=s.tracks[id];
+                        if(t.taps.size()>largest){largest=t.taps.size();e.group=t.group;}
+                        for(auto& tap:t.taps)if(tap.machine>=0)e.owners.insert(tap.machine);
+                    }
+                    throw e;
+                }
             }
             // A dedicated inlet is fed continuously over both lanes. Reserve
             // the selected through capacity and the actual hand requirements
@@ -1185,6 +1409,11 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             stable_partition(dst.begin(),dst.end(),[&](int id){return full(id)<available-eps;});
         }
         if(fluid){
+            auto pieces=cycleStations(p,s,k,ids,cells);
+            if(!pieces.empty()){
+                for(auto& group:pieces)s.circuits.push_back({k,true,0,move(group),0.,0.,{},{}});
+                continue;
+            }
             if(abs(boundary)>p.hw.boundaryRate()+eps&&(src.empty()||dst.empty())){
                 // Allocate independent mouths against the selected supply rate.
                 // Partition whole headers spatially. Each has a complete
@@ -1248,6 +1477,14 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             grouped(chosen->second);
             ++assigned;
             continue;
+        }
+        if(s.region.local.contains(k)&&!explicitPorts&&!paired&&plainStations(p,s,k,ids)){
+            auto pieces=cycleStations(p,s,k,ids,cells);
+            if(!pieces.empty()&&coupledGroups(p,s,k,ids,pieces,variable)){
+                grouped(pieces);
+                if(resolved)resolved->emplace(k,move(pieces));
+                continue;
+            }
         }
         SupplyGroups proposal;
         if(boundary<0&&src.size()>1&&!dst.empty()&&plainStations(p,s,k,ids)){
@@ -1380,7 +1617,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             // an internal producer replenishes an earlier withdrawal.
             double available=p.entry(k).through?boundary:cap;
             emit(interleave(p,s,k,src,dst,available,boundary,choices,chains),boundary,0);
-        }else if(p.centralized&&boundary>0&&inletCounts.contains(k)&&inletCounts.at(k)>1){
+        }else if(boundary>0&&inletCounts.contains(k)&&inletCounts.at(k)>1){
             // The inlet plan was cut at machine withdrawals. Reconstruct
             // its physical branches and derive port rates from their taps.
             if(!src.empty())throw Blocked("invalid balanced inlet",-1,k);
@@ -1394,7 +1631,7 @@ inline void allocate(const Problem& p,FactoryState& s,int variant,const map<stri
             for(auto& group:groups){
                 double taken=0;
                 for(int id:group)taken-=s.tracks[id].rate();
-                require(abs(taken-boundary/n)<eps&&taken<=cap+eps,"unbalanced physical input "+k);
+                if(abs(taken-boundary/n)>=eps||taken>cap+eps)throw Blocked("unbalanced physical input",-1,k);
                 emit(move(group),taken,0.);
             }
         }else if(boundary<0&&!dst.empty()){

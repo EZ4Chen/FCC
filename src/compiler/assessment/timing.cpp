@@ -2,6 +2,8 @@
 #include "assessment/components.hpp"
 #include <cmath>
 #include <limits>
+#include <future>
+#include <latch>
 #include <queue>
 
 namespace fcc::assessment::timing {
@@ -102,6 +104,82 @@ struct Outflows {
         if(!drift.empty())report["split_drift_per_window"]=move(drift);
     }
 };
+}
+// Resolve competition at the receiving inventory, before aggregating
+// identical recipes. A buffer transfer still counts as indirect supply.
+namespace {
+struct Receivers {
+    struct Rates { double direct=0,other=0; };
+    map<pair<int,string>,Rates> loads;
+    vector<pair<string,double>> metered;
+    explicit Receivers(const Plant& plant):metered(plant.meters.size()){
+        for(auto& s:plant.stops)for(auto& pin:s.take){
+            if(pin.machine>=0){
+                auto& r=loads[{pin.machine,s.key}];
+                if(s.direct&&!s.put.empty()&&s.put.front().machine>=0)r.direct+=pin.rate;
+                else r.other+=pin.rate;
+            }
+            if(pin.debit>=0){
+                auto& [key,rate]=metered.at(pin.debit);
+                key=s.key;rate+=pin.rate;
+            }
+        }
+    }
+    void forecast(J& out)const{
+        map<string,double> mix,controlled;
+        for(auto& [id,r]:loads)mix[id.second]+=min(r.direct,r.other);
+        for(auto& [key,rate]:metered)controlled[key]+=rate;
+        for(auto& [key,rate]:mix)if(rate>0)out["joint_input_per_second"][key]=rate;
+        for(auto& [key,rate]:controlled)if(rate>0)out["metered_per_second"][key]=rate;
+    }
+};
+}
+void Plant::service(const Frame& a,const Frame& b,const Frame& c,J& report)const{
+    Receivers receivers(*this);
+    double worst=0;
+    auto risk=[&](const string& key,double loss,const char* kind){
+        if(loss<=worst+1.e-8)return;
+        worst=loss;
+        report["service_material"]=key;
+        report["service_kind"]=kind;
+    };
+    for(auto& [id,r]:receivers.loads)if(r.direct>0&&r.other>0){
+        auto& [i,key]=id;
+        auto count=[&](auto& m){return m[i].contains(key)?m[i].at(key):0.;};
+        auto read=[&](const Frame& x,const Frame& y){
+            double direct=(count(y.direct)-count(x.direct))/(y.at-x.at);
+            return pair{direct,(count(y.taken)-count(x.taken))/(y.at-x.at)-direct};
+        };
+        auto [d0,s0]=read(a,b);
+        auto [d1,s1]=read(b,c);
+        // Keep the sign of displacement. Two alternating batches or a
+        // shortage of both sources cannot witness a substitution.
+        double shift=max({0.,min({r.direct-d0,r.direct-d1,s0-r.other,s1-r.other}),
+                             min({d0-r.direct,d1-r.direct,r.other-s0,r.other-s1})});
+        double shortage=max(0.,r.direct+r.other-max(d0+s0,d1+s1));
+        report["joint_inputs"].push_back({{"machine",i+1},{"material",key},
+            {"direct_target",r.direct},{"other_target",r.other},{"direct_rates",{d0,d1}},
+            {"other_rates",{s0,s1}},{"displacement",shift},{"shortfall",shortage}});
+        risk(key,max(shift,shortage)/(r.direct+r.other),"joint_input");
+    }
+    for(size_t i=0;i<meters.size();++i){
+        auto& [key,target]=receivers.metered[i];
+        if(target<=0)continue;
+        auto& m=meters[i];
+        auto read=[&](const Frame& x,const Frame& y){
+            return pair{(y.arrivals[i]-x.arrivals[i])/(y.at-x.at)*m.part/m.total,
+                        (y.pickups[i]-x.pickups[i])/(y.at-x.at)};
+        };
+        auto [credit0,take0]=read(a,b);
+        auto [credit1,take1]=read(b,c);
+        // The reset and hand lag break equality between pulses and grips.
+        // Report both, without treating credit as guaranteed throughput.
+        double missing=max(0.,target-max({credit0,credit1,take0,take1}));
+        report["meter_service"].push_back({{"meter",i+1},{"material",key},{"target",target},
+            {"required_arrivals",target*m.total/m.part},{"proportional_rates",{credit0,credit1}},
+            {"pickup_rates",{take0,take1}},{"joint_shortfall",missing}});
+        risk(key,missing/target,"meter_supply");
+    }
 }
 // First wave on an empty installation. Follow the earliest source at a
 // merge, the latest ingredient at a recipe, then the installed cycle.
@@ -211,6 +289,7 @@ J Plant::forecast()const{
     J out={{"scope","first_wave"},{"complete",true}};
     double worst=0,wait=0;
     for(auto& b:batch)if(isfinite(b.first))wait=max(wait,b.ready-b.first);
+    Receivers(*this).forecast(out);
     auto shared=Outflows(*this).exposure();
     if(!shared.empty())out["shared_output_per_second"]=shared;
     for(auto& [key,t]:delivered){
@@ -237,7 +316,72 @@ J Plant::forecast()const{
     return out;
 }
 
-J Plant::evaluate(Window w,stop_token cancel,double upper,ComponentCache* cache)const{
+J DispatchStats::report()const{
+    auto us=[](Clock::duration d){return chrono::duration_cast<chrono::microseconds>(d).count();};
+    constexpr array names={"finish","grip","drop","land","control","begin","wake","move","restart_batches"};
+    J result={{"paired_windows",paired},{"nominal_us",us(nominal)},{"stress_us",us(stress)}};
+    for(size_t i=0;i<kinds.size();++i){
+        auto& b=kinds[i];
+        result["actions"][names[i]]={{"count",b.count},{"samples",b.samples},
+            {"sampled_ns",chrono::duration_cast<chrono::nanoseconds>(b.sampled).count()}};
+    }
+    return result;
+}
+
+// Both schedules start empty. With no possible nominal cut, their combined
+// event count is min(budget, N + S) regardless of execution order. Give each
+// a disjoint allowance, then transfer unused credit exactly once. Truncated
+// traces never supply partial scores or component histories.
+static pair<Trace,Trace> parallelWindows(const Plant& plant,const ComponentCache::Phases& full,
+        const ComponentCache::Phases& reduced,size_t budget,stop_token cancel,DispatchStats& stats){
+    latch joined(2);
+    size_t spare[2]{};
+    DispatchStats other;
+    auto evaluate=[&,lang=fcc::language](int i){
+        fcc::LanguageScope locale(lang);
+        const size_t quota=i?budget/2:budget-budget/2;
+        bool sent=false;
+        auto publish=[&](size_t n){
+            spare[i]=n;
+            sent=true;
+            joined.count_down();
+        };
+        auto borrow=[&](){
+            if(sent)return size_t{0};
+            publish(0);
+            joined.wait();
+            return spare[1-i];
+        };
+        try{
+            auto start=Clock::now();
+            auto trace=plant.run(i?reduced:full,quota,cancel,{},nullptr,i?&other:&stats,borrow);
+            if(!sent)publish(quota-trace.events);
+            if(i)other.stress=Clock::now()-start;
+            else stats.nominal+=Clock::now()-start;
+            return trace;
+        }catch(...){
+            if(!sent)publish(0);
+            throw;
+        }
+    };
+    auto task=async(launch::async,evaluate,1);
+    auto nominal=evaluate(0);
+    auto stress=task.get();
+    ++stats.paired;
+    stats.stress+=other.stress;
+    for(size_t i=0;i<stats.kinds.size();++i){
+        auto& a=stats.kinds[i];auto& b=other.kinds[i];
+        a.count+=b.count;a.samples+=b.samples;a.sampled+=b.sampled;
+    }
+    if(nominal.truncated||stress.truncated){
+        if(nominal.events+stress.events!=budget)throw logic_error("incomplete window accounting");
+        nominal.truncated=true;
+        nominal.events=budget;
+    }
+    return {move(nominal),move(stress)};
+}
+
+J Plant::evaluate(Window w,stop_token cancel,double upper,ComponentCache* cache,size_t after,bool parallel)const{
     map<string,double> orders;
     for(auto& s:stops)for(auto& p:s.take)if(p.external())orders[s.key]+=p.rate;
     if(orders.empty())return {};
@@ -250,14 +394,32 @@ J Plant::evaluate(Window w,stop_token cancel,double upper,ComponentCache* cache)
     phases.emplace_back(end,1.);
     auto parts=cache?separate(*this):vector<Component>{};
     auto observe=[&](const ComponentCache::Phases& schedule,size_t budget){
-        if(parts.empty())return run(schedule,budget,cancel);
+        if(parts.empty())return run(schedule,budget,cancel,{},nullptr,cache?&cache->stats:nullptr);
         return compose(*this,parts,schedule,budget,cancel,*cache);
     };
-    auto nominal=observe(phases,w.events);
+    DeliveryLimit limit{orders,upper,after};
+    // Component traces may share an output. Never compare partial sums.
+    ComponentCache::Phases reduced{{w.warmup,w.fraction},{end,w.fraction},{end+w.seconds,1},{end+2*w.seconds,1}};
+    // A challenger subject to a strict cut must finish nominal first.
+    // Independent-component caching has its own ordered budget ledger.
+    bool paired=!w.nominalOnly&&!w.prioritizeNominal&&parallel&&cache&&parts.empty()&&upper>=1.;
+    Trace nominal,stress;
+    if(paired)tie(nominal,stress)=parallelWindows(*this,phases,reduced,w.events,cancel,cache->stats);
+    else{
+        auto started=Clock::now();
+        nominal=parts.empty()&&upper<1.&&after<w.events?
+            run(phases,w.events,cancel,{},&limit,cache?&cache->stats:nullptr):observe(phases,w.events);
+        if(cache)cache->stats.nominal+=Clock::now()-started;
+    }
     J result={{"scope","contact_events"},{"warmup_seconds",w.warmup},{"window_seconds",w.seconds},
               {"supply_fraction",w.fraction},{"events",nominal.events},{"truncated",nominal.truncated}};
     // Never score the prefix of an unfinished observation.
     if(nominal.truncated)return result;
+    if(nominal.lossBound>0){
+        result["nominal_loss_bound"]=nominal.lossBound;
+        result["prefix_bound"]=true;
+        return result;
+    }
     auto get=[](const auto& values,const string& key){
         auto it=values.find(key);
         return it==values.end()?0.:it->second;
@@ -288,6 +450,8 @@ J Plant::evaluate(Window w,stop_token cancel,double upper,ComponentCache* cache)
             if(b.first.contains(k))d["first_seconds"]=b.first.at(k);
             d["delivered_per_second"]=n/dt;
             d["window_delivered"]=n;
+            d["net_produced"]=net[k];
+            d["net_fraction"]=net[k]/(dt*scale*rate);
             d["reference_per_second"]=rate*scale;
             d["fulfilled_fraction"]=fraction;
             d["window_deficit"]=rate*scale*dt-n;
@@ -314,7 +478,7 @@ J Plant::evaluate(Window w,stop_token cancel,double upper,ComponentCache* cache)
     auto& last=samples.back();
     auto full=measure(middle,last,1);
     // Stress and recovery cannot improve the minimum across windows.
-    // Only a strict loss after the entire nominal period certifies a cut.
+    // On a completed window use the exact loss, retaining every tie.
     double loss=1.-full.at("minimum_fulfillment").get<double>();
     if(loss>upper){
         result["nominal_loss_bound"]=loss;
@@ -336,10 +500,22 @@ J Plant::evaluate(Window w,stop_token cancel,double upper,ComponentCache* cache)
         for(size_t i=0;i<tasks.size();++i)
             if(last.started[i]-last.finished[i]!=first.started[i]-first.finished[i])closed=false;
         double prior=1,both=1;
+        auto previous=measure(first,middle,1);
+        double sustained=1;
         for(auto& [k,rate]:orders){
             double goal=rate*w.seconds;
             double left=get(middle.delivered,k)-get(first.delivered,k);
             double right=get(last.delivered,k)-get(middle.delivered,k);
+            auto& d=full["deliveries"][k];
+            auto& prev=previous.at("deliveries").at(k);
+            d["previous_fraction"]=left/goal;
+            d["previous_net_fraction"]=prev.at("net_fraction");
+            // Persistent deficit requires both shipment windows AND net
+            // production to fall short for the same SKU. A boundary batch
+            // or a stock increase alone is weak evidence.
+            double production=(prev.at("net_produced").get<double>()+d.at("net_produced").get<double>())/(2*goal);
+            double service=max({left/goal,right/goal,production});
+            sustained=min(sustained,service);
             prior=min(prior,left/goal);
             both=min(both,(left+right)/(2*goal));
             repeat|=left<goal&&right<goal;
@@ -351,10 +527,24 @@ J Plant::evaluate(Window w,stop_token cancel,double upper,ComponentCache* cache)
                            repeat?"below_both":"unsettled";
         full["adjacent"]={{"status",status},{"start_seconds",first.at},{"duration_seconds",last.at-first.at},
                           {"inventory_closed",closed},{"previous_minimum",prior},{"minimum_fulfillment",both}};
-        Outflows(*this).diagnose(*this,first,middle,last,full["adjacent"]);
+        auto& adjacent=full["adjacent"];
+        adjacent["persistent_service"]=sustained;
+        Outflows(*this).diagnose(*this,first,middle,last,adjacent);
+        service(first,middle,last,adjacent);
     }
-    auto stress=observe({{w.warmup,w.fraction},{end,w.fraction},{end+w.seconds,1},{end+2*w.seconds,1}},
-                        w.events-nominal.events);
+    // Spend scarce work on a second independent installation before
+    // hypothetical faults. The nominal schedule itself never changes.
+    if(w.nominalOnly||(w.prioritizeNominal&&(nominal.events>w.events/2||
+        (full.contains("adjacent")&&full.at("adjacent").at("persistent_service")<serviceThreshold)))){
+        result["nominal"]=move(full);
+        result["nominal_only"]=true;
+        return result;
+    }
+    if(!paired){
+        auto started=Clock::now();
+        stress=observe(reduced,w.events-nominal.events);
+        if(cache)cache->stats.stress+=Clock::now()-started;
+    }
     result["events"]=nominal.events+stress.events;
     if(stress.truncated){result["truncated"]=true;return result;}
     result["nominal"]=move(full);
@@ -368,21 +558,33 @@ J Plant::evaluate(Window w,stop_token cancel,double upper,ComponentCache* cache)
     return result;
 }
 J Observations::inspect(Plant plant){
-    for(auto& [prior,evidence]:completed)if(plant==prior){
-        ++hits;
-        return evidence;
-    }
     Window window;
     window.events=work.next();
+    window.nominalOnly=nominalOnly;
+    window.prioritizeNominal=prioritizeNominal;
     if(!window.events)return {};
+    if(fcc::reuseEnabled())for(auto& [prior,evidence]:completed)if(plant==prior){
+        if(prioritizeNominal||evidence.value("nominal_only",false)!=nominalOnly)continue;
+        auto count=evidence.at("events").get<size_t>();
+        // A tighter incumbent may stop at nominal instead of running stress.
+        if(count>window.events||1.-evidence.at("nominal").at("minimum_fulfillment").get<double>()>upper)break;
+        ++hits;
+        work.account(count);
+        return evidence;
+    }
     auto start=Clock::now();
     auto prior=components.saved;
-    auto result=plant.evaluate(window,cancel,upper,&components);
+    // Bound the prefix only on the final expected observation. No
+    // estimated cost can veto a less expensive subsequent installation.
+    auto after=work.estimate&&work.estimate>=window.events?size_t{1}:SIZE_MAX;
+    auto result=plant.evaluate(window,cancel,upper,&components,after,parallel);
     milliseconds+=elapsed(start);
     if(result.is_null())return {};
     ++runs;
     bool full=result.at("truncated")==false&&!result.contains("nominal_loss_bound");
-    work.account(result.at("events").get<size_t>()-(components.saved-prior),full);
+    auto count=result.at("events").get<size_t>();
+    work.account(count,full);
+    executed+=count-(components.saved-prior);
     if(full)completed.emplace_back(move(plant),result);
     return result;
 }

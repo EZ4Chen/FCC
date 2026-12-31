@@ -4,11 +4,84 @@
 #include <fcc/model/probability.hpp>
 #include "physical_fixture.hpp"
 #include "search/schedule.hpp"
+#include "search/return_domains.hpp"
+#include "routing/service_analysis.hpp"
+#include "routing/signal_domain.hpp"
+#include "routing/supply_tree.hpp"
+#include "placement/service_pressure.hpp"
+#include "placement/equipment.hpp"
 #include <iostream>
 
 namespace {
 using fcc::J;
 void check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
+void serviceCuts(){
+    // Two production/consumption pairs. Independent peak sums would
+    // charge the already served first consumer to the middle segment.
+    physical::ServiceCut cut{0,0,5};
+    cut.pass(20,23);
+    check(cut.upper()==23,"supply headroom");
+    cut.pass(-18,22);
+    check(cut.upper()==3,"outstanding downstream headroom");
+    cut.pass(16,17);
+    check(cut.upper()==19,"interleaved deposit");
+    cut.pass(-18,19);
+    check(cut.upper()==0,"balanced internal belt");
+    physical::ServiceSpans spans;
+    physical::Asset east{{2,5},"",1,1,{}},west{{10,5},"",3,1,{}},cross{{4,2},"",2,1,{}};
+    check(spans.reserve(east,5,2)&&!spans.reserve(west,3,2)&&!spans.reserve(west,9,2),
+          "same layer span interception");
+    check(spans.reserve(west,2,2)&&spans.reserve(west,9,1)&&spans.reserve(cross,6,2),
+          "independent span, grade or crossing");
+}
+void serviceOrder(){
+    // Different arms on opposite faces: reversing the supply traversal
+    // alone need not improve the charged machine's first return.
+    physical::FactoryState s;
+    std::vector<int> deposits,pickups;
+    for(int i=0;i<5;++i){
+        int x=2+10*i;
+        deposits.push_back(int(s.tracks.size()));
+        s.tracks.push_back({"item",-1,0,0,{{i,{x,0},2.,0}}});
+        pickups.push_back(int(s.tracks.size()));
+        s.tracks.push_back({"item",-1,0,0,{{i,{x,3},-1.,0}}});
+    }
+    auto a=deposits,b=pickups;
+    std::swap(b.front(),b.back());
+    auto distanceSum=[&]{
+        int result=0;
+        for(auto path:{a,b}){
+            if(path==a)std::reverse(path.begin(),path.end());
+            int last=0,work=0;
+            for(int id:path){
+                int x=s.tracks[id].taps.front().p.x;
+                work+=std::abs(x-last);last=x;result+=work;
+            }
+        }
+        return result;
+    };
+    int before=distanceSum();
+    physical::returns::sequence(s,a,b,{0,0},{0,3});
+    check(std::ranges::is_permutation(a,deposits)&&std::ranges::is_permutation(b,pickups)&&
+          distanceSum()<before,"service order lost a station or retained a dominated detour");
+    // In circulation mode the leading arc is paid by every return.
+    a=deposits;b=pickups;
+    physical::returns::sequence(s,a,b,{0,0},{0,3},true);
+    check(a.back()==deposits.front()&&b.front()==pickups.front()&&distanceSum()==220,
+          "circulation order ignored the stock sockets or omitted a visit");
+    // End points of a measured belt are not interchangeable with the
+    // output of its release gate, even for the same material.
+    s.tracks.push_back({"item",0,0,0,{{-1,{0,3},5.,0,-1,0}}});
+    auto& source=s.tracks.back();
+    physical::Circuit c{"item",false,1,{int(s.tracks.size()-1),pickups[0],pickups[1]},0,0,{},{}};
+    source.port=retention::Port::internal;
+    check(physical::releasedTree(s,c),"net outlet could not branch");
+    source.port=retention::Port::recycle;
+    check(!physical::releasedTree(s,c),"a splitter would invalidate the stock reader");
+    source.port=retention::Port::internal;
+    c.tracks.push_back(deposits[0]);
+    check(!physical::releasedTree(s,c),"a deposit entered a release-only tree");
+}
 // Exercise both dispatch decisions above the capacity DP. Vary the actual
 // allowed belt list, without changing the four physical stations.
 void stationDomain(const J& example){
@@ -21,6 +94,23 @@ void stationDomain(const J& example){
         physical::Hardware hw(data,model.ir);
         physical::Problem p(model.ir,hw);
         p.boundary["probe"]=0.;
+        {
+            // The same two supplies can terminate together after the
+            // surplus has been assigned elsewhere, never before that.
+            physical::FactoryState s;
+            s.tracks={{"a",0,0,1,{{0,{3,2},-1,0}},1,{2,3},1},
+                      {"b",0,0,1,{{0,{3,2},-1,1}},0,{4,3},3},
+                      {"a",1,0,1,{{1,{3,6},2,2}}},
+                      {"b",1,0,1,{{2,{5,6},1,3}}}};
+            s.circuits={{"a",false,1,{2,0},0,1,{},{}},{"b",false,1,{3,1},0,0,{},{}}};
+            bool blocked=false;
+            try{physical::assignPorts(p,s);}
+            catch(const physical::Blocked& e){blocked=e.conflict==physical::Conflict::Interface;}
+            check(blocked,"a mixed pickup must not continue to an export");
+            s.tracks[2].taps.front().amount=1;
+            s.circuits.front().output=0;
+            physical::assignPorts(p,s);
+        }
         std::vector<double> rates{6,4,-3,-7};
         std::vector<int> path{0,1,2,3};
         std::set<std::vector<int>> expected;
@@ -159,6 +249,390 @@ void localization(const J& example){
     fcc::LanguageScope english(fcc::Language::English);
     auto replay=compiler.verify(zh.design,"static",progress);
     check(replay.code==en.code&&replay.layout==en.layout,"cross-language replay changed the blueprint");
+}
+void releaseWitnesses(){
+    using physical::services::ReleaseGraph;
+    ReleaseGraph graph;
+    // S--a--b and S--c--d. A second isolated a must not create
+    // a shortcut. Each of two loads accepts either branch.
+    graph.nodes={{-1,-1,{1,3}},{0,10,{0,2}},{1,11,{1}},
+                 {2,12,{0,4}},{3,13,{3}},{0,14,{}}};
+    ChannelQuote plan;
+    graph.propose({0},{{2,3},{1,4}},plan,64);
+    std::set<std::vector<int>> jobs;
+    for(auto& r:plan.releases)jobs.insert(r.jobs);
+    check(jobs==std::set<std::vector<int>>{{0,1},{0,2},{2,3}},"lost a minimal OR/AND witness");
+    ChannelQuote isolated;
+    graph.propose({0},{{5},{4}},isolated,64);
+    check(isolated.releases.empty(),"contracted disconnected tiles of one job");
+    ChannelQuote shortRun;
+    graph.propose({0},{{2},{4}},shortRun,1);
+    check(shortRun.unfinished&&shortRun.releases.empty(),"lost budget exhaustion");
+    ChannelQuote chain;
+    ReleaseGraph::Frontier cursor{{0},{{2},{4}}};
+    check(!graph.advance(cursor,chain,1)&&graph.advance(cursor,chain,64),"lost paused release graph");
+    check(chain.releases==std::vector<ChannelRelease>{{{0,1,2,3},{10,11,12,13}}},
+          "release group silently limited to pairs");
+}
+void pairedService(const J& example){
+    using namespace physical;
+    test::Physical model(example);
+    Hardware hw(model.hardware,model.ir);
+    Problem p(model.ir,hw);
+    p.mixedInputs=true;
+    p.inventory=false;
+    p.stochastic=false;
+    p.boundary["a"]=2;p.boundary["b"]=2;
+    FactoryState base;
+    base.width=22;base.height=15;
+    p.owner.assign(4,0);
+    for(int id=0;id<4;++id){
+        base.machines.push_back({{3+4*id,1},0,1.,0,Module::Reading{1,0}});
+        Track t{id%2?"b":"a",id,1,1,{{id,{10+5*(id%2),id<2?8:6},-1,-1}}};
+        t.bus=0;t.inletLane=id%2;t.visitRank=id;t.endpoints(true,id!=3);
+        base.tracks.push_back(t);
+    }
+    for(int j=0;j<2;++j){
+        Circuit c{j?"b":"a",false,1,{j,j+2},2,0,{0,6}};
+        c.inletOwner=j?0:-1;c.peerTrack=3-j;c.itinerary={0,1,2,3};
+        base.circuits.push_back(c);
+    }
+    auto domain=proposeBranches(p,base,0,true);
+    check(!domain.ranked.empty(),"mixed trunk has no physical fork candidate");
+    bool routed=false;
+    for(auto& proposal:domain.ranked){
+        auto s=base;
+        auto site=proposal.sites.front();
+        check(site.count==2,"split leaves an unconsumed lane");
+        SupplyBranches forks{{site.index(),site}};
+        Board board(p,s);ExitConflicts conflicts;RouteFeedback feedback;
+        try{
+            reserveBranches(p,s,board,forks,conflicts);
+            route(p,s,board,feedback,52,5,nullptr,{},forks);
+        }catch(const Blocked&){continue;}
+        auto& a=s.circuits[0];auto& b=s.circuits[1];
+        check(a.branches.size()==1&&b.branches.size()==1&&a.path==b.path&&
+              a.branches[0].path==b.branches[0].path&&a.branches[0].splitter==b.branches[0].splitter&&
+              a.stations(a.branches[0])==vector<int>{0}&&b.stations(b.branches[0])==vector<int>{1},
+              "a shared physical fork needs two distinct logical transfers");
+        routed=true;break;
+    }
+    check(routed&&base.circuits[0].branches.empty(),"no joint installation or modified serial witness");
+    auto& s=base;
+    s.tracks.clear();s.circuits.clear();s.machines.clear();
+    p.modules.resize(2);p.owner={0,0,1};
+    p.boundary["x"]=-1.5;p.boundary["y"]=-1;p.boundary["a"]=2.5;
+    for(int i=0;i<2;++i){
+        p.modules[i].key=i?"y":"x";
+        p.modules[i].pins={{"a",-1,false,0},{p.modules[i].key,1,false,0}};
+    }
+    for(int i=0;i<3;++i){
+        double q=i==2?1.:.75;
+        s.machines.push_back({{},0,q,0,Module::Reading{1,0}});
+        s.tracks.push_back({"a",i,1,1,{{i,{},-q,-1}}});
+    }
+    s.circuits.push_back({"a",false,1,{0,1,2},2.5,0});
+    J goals;
+    auto risk=ServicePressure::inspect(p,s,&goals);
+    check(risk.competition.contains("a")&&risk.consumers==set<int>{0,1}&&
+          goals.at(1).at("residual_if_admitted")==.5,"missed competition for a fractional operation");
+    p.owner[2]=0;
+    check(ServicePressure::inspect(p,s).competition.empty(),"interchangeable assignments were frozen");
+}
+void signalDomain(){
+    // Two independent circuits. The short path through 5 blocks 3->4;
+    // the other path through 6 is accessible to 1 and 2 only.
+    physical::SignalDomain domain({
+        {1,{{-6,4},4}},{2,{{6,4},4}},
+        {3,{{0,-6},3}},{4,{{0,6},3}},
+        {5,{{0,0},4}},{6,{{0,8},4}}},{5,6});
+    auto first=domain.route(1,{2},{});
+    check(!first.missing&&first.used.contains(5),"missing original circuit");
+    auto blocked=domain.route(3,{4},first.used);
+    check(blocked.missing==4,"relay ownership leaked");
+    auto detour=domain.route(1,{2},{},{{5,1}});
+    auto second=domain.route(3,{4},detour.used);
+    check(!detour.missing&&detour.used.contains(6)&&!second.missing,"parallel stock detour lost");
+    check(domain.route(1,{2},{5,6}).missing==2,"foreign terminal used as relay");
+    check(!domain.route(1,{2},{}).missing,"pressure changed geometric reach");
+    physical::SignalDomain pair({{1,{{0,0},9}},{2,{{7,0},3}}},{});
+    check(pair.route(1,{2},{}).missing==2,"one sided circuit reach");
+}
+void parallelCover(const J& example){
+    test::Physical model(example);
+    physical::Hardware hw(model.hardware,model.ir);
+    physical::Problem p(model.ir,hw);
+    auto compute=[&](int workers){
+        physical::Team team(workers);
+        physical::ParallelWork counters;
+        physical::ParallelWork::Scope scope(counters,team);
+        physical::FactoryState s;
+        s.width=s.height=120;
+        physical::Board b(p,s);
+        physical::GridReport report;
+        physical::PowerGrid grid{p,s,b,{},report};
+        grid.add({0,0},hw.poles.front());
+        for(int y=4;y<116;y+=6)for(int x=4;x<116;x+=6){
+            physical::Point q{x,y};
+            b.claim(q,s.add(q,hw.arms.front().name));
+        }
+        grid.cover();
+        if(workers>1)check(counters.coverRounds>0,"missing parallel coverage pass");
+        std::vector<std::tuple<int,int,std::string>> poles;
+        for(int id:grid.pending){
+            auto& a=s.assets[id];
+            poles.emplace_back(a.p.x,a.p.y,a.name);
+        }
+        return poles;
+    };
+    check(compute(1)==compute(4),"parallel coverage changed pole order or hardware");
+}
+void servicePressure(const J& example){
+    test::Physical model(example);
+    physical::Hardware hw(model.hardware,model.ir);
+    physical::Problem p(model.ir,hw);
+    physical::Trial t;
+    auto& s=t.s;
+    s.width=13;s.height=8;
+    auto& pole=hw.poles.front();
+    pole.radius=2.5;pole.wire=12;pole.size=1;
+    s.add({0,0},pole.name);s.add({12,0},pole.name);
+    for(int x=5;x<=7;++x)s.add({x,3},"transport-belt");
+    t.routed.legs.push_back({-1,-1,2,5});
+    physical::services::Site site(p,t);
+    site.loads={{{4,1},1},{{8,5},1}};
+    physical::services::Dependencies map(site.board,s,t.routed);
+    map.electrical(site);
+    auto at=[&](int x){return map.cells[site.board.index({x,3})];};
+    check(at(5).owner<0&&at(7).owner<0&&at(6).owner==0,"routing endpoints incorrectly released");
+    check(at(6).power==2,"blocked unique pole not detected");
+    physical::services::Posts extra{{0,{0,0}},{1,{4,1}},{0,{8,5}}};
+    check(!site.install(extra,{}),"unrequested pole growth");
+    auto enlarged=site.install(extra,{},true);
+    check(enlarged&&enlarged->s.assets.size()==6&&enlarged->wires.size()==2&&
+          enlarged->s.assets.back().p==physical::Point{8,5}&&
+          enlarged->s.assets[3].p==physical::Point{6,3},"joint install lost a fixed suffix");
+    {
+        physical::Trial wired;
+        auto& state=wired.s;
+        state.width=13;state.height=8;
+        state.anchor={0,0};
+        state.add({0,0},pole.name);
+        state.add({2,0},pole.name);
+        state.add({5,0},pole.name);
+        state.add({8,0},pole.name);
+        state.signals.push_back({1,3,1});
+        physical::services::Site constrained(p,wired);
+        // Drop slot 1 and change the order. The original signal pole
+        // must still be entity 3 after repacking the free service slots.
+        physical::services::Posts keep{{0,{0,0}},{2,{5,0}},{3,{8,0}}};
+        auto reduced=constrained.install(keep,{});
+        check(reduced&&reduced->s.assets.size()==3&&reduced->s.assets[2].p==physical::Point{5,0}&&
+              reduced->s.signals==state.signals&&reduced->wires.size()==2,"pinned relay remapped");
+        check(constrained.fitsIndices(3)&&!constrained.fitsIndices(2),"pinned service slot bound");
+        keep[1].second={6,0};
+        check(!constrained.install(keep,{}),"signal pole moved without reconnecting");
+        keep.erase(keep.begin()+1);
+        check(!constrained.install(keep,{}),"signal pole silently removed");
+    }
+    check(!site.fitsIndices(int(s.assets.size())-1)&&site.fitsIndices(int(s.assets.size())),
+          "fixed suffix lost during pole contraction");
+    t.grid.excluded.insert({6,3});
+    physical::services::Dependencies excluded(site.board,s,t.routed);
+    excluded.electrical(site);
+    check(!excluded.cells[site.board.index({6,3})].power,"excluded pole counted");
+
+    {
+        auto equipment=model.hardware;
+        physical::Hardware cells(equipment,model.ir);
+        physical::Problem request(model.ir,cells);
+        cells.hub="test-cell";cells.hubSize=1;cells.hubRadius=3;
+        physical::Trial t2;
+        auto& state=t2.s;
+        state.width=14;state.height=8;
+        state.provider=state.add({1,3},"transport-belt");
+        int box=state.add({11,3},"transport-belt");
+        state.charges.push_back({0,0,box,0,1,"seed"});
+        state.roboports={state.add({3,3},cells.hub),state.add({9,3},cells.hub)};
+        physical::services::Site network(request,t2);
+        physical::services::Relocation root(network,state.roboports[0]),leaf(network,state.roboports[1]);
+        check(root.allowed({3,3})&&leaf.allowed({9,3})&&root.allowed({4,3})==false,
+              "lost the provider while moving the root");
+        check(!root.allowed({2,3})&&!leaf.allowed({8,3})&&!leaf.allowed({11,3}),
+              "facility edit lost a relay, requester or occupied footprint");
+    }
+    p.heat.emplace().loads["transport-belt"]=10000;
+    physical::Trial cold;
+    auto& floor=cold.s;
+    floor.width=floor.height=5;
+    floor.add({2,1},"transport-belt");
+    floor.add({1,1},"transport-belt");
+    floor.add({1,2},"transport-belt");
+    cold.routed.legs.push_back({-1,-1,0,3});
+    physical::Board board(p,floor);
+    for(int y=0;y<5;++y)for(int x=0;x<5;++x)
+        if(!((x==1&&y==0)||(x==0&&y==1)))board.claim({x,y},x==1&&y==1?1:-2);
+    physical::services::Dependencies bridge(board,floor,cold.routed);
+    bridge.thermal(p,floor,board,1);
+    check(bridge.cells[board.index({1,1})].heat>0,"missed bridge to a second thermal region");
+}
+void heatComponents(const J& example){
+    test::Physical model(example);
+    physical::Hardware hw(model.hardware,model.ir);
+    physical::Problem p(model.ir,hw);
+    p.heat.emplace().loads["transport-belt"]=10000;
+    physical::FactoryState s;
+    s.width=s.height=5;
+    physical::Board b(p,s);
+    // Both edge cells can heat the first load diagonally. They
+    // cannot transmit to one another through their common corner.
+    for(int y=0;y<5;++y)for(int x=0;x<5;++x)
+        if(!((x==1&&y==0)||(x==0&&y==1)))b.claim({x,y});
+    s.add({1,1},"transport-belt");
+    physical::heating::ReachableHeat shared(p,s,b,1);
+    shared.select();
+    physical::heating::RegionMemo memo;
+    physical::heating::FacilityWork work;
+    check(shared.regions.size()==2&&shared.mandatory==0&&shared.rebuild(memo,work,true)[0].size()==1,
+          "alternative heat access was double counted");
+    s.add({2,1},"transport-belt");
+    s.add({1,2},"transport-belt");
+    physical::heating::ReachableHeat forced(p,s,b,1);
+    forced.select();
+    check(forced.possible&&forced.mandatory==2&&forced.rebuild(memo,work,true)[1].size()==2,
+          "diagonal heat coverage was mistaken for a pipe connection");
+    physical::heating::ReachableHeat blocked(p,s,b,0);
+    check(!blocked.possible,"invented a heat source on an occupied tile");
+
+    // The two assignments use global load coverage. Reusing a warm
+    // region after changing a wall, a target or a root must match a
+    // fresh computation, including tie-breaking and pipe order.
+    physical::heating::RegionMemo cache;
+    physical::heating::FacilityWork cold,hot;
+    for(int mask=0;mask<32;++mask){
+        physical::FactoryState state;
+        state.width=7;state.height=6;
+        physical::Board board(p,state);
+        for(physical::Point q:std::array<physical::Point,4>{{{1,1},{2,4},{4,1},{5,3}}}){
+            state.add(q,"transport-belt");
+            board.claim(q);
+        }
+        for(int y=0;y<5;++y)if(mask&(1<<y))board.claim({3,y});
+        physical::heating::ReachableHeat domain(p,state,board,1);
+        check(domain.possible,"invalid heat reuse fixture");
+        domain.select();
+        for(int pass=0;pass<4;++pass){
+            if(pass==1)std::ranges::reverse(domain.regions.front().roots);
+            if(pass==2)std::ranges::reverse(domain.options.front());
+            auto plain=domain.rebuild(cache,cold,false);
+            auto saved=domain.rebuild(cache,hot,true);
+            check(plain==saved,"cached region changed the ordered pipes");
+        }
+    }
+    check(hot.hits>0&&hot.forks>0&&hot.pops<cold.pops&&cold.trials==hot.trials,
+          "thermal reuse did not exercise shared prefixes and exact hits");
+
+    // Only the right region is forced. Both choices at the left still
+    // cost a second inlet until two different route tiles are vacated.
+    physical::FactoryState two;
+    two.width=7;two.height=5;
+    two.add({1,1},"transport-belt");two.add({5,1},"transport-belt");
+    physical::Board room(p,two);
+    for(int y=0;y<5;++y)for(int x=0;x<7;++x)
+        if(!((x==1&&y==0)||(x==0&&y==1)||(x==4&&y<=2)))room.claim({x,y});
+    physical::heating::ReachableHeat optional(p,two,room,1);
+    check(optional.possible&&optional.mandatory==1,"invalid optional component fixture");
+    physical::services::Dependencies dep(room,two,{});
+    dep.legs={{room.index({2,2})},{room.index({3,2})}};
+    for(int j=0;j<2;++j)dep.cells[dep.legs[j][0]].owner=j;
+    dep.thermal(p,two,room,1);
+    check(!dep.plan.releases.empty()&&dep.plan.releases.front().jobs==std::vector<int>{0,1},
+          "mistook a weak lower bound for an optimal inlet count");
+}
+void thermalSweeps(){
+    using namespace physical::heating;
+    physical::Hardware::Thermal pipe{1.e9,1000.,1.,1.e6,1};
+    Network n{{},{},pipe};
+    // One slow loop, one fast tree gaining an inlet, one isolated source.
+    // The last alters global tolerance without affecting either trajectory.
+    for(int i=0;i<9;++i)n.nodes.push_back({{i,0},i+1,(i==0||i==5||i>=7)?0:-1});
+    auto wire=[&](int i,int j){n.nodes[i].links.push_back(j);n.nodes[j].links.push_back(i);};
+    wire(0,1);wire(1,2);wire(1,3);wire(2,4);wire(3,4);wire(5,6);wire(6,7);
+    using Frame=std::vector<uint64_t>;
+    auto bits=[](double d){return std::bit_cast<uint64_t>(d);};
+    auto compare=[&](ThermalTrace& trace,bool multi,double other,double loop=1.e6){
+        std::vector<Frame> expected;
+        ThermalWork work;
+        auto run=[&](ThermalTrace* cache){
+            n.connect(multi);
+            n.nodes[4].load=loop;
+            n.nodes[6].load=50000;
+            n.nodes[8].load=other;
+            size_t index=0;
+            auto result=n.solve(cache,multi,cache?&work:nullptr,[&](const Network& net,double residual){
+                Frame row{bits(residual)};
+                for(auto& u:net.nodes){
+                    row.push_back(bits(u.drop));
+                    if(u.source)row.push_back(bits(-net.balance(u)));
+                }
+                if(!cache)expected.push_back(row);
+                else check(index<expected.size()&&expected[index]==row,"thermal iterate changed");
+                ++index;
+            });
+            check(index==expected.size(),"thermal stopping round changed");
+            return result;
+        };
+        auto cold=run(nullptr);
+        auto hot=run(&trace);
+        check(cold.converged==hot.converged&&cold.inlets==hot.inlets&&bits(cold.peak)==bits(hot.peak),
+              "thermal component changed a capacity or inlet");
+        check(work.logical==work.updates+work.frozen+work.replayed&&work.components==3&&
+              trace.bytes<=trace.limit,"thermal work accounting");
+        return work;
+    };
+    ThermalTrace trace;
+    auto first=compare(trace,false,100.e6);
+    auto next=compare(trace,true,0);
+    check(first.frozen>0&&next.sweeps>first.sweeps&&next.replayed>0&&next.hits==1,
+          "changed global convergence must continue beyond the shared prefix");
+    auto changed=compare(trace,true,0,2.e6);
+    check(!changed.replayed&&!changed.hits,"changed node load reused stale temperatures");
+    ThermalTrace small;
+    small.limit=16*4*sizeof(double);
+    auto capped=compare(small,false,0);
+    auto resumed=compare(small,true,100.e6);
+    check(capped.limited&&resumed.replayed&&resumed.updates,"bounded thermal history lost a suffix");
+    ThermalTrace empty;
+    empty.limit=0;
+    compare(empty,false,0);
+    check(!compare(empty,true,0).replayed,"zero storage changed the solver");
+}
+void heatBalance(){
+    using namespace physical::heating;
+    physical::Hardware::Thermal pipe{1.e9,1000.,1.,1.e6,1};
+    Network n{{},{},pipe};
+    for(int i=0;i<8;++i){
+        n.nodes.push_back({{i,0},i+1,i==0?3:-1});
+        if(i){n.nodes[i-1].links.push_back(i);n.nodes[i].links.push_back(i-1);}
+    }
+    n.connect(false);
+    n.nodes[7].load=30.e6;n.nodes[7].minimum=30;
+    check(n.solve().converged&&std::abs(n.nodes[7].drop-21)<1.e-6,"pipe power-dependent drop");
+    n.connect(false);
+    n.nodes[7].load=100.e6;n.nodes[7].minimum=950;
+    bool over=false;
+    try{n.solve();}catch(const physical::Blocked&){over=true;}
+    check(over,"static gradient alone admitted an overheated supply");
+    n.nodes[7].edge=1;
+    n.connect(true);
+    n.nodes[3].load=30.e6;n.nodes[3].minimum=30;
+    auto result=n.solve();
+    check(result.converged&&result.inlets.size()==2&&result.residual<3.1&&
+          std::abs(n.nodes[0].through+n.nodes[7].through-30.e6)<3.1,"multi-inlet heat balance");
+    n.nodes.push_back({{4,1},9});n.nodes[8].links={4};n.nodes[4].links.push_back(8);
+    n.connect(false);
+    n.nodes[7].load=n.nodes[8].load=30.e6;
+    check(n.solve().converged&&std::abs(n.nodes[4].drop-20)<1.e-6,"shared trunk missed a branch load");
 }
 void exercise(const J& hw){
     fcc::Compiler compiler({});
@@ -500,6 +974,9 @@ void exercise(const J& hw){
         check(r.at("minimum")==6&&r.at("open_above")>=6&&r.at("growth").at("period")>=2&&
               r.at("growth").at("machines").size()==6,"completion-funded growth outlet");
         check(r.at("first_machine")>0&&r.at("stages").size()==5,"pickup order");
+        check(r.at("growth").at("early_above")>=r.at("open_above")&&
+              r.at("open_above").get<int>()+1>=r.at("minimum").get<int>()+r.at("withdrawal_bound").get<int>(),
+              "completion credit bypassed the simultaneous withdrawal reserve");
     }else check(r.at("accumulation").at("required")==217&&r.at("stop_at")>=217,"insufficient storage");
     auto passive=ir;
     passive["signals"]="none";
@@ -620,7 +1097,7 @@ void exercise(const J& hw){
             auto unit=boiler;
             unit.erase("fuel");
             unit.update(J{{"machine","heat-exchanger"},{"count",1},{"crafts",1.},{"speed",1.},{"watts",1.e7},
-                           {"heat",{{"direction",8},{"x",1},{"y",1},{"minimum",500},{"maximum",1000},{"transfer",2.e9}}}});
+                           {"heat",{{"direction",8},{"x",1},{"y",1},{"minimum",500},{"maximum",1000},{"transfer",2.e9},{"specific_heat",1.e6},{"gradient",1.}}}});
             hot["modules"]=J::array({unit});
             hot["nets"]={{"water",water},{"steam",steam}};
             hot["nets"]["water"]["supply"]=1.;
@@ -638,7 +1115,7 @@ void exercise(const J& hw){
             try{compiler.prepare(hot);}catch(const std::exception&){invalid=true;}
             check(invalid,"insufficient heat for planned boiler rate");
             hot["planet"]="aquilo";
-            hot["hardware"]["worlds"]["aquilo"]["heating"]=true;
+            hot["hardware"]["worlds"]["aquilo"]={{"heating",true},{"freezing",30}};
             hot["heat"]={{"process",0},{"heating",1.e5}};
             hot["nets"]={{"feed",item(1.)},{"part",item(0,1.)}};
             hot["modules"]=J::array({op("gear",1,1.,1.,{pin("feed",-1),pin("part",1)})});
@@ -648,6 +1125,23 @@ void exercise(const J& hw){
             for(auto& e:cold.layout.at("entities"))pipes+=e.at("name")=="heat-pipe";
             check(pipes>0&&heat.at("pipes")==pipes&&heat.at("heating_watts")>heat.at("planned_heating_watts"),
                   "installed logistics must contribute to Aquilo heating");
+            hot["heat"]["heating"]=0;
+            check(run(hot).summary.at("heat").at("heating_watts")>0,"absent FP estimate erased the installed load");
+            auto storm=hot;
+            storm.erase("heat");
+            storm["planet"]="storm";
+            storm["hardware"]["worlds"]["storm"]={{"lightning",true}};
+            auto& devices=storm["hardware"]["items"];
+            devices["collector"]={{"kind","lightning-attractor"},{"size",{2,2}},{"radius",1.},
+                {"qualities",{{"enhanced",{{"radius",25.},{"quality_level",1}}}}}};
+            devices["remote-rod"]={{"kind","lightning-attractor"},{"size",{1,1}},{"radius",100.},{"locked",true}};
+            auto protectedSite=run(storm);
+            int collectors=0;
+            for(auto& e:protectedSite.layout.at("entities"))if(e.at("name")=="collector"){
+                ++collectors;
+                check(e.at("quality")=="enhanced","unqualified lightning coverage");
+            }
+            check(collectors==1,"powered 2x2 collector was not selected");
             hot.erase("heat");
             invalid=false;
             try{compiler.prepare(hot);}catch(const std::exception&){invalid=true;}
@@ -921,6 +1415,27 @@ void exercise(const J& hw){
         for(auto& e:bulk.layout.at("entities"))if(e.at("name")=="bulk-inserter")++arms;
         check(arms>=8&&bulk.layout.at("machines").size()==1&&bulk.summary.at("inputs").at("plates")==31.25,
               "independent high-flow inlets changed the supply or machine count");
+        // With the same rate contract a continuous band of hands can
+        // strand a heat consumer. Exercise the physical spread and replay,
+        // without depending on a particular planet name or a rotated pose.
+        heavy["planet"]="cold-test";
+        heavy["hardware"]["worlds"]["cold-test"]={{"heating",true},{"freezing",30}};
+        heavy["heat"]={{"process",0},{"heating",0}};
+        heavy["hardware"]["heat"]["loads"]={{"assembling-machine-2",100000},{"bulk-inserter",50000},
+            {"long-handed-inserter",50000},{"inserter",30000},{"fast-inserter",30000},
+            {"transport-belt",10000},{"fast-transport-belt",10000},{"express-transport-belt",10000},
+            {"underground-belt",50000},{"fast-underground-belt",100000},{"express-underground-belt",150000}};
+        auto spread=run(heavy);
+        auto& heat=spread.layout.at("heat");
+        check(heat.at("converged")==true&&heat.at("heating_watts")>0&&spread.layout.at("machines").size()==1,
+              "missing heating or changed the machine count");
+        std::map<std::string,double> delivered;
+        for(auto& port:spread.layout.at("ports"))if(port.at("role")=="input"){
+            check(port.at("required_rate")<=port.at("capacity"),"overloaded distributed inlet");
+            delivered[port.at("item").get<std::string>()]+=port.at("required_rate").get<double>();
+        }
+        for(auto key:{"plates","frames","chips","blocks"})
+            check(std::abs(delivered[key]-31.25)<1e-7,"distributed withdrawal lost its contract");
     }
     // A change of prototype identifiers must not change the capabilities
     // used for transport, control, placement or independent replay.
@@ -1334,12 +1849,9 @@ void exercise(const J& hw){
     // One less pass leaves a single sample per branch. Distinct samples
     // from two different mappings must not close either mapping.
     partial["optimization"]["passes"]=13;
-    bool incomplete=false;
-    try{run(partial);}catch(const fcc::Issue& e){
-        incomplete=e.code=="INSUFFICIENT_SAMPLES"&&e.details.at("closest_branch").at("feasible_seen")==1&&
-                   e.details.at("closest_branch").at("unique_layouts")==1;
-    }
-    check(incomplete,"one legal furnace layout cannot be delivered as two samples");
+    auto single=run(partial);
+    check(!single.code.empty()&&single.summary.at("body_area")<=304&&
+          single.profile.at("branches").at("incomplete")>0,"lost a reviewed furnace or closed its branch");
     tight["optimization"]["rounds"]=1;
     for(int cap:{304,305,306}){
         tight["optimization"]["max_area"]=cap;
@@ -1368,7 +1880,16 @@ void exercise(const J& hw){
 int main(){
     try{
         auto example=J::parse(fcc::resource("FCC_EXAMPLE_JSON"));
-        stationDomain(example);
+        serviceCuts();
+        heatBalance();
+        thermalSweeps();
+        heatComponents(example);
+        releaseWitnesses();
+        pairedService(example);
+        signalDomain();
+        servicePressure(example);
+        parallelCover(example);
+        serviceOrder();stationDomain(example);
         productFreshness(example);
         burntResult(example);
         localization(example);

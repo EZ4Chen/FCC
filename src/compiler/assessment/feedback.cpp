@@ -33,6 +33,8 @@ Graph causal(const Program& p,const J& layout){
 // before this step. A material-only cycle does not trigger a signal run.
 vector<IDs> loops(const Program& p,const J& layout){
     Graph g=causal(p,layout),back;
+    set<int> transfer;
+    if(layout.contains("transfer_limits"))for(auto& r:layout.at("transfer_limits"))transfer.insert(r.at("actuator").get<int>());
     for(auto& [i,next]:g)for(int j:next)back[j].insert(i);
     IDs order;
     set<int> seen;
@@ -59,7 +61,9 @@ vector<IDs> loops(const Program& p,const J& layout){
         if(members.size()==1&&!g[start].contains(start))continue;
         set<int> inside(members.begin(),members.end());
         IDs targets;
-        for(int id:members)if(p.actuators.contains(id)&&ranges::any_of(back[id],[&](int src){
+        // A rate counter without a pulse stimulus is static-only. Its
+        // actual transfer history is verified independently by FB.
+        for(int id:members)if(p.actuators.contains(id)&&!transfer.contains(id)&&ranges::any_of(back[id],[&](int src){
             return inside.contains(src)&&p.edges.contains(src)&&p.edges.at(src).contains(id);
         }))targets.push_back(id);
         if(!targets.empty()){

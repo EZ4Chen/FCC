@@ -26,7 +26,7 @@ inline int trimLowerBound(Bounds fixed,const Arrangement& d,const FactoryState& 
 inline int areaLowerBound(const Arrangement& d,const Mapping& m,const FactoryState& s){
     auto fixed=rigidBounds(d,m,s);
     for(auto& c:s.circuits)if(!c.fluid){
-        if(c.output&&!c.input&&!c.through&&!c.opposedOutput){
+        if(c.output&&!c.input&&!c.through&&!c.opposedOutput&&!c.secondOutlet){
             // The tangential lane may move during reservation. The rectangle
             // between a rigid machine and ANY admissible outlet contains
             // the projection of that machine onto the admissible interval.

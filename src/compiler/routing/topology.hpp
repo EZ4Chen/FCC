@@ -143,7 +143,12 @@ struct SupplyGraph {
 
     // All active sockets on a material channel are connected through
     // its own junction. Other materials share the entity, not the flow.
-    map<int,int> proposed;
+    map<int,int> proposed,segments;
+    int sharedSegment(int index){
+        auto [it,fresh]=segments.try_emplace(index);
+        if(fresh)it->second=graph.resource({Function::Conveyor});
+        return it->second;
+    }
     void portGraph(const Circuit& c){
         auto& net=*s.network;
         int material=p.production.index.at(c.key);
@@ -154,15 +159,18 @@ struct SupplyGraph {
             int first=-1,last=-1;
             if(id>=0){
                 auto& track=s.tracks.at(id);
+                int lane=v.items.at(c.key).lane;
                 for(auto& tap:track.taps){
                     int site=installed?device(tiles.at(tap.p),Function::Conveyor):-1;
                     int at=graph.junction(material,site);
                     if(first<0){
                         first=at;
-                        if(installed)graph.service.back().push_back({at,stationAddress(p,track)});
-                    }else graph.connect(last,at,{Medium::Belt});
+                        if(installed&&track.key==c.key)graph.service.back().push_back({at,stationAddress(p,track)});
+                    }else if(lane<0)graph.connect(last,at,{Medium::Belt});
+                    else graph.connect(last,at,{Medium::Belt,installed?graph.nodes.at(last).device:sharedSegment(~id),
+                                                lane?Lane::B:Lane::A});
                     last=at;
-                    transfer(at,tap);
+                    if(track.key==c.key)transfer(at,tap);
                 }
             }else{
                 auto& d=net.device(id);
@@ -192,7 +200,8 @@ struct SupplyGraph {
             Channel edge{Medium::Belt,-1,Lane::Unbound,out,-1};
             if(lane>=0){
                 edge.lane=lane?Lane::B:Lane::A;
-                edge.resource=graph.nodes.at(last).device;
+                auto asset=graph.nodes.at(last).device;
+                edge.resource=asset>=0&&graph.resources.at(asset).function==Function::Conveyor?asset:sharedSegment(i);
             }
             if(installed)for(int tile:s.installed->links.at(i)){
                 int asset=device(tile,Function::Conveyor);
@@ -218,7 +227,12 @@ struct SupplyGraph {
         // An editable internal station has one direction of transfer.
         // Its taps have already been attached to a single graph vertex.
         Exit head{stations?-1:graph.junction(material)};
-        if(c.input>0)outside(head.node,true,{Medium::Belt,installed?device(c.path.front(),Function::Conveyor):-1});
+        if(c.input>0){
+            Channel inlet{Medium::Belt,installed?device(c.path.front(),Function::Conveyor):-1};
+            int lane=s.tracks.at(c.tracks.front()).inletLane;
+            if(installed&&lane>=0)inlet.lane=lane?Lane::B:Lane::A;
+            outside(head.node,true,inlet);
+        }
         vector<const Branch*> branches;
         for(auto& b:c.branches)branches.push_back(&b);
         if(branches.size()>1){
@@ -270,11 +284,19 @@ struct SupplyGraph {
                 continue;
             }
             Channel channel{Medium::Belt};
-            if(track.mate>=0){
-                auto side=LaneUse::pair(id,track.mate,track.dir,track.entry).side;
+            if(track.bus>=0){
+                channel.lane=track.inletLane?Lane::B:Lane::A;
+                if(installed)channel.resource=device(c.path.front(),Function::Conveyor);
+                else{
+                    auto [it,fresh]=lanes.try_emplace(~track.bus,int(graph.resources.size()));
+                    if(fresh)graph.resource({Function::Conveyor});
+                    channel.resource=it->second;
+                }
+            }else if(track.mate>=0){
+                auto side=track.laneUse(id).side;
                 if(installed)require(side>=0,"unbound installed belt side");
                 // At the abstract stage there may be no assets yet.
-                int asset=installed?tiles.at(track.feed+delta[track.entry]):min(id,track.mate);
+                int asset=installed?(track.inletLane>=0?c.path.front():tiles.at(track.feed+delta[track.entry])):min(id,track.mate);
                 if(installed)channel.resource=device(asset,Function::Conveyor);
                 else{
                     auto [it,fresh]=lanes.try_emplace(asset,int(graph.resources.size()));
@@ -297,7 +319,9 @@ struct SupplyGraph {
         if(!resume.empty())head=resume.back().second;
         if(c.output>0||c.through){
             int end=graph.junction(material,c.through?graph.resource({Function::Continuation}):-1);
-            advance(end,{Medium::Belt,installed?device(c.path.back(),Function::Conveyor):-1});
+            Channel delivery{Medium::Belt,installed?device(c.path.back(),Function::Conveyor):-1};
+            if(installed&&c.outletPeer>=0)delivery.lane=c.secondOutlet?Lane::B:Lane::A;
+            advance(end,delivery);
             if(c.output>0)outside(end,false,{Medium::Belt});
         }
     }

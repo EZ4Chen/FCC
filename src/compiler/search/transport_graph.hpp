@@ -29,22 +29,14 @@ struct TransportSearch {
     struct Margin {
         int deposits=0,draws=0;
         double rate=0;
-        bool fixed=false;
-        bool open()const{return deposits&&draws&&!fixed;}
+        bool open()const{return deposits&&draws;}
     };
     template<class Banks>
     static auto margins(const Problem& p,const Banks& banks){
         map<string,Margin> result;
         for(auto& bank:banks)for(auto& t:bank.tracks){
-            if(t.dir<0||!p.boundary.contains(t.key)||p.boundary.at(t.key)!=0||
-               p.retention.contains(t.key)||p.perish.contains(t.key))continue;
+            if(!StationDomain::accepts(p,t))continue;
             auto& a=result[t.key];
-            a.fixed|=t.ordered||t.intakeOrder||t.mate>=0||t.separateInlet||t.separateOutlet||
-                     t.port!=retention::Port::none||t.taps.empty()||
-                     ranges::any_of(t.taps,[&](auto& u){
-                         return u.arm<0||u.machine<0||u.relay>=0||u.buffer>=0||u.chest>=0||
-                                u.sorted>=0||u.amount*t.taps.front().amount<=0;
-                     });
             double q=t.rate();
             if(q>0){++a.deposits;a.rate+=q;}
             if(q<0)++a.draws;
@@ -57,10 +49,8 @@ struct TransportSearch {
     // All other materials stay on the same parent, including direct hands.
     static TransportSearch open(const Problem& p,const FactoryState& s,set<string> keys,
                                 const SupplyBranches& branches={}){
-        // A net margin of zero does not exclude an inlet and an outlet
-        // on separate circuits. Those outside sockets are not stations.
-        for(auto& c:s.circuits)
-            if(c.input>0||c.output>0||c.through||c.fluid)keys.erase(c.key);
+        auto movable=StationDomain::movable(p,s,keys);
+        keys.clear();
         SupplyGraph view(p,s,false);
         for(auto& h:s.direct)view.direct(h);
         for(auto& tap:s.deposits){
@@ -72,7 +62,12 @@ struct TransportSearch {
         Row nodes(s.tracks.size(),-1);
         for(int i=0;i<int(s.tracks.size());++i){
             auto& t=s.tracks[i];
-            if(!keys.contains(t.key))continue;
+            if(!movable[i])continue;
+            if(s.network&&s.network->stations.contains(t.key)&&!s.network->nodes.contains(i)){
+                movable[i]=false;
+                continue;
+            }
+            keys.insert(t.key);
             auto& g=view.graph;
             int at=nodes[i]=g.junction(p.production.index.at(t.key));
             for(auto& tap:t.taps)view.transfer(at,tap);
@@ -82,7 +77,7 @@ struct TransportSearch {
         // distinct open contacts until pipe routing proves connectivity.
         for(auto& c:s.circuits){
             auto& service=view.graph.service.emplace_back();
-            auto* contracted=keys.contains(c.key)?&nodes:nullptr;
+            auto* contracted=!c.tracks.empty()&&movable.at(c.tracks.front())?&nodes:nullptr;
             if(c.network){
                 for(int id:c.tracks)service.push_back({nodes.at(id),stationAddress(p,s.tracks.at(id))});
             }else if(c.fluid){
@@ -112,6 +107,7 @@ struct TransportSearch {
         for(int i=0;i<int(result.station.size());++i)if(result.station[i]>=0)
             result.site.emplace(result.station[i],i);
         for(auto& fork:view.takeoffs){
+            if(result.station.at(fork.track)<0)continue;
             auto& node=result.graph.nodes.at(fork.node);
             Device d{{},0,1,{}};
             if(auto it=branches.find({fork.track,-fork.count});it!=branches.end()){
@@ -141,8 +137,16 @@ struct TransportSearch {
     int channel(int id,int material){
         if(id>=0){
             int v=station.at(id);
-            if(v<0||graph.nodes[v].material!=material)throw Blocked("incompatible station");
-            return v;
+            if(v<0)throw Blocked("incompatible station");
+            if(graph.nodes[v].material==material)return v;
+            // A second commodity traverses this station without binding
+            // any of its taps. Typing in BeltNetwork proves continuity.
+            auto [it,fresh]=channels.try_emplace({id,material});
+            if(fresh){
+                it->second=graph.junction(material);
+                site.emplace(it->second,id);
+            }
+            return it->second;
         }
         auto [it,fresh]=channels.try_emplace({id,material});
         if(fresh){
@@ -167,11 +171,14 @@ struct TransportSearch {
         pooled.insert(net.plan.pooled.begin(),net.plan.pooled.end());
         for(size_t i=0;i<net.plan.links.size();++i){
             auto& e=net.plan.links[i];
+            // The two outputs of a shared fork are different belts.
+            int segment=net.streams[i].size()>1?graph.resource({Function::Conveyor}):-1;
             for(auto& [k,load]:net.streams[i]){
                 int mat=graph.contract.index.at(k);
                 int u=channel(e.from<0?ids[~e.from]:e.from,mat);
                 int v=channel(e.to<0?ids[~e.to]:e.to,mat);
-                belt(u,e.out,v,e.in,e.tier,load.lane<0?Lane::Unbound:load.lane?Lane::B:Lane::A);
+                int arc=belt(u,e.out,v,e.in,e.tier,load.lane<0?Lane::Unbound:load.lane?Lane::B:Lane::A);
+                if(segment>=0)graph.arcs[arc].channel.resource=segment;
             }
         }
     }
@@ -202,9 +209,12 @@ struct TransportSearch {
         keys=coupled(move(keys));
         for(auto& k:keys){pooled.erase(k);explicitKeys.erase(k);}
         for(auto& visits:graph.service)
-            if(!visits.empty()&&keys.contains(key(visits.front().node)))visits.clear();
-        erase([&](const auto& e){return e.channel.medium==Medium::Belt&&keys.contains(key(e.from));});
+            if(!visits.empty()&&site.contains(visits.front().node)&&keys.contains(key(visits.front().node)))visits.clear();
+        erase([&](const auto& e){return owns(e,keys);});
         return keys;
+    }
+    bool owns(const auto& e,const set<string>& keys)const{
+        return e.channel.medium==Medium::Belt&&site.contains(e.from)&&site.contains(e.to)&&keys.contains(key(e.from));
     }
     template<class Remove>
     void erase(Remove remove){
@@ -297,7 +307,7 @@ struct TransportSearch {
         plan.pooled=pooled;
         vector<bool> live(devices.size());
         map<int,pair<int,int>> masks;
-        for(auto& e:graph.arcs)if(e.channel.medium==Medium::Belt&&explicitKeys.contains(key(e.from))){
+        for(auto& e:graph.arcs)if(owns(e,explicitKeys)){
             if(!e.linked)throw Blocked("open transport edge");
             int a=site.at(e.from),b=site.at(e.to);
             if(a<0){live[~a]=true;masks[a].second|=1<<e.channel.outlet;}
@@ -312,11 +322,14 @@ struct TransportSearch {
         }
         auto lower=[&](int v){int id=site.at(v);return id<0?ids[~id]:id;};
         map<int,PortPlan::Link> shared;
+        set<pair<int,Lane>> occupied;
         for(size_t i=0;i<graph.arcs.size();++i){
             auto& e=graph.arcs[i];
-            if(e.channel.medium!=Medium::Belt||!explicitKeys.contains(key(e.from)))continue;
+            if(!owns(e,explicitKeys))continue;
             PortPlan::Link link{lower(e.from),e.channel.outlet,lower(e.to),e.channel.inlet,tier.at(i)};
             if(e.channel.lane!=Lane::Unbound){
+                if(e.channel.resource<0||!occupied.emplace(e.channel.resource,e.channel.lane).second)
+                    throw Blocked("invalid shared lane ownership");
                 auto [it,first]=shared.emplace(e.channel.resource,link);
                 if(!first){
                     if(it->second!=link)throw Blocked("inconsistent shared trunk");
@@ -325,6 +338,7 @@ struct TransportSearch {
             }
             plan.links.push_back(link);
         }
+        if(occupied.size()!=2*shared.size())throw Blocked("missing peer lane");
         return plan;
     }
 private:

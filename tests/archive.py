@@ -15,6 +15,22 @@ def plan(server):
     return value
 
 
+def resource_limits(app):
+    prefs = dict(udp=18433, http=18432, locale='en', animation=False, archive=False,
+                 auto_trial_limit=16, event_limit=500)
+    with backend(app, preferences=prefs) as server:
+        server.connect()
+        for automatic, expected in [(True, 16), (False, 32)]:
+            p = plan(server)
+            if automatic:
+                p['settings']['optimization']['mode'] = 'auto'
+            job = server.job('compile', snapshot_id=p['snapshot_id'], settings=p['settings'])
+            profile = job['summary']['profile']
+            check(profile['allocation']['budget'] == expected and profile['attempts'] <= expected,
+                  'Automatic trial cap was ignored or changed a manual search')
+            check(profile['config']['event_limit'] == 500, 'Event limit not copied into the job')
+
+
 def across_upgrades(app, folder):
     state = folder / '同一用户'
     first, second = folder / 'old', folder / 'new'
@@ -129,6 +145,7 @@ def exercise(app, folder):
 
 
 if __name__ == '__main__':
+    resource_limits(sys.argv[1])
     with tempfile.TemporaryDirectory(prefix='fcc-history-') as temp:
         across_upgrades(sys.argv[1], Path(temp))
         exercise(sys.argv[1], Path(temp))

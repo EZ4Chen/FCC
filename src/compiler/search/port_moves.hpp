@@ -40,7 +40,7 @@ struct PortMove {
             for(size_t i=0;i<(2*gap==n?n/2:n);++i)
                 moves.push_back({Paired,eligible[i],eligible[(i+gap)%n],rank});
         }
-        for(auto& [key,a]:margins)if(hardware&&!a.fixed&&a.deposits>1&&a.draws>1)
+        for(auto& [key,a]:margins)if(hardware&&a.deposits>1&&a.draws>1)
             moves.push_back({Shared,key,{},rank});
         for(auto& key:eligible)moves.push_back({Free,key,{},rank});
         if(stations)*stations=std::move(eligible);
@@ -612,7 +612,7 @@ class PortSketch {
         for(int id=0;id<int(s.tracks.size());++id){
             auto& track=s.tracks[id];
             if(track.key!=choice.key&&track.key!=choice.other)continue;
-            if(track.taps.empty()||track.dir<0||track.mate>=0||track.ordered)throw Blocked("fixed network station");
+            if(t.station.at(id)<0)continue;
             (track.key==choice.key?a:b).push_back(id);
             (track.rate()>0?from:to).push_back(id);
         }
@@ -656,6 +656,83 @@ class PortSketch {
             t.pooled.insert(key);
         }
     }
+    // Move a lane boundary through a withdrawal, or commute a
+    // separator with two forks. No rates or customer shares are fixed.
+    // The unchanged parent and the zero digit retain the shorter span.
+public:
+    static void extend(const Problem& p,const FactoryState& s,PortPlan& plan,JointChoices::Trial& visit,
+                       const set<string>& fixed){
+        if(ranges::none_of(plan.devices,[](auto& d){return d.join();}))return;
+        struct Move {int edge;int fork=-1;};
+        for(;;){
+            BeltNetwork net(p,s,plan,BeltNetwork::Topology{});
+            vector<Move> moves;
+            for(auto& [id,v]:net.nodes)if(id<0&&v.items.size()==2){
+                if(ranges::any_of(v.items,[&](auto& item){return fixed.contains(item.first);}))continue;
+                auto& d=net.device(id);
+                bool before=d.join();
+                if(!before&&d.filter.empty())continue;
+                for(int edge:before?v.in:v.out){
+                    auto& link=plan.links.at(edge);
+                    int station=before?link.from:link.to;
+                    if(station<0)continue;
+                    auto& at=net.nodes.at(station);
+                    if(at.inputs()&&at.outputs()&&s.tracks[station].rate()<0&&at.items.size()==1)
+                        moves.push_back({edge});
+                }
+                if(before)continue;
+                auto fork=[&](int edge){
+                    int i=plan.links[edge].to;
+                    auto& node=net.nodes.at(i);
+                    return i<0&&node.inputs()==1&&node.outputs()==2&&node.items.size()==1&&
+                           net.device(i).filter.empty()&&!net.device(i).equalLoad;
+                };
+                if(fork(v.out[0])&&fork(v.out[1]))moves.push_back({v.out[0],v.out[1]});
+            }
+            if(moves.empty())return;
+            visit.work+=plan.links.size();
+            size_t digit=visit.choose(JointChoices::Graph,moves.size()+1);
+            if(!digit)return;
+            auto [edge,fork]=moves[digit-1];
+            auto& link=plan.links[edge];
+            if(fork>=0){
+                // F -> (A0,A1), (B0,B1) becomes a mixed fork and
+                // one physical filter on each output. Preserve sockets.
+                int root=link.from,a=link.to,b=plan.links[fork].to;
+                auto& f=plan.devices[~root];
+                for(int k:{a,b}){
+                    plan.devices[~k].filter=f.filter;
+                    plan.devices[~k].priority=f.priority;
+                }
+                f.filter.clear();f.priority=-1;
+                auto& x=plan.links[net.nodes.at(a).out[1]];
+                auto& y=plan.links[net.nodes.at(b).out[0]];
+                swap(x.to,y.to);swap(x.in,y.in);
+                if(visit.choose(JointChoices::Socket,2)){
+                    auto& other=plan.links[net.nodes.at(b).out[1]];
+                    swap(x.to,other.to);swap(x.in,other.in);
+                }
+            }else if(link.to<0){
+                // P -> T -> join -> Q becomes P -> join -> T -> Q.
+                int tap=link.from,join=link.to;
+                auto& upstream=plan.links[net.nodes.at(tap).in[0]];
+                auto& downstream=plan.links[net.nodes.at(join).out[0]];
+                upstream.to=join;upstream.in=link.in;
+                link={join,0,tap,0};
+                downstream.from=tap;
+            }else{
+                int filter=link.from,tap=link.to;
+                auto& upstream=plan.links[net.nodes.at(filter).in[0]];
+                auto& downstream=plan.links[net.nodes.at(tap).out[0]];
+                upstream.to=tap;
+                downstream.from=filter;downstream.out=link.out;
+                link={tap,0,filter,0};
+            }
+            // Every move absorbs a previously single-material station
+            // or two pure forks. The finite graph bounds the iteration.
+        }
+    }
+private:
     set<int> hardware(const set<string>& service,const set<string>& fixed){
         // Size the sockets against a *complete* feasible flow. Resolve
         // again at binding, since the cheaper grade can move the optimum.
@@ -671,6 +748,7 @@ class PortSketch {
             }
         }
         for(auto& link:plan.links)link.tier=0;
+        if(trial)extend(p,s,plan,*trial,fixed);
         BeltNetwork flow(p,s,plan);
         set<int> retained;
         for(int i=0;i<int(plan.devices.size());++i){
@@ -814,12 +892,13 @@ public:
         auto bound=d.plan(m,random,0,nullptr,preserve?&original:nullptr);
         if(preserve)for(auto& [idx,branch]:original.supplyForks){
             auto& key=bound.tracks.at(branch.track).key;
-            if(!edited->explicitKeys.contains(key)&&!release.contains(key))d.supplyForks.emplace(idx,branch);
+            if(edited->station.at(branch.track)<0||(!edited->explicitKeys.contains(key)&&!release.contains(key)))
+                d.supplyForks.emplace(idx,branch);
         }
         d.orient(m,[&](int id,set<int>& reverse,int local){
             auto& t=bound.tracks.at(id);
             auto it=directions.find(t.key);
-            if(it==directions.end())return;
+            if(it==directions.end()||edited->station.at(id)<0)return;
             bool turn=(t.dir+2)%4==it->second;
             if(visit&&visit->choose(JointChoices::Orientation,2))turn=!turn;
             if(turn){

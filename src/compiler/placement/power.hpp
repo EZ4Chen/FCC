@@ -1,6 +1,7 @@
 #pragma once
 #include "placement/place.hpp"
 #include "routing/reservoir.hpp"
+#include "search/parallel.hpp"
 #include <cstdint>
 #include <limits>
 #include <queue>
@@ -35,7 +36,7 @@ inline bool copperLength(int64_t squared,const Hardware::Pole& a,const Hardware:
     double reach=2*min(a.wire,b.wire);
     return squared<=reach*reach+eps;
 }
-inline void coverSite(const Problem& p,FactoryState& s,Board& b,const vector<int>& poles);
+
 
 // An interior tap can often slide along the same straight belt and the
 // same machine face. Keep both route endpoints and every withdrawal in
@@ -246,7 +247,8 @@ struct PowerGrid {
             return covers(pos,post,pole,Point{side,side}+tail);
         }
     };
-    template<class F> void demand(F visit)const{
+    template<class F> void demand(F visit)const{demand(p,s,visit);}
+    template<class F> static void demand(const Problem& p,const FactoryState& s,F visit){
         for(int i=0;i<int(s.machines.size());i++)if(p.module(i).electric){
             auto d=p.module(i).extent(s.machines[i].turn);
             visit(Load{s.machines[i].origin,1,d-Point{1,1}});
@@ -305,6 +307,7 @@ struct PowerGrid {
         }
     }
     void cover(){
+        Timer coverage(ParallelWork::current?&ParallelWork::current->cover:nullptr);
         vector<Load> loads;
         demand([&](Load load){
             int id=pending.front();
@@ -340,10 +343,18 @@ struct PowerGrid {
         // Track copper components while choosing sites. For equal coverage,
         // a pole that joins two banks can save an otherwise necessary relay.
         // connect() still builds and checks the actual degree-limited tree.
-        vector<int> component{0},seen{0};
-        int groups=1,stamp=0;
-        auto contacts=[&](const Site& site){
-            ++stamp;
+        vector<int> component{0};
+        struct Candidate {
+            Site* site=nullptr;
+            int joined=0;
+            vector<int> seen;
+            int stamp=0;
+        };
+        int groups=1,labels=1;
+        auto contacts=[&](const Site& site,Candidate& local){
+            auto& seen=local.seen;
+            seen.resize(labels);
+            int stamp=++local.stamp;
             int count=0;
             for(size_t i=0;i<pending.size();++i){
                 int id=pending[i];
@@ -354,37 +365,58 @@ struct PowerGrid {
             }
             return count;
         };
-        while(!loads.empty()){
-            Site* best=nullptr;
-            int joined=0;
-            int last=pending.back();
-            for(auto& site:sites){
-                if(!site.gain||!fits(site.pos,site.pole->size))continue;
-                // A previously installed neighbour may be closer than the
-                // most recent pole. Count a direct copper edge only when
-                // both ends can span it. connect() enforces socket counts.
-                auto d=separation2(center(last),center2(site.pos,*site.pole));
-                site.link=min(site.link,pair{!copperLength(d,type(last),*site.pole),d});
-                int64_t gain=best?int64_t(site.gain)*best->pole->weight-
-                                  int64_t(best->gain)*site.pole->weight:1;
-                if(gain<0)continue;
-                int links=site.link.first?0:groups==1?1:contacts(site);
-                if(gain>0||links>joined||(links==joined&&site.link<best->link)){
-                    best=&site;joined=links;
-                }
+        // Reduce contiguous slices in enumeration order. Earlier sites
+        // still win exact ties, including when a helper is unavailable.
+        auto pool=ParallelWork::team;
+        int partitions=pool?min(pool->limit,max(1,int(sites.size()/4096))):1;
+        vector<Candidate> candidates(partitions);
+        auto difference=[](const Site& a,const Site* best)->int64_t{
+            return best?int64_t(a.gain)*best->pole->weight-int64_t(best->gain)*a.pole->weight:1;
+        };
+        auto consider=[&](Candidate& result,Site& site,int links){
+            auto gain=difference(site,result.site);
+            if(gain>0||(gain==0&&(links>result.joined||(links==result.joined&&site.link<result.site->link)))){
+                result.site=&site;result.joined=links;
             }
+        };
+        while(!loads.empty()){
+            int last=pending.back();
+            auto origin=center(last);
+            auto& source=type(last);
+            auto scan=[&](int lane,int width){
+                auto& local=candidates[lane];
+                local.site=nullptr;local.joined=0;
+                for(size_t i=sites.size()*lane/width;i<sites.size()*(lane+1)/width;++i){
+                    auto& site=sites[i];
+                    if(!site.gain||!fits(site.pos,site.pole->size))continue;
+                    auto d=separation2(origin,center2(site.pos,*site.pole));
+                    site.link=min(site.link,pair{!copperLength(d,source,*site.pole),d});
+                    if(difference(site,local.site)<0)continue;
+                    consider(local,site,site.link.first?0:groups==1?1:contacts(site,local));
+                }
+            };
+            int lanes=1;
+            if(partitions>1)lanes=pool->lanes(partitions,scan);
+            else scan(0,1);
+            if(lanes>1)++ParallelWork::current->coverRounds;
+            auto& chosen=candidates.front();
+            for(int i=1;i<lanes;++i)if(candidates[i].site)
+                consider(chosen,*candidates[i].site,candidates[i].joined);
+            auto best=chosen.site;
+            int joined=chosen.joined;
             if(!best)fail("power coverage",loads.front().pos);
             if(joined){
                 int label=component.front();
                 if(groups>1){
-                    contacts(*best);
+                    contacts(*best,chosen);
+                    auto& seen=chosen.seen;
+                    auto stamp=chosen.stamp;
                     label=int(find(seen.begin(),seen.end(),stamp)-seen.begin());
                     for(int& id:component)if(seen[id]==stamp)id=label;
                 }
                 component.push_back(label);
             }else{
-                component.push_back(int(seen.size()));
-                seen.push_back(0);
+                component.push_back(labels++);
             }
             groups+=1-joined;
             add(best->pos,*best->pole);
@@ -442,8 +474,8 @@ struct PowerGrid {
     }
     // A large substation can power a control outside the reach of its
     // red/green wire. Include these loads before building the copper tree.
-    void signalLoads(){
-        if(!p.reserves.empty()||!p.retention.empty()){
+    void signalLoads(bool joint=false){
+        if(!joint&&(!p.reserves.empty()||!p.retention.empty())){
             int first=int(s.machines.size())+1;
             for(auto& [id,pin]:reservePins(p,s,inventories(p,s))){
                 if(id>=first&&p.hw.pole(s.assets[id-first].name))continue;
@@ -696,7 +728,7 @@ struct PowerGrid {
             ++degree[from];++degree[to];wires.push_back({from,to});tree.push_back(to);erase(pending,to);
         }
         if(reduce)prune(tree,wires);
-        if(p.lightning)coverSite(p,s,b,tree);
+
         return wires;
     }
 };
@@ -713,35 +745,115 @@ inline vector<array<int,2>> power(const Problem& p,FactoryState& s,Board& b,Grid
     if(policy==GridPolicy::Local&&p.beacons.empty())grid.supply();
     else grid.cover();
     // Pre-routing reservations do not yet have a readable return belt.
-    if(policy!=GridPolicy::Reserve)grid.signalLoads();
+    if(policy!=GridPolicy::Reserve)grid.signalLoads(s.routeSignals);
+    Timer connections(ParallelWork::current?&ParallelWork::current->connect:nullptr);
     return grid.connect(reduce);
 }
 
-// Keep every site within the measured attraction extension of a rod.
-inline bool protectedBy(Point p,Point rod,double radius){
-    return separation2(p,rod)<=radius*radius+eps;
+// Use twice the entity centre. A 2x2 collector sits on a tile corner.
+inline vector<Point> strikeTargets(const Problem& p,const FactoryState& s){
+    vector<Point> targets;
+    for(int i=0;i<int(s.machines.size());++i){
+        auto& m=s.machines[i];
+        targets.push_back(m.origin*2+p.module(i).extent(m.turn));
+    }
+    for(auto& a:s.assets)if(!p.hw.attractors.contains(a.name)){
+        int size=p.hw.side(a.name);
+        Point end=a.branchSide?a.other():p.hw.twoTiles(a.name)?secondCell(a.p,a.dir):a.p+Point{size-1,size-1};
+        targets.push_back(a.p+end+Point{1,1});
+    }
+    return targets;
 }
-inline void coverSite(const Problem& problem,FactoryState& s,Board& b,const vector<int>& poles){
-    const double radius=problem.hw.lightningRange;
-    const int limit=int(ceil(min(radius,double(max(s.width,s.height)))));
-    vector<Point> unprotected;
-    for(int y=0;y<s.height;y++)for(int x=0;x<s.width;x++)unprotected.push_back({x,y});
-    while(!unprotected.empty()){
-        int best=0;Point chosen{};
-        for(int y=-limit;y<=limit;y++)for(int x=-limit;x<=limit;x++){
-            Point q=unprotected.back()+Point{x,y};
-            if(q.x<0||q.y<0||q.x>=s.width||q.y>=s.height||b.wall[b.index(q)]||
-               !protectedBy(unprotected.back(),q,radius))continue;
-            if(!ranges::any_of(poles,[&](int id){
-                auto& a=s.assets[id];return covers(q,a.p,*problem.hw.pole(a.name));
-            }))continue;
-            int score=int(ranges::count_if(unprotected,[&](Point p){return protectedBy(p,q,radius);}));
-            if(score>best){best=score;chosen=q;}
+inline bool protectedBy(Point target,Point q,const Hardware::Attractor& rod){
+    return separation2(target,q*2+Point{rod.size,rod.size})<=4*rod.radius*rod.radius+eps;
+}
+inline void coverSite(const Problem& p,FactoryState& s,Board& b,bool beforeGrid=false){
+    if(!p.lightning)return;
+    auto targets=strikeTargets(p,s);
+    if(s.jointServices&&!beforeGrid){
+        for(auto& a:s.assets)if(p.hw.attractors.contains(a.name))
+            erase_if(targets,[&](Point q){return protectedBy(q,a.p,p.hw.attractors.at(a.name));});
+        if(targets.empty())return;
+    }
+    vector<int> poles;
+    for(int i=0;i<int(s.assets.size());++i)if(p.hw.pole(s.assets[i].name))poles.push_back(i);
+    struct Site {Point q;string name;};
+    map<string,double> price;
+    for(auto& [name,rod]:p.hw.attractors){
+        auto quote=p.hw.construction.evaluate({{{p.hw.prototype(name),p.hw.quality(name),true},1}});
+        price[name]=quote.unknown.empty()&&quote.us>0?double(quote.us):double(rod.size)*rod.size;
+    }
+    // Generate only sites covering the current pivot. The construction
+    // order is a proposal, never a proof of infeasibility.
+    auto hits=[&](const Site& a,Point t){return protectedBy(t,a.q,p.hw.attractors.at(a.name));};
+    auto complete=[&](vector<Site> plan,bool weighted,bool reverse,int limit){
+        vector<Point> pending=targets;
+        if(reverse)ranges::reverse(pending);
+        auto take=[&](const Site& a){erase_if(pending,[&](Point t){return hits(a,t);});};
+        for(auto& a:plan)take(a);
+        while(!pending.empty()){
+            if(int(plan.size())>=limit)return vector<Site>{};
+            Point pivot=pending.back();
+            Site best{};
+            tuple<double,int,int,int> rank{};
+            for(auto& [name,r]:p.hw.attractors){
+                int n=r.size,reach=int(ceil(min(r.radius,double(max(s.width,s.height)))))+1;
+                Point mid{(pivot.x-n)/2,(pivot.y-n)/2};
+                for(int y=max(0,mid.y-reach);y<=min(s.height-n,mid.y+reach);++y)
+                for(int x=max(0,mid.x-reach);x<=min(s.width-n,mid.x+reach);++x){
+                    Point q{x,y};
+                    if(!protectedBy(pivot,q,r)||!b.freeSquare(q,n,s.width,s.height))continue;
+                    if(ranges::any_of(plan,[&](auto& a){
+                        int m=p.hw.side(a.name);
+                        return x<a.q.x+m&&a.q.x<x+n&&y<a.q.y+m&&a.q.y<y+n;
+                    }))continue;
+                    if(!beforeGrid&&!ranges::any_of(poles,[&](int id){
+                        auto& a=s.assets[id];return covers(q,a.p,*p.hw.pole(a.name),n);
+                    }))continue;
+                    int gain=int(ranges::count_if(pending,[&](Point t){return protectedBy(t,q,r);}));
+                    auto value=tuple{gain/(weighted?price.at(name):1.),-p.hw.level(name),-n,gain};
+                    if(value>rank){rank=value;best={q,name};}
+                }
+            }
+            if(best.name.empty())return vector<Site>{};
+            take(best);plan.push_back(move(best));
         }
-        if(!best)throw Blocked("lightning coverage");
-        b.claim(chosen);s.add(chosen,problem.hw.attractor);
-        erase_if(unprotected,[&](Point p){return protectedBy(p,chosen,radius);});
+        return plan;
+    };
+    vector<Site> best;
+    Score incumbent{};
+    auto consider=[&](vector<Site> plan){
+        if(plan.empty())return;
+        auto count=s.assets.size();
+        for(auto& a:plan)s.add(a.q,a.name);
+        auto cost=score(p,s);
+        s.assets.erase(s.assets.begin()+count,s.assets.end());
+        if(best.empty()||cost.effort.fewerPremium(incumbent.effort)||
+           (!incumbent.effort.fewerPremium(cost.effort)&&
+            (cost.effort.cheaper(incumbent.effort)||(!incumbent.effort.cheaper(cost.effort)&&
+              tuple{plan.size(),cost.bill,cost.bodyArea}<tuple{best.size(),incumbent.bill,incumbent.bodyArea})))){
+            best=move(plan);incumbent=move(cost);
+        }
+    };
+    for(bool reverse:{false,true}){
+        consider(complete({},false,reverse,INT_MAX));
+        if(p.hw.attractors.size()>1)consider(complete({},true,reverse,INT_MAX));
+    }
+    if(best.empty())throw Blocked("lightning coverage");
+    // Redundancy elimination and bounded 2->1 / 3->2 exchanges.
+    for(int i=int(best.size())-1;i>=0;--i){
+        auto plan=best;
+        plan.erase(plan.begin()+i);
+        consider(complete(move(plan),false,false,int(best.size())-1));
+    }
+    for(int width:{2,3})for(int i=0;i+width<=int(best.size());++i){
+        auto plan=best;
+        plan.erase(plan.begin()+i,plan.begin()+i+width);
+        consider(complete(move(plan),false,true,int(best.size())-1));
+    }
+    for(auto& a:best){
+        int id=s.add(a.q,a.name),n=p.hw.side(a.name);
+        for(int y=0;y<n;++y)for(int x=0;x<n;++x)b.claim(a.q+Point{x,y},id);
     }
 }
-
 }

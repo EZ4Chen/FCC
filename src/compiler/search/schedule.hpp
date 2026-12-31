@@ -245,10 +245,21 @@ inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expe
             }
             // Routing can turn at a tap. Reserve the possible merged
             // lane here, then size each tile from its installed direction.
-            c.tier=p.hw.tier(c.key,max(load.peak,min(combined,p.hw.lane(c.key))));
+            // A pure collector is checked again on the actual tile
+            // directions, including turns at taps. Only its busiest
+            // lane has to fit the outlet, never their sum on one side.
+            c.tier=p.hw.tier(c.key,c.output>0?load.peak:max(load.peak,min(combined,p.hw.lane(c.key))));
             if(c.tier>p.hw.count())throw Blocked(Conflict::Capacity,"deposit lane capacity",-1,c.key);
         }
         bool timed=expedited.contains(c.key);
+        if(timed&&p.retention.contains(c.key)&&!p.retention.at(c.key).grower.empty()){
+            // A net outlet and a circulation share a material key but
+            // shortening the former does not shorten the latter.
+            timed=ranges::any_of(c.tracks,[&](int id){
+                auto port=s.tracks[id].port;
+                return port==retention::Port::incoming||port==retention::Port::recycle;
+            });
+        }
         c.expedited=timed;
         if(timed)c.tier=c.input?p.maxTier:p.hw.count();
         if(c.laneSupply||timed){
@@ -268,6 +279,15 @@ inline void assignPorts(const Problem& p,FactoryState& s,const set<string>& expe
             // feeder would also change the loader outside the plant.
             t.tier=mate.tier=max(c.tier,d.tier);
         }
+    }
+    // A two-material tail ends at the last common pickup. There is
+    // no continuation for an export, or for another station on either
+    // lane. Check the final allocation, not the initial set of taps.
+    for(auto& c:s.circuits)if(!c.fluid&&!c.network)for(int id:c.tracks){
+        auto& t=s.tracks[id];
+        if(t.bus>=0||t.mate<0||t.inletLane>=0)continue;
+        if(c.output>0||id!=c.tracks.back())
+            throw Blocked(Conflict::Interface,"mixed terminal cannot continue",-1,c.key);
     }
     boundaryTargets(p,s,true);
 }

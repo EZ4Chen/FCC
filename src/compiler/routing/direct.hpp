@@ -18,13 +18,16 @@ struct DirectSites {
         }
     };
     const Problem& p;
-    using Key=tuple<int,int,Point,double,int,bool,bool>;
+    using Key=tuple<Point,Point,Point,double,int,bool,bool>;
     using Cache=map<Key,vector<Option>>;
     // An island tests many partitions of the same immutable hardware.
     // Replay and single-row construction use a private table.
     Cache* shared=nullptr;
     mutable Cache local;
-    const vector<Option>& options(int a,int b,Point d,const Shipment& f,bool sharing=false)const{
+    map<int,int> turns;
+    int turn(int id)const{return turns.contains(id)?turns.at(id):0;}
+    Point shape(int id)const{return p.module(id).extent(turn(id));}
+    const vector<Option>& options(Point a,Point b,Point d,const Shipment& f,bool sharing=false)const{
         double need=f.rate;
         int cap=p.hw.stackCap(f.key);
         bool selective=p.module(f.from).filtered.contains(f.key);
@@ -34,7 +37,7 @@ struct DirectSites {
         // The nearest pair of footprint cells must be within a measured
         // pickup-to-drop displacement on each axis.
         auto limit=p.moves.span;
-        if(d.x>=a+limit.x||d.x<=-b-limit.x||d.y>=a+limit.y||d.y<=-b-limit.y)return result;
+        if(d.x>=a.x+limit.x||d.x<=-b.x-limit.x||d.y>=a.y+limit.y||d.y<=-b.y-limit.y)return result;
         map<Point,Option> best;
         for(auto& move:p.moves.options){
             if(move.rate+eps<need||(selective&&!move.arm->filters))continue;
@@ -52,10 +55,10 @@ struct DirectSites {
                 rate=hand*frequency;
             }
             auto start=move.from*-1,end=d-move.to;
-            int right=min(start.x+a,end.x+b),bottom=min(start.y+a,end.y+b);
+            int right=min(start.x+a.x,end.x+b.x),bottom=min(start.y+a.y,end.y+b.y);
             for(int x=max(start.x,end.x);x<right;++x)for(int y=max(start.y,end.y);y<bottom;++y){
                 Point base{x,y};
-                if((x>=0&&y>=0&&x<a&&y<a)||(x>=d.x&&y>=d.y&&x<d.x+b&&y<d.y+b))continue;
+                if((x>=0&&y>=0&&x<a.x&&y<a.y)||(x>=d.x&&y>=d.y&&x<d.x+b.x&&y<d.y+b.y))continue;
                 auto old=best.find(base);
                 if(need>0&&old!=best.end()&&old->second.price<move.arm->cost())continue;
                 Option v{{base,move.arm->name,move.dir,0,{},hand},move.arm->cost(),rate};
@@ -71,7 +74,7 @@ struct DirectSites {
         return result;
     }
     const Asset* at(const Shipment& f,Point from,Point to,Point base)const{
-        auto& list=options(p.module(f.from).size,p.module(f.to).size,to-from,f);
+        auto& list=options(shape(f.from),shape(f.to),to-from,f);
         for(auto& v:list)if(v.asset.p+from==base)return &v.asset;
         return nullptr;
     }
@@ -88,12 +91,12 @@ struct DirectSites {
             vector<double> caps;
             bool choose=sites&&ports.contains(f.key)&&
                 (ports.at(f.key).at({f.from,true}).belt||ports.at(f.key).at({f.to,false}).belt);
-            for(auto& v:options(p.module(f.from).size,p.module(f.to).size,d,free)){
+            for(auto& v:options(shape(f.from),shape(f.to),d,free)){
                 auto q=origin+v.asset.p;
                 if(ranges::any_of(placed,[&](auto& item){
                     auto relative=q-item.second;
-                    int side=p.module(item.first).size;
-                    return min(relative.x,relative.y)>=0&&max(relative.x,relative.y)<side;
+                    auto side=shape(item.first);
+                    return min(relative.x,relative.y)>=0&&relative.x<side.x&&relative.y<side.y;
                 }))continue;
                 maximum+=v.capacity;
                 if(choose)caps.push_back(v.capacity);
@@ -156,8 +159,10 @@ struct DirectSites {
         for(auto& [id,m]:b.devices){
             origin[id]=m.origin;
             if(m.load+eps<m.capacity(p.module(id)))spare.insert(id);
-            int z=p.module(id).size;
-            for(int x=0;x<z;++x)for(int y=0;y<z;++y)blocked.insert(m.origin+Point{x,y});
+            auto z=p.module(id).extent(m.turn);
+            for(int x=0;x<z.x;++x)for(int y=0;y<z.y;++y)blocked.insert(m.origin+Point{x,y});
+            for(auto& pin:p.module(id).pins)if(pin.fluid)
+                blocked.insert(m.origin+p.module(id).face(pin.slot,m.turn,m.mirrored));
         }
         for(auto& a:b.assets)blocked.insert(a.p);
         for(auto& t:b.tracks){
@@ -181,7 +186,7 @@ struct DirectSites {
                 Point q=v.asset.p+a;
                 return !blocked.contains(q)&&(resize||(q.x>=0&&q.y>=0&&q.x<b.size.x&&q.y<b.size.y));
             };
-            int w=p.module(f.from).size,h=p.module(f.to).size;
+            auto w=shape(f.from),h=shape(f.to);
             vector<double> capacities;
             // A logical edge may take several physical bases. Count each
             // base once even when several strokes or qualities can reach it.
@@ -279,27 +284,30 @@ struct DirectSites {
         // Bounds are necessary only. Test measured strokes and the actual
         // free footprint before accepting any support for a cycle.
         auto domain=[&](int id,const Links& links){
-            int z=p.module(id).size;
+            auto z=shape(id);
             auto other=[&](const Shipment& f){return partner(f,id);};
             Point lo{INT_MIN,INT_MIN},hi{INT_MAX,INT_MAX};
             for(auto* edge:links){
-                int n=other(*edge),a=p.module(n).size;
+                int n=other(*edge);
+                auto a=shape(n);
                 auto q=placed.at(n),span=p.moves.span;
-                lo={max(lo.x,q.x-z+1-span.x),max(lo.y,q.y-z+1-span.y)};
-                hi={min(hi.x,q.x+a-1+span.x),min(hi.y,q.y+a-1+span.y)};
+                lo={max(lo.x,q.x-z.x+1-span.x),max(lo.y,q.y-z.y+1-span.y)};
+                hi={min(hi.x,q.x+a.x-1+span.x),min(hi.y,q.y+a.y-1+span.y)};
             }
-            int neighbor=other(*links.front()),a=p.module(neighbor).size;
+            int neighbor=other(*links.front());
+            auto a=shape(neighbor);
             vector<pair<tuple<int,int,int>,Point>> positions;
             for(int x=lo.x;x<=hi.x;++x)for(int y=lo.y;y<=hi.y;++y){
                 if(ranges::any_of(placed,[&](auto& old){
-                    auto q=old.second;int side=p.module(old.first).size;
-                    return x<q.x+side&&x+z>q.x&&y<q.y+side&&y+z>q.y;
+                    auto q=old.second,side=shape(old.first);
+                    return x<q.x+side.x&&x+z.x>q.x&&y<q.y+side.y&&y+z.y>q.y;
                 }))continue;
-                Point d=(Point{x,y}-placed.at(neighbor))*2+Point{z-a,z-a};
+                Point d=(Point{x,y}-placed.at(neighbor))*2+z-a;
                 int near=min(abs(d.x),abs(d.y)),far=max(abs(d.x),abs(d.y));
                 // Prefer a free tile between aligned faces. Staggered and
                 // diagonal contacts remain in the same domain.
-                positions.emplace_back(tuple{abs(far-(z+a+2))+near,near,d.y==0?0:1},Point{x,y});
+                int span=abs(d.x)>=abs(d.y)?z.x+a.x:z.y+a.y;
+                positions.emplace_back(tuple{abs(far-(span+2))+near,near,d.y==0?0:1},Point{x,y});
             }
             ranges::sort(positions);
             return positions;

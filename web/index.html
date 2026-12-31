@@ -56,7 +56,7 @@
             <p data-en="Leave blank to reserve stock only for recirculating materials. Other products can feed machines directly and send the remainder out. Enter an amount to keep that much stock before dispatch." class="note">留空时，只为回流物料自动保留库存。普通物料可直接供给下游并外送余量。填写数量后，外送时会保留指定库存。</p>
             <div id="retentionRows"></div>
           </div>
-          <p data-en="FactoryCC recommends a feasible layout by balancing main area and resource gathering time." class="note">从满足生产计划的方案中，综合比较主体面积与建造采集工时，推荐一张蓝图。</p>
+          <p data-en="FactoryCC recommends a feasible layout by balancing main area and construction work." class="note">从满足生产计划的方案中，综合比较主体面积与建造工时，推荐一张蓝图。</p>
           <label data-en="Circuits">信号网络<select id="signals"><option data-en="None" value="none">无信号</option><option data-en="Minimal" value="minimal">最少信号</option><option data-en="Auto" value="auto">自动</option><option data-en="Strict" value="strong">强控制</option></select></label>
           <p data-en="None uses physical splits. Minimal reduces circuit wires. Auto balances competing demands. Strict also checks upstream branches. Inserters run freely when supply is ample." class="note">无信号要求纯物理分配。最少信号优先减少红绿线。自动平衡抢料，强控制还会检查上游分支。原料充足时放开抓取。</p>
           <label data-en="Output limit">末端限产<select id="regulation"><option data-en="Off" value="off">关闭</option><option data-en="Completion pulses" value="quota">按完工脉冲限产</option></select></label>
@@ -78,7 +78,7 @@
             <hr>
           </div>
           <label id="planetOption" data-en="Production planet (FP omitted location)" hidden>生产星球（FP 未导出地区）<select id="planet"></select></label>
-          <label data-en="Inlets">原料入口<select id="input_layout"><option data-en="Distributed · nearby" value="distributed">分散输入 · 就近供货</option><option data-en="Grouped · same material" value="centralized">集中输入 · 同料并排</option></select></label>
+          <label data-en="Inlets">原料入口<select id="input_layout"><option data-en="Distributed · nearby" value="distributed">分散输入 · 就近供货</option><option data-en="Grouped · same material" value="centralized">集中输入 · 同料并排</option><option data-en="Allow mixed inlets · one item per lane" value="mixed">允许混料 · 左右分带</option></select></label>
           <p id="gap" class="note"></p>
           <label data-en="Belt limit">单条入口带速上限<select id="input_speed"></select></label>
           <hr><h3 data-en="Input sides and limits">进料方向与供料上限</h3>

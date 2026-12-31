@@ -82,3 +82,26 @@ endif()
 add_library(fcc_zlib STATIC "${z}/adler32.c" "${z}/crc32.c" "${z}/compress.c" "${z}/uncompr.c"
   "${z}/zutil.c" "${z}/deflate.c" "${z}/trees.c" "${z}/inflate.c" "${z}/inffast.c" "${z}/inftrees.c")
 target_include_directories(fcc_zlib SYSTEM PUBLIC "${z}")
+
+
+# Sparse continuous material balances. Build the solver into the backend,
+# without enabling its command-line tools, examples or extra dependencies.
+pin(highs-1.11.0.tar.gz https://codeload.github.com/ERGO-Code/HiGHS/tar.gz/refs/tags/v1.11.0
+    2b44b074cf41439325ce4d0bbdac2d51379f56faf17ba15320a410d3c1f07275)
+function(fcc_highs)
+  set(source "${deps}/HiGHS-1.11.0")
+  if(NOT EXISTS "${source}/CMakeLists.txt")
+    file(ARCHIVE_EXTRACT INPUT "${deps}/highs-1.11.0.tar.gz" DESTINATION "${deps}")
+  endif()
+  configure_file("${source}/LICENSE.txt" "${deps}/LICENSE-highs" COPYONLY)
+  set(BUILD_TESTING OFF)
+  set(BUILD_EXAMPLES OFF)
+  set(BUILD_CXX_EXE OFF)
+  set(BUILD_SHARED_LIBS OFF)
+  set(ZLIB OFF)
+  add_subdirectory("${source}" highs EXCLUDE_FROM_ALL)
+  if(MSVC)
+    target_compile_options(highs PRIVATE /MP6)
+  endif()
+endfunction()
+fcc_highs()

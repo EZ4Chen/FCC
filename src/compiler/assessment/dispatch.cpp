@@ -32,9 +32,46 @@ struct Event {
 // Real transfers can coincide and each must be processed. A passage
 // retry only asks the stop to reconsider its entire state. An earlier
 // notification replaces that timer: move() will arm the next one.
+// One cancellable timer per stop. Lexicographic (time, stop) order is
+// unchanged, including a timer replaced at its own deadline.
+struct Timers {
+    using Key=pair<double,int>;
+    vector<Key> heap;
+    vector<int> slot;
+    explicit Timers(size_t n):slot(n,-1){heap.reserve(n);}
+    bool empty()const{return heap.empty();}
+    auto begin()const{return heap.begin();}
+    void place(int i,Key k){heap[i]=k;slot[k.second]=i;}
+    void adjust(int i,Key k){
+        if(i&&k<heap[(i-1)/2]){
+            do{int parent=(i-1)/2;place(i,heap[parent]);i=parent;}
+            while(i&&k<heap[(i-1)/2]);
+        }else{
+            for(int child=2*i+1;child<int(heap.size());child=2*i+1){
+                if(child+1<int(heap.size())&&heap[child+1]<heap[child])++child;
+                if(!(heap[child]<k))break;
+                place(i,heap[child]);i=child;
+            }
+        }
+        place(i,k);
+    }
+    void schedule(double at,int id){
+        int i=slot[id];
+        if(i<0){i=int(heap.size());heap.emplace_back();}
+        adjust(i,{at,id});
+    }
+    void cancel(int id){
+        int i=slot[id];
+        if(i<0)return;
+        auto tail=heap.back();
+        heap.pop_back();slot[id]=-1;
+        if(i<int(heap.size()))adjust(i,tail);
+    }
+};
 struct Calendar {
     priority_queue<Event,vector<Event>,greater<>> events;
-    set<pair<double,int>> retries;
+    Timers retries;
+    explicit Calendar(size_t n):retries(n){}
     void push(Event e){events.push(e);}
     double next()const{
         return min(events.empty()?inf:events.top().at,retries.empty()?inf:retries.begin()->first);
@@ -46,7 +83,7 @@ struct Calendar {
             return e;
         }
         auto [at,id]=*retries.begin();
-        retries.erase(retries.begin());
+        retries.cancel(id);
         return {at,Move,id};
     }
 };
@@ -64,6 +101,7 @@ struct Worker {
 // placement. A blocked belt cannot take it back or start the return trip.
 struct Load {
     double ready=0,held=0,placed=0,withdrawn=0;
+    double nextPickup=0;
 };
 struct Pickup {
     double ready=0,began=0,goal=0,gripped=0;
@@ -74,6 +112,7 @@ struct Pickup {
     vector<pair<int,int>> contacts;
 };
 struct Passage {
+    double nextDelivery=0;
     vector<Load> put;
     vector<int> take;
     vector<Bin*> sources,sinks;
@@ -115,6 +154,7 @@ struct Balance {
 };
 struct Run {
     const Plant& p;
+    Arbitration policy=Arbitration::Rotate;
     vector<Worker> machines;
     vector<Bin> stores;
     vector<Passage> lines;
@@ -145,10 +185,13 @@ struct Run {
     }
     double now=0,scale=0;
     Run(const Plant& plant):p(plant),machines(p.tasks.size()),stores(p.stores.size()),
-        lines(p.stops.size()),meters(p.meters.size()),ready(lines.size()){
+        lines(p.stops.size()),meters(p.meters.size()),pending(lines.size()),ready(lines.size()){
         frame.started.resize(machines.size());
         frame.finished.resize(machines.size());
         frame.taken.resize(machines.size());
+        frame.direct.resize(machines.size());
+        frame.arrivals.resize(meters.size());
+        frame.pickups.resize(meters.size());
         frame.starved.resize(machines.size());
         for(size_t i=0;i<stores.size();++i)stores[i].room=p.stores[i].room;
         for(int id=0;id<int(machines.size());++id){
@@ -209,10 +252,9 @@ struct Run {
         // A real transfer can itself reach the scheduled retry instant.
         // That stop is now ready. There is no second action at this time.
         if(at<l.wake||(at==now&&at==l.wake)){
-            if(isfinite(l.wake))pending.retries.erase({l.wake,id});
             l.wake=at;
-            if(at==now)ready.insert(id);
-            else pending.retries.emplace(at,id);
+            if(at==now){pending.retries.cancel(id);ready.insert(id);}
+            else pending.retries.schedule(at,id);
         }
     }
     void notify(const Bin& bin){for(int id:bin.contacts)wake(id,now);}
@@ -279,7 +321,10 @@ struct Run {
         return it->second;
     }
     void pulse(const vector<int>& readers,double amount){
-        for(int g:readers)signal(g,2).delta+=amount*p.meters[g].part;
+        for(int g:readers){
+            frame.arrivals[g]+=amount;
+            signal(g,2).delta+=amount*p.meters[g].part;
+        }
     }
     void sense(int id){
         for(int g:p.stops[id].stock){
@@ -360,7 +405,13 @@ struct Run {
         bin.incoming+=q;
         if(pin.machine>=0)frame.taken[pin.machine][p.stops[id].key]+=q;
         pulse(pin.pulse,q);
-        if(pin.debit>=0)signal(pin.debit,2).delta-=q*p.meters[pin.debit].total;
+        auto& stop=p.stops[id];
+        if(pin.machine>=0&&stop.direct&&stop.put.front().machine>=0)
+            frame.direct[pin.machine][stop.key]+=q;
+        if(pin.debit>=0){
+            frame.pickups[pin.debit]+=q;
+            signal(pin.debit,2).delta-=q*p.meters[pin.debit].total;
+        }
         if(remaining>q+eps){
             double next=min(hand.goal,hand.gripped+pin.contact.layers);
             pending.push({hand.began+pin.contact.wait(next),Grip,id,0,i});
@@ -372,7 +423,9 @@ struct Run {
         if(pin.external()){
             if(blocked&&blocked->contains(s.key))return 0;
             if(!l.crossing.empty()&&l.crossing.front().first>now)return 0;
+            if(l.nextDelivery>now){retry=min(retry,l.nextDelivery);return 0;}
             double q=min(double(s.layers),l.crossing.empty()?available:l.crossing.front().second);
+            if(pin.secondsPerUnit>0)l.nextDelivery=now+q*pin.secondsPerUnit;
             if(service){
                 auto& span=service->at(s.key);
                 if(span.first<0)span.first=now;
@@ -387,11 +440,13 @@ struct Run {
         if(hand.ready>now){retry=min(retry,hand.ready);return 0;}
         double q=reachable(id,i,available);
         if(q<=eps)return 0;
-        // Arbitrate on the physical hand. A continually ready contact
-        // waits at most one service per other ready contact.
+        // A grip in progress cannot be preempted. For a free hand, also
+        // allow persistent priority in either direction. Rotation remains
+        // the baseline estimate, not a lower bound on game service.
         bool filling=hand.filling.first>=0;
         if(!filling&&hand.contacts.size()>1)for(size_t n=0;n<hand.contacts.size();++n){
-            size_t at=(hand.turn+n)%hand.contacts.size();
+            size_t at=policy==Arbitration::First?n:policy==Arbitration::Last?hand.contacts.size()-1-n:
+                      (hand.turn+n)%hand.contacts.size();
             auto [peer,j]=hand.contacts[at];
             if(peer==id&&j==i){hand.turn=(at+1)%hand.contacts.size();break;}
             auto& other=lines[peer];
@@ -463,11 +518,15 @@ struct Run {
             return;
         }
         if(bin.here<=eps)return;
+        if(load.nextPickup>now){wake(id,load.nextPickup);return;}
         double retry=inf;
         double q=s.direct?take(id,0,bin.here,retry):min(bin.here,pin.hand-load.held);
         if(q<=eps){wake(id,retry);return;}
         bin.here-=q;
         load.withdrawn+=q;
+        // A transfer clock delays only the next withdrawal. It cannot
+        // interrupt a swing or reserve output that has not been made.
+        if(pin.secondsPerUnit>0)load.nextPickup=now+q*pin.secondsPerUnit;
         pulse(pin.pulse,q);
         if(!s.direct){
             load.held+=q;
@@ -546,6 +605,38 @@ struct Run {
         }
         for(int i=0;i<int(s.put.size());++i)put(id,i);
     }
+    // External departures from each belt share l.next. All except the
+    // final packet pay q/capacity before another departure. Inventory,
+    // arrivals and upstream production cannot improve this service cap.
+    double lossBound(const DeliveryLimit& bound,const Frame& begin,double end,size_t left)const{
+        const double horizon=end+eps;
+        if(!(end>begin.at&&now>=begin.at&&now<=horizon))return 0;
+        constexpr double u=numeric_limits<double>::epsilon();
+        const double tickError=4*u*max(1.,horizon);
+        // Each positive departure advances that stop's clock. Thus at
+        // most one per remaining calendar event plus one pending move.
+        // Inflate both clock and accumulator errors outwards. If a tiny
+        // packet could round to zero time, decline the proof.
+        double moves=double(left)+1;
+        double slack=8*u*(moves+1)*(double(lines.size())+1);
+        if(!(slack<.01))return 0;
+        map<string,double> ceiling=frame.delivered;
+        for(size_t i=0;i<lines.size();++i){
+            auto& s=p.stops[i];
+            if(!ranges::any_of(s.take,&Port::external))continue;
+            if(s.direct||!(s.capacity>0&&eps/s.capacity>tickError)||s.layers<1)return 0;
+            double remaining=max(0.,horizon-max(now,lines[i].next));
+            ceiling[s.key]+=s.layers+s.capacity*(remaining+moves*tickError);
+        }
+        for(auto& [key,rate]:bound.orders){
+            auto start=begin.delivered.find(key);
+            double prior=start==begin.delivered.end()?0.:start->second;
+            double delivered=ceiling[key]*(1.+slack)-prior;
+            double loss=1.-delivered/((end-begin.at)*rate);
+            if(rate>0&&delivered>=0&&loss>bound.upper)return loss;
+        }
+        return 0;
+    }
     Frame snapshot()const{
         Frame result=frame;
         result.withdrawn.resize(machines.size());
@@ -597,9 +688,18 @@ struct Run {
 };
 }
 Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_token cancel,
-                 const vector<set<string>>& blocked)const{
+                 const vector<set<string>>& blocked,const DeliveryLimit* limit,DispatchStats* stats,const function<size_t()>& extend,Arbitration policy)const{
     if(!blocked.empty()&&blocked.size()!=phases.size())throw invalid_argument("incomplete delivery schedule");
+    auto action=[&](int kind,auto f){
+        if(!stats||(++stats->kinds[kind].count%257)){f();return;}
+        auto& bin=stats->kinds[kind];
+        auto start=Clock::now();
+        f();
+        bin.sampled+=Clock::now()-start;
+        ++bin.samples;
+    };
     Run state(*this);
+    state.policy=policy;
     Trace result;
     for(size_t phase=0;phase<phases.size();++phase){
         auto [end,scale]=phases[phase];
@@ -618,17 +718,26 @@ Trace Plant::run(const vector<pair<double,double>>& phases,size_t budget,stop_to
                 // Starts touch only their own machine until the move phase.
                 // Independent components must pay exactly the same work
                 // whether or not their finish times happen to coincide.
-                for(int id:state.restarts)state.start(id);
+                action(Move+2,[&]{for(int id:state.restarts)state.start(id);});
                 state.restarts.clear();
                 continue;
             }
             if(!state.ready.empty()&&state.pending.next()>state.now){
-                state.move(state.ready.pop());
+                action(Move+1,[&]{state.move(state.ready.pop());});
                 continue;
             }
-            if(result.events>=budget){result.truncated=true;return result;}
+            if(result.events>=budget){
+                if(extend)budget+=extend();
+                if(result.events>=budget){result.truncated=true;return result;}
+            }
             if(!(result.events++%4096)&&cancel.stop_requested())throw runtime_error(fcc::tr("编译已取消","Compilation cancelled"));
-            state.handle(state.pending.pop());
+            auto event=state.pending.pop();
+            action(event.kind,[&]{state.handle(event);});
+            if(limit&&phase>0&&phase+1==phases.size()&&result.events>=limit->after&&
+               result.events%2048==0&&blocked.empty()){
+                result.lossBound=state.lossBound(*limit,result.samples.back(),end,budget-result.events);
+                if(result.lossBound>0)return result;
+            }
         }
         state.now=end;state.frame.at=end;
         for(size_t i=0;i<state.machines.size();++i)

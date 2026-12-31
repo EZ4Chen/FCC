@@ -83,6 +83,22 @@ void passageTimers(){
         check(!trace.truncated&&trace.samples.back().started[0]==(clocked?1:2),
               "an immediate restart used a second timer or bypassed the machine clock");
     }
+    for(bool outlet:{false,true}){
+        timing::Plant p;
+        p.tasks={{.125,8,{},{{"x",1}},false}};
+        auto& s=p.stops[p.add("x",-1,0,8,8)];
+        s.put.push_back({0,8,.01});
+        s.take.push_back({-1,8});
+        (outlet?s.take:s.put).front().secondsPerUnit=1;
+        auto trace=p.run({{4,1},{8,1}},512);
+        check(!trace.truncated,"metered contact loop");
+        for(auto& f:trace.samples)ledger(p,f);
+        auto& a=trace.samples.front();
+        auto& b=trace.samples.back();
+        check(a.delivered.at("x")==4&&b.delivered.at("x")==8,
+              "metered flow ignored its clock or lost service");
+        check((b.withdrawn[0][0]>8)==outlet,"outlet pacing leaked upstream to the deposit");
+    }
     // One ingress and one arrival per quarter-second. The same stop
     // repeatedly discovers a later residence deadline, then an earlier
     // inlet pulse. A superseded deadline is not another transfer.
@@ -407,6 +423,14 @@ void sharedHands(){
         ledger(p,f);
         for(int i=0;i<n;++i)check(f.taken[i].at("m"+to_string(i))==5,
                                     "eligible contact starved or hand overlapping");
+        for(auto order:{timing::Arbitration::First,timing::Arbitration::Last}){
+            auto biased=p.run({{double(5*n),1}},2000,{}, {},nullptr,nullptr,{},order);
+            check(!biased.truncated,"priority probe truncated");
+            auto& last=biased.samples.back();
+            ledger(p,last);
+            int preferred=order==timing::Arbitration::First?0:n-1;
+            check(last.taken[preferred].at("m"+to_string(preferred))>5,"priority silently assumed fairness");
+        }
     }
 }
 void staging(){
@@ -461,6 +485,8 @@ void signalTicks(){
     auto sum=p.run({{1+1./60,1},{1+2./60,1}},200);
     check(sum.samples.at(0).credits.at(0)==0&&sum.samples.at(1).credits.at(0)==1,
           "same-tick arrival and pickup pulses did not reach the decider together");
+    check(sum.samples[1].arrivals.at(0)==3&&sum.samples[1].pickups.at(0)==1,
+          "account balance was used as absolute service");
     // A stock level goes straight to the decider, one stage shorter
     // than a pulse. A passing unit that exits this tick is not stock.
     int tile=p.add("y",-1,0,5,1);
@@ -514,7 +540,7 @@ void adjacentWindows(){
     auto& x=row.at("deliveries").at("x");
     check(row.at("minimum_fulfillment")==0&&x.at("window_delivered")==0&&
           x.at("unshipped_change")==1&&x.at("hand_change")==2&&x.at("machine_change")==-1&&
-          row.at("adjacent").at("status")=="window_shift"&&row.at("adjacent").at("minimum_fulfillment")==1,
+          row.at("adjacent").at("persistent_service")==1&&row.at("adjacent").at("status")=="window_shift"&&row.at("adjacent").at("minimum_fulfillment")==1,
           "a closing inventory was counted as a sale, or an adjacent delivery was missed");
     check(!p.evaluate({1,3}).at("nominal").contains("adjacent"),"invented a preceding full window");
     arm.hand=1;arm.delay=1;
@@ -625,6 +651,27 @@ void deliveryOrder(){
         injection.record(*id);
     }
     check(pending==set<size_t>{1,2,3,4},"a deposit estimate removed economic alternatives");
+    d["placement"]["service_grades"]["restore"]=J::array({"z"});
+    timing::DeliveryOrder hardware(rows,ids);
+    check(hardware.next(true)==0,"capacity probe lost baseline");
+    hardware.record(0,false,"z",false,"capacity");
+    check(hardware.next(true)==3&&hardware.serviceProbe(3)=="z","starved material did not reopen its device choice");
+    a["topology"]["timing"]["joint_input_per_second"]["z"]=1.;
+    b["topology"]["timing"]["joint_input_per_second"]["z"]=1.;
+    timing::DeliveryOrder inputs(rows,ids);
+    check(inputs.next(true)==0,"mixed probe lost baseline");
+    inputs.record(0,false,"z",false,"joint_input");
+    check(inputs.next(true)==2&&inputs.serviceProbe(2)=="z","failed to diversify receiving structure");
+    inputs.record(2);
+    set<size_t> remaining;
+    while(auto id=inputs.next(true)){remaining.insert(*id);inputs.record(*id);}
+    check(remaining==set<size_t>{1,3,4,5},"probe pruned a feasible candidate");
+    a["topology"]["timing"]["metered_per_second"]["z"]=1.;
+    c["topology"]["timing"]["shared_output_per_second"]["z"]=2.;
+    timing::DeliveryOrder upstream(rows,ids);
+    check(upstream.next(true)==0,"meter probe lost baseline");
+    upstream.record(0,false,"z",false,"meter_supply");
+    check(upstream.next(true)==3,"eliminating a meter silently moved competition to a shared source");
     timing::DeliveryOrder joint(rows,ids);
     check(joint.next(true)==0,"lost baseline before competing observations");
     joint.record(0,true,"x",true);
@@ -693,7 +740,7 @@ void firstWave(){
         check(small.next()==small.limit-small.used,"unaccounted second observation");
         small.account(300000,false);
         check(small.estimate==720000,"a bounded prefix underestimated a full evaluation");
-        check(!small.next()&&small.used<=small.limit,"partial window was used as complete evidence");
+        check(small.next()==small.limit-small.used&&small.next()>0,"estimate froze the remaining event budget");
         standard.account(200000);
         check(standard.next()==timing::Window{}.events,"cheap observation consumed another full window");
     }
@@ -766,6 +813,109 @@ void simultaneousFlow(){
     auto starved=p.evaluate({20,12,.5,20000}).at("nominal");
     check(starved.at("limiting_input")=="c","full sibling bin blamed for a missing input");
 }
+void pairedWindows(){
+    using namespace timing;
+    Plant p;
+    int id=p.add("part",-1,0,15,32);
+    p.stops[id].put.push_back({-1,10});
+    p.stops[id].take.push_back({-1,15});
+    Window w{12,6,.5,10000};
+    auto total=p.evaluate(w).at("events").get<size_t>();
+    for(auto n:{size_t(0),size_t(1),total/2,total-1,total,total+1,total*2}){
+        w.events=n;
+        ComponentCache memo;
+        auto expected=p.evaluate(w);
+        auto actual=p.evaluate(w,{},1.,&memo,SIZE_MAX,true);
+        size_t charged=0;
+        for(int k=0;k<7;++k)charged+=memo.stats.kinds[k].count;
+        check(actual==expected&&memo.stats.paired==1&&charged==min(n,total),
+              "parallel windows changed events, truncation or delivery evidence");
+    }
+    ComponentCache guarded;
+    check(p.evaluate(w,{},.1,&guarded,SIZE_MAX,true)==p.evaluate(w,{},.1)&&!guarded.stats.paired,
+          "stress launched before nominal cut");
+    stop_source source;source.request_stop();
+    bool cancelled=false;
+    try{p.evaluate(w,source.get_token(),1.,&guarded,SIZE_MAX,true);}
+    catch(const runtime_error&){cancelled=true;}
+    check(cancelled,"lost cancellation during paired observation");
+}
+void prefixDeliveryBound(){
+    using namespace timing;
+    Plant p;
+    int id=p.add("part",-1,0,150,32);
+    auto& s=p.stops[id];
+    s.put.push_back({-1,100});
+    s.take.push_back({-1,150});
+    auto exact=p.evaluate();
+    double loss=1.-exact.at("nominal").at("minimum_fulfillment").get<double>();
+    auto cold=p.evaluate({}, {},.1);
+    auto early=p.evaluate({}, {},.1,nullptr,1);
+    check(loss>.1&&early.value("prefix_bound",false)&&early.at("events")<cold.at("events")&&
+          early.at("nominal_loss_bound").get<double>()<=loss&&!early.contains("nominal"),
+          "prefix certificate overshot the measured loss or returned a partial score");
+    check(p.evaluate({}, {},loss,nullptr,1)==exact,"a tie was pruned inside the nominal interval");
+    Observations book;
+    book.upper=.1;
+    book.work.estimate=book.work.limit;
+    check(book.inspect(p)==early&&book.work.next()==book.work.limit-early.at("events").get<size_t>(),
+          "last observation estimate hid remaining work or changed the nominal bound");
+    Observations spare;
+    spare.upper=.1;
+    spare.work.estimate=1;
+    check(spare.inspect(p)==cold&&spare.work.next(),"prefix changed a nonterminal budget");
+    s.layers=4;
+    p.stops.push_back(s);
+    auto pair=p.evaluate();
+    double tied=1.-pair.at("nominal").at("minimum_fulfillment").get<double>();
+    check(p.evaluate({}, {},tied,nullptr,1)==pair,"shared order lost a stacked outlet");
+    cout<<"nominal events="<<cold.at("events")<<" certified="<<early.at("events")<<'\n';
+}
+void receiptEvidence(){
+    using namespace timing;
+    Plant p;
+    p.tasks={{1,1,{},{{"x",2}}},{1,1,{{"x",3}},{{"y",1}}}};
+    auto& d=p.stops[p.add("x",-1,0,2,0)];
+    d.direct=true;d.put.push_back({0,2});d.take.push_back({1,2,.1,2});
+    p.meters.push_back({1,2,10,4});
+    auto& tap=p.stops[p.add("x",-1,0,4,4)];
+    tap.put.push_back({-1,2});tap.readers={0};
+    tap.take.emplace_back(1,1,.1,1).debit=0;
+    auto& out=p.stops[p.add("y",-1,0,2,2)];
+    out.put.push_back({1,1});out.take.push_back({-1,1});
+    auto f=p.forecast();
+    check(f.at("joint_input_per_second").at("x")==1,"lost the indirect share of a mixed input");
+    auto frame=[](double t){
+        Frame v;v.at=t;
+        v.taken.resize(2);v.direct.resize(2);
+        v.direct[1]["x"]=t*1.5;v.taken[1]["x"]=t*3;
+        v.arrivals={t};v.pickups={t/2};
+        return v;
+    };
+    J evidence;
+    p.service(frame(0),frame(10),frame(20),evidence);
+    check(evidence.at("joint_inputs")[0].at("displacement")==.5&&
+          evidence.at("meter_service")[0].at("joint_shortfall")==.5,
+          "lost mixed receipt displacement or proportionally correct starvation");
+    auto middle=frame(10);
+    middle.direct[1]["x"]=20;
+    J burst;
+    p.service(frame(0),middle,frame(20),burst);
+    check(burst.at("joint_inputs")[0].at("displacement")==0,"single-window burst became sustained diversion");
+    Observations book;
+    book.nominalOnly=true;
+    auto first=book.inspect(p);
+    auto cost=first.at("events").get<size_t>();
+    book.nominalOnly=false;
+    auto full=book.inspect(p);
+    check(first.at("nominal")==full.at("nominal")&&!first.contains("limited")&&full.contains("limited"),
+          "full supply evidence leaked into unobserved stress");
+    book.work.limit=book.work.used+cost-1;
+    book.nominalOnly=true;
+    auto censored=book.inspect(p);
+    check(censored.at("truncated")==true&&!censored.contains("nominal")&&book.work.used==book.work.limit,
+          "censored observation became a delivery score");
+}
 void directBatch(){
     timing::Plant p;
     p.tasks={{1,1,{},{{"batch",3}}},{1,1,{{"batch",3}},{{"part",1}}}};
@@ -793,7 +943,7 @@ void directBatch(){
     timing::Observations observations{{},{128,128}};
     auto baseline=observations.inspect(p);
     auto work=observations.work.used;
-    check(observations.inspect(p)==baseline&&observations.work.used==work&&observations.hits==1,
+    check(observations.inspect(p)==baseline&&observations.work.used==2*work&&observations.executed==work&&observations.hits==1,
           "repeated the same contact evaluation");
     p.stops[hand].take[0].hand=3;
     check(observations.inspect(p)!=baseline&&observations.runs==2,"a different hand reused stale timing");
@@ -860,13 +1010,13 @@ void independentService(){
           "memoization bypassed the independent replay budget");
     Observations book{{},{128,128}};
     auto initial=book.inspect(p);
-    check(initial==p.evaluate()&&book.work.used+book.components.saved==initial.at("events").get<size_t>(),
+    check(initial==p.evaluate()&&book.executed+book.components.saved==book.work.used&&book.work.used==initial.at("events").get<size_t>(),
           "shared traces distorted the event budget");
-    auto charged=book.work.used;
+    auto charged=book.work.used,executed=book.executed;
     p.stops[4].take[0].delay=.625;
     auto changed=book.inspect(p);
     check(changed==p.evaluate()&&book.components.hits==6&&book.work.used>charged&&
-          book.work.used-charged<changed.at("events").get<size_t>(),"changed component not isolated");
+          book.executed-executed<book.work.used-charged&&book.work.used-charged==changed.at("events").get<size_t>(),"changed component not isolated");
     cout<<"component events="<<initial.at("events")<<" + "<<changed.at("events")
         <<" charged="<<book.work.used<<" reused="<<book.components.saved<<'\n';
     // Each of these resources alone couples otherwise independent ports.
@@ -976,6 +1126,226 @@ void protectedSeed(){
     ir["modules"][0]["fuel"]={{"net","seed"},{"amount",.25}};
     check(simulate(ir,layout,routes).at("steady")==0,"spent the same seed as both fuel and ingredient");
 }
+void partialReturns(){
+    // The first arm transfers a strict fraction of one recipe. A private
+    // reorder limit must leave the next lot in the box, without deleting it.
+    J ir={{"optimization",J::object()},{"nets",{
+        {"seed",{{"kind","item"},{"supply",0},{"demand",0}}}}}};
+    ir["modules"]=J::array({J{{"id","grow"},{"ports",{
+        {{"net","seed"},{"side","in"},{"amount",6}},
+        {{"net","seed"},{"side","out"},{"amount",7}}}},
+        {"refill",{{"factor",1.},{"minimum",2},{"maximum",4},{"extra",false},{"multiplier",0}}},
+        {"input_inventory",{{"items",{{"seed",24}}}}}}});
+    J layout={{"machines",{{"grow",0,.01}}},{"paths",J::array()},{"installed_crafts",{.01}},
+        {"startup",J::array({J{{"kind","item"},{"material","seed"},{"count",12}}})}};
+    layout["retention"].push_back({{"material","seed"},{"reader",2},{"boxes",{2}},
+        {"working",6},{"capacity",64},{"transit_items",0.},
+        {"return_seconds",J::array({J::array({1,1.,1.})})},
+        {"growth",{{"arm",3},{"period",2},{"machines",{1}}}},
+        {"pickup_service",J::array({J{{"machine",1},{"hand",2},{"rate",2.}}})}});
+    Routes routes={{"seed",{8,64,0,0}}};
+    auto observe=[&](double time){
+        return startupWindow(ir,layout,routes,time,250,{}).at("startup_observation").at("pools").at("2");
+    };
+    auto partial=observe(.5);
+    check(partial.at("inventory")==10&&partial.at("in_transit")==2&&partial.at("processing")==0,
+          "pickup invented an indivisible recipe transfer");
+    // Keep the machine waiting for its other ingredient.
+    ir["nets"]["other"]={{"kind","item"},{"supply",0},{"demand",0}};
+    ir["modules"][0]["ports"].push_back({{"net","other"},{"side","in"},{"amount",1}});
+    routes["other"]={8,0,0,1};
+    auto free=observe(10);
+    layout["retention"][0]["pickup_limits"].push_back({{"machine",1},{"arm",4},{"below",6}});
+    auto limited=observe(10);
+    check(free.at("waiting_input")==12&&limited.at("waiting_input")==6&&limited.at("inventory")==6,
+          "machine prefetch and liquid stock were conflated");
+}
+void independentSupply(){
+    // One unit has reached either the internal branch or the shared
+    // reserve at t=2. It cannot appear on both sides of the cut.
+    auto net=[](double out)->J{return {{"kind","item"},{"supply",0},{"demand",out}};};
+    auto pin=[](string name,int q)->J{return {{"net",name},{"side",q<0?"in":"out"},{"amount",abs(q)}};};
+    J ir={{"optimization",J::object()},{"nets",{{"seed",net(0)},{"pack",net(1)}}}};
+    ir["modules"]=J::array({J{{"id","source"},{"ports",{pin("seed",1)}}},
+        J{{"id","grow"},{"ports",{pin("seed",-6),pin("seed",7)}}},
+        J{{"id","use"},{"ports",{pin("seed",-1),pin("pack",1)}}}});
+    J layout={{"machines",{{"source",0,1.},{"grow",0,.1},{"use",0,1.}}},
+        {"installed_crafts",{1.,.1,1.}},{"startup",J::array()}};
+    layout["paths"].push_back({{"key","seed"},{"transport",{{"slots",4},{"seconds",1.}}},
+        {"taps",{{1,10,6,1.},{0,11,7,.1},{3,12,8,-1.1}}}});
+    layout["retention"].push_back({{"material","seed"},{"reader",4},{"boxes",{4}},
+        {"working",6},{"capacity",64},{"transit_items",0.},{"consumers",{7}},{"consume_above",6},
+        {"return_seconds",J::array({J::array({2,1.,1.})})},
+        {"growth",{{"arm",7},{"period",2},{"machines",{2}}}}});
+    Routes r={{"seed",{4,64,0,1}},{"pack",{8,0,0,.1}}};
+    auto sample=[&](){return startupWindow(ir,layout,r,3.5,100,{}).at("startup_observation");};
+    auto shared=sample();
+    layout["retention"][0]["direct_fresh"]={1};
+    auto split=sample();
+    check(shared.at("machines_finished")==1&&shared.at("pools").at("4").at("inventory")==2&&
+          split.at("machines_finished")==2&&split.at("pools").at("4").at("inventory")==0,
+          "fresh supply must reach the consumer without duplicating a deposit");
+    // The demanded rate is a contract, not a physical drain. An accepting
+    // sink can take at most the lesser of arm service and port capacity.
+    ir["nets"]["residue"]=net(.1);
+    ir["nets"]["residue"]["surplus"]=.1;
+    ir["modules"][0]["ports"].push_back(pin("residue",1));
+    for(size_t i=0;i<ir["modules"].size();++i)
+        ir["modules"][i]["crafts"]=layout["machines"][i][2];
+    layout["ir"]=ir;
+    layout["stock"]=J::array();
+    layout["paths"][0]["transport"]["rate"]=1.;
+    layout["paths"].push_back({{"key","pack"},{"transport",{{"slots",8},{"seconds",.1},{"rate",1.}}},
+                               {"taps",J::array()}});
+    layout["ports"].push_back({{"role","output"},{"item","residue"},{"capacity",.5}});
+    layout["retention"].push_back({{"material","residue"},{"boxes",{5}},{"capacity",8},
+                                  {"outlet_service",.7},{"open_above",0}});
+    layout["retention"][0]["growth"]["pilot_rate"]=1.;
+    auto capped=allocationWindow(layout,"seed",1,{});
+    check(capped.at("truncated")==true&&!capped.contains("pool"),"partial expansion promoted");
+    auto open=allocationWindow(layout,"seed",100000,{});
+    auto& sink=open.at("outlets").at("residue");
+    check(sink.at("target")==.1&&sink.at("acceptance")==.5&&
+          open.at("delivered").at("residue").get<double>()<=.5*open.at("seconds").get<double>()&&
+          open.at("delivered").at("residue").get<double>()>.1*open.at("seconds").get<double>()&&
+          layout.at("ir")==ir,"surplus acceptance changed the contract or exceeded its port");
+    layout["retention"][1]["outlet_service"]=.3;
+    auto slower=allocationWindow(layout,"seed",100000,{});
+    check(slower.at("outlets").at("residue").at("acceptance")==.3&&
+          slower.at("delivered").at("pack")<open.at("delivered").at("pack"),"coproduct backpressure ignored");
+}
+void linkedStocks(){
+    // Same material, two physical stores. Only the first intake has a
+    // charge. The other cannot take it by matching the material name.
+    J ir={{"optimization",J::object()},{"nets",{{"seed",{{"kind","item"},{"supply",0},{"demand",0}}}}}};
+    ir["modules"]=J::array({J{{"id","grow"},{"ports",{
+        {{"net","seed"},{"side","in"},{"amount",1}},
+        {{"net","seed"},{"side","out"},{"amount",3}}}}}});
+    J layout={{"machines",{{"grow",0,1.},{"grow",0,1.}}},{"paths",J::array()},
+              {"startup",J::array({J{{"kind","item"},{"machine",1},{"material","seed"},{"count",1}}})}};
+    for(int i:{1,2}){
+        layout["retention"].push_back({{"material","seed"},{"pool",i==1?3:0},{"reader",i+2},
+            {"working",1},{"boxes",{i+2}},{"capacity",128},{"transit_items",0.},
+            {"return_seconds",J::array({J::array({i,2.,2.})})},{"consume_above",1},
+            {"growth",{{"arm",i+4},{"period",2},{"machines",{i}}}}});
+    }
+    Routes r={{"seed",{0,256,0,99}}};
+    check(simulate(ir,layout,r).at("steady")==0,"disconnected pool borrowed a charge");
+    auto& link=layout["retention"][0]["transfer"];
+    link={{"to",4},{"rate",1.},{"seconds",5.}};
+    auto joined=simulate(ir,layout,r);
+    check(joined.at("pools").size()==2&&joined.at("ramp_seconds")==11.,
+          "startup did not follow finish, deposit, transfer and withdrawal");
+    link["seconds"]=12.;
+    check(simulate(ir,layout,r).at("ramp_seconds")==18.,"link travel did not delay downstream start");
+    // The return arm keeps loading even if no machine has requested a
+    // batch. A dedicated belt reader must free the next real pool sooner.
+    auto conveyor=layout;
+    conveyor["paths"].push_back({{"key","seed"},{"transport",{{"slots",96},{"seconds",2.}}},
+                                  {"taps",{{0,10,15,1.}}}});
+    auto& arm=conveyor["retention"][0]["refill_service"];
+    arm={{"arm",15},{"hand",3},{"rate",3.}};
+    auto unbounded=simulate(ir,conveyor,r);
+    arm["below"]=3;
+    auto metered=simulate(ir,conveyor,r);
+    check(metered.at("ramp_seconds")<unbounded.at("ramp_seconds")&&
+          metered.at("ramp_seconds")>18.,"loose belt stock was consumed twice or failed to reserve a transfer");
+    conveyor["startup"]=J::array();
+    check(simulate(ir,conveyor,r).at("steady")==0,"metering invented an initial lot");
+    layout["startup"]=J::array();
+    check(simulate(ir,layout,r).at("steady")==0,"empty loop started itself");
+}
+void installedService(){
+    J ir={{"optimization",J::object()},{"nets",{
+        {"seed",{{"kind","item"},{"supply",0},{"demand",0}}},
+        {"out",{{"kind","item"},{"supply",0},{"demand",1}}}}}};
+    ir["modules"]=J::array({J{{"id","grow"},{"ports",{
+        {{"net","seed"},{"side","in"},{"amount",1}},
+        {{"net","seed"},{"side","out"},{"amount",1}},
+        {{"net","out"},{"side","out"},{"amount",1}}}}}});
+    J layout={{"machines",{{"grow",0,.5},{"grow",0,.5}}},{"paths",J::array()},
+              {"installed_crafts",{1.,1.}},
+              {"startup",J::array({J{{"kind","item"},{"machine",1},{"material","seed"},{"count",1}}})}};
+    for(int i:{1,2})layout["retention"].push_back({{"material","seed"},{"pool",i==1?3:0},{"reader",i+2},
+        {"working",1},{"boxes",{i+2}},{"capacity",128},{"transit_items",40.},
+        {"return_seconds",J::array({J::array({i,2.,2.})})},
+        {"growth",{{"arm",i+4},{"period",2},{"machines",{i}}}}});
+    Routes r={{"seed",{0,256,0,99}},{"out",{10,0,0,0}}};
+    auto open=simulate(ir,layout,r);
+    auto& row=open.at("phases").at(0);
+    check(row.at("first_finish_seconds")==1.&&!row.contains("all_machines_seconds")&&
+          open.at("steady")==1&&open.at("steady_loss_seconds")>0,
+          "installed speed, idle spare and actual service must be distinct");
+    check(row.at("windows").size()==3&&open.at("minimum_window_delivery")<1&&
+          open.at("service_capacity").at("grow").at("minimum_active")==1,"missing service evidence");
+    auto projected=returnWindow(ir,layout,r,20000);
+    check(projected.at("circulation").at("3").at("first_reuse_seconds")==5.&&
+          !projected.contains("all_machines_seconds")&&!projected.contains("steady"),
+          "local circulation must not certify plant delivery");
+    auto belt=layout;
+    for(auto& pool:belt["retention"]){
+        pool.erase("boxes");pool["capacity"]=1;pool["belt_reader"]=pool.at("reader");
+    }
+    auto paths=r;paths.at("seed")={2,0,0,0};
+    auto recycled=simulate(ir,belt,paths);
+    check(recycled.at("phases").at(0).at("circulation").at("3").at("first_reuse_seconds")==5.,
+          "a finite belt can hold a returning lot without a storage chest");
+    check(returnWindow(ir,belt,paths,1).at("truncated")==true,"local event allowance was exceeded");
+    auto key=observationKey(ir,layout,r);
+    layout["paced_machines"]={1};
+    check(key!=observationKey(ir,layout,r)&&simulate(ir,layout,r).at("steady")==0,
+          "a real pulse limit must change available capacity");
+    layout["startup"]=J::array();
+    check(!simulate(ir,layout,r).at("phases").at(0).contains("first_finish_seconds"),
+          "a cyclic route is not a seed");
+}
+void calendars(){
+    // Compare with individual clock events. An unrelated empty sorter
+    // retains the explicit clocks but never takes part in this path.
+    J ir={{"optimization",J::object()},{"nets",{
+        {"in",{{"kind","item"},{"supply",40},{"demand",0}}},
+        {"out",{{"kind","item"},{"supply",0},{"demand",100}}}}}};
+    ir["modules"]=J::array({J{{"id","a"},{"ports",{
+        {{"net","in"},{"side","in"},{"amount",40}},
+        {{"net","out"},{"side","out"},{"amount",80},{"probability",1.}}}}}});
+    J layout={{"machines",{{"a",0,1.}}},{"startup",J::array()},{"paths",J::array()},{"retention",J::array()}};
+    Routes r={{"in",{80}},{"out",{200}}};
+    auto explicitClock=layout;
+    explicitClock["sorting"]["stages"]=J::array({J{{"id",1},{"speed",30},{"from",J::array()}}});
+    auto sparse=simulate(ir,layout,r),dense=simulate(ir,explicitClock,r);
+    check(sparse.at("ramp_seconds")==dense.at("ramp_seconds")&&sparse.at("steady")==1&&
+          nearly(sparse.at("effective_loss_seconds"),dense.at("effective_loss_seconds"))&&
+          sparse.at("materials").at("out").at("delivered_per_second")==dense.at("materials").at("out").at("delivered_per_second"),
+          "calendar created demand credit or lost a simultaneous arrival");
+    check(sparse.at("events").get<int>()*10<dense.at("events").get<int>()&&
+          sparse.at("work").at("boundary_slots")>50000,"external slots still cause periodic work");
+    for(auto [capacity,lag]:{pair{8.,.25},pair{45.,1.75},pair{200.,1.75}}){
+        auto delayed=r;
+        delayed.at("out")={capacity,0,0,lag};
+        auto compressed=simulate(ir,layout,delayed),explicitRun=simulate(ir,explicitClock,delayed);
+        for(auto k:{"pending","steady","ramp_seconds","effective_loss_seconds","blocked","shortage"})
+            check(compressed.at(k)==explicitRun.at(k),"blocked outlet changed with calendar compression");
+    }
+    check(sparse==simulate(ir,layout,r,{},sparse.at("events").get<int>()),
+          "unused challenger allowance leaked into independent replay");
+    auto large=ir;
+    large["risk_horizon"]=100000;
+    auto measured=simulate(large,explicitClock,r,{},30);
+    check(measured.at("work").at("automatic_events")>3000000&&measured.at("events")==30&&
+          measured.at("work").at("stop")=="event_limit","adaptive event budget ignored the user cap");
+    auto cut=simulate(ir,layout,r,{},30);
+    check(cut.at("truncated")==true&&cut.at("events")==30&&cut.at("trials")==0&&
+          cut.at("phases")[0].contains("startup_observation")&&!cut.contains("effective_loss_seconds")&&
+          cut.at("phases")[0].at("steady")=="incomplete","partial observation became a complete risk score");
+    const auto& probe=cut.at("phases")[0].at("startup_observation");
+    auto fixed=startupWindow(ir,layout,r,probe.at("seconds").get<double>(),30,{});
+    check(fixed.at("truncated")==false&&fixed.at("startup_observation")==probe&&!fixed.contains("steady"),
+          "short replay changed the cold prefix or granted steady evidence");
+    auto key=observationKey(ir,layout,r);
+    r.at("in").seconds+=.25;
+    check(key!=observationKey(ir,layout,r),"stale service key after a route change");
+    check(simulate(ir,layout,r).at("ramp_seconds")>sparse.at("ramp_seconds"),"supply ignored startup lag");
+}
 void unloadDuringIdle(){
     // One job every ten seconds, one second of work. Only half the batch
     // fits on the belt, but demand drains the rest before the next start.
@@ -995,8 +1365,8 @@ void unloadDuringIdle(){
 int main(){
     try{
         beltService();passageCuts();joinedPassages();localSpace();unloadBatch();sparsePickup();serviceFamily();blockedHand();movingPickup();sharedHands();staging();signalTicks();
-        passageTimers();outletClosure();adjacentWindows();deliveryBounds();deliveryOrder();sharedInventory();outletDrift();firstWave();simultaneousFlow();directBatch();
-        independentService();compareRisks();exercise();protectedSeed();unloadDuringIdle();
+        passageTimers();outletClosure();adjacentWindows();deliveryBounds();deliveryOrder();sharedInventory();outletDrift();firstWave();simultaneousFlow();receiptEvidence();directBatch();pairedWindows();prefixDeliveryBound();
+        independentService();compareRisks();exercise();protectedSeed();partialReturns();independentSupply();linkedStocks();installedService();calendars();unloadDuringIdle();
         return 0;
     }
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

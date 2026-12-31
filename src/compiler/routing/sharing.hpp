@@ -38,6 +38,10 @@ inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
         if(plan.demands.size()<2)continue;
         if(line.network&&graph.separated(line.path))continue;
         auto logic=allocation(plan,line,p.signalMode);
+        // One physical splitter cannot alternate one lane and prioritize
+        // the other. A local 50/50 witness alone cannot waive its meters.
+        if(logic.rule==Distribution::Balanced&&!line.itinerary.empty()&&!equalTakeoffs(p,s,line))
+            logic=plan.control(line.tracks,{},p.signalMode);
         if(logic.meter.empty())continue;
         if(p.signalMode=="none")throw Blocked(Conflict::Controls,"shared feed requires signals",-1,line.key);
         if(p.hw.controlWire<=0||p.hw.arithmeticWire<=0)throw Blocked(Conflict::Controls,"missing pickup control",-1,line.key);
@@ -124,7 +128,7 @@ inline vector<FeedShare> feedShares(const Problem& p,const FactoryState& s){
             auto [part,all]=shareRatio(g.rate/plan.total,hands);
             bool shared=ranges::any_of(line.tracks,[&](int id){
                 auto& t=s.tracks[id];
-                return t.mate>=0&&order.at(t.feed+delta[t.entry])<=stock;
+                return t.inletLane>=0||(t.mate>=0&&order.at(t.feed+delta[t.entry])<=stock);
             });
             int lanes=!shared&&(line.input>0||line.opposedOutput||line.laneSupply)?2:1;
             int watermark=LaneUse::stock(lanes,p.hw.layers(line.key),true);

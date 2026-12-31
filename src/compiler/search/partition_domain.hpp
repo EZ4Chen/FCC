@@ -38,7 +38,9 @@ struct PartitionDomain {
             product.axis(1);
         }
         for(auto& [key,range]:ranges){
-            int minimum=InletPlan::minimum(p,key,p.maxTier);
+            // Rank zero means automatic. Distributed groups can also
+            // explicitly realise the capacity minimum with equal shares.
+            int minimum=max(1,InletPlan::minimum(p,key,p.maxTier)-int(!p.centralized));
             int upper=min(range.slots,gridLimit);
             if(minimum>=upper)continue;
             inlets.push_back({key,minimum});
@@ -86,7 +88,7 @@ struct PartitionDomain {
             size_t start=gaps.size()+inlets.size();
             set<Handoff> selected;
             for(size_t i=0;i<edges.size();++i)if(values[start+i])selected.insert(edges[i]);
-            if(!selected.empty())bind(d,move(selected));
+            if(!selected.empty()||!d.partition.directOrder.empty())bind(d,move(selected));
         }
         return d;
     }
@@ -105,11 +107,12 @@ struct PartitionDomain {
     }
     // Each newly reached order exposes its own edge subset domain. Form
     // it before trying the complete graph, even if that graph cannot fit.
-    static PartitionDomain reorderEdges(const Problem& p,Arrangement& d){
+    static PartitionDomain reorderEdges(const Problem& p,Arrangement& d,SiteChoices* revealed=nullptr){
         SiteDomain order{d.partition.directOrder};
         vector<Handoff> edges;
-        for(auto& [edge,_]:handoffFlows(p,Netlist::transferable,order))edges.push_back(edge);
+        for(auto& [edge,_]:Netlist::contacts(p,order))edges.push_back(edge);
         d.partition.directOrder=move(order.used);
+        if(revealed)*revealed=move(order.last);
         PartitionDomain subsets(p,d,{},{},{},edges);
         bind(d,{edges.begin(),edges.end()});
         return subsets;

@@ -14,7 +14,7 @@ namespace {
 constexpr int machineLimit=4096;
 constexpr initializer_list<string_view> controls={"limit","fixed_machines","optimize_beacons","delivery","surplus_output","outlet_reserves","regulation","signals",
     "input_layout","input_speed","input_rules","input_limits","allowed_devices","adjustable","startup_mode","reserves","optimization","freshness",
-    "reliability","risk_horizon","planet","stack_multipliers","belt_stacks","material_qualities","sort_qualities"};
+    "reliability","risk_horizon","production_horizon","space_preference","tile_work","inventory_recovery","planet","stack_multipliers","belt_stacks","material_qualities","sort_qualities"};
 struct Range {const char* name;int initial,lo,hi;};
 constexpr Range budgets[]={{"seed",0,0,INT_MAX},{"islands",2,1,64},{"rounds",1,0,32},
     {"samples",2,2,32},{"workers",2,1,16},{"passes",32,1,512}};
@@ -57,12 +57,13 @@ void machine(const J& m,const string& key,bool burner,bool fluid){
     }
     if(heated){
         auto& h=m.at("heat");
-        keys(h,{"x","y","direction","minimum","maximum","transfer"},key);
+        keys(h,{"x","y","direction","minimum","maximum","transfer","specific_heat","gradient"},key);
         int x=number(h.at("x"),0,size.at(0).get<int>()-1,key),y=number(h.at("y"),0,size.at(1).get<int>()-1,key);
         int d=number(h.at("direction"),0,12,key);
         ensure(type=="boiler"&&!burner&&m.value("electric",true)==false&&
                ((d==0&&y==0)||(d==4&&x+1==size.at(0))||(d==8&&y+1==size.at(1))||(d==12&&x==0))&&
                positive(h.at("minimum"),key,true)<positive(h.at("maximum"),key)&&
+               positive(h.at("specific_heat"),key)>0&&positive(h.at("gradient"),key,true)>=0&&
                positive(h.at("transfer"),key)>=positive(m.at("watts"),key),
                fcc::tr("换热器的热力接口或热功率无效 ","Invalid heat connection or duty for ")+key);
     }
@@ -216,13 +217,20 @@ J searchSettings(const J& ir){
         int starts=small?1:wide&&!coupled?4:2;
         int budget=c.at("intensity")=="quick"?32:c.at("intensity")=="fine"?256:standardSearchTrials;
         c["budget"]=budget;
+        // The normalized settings are also used for the preview. The
+        // backend can cap the automatic reserve before the first trial.
+        int doublings=0;
+        for(auto n=g.at("machine_ports").get<int>();n>standardSearchTrials;n=(n+1)/2)++doublings;
         int depth=small?8:coupled?32:16;
         c["islands"]=starts;
         c["passes"]=min(depth,budget/(2*starts));
         c["rounds"]=budget<=2*starts*depth?1:2;
         c["samples"]=2;
+        if(c.value("feedback",true)&&doublings)c["reserve_trials"]=doublings*c.at("passes").get<int>();
     }
-    if(c.at("auto_workers")==true)c["workers"]=clamp(int(thread::hardware_concurrency()),1,min(16,c.at("islands").get<int>()));
+    // Independent equipment assignments, replays and observation windows
+    // can outnumber starts. Each stage caps this ceiling by its own jobs.
+    if(c.at("auto_workers")==true)c["workers"]=clamp(int(thread::hardware_concurrency()),1,16);
     if(c.contains("max_area"))number(c.at("max_area"),1,geometry::gridCells,fcc::tr("面积上限","Area limit"));
     c["feedback"]=c.value("feedback",true);
     ensure(one(c.value("shape","auto"),{"auto","tall","portrait","square","landscape","wide"}),fcc::tr("无效厂区外形","Invalid factory shape"));
@@ -233,7 +241,7 @@ void validate(const J& ir){
     keys(ir,{"schema","space","name","mods","planet","modules","nets","objectives","packing","limit","construction","input_speed",
              "input_layout","input_rules","input_limits","delivery","surplus_output","outlet_reserves","regulation","signals","reserves","fixed_machines","optimize_beacons",
              "search","optimization","logistics","hardware","allowed_devices","adjustable","startup","startup_mode","accumulation","freshness",
-             "reliability","risk_horizon","grid_import","eligible_planets","heat","stack_multipliers","belt_stacks","material_qualities","sort_qualities"},fcc::tr("生产 IR","Production IR"));
+             "reliability","risk_horizon","production_horizon","space_preference","tile_work","inventory_recovery","grid_import","eligible_planets","heat","stack_multipliers","belt_stacks","material_qualities","sort_qualities"},fcc::tr("生产 IR","Production IR"));
     ensure(ir.at("schema")=="factorycc.production.v1"&&ir.at("space")=="free"&&ir.at("search")=="joint"&&
            ir.value("logistics","auto")=="auto",fcc::tr("需要联合编译的生产 IR","Expected production IR for joint compilation"));
     ensure(ir.at("name").is_string()&&ir.at("fixed_machines").is_boolean(),fcc::tr("缺少名称或机器约束","Missing name or machine constraints"));
@@ -249,8 +257,13 @@ void validate(const J& ir){
         keys(loads,{"process","heating"},fcc::tr("热负荷","Heat demand"));
         heat=positive(loads.at("process"),"heat",true);
         bool heating=positive(loads.at("heating"),"heating",true)>0;
-        ensure(heating==cold&&(heating||heat>0)&&ir.contains("hardware")&&ir.at("hardware").contains("heat"),
+        ensure((!heating||cold)&&(cold||heat>0)&&ir.contains("hardware")&&ir.at("hardware").contains("heat"),
                fcc::tr("热量与场地不符或缺少热管原型，请重新采集","Heat demand and surface disagree or pipe data is missing. Capture the plan again."));
+        if(cold){
+            auto& surface=ir.at("hardware").at("worlds").at(world);
+            ensure(surface.contains("freezing")&&surface.at("freezing").is_number()&&isfinite(surface.at("freezing").get<double>()),
+                   fcc::tr("缺少冻结温度，请重新采集","Missing freezing temperature. Capture the plan again."));
+        }
         auto& heatingLoads=ir.at("hardware").at("heat").at("loads");
         ensure((heatingLoads.is_object()&&(!cold||!heatingLoads.empty()))||
                (!cold&&heatingLoads.is_array()&&heatingLoads.empty()),
@@ -271,7 +284,7 @@ void validate(const J& ir){
     ensure(!ir.contains("adjustable")||ir.at("adjustable").is_boolean(),fcc::tr("可调机械臂开关无效","Invalid adjustable inserter setting"));
     ensure(one(str(ir.at("delivery")),{"belt","chest"})&&one(ir.value("regulation","off"),{"off","quota"})&&
            (ir.at("delivery")=="belt"||ir.value("regulation","off")=="off"),fcc::tr("限产仅适用于带式交付","Output limiting requires belt delivery"));
-    ensure(one(ir.value("input_layout","distributed"),{"distributed","centralized"}),fcc::tr("未知入口排列","Unknown inlet arrangement"));
+    ensure(one(ir.value("input_layout","distributed"),{"distributed","centralized","mixed"}),fcc::tr("未知入口排列","Unknown inlet arrangement"));
     number(ir.at("limit"),1,32,fcc::tr("机列上限","Machines per row"));
     if(ir.contains("input_speed"))positive(ir.at("input_speed"),fcc::tr("输入带速","Input belt speed"),true);
     auto& nets=ir.at("nets");
@@ -575,6 +588,15 @@ void validate(const J& ir){
         return arrivals.contains(v.first)&&nearly(arrivals.at(v.first),v.second);
     }),fcc::tr("卫星发射与地面接收量不一致","Launches differ from cargo pad arrivals"));
     ensure(stochastic==ir.contains("risk_horizon"),fcc::tr("仅概率配方需填写库存风险评估时长","Only probabilistic recipes need an inventory risk horizon"));
+    auto spaceMode=ir.value("space_preference",string("balanced"));
+    ensure(one(spaceMode,{"balanced","resources","compact","custom"}),fcc::tr("空间偏好无效","Invalid space preference"));
+    if(spaceMode=="custom")ensure(ir.contains("tile_work"),fcc::tr("请填写每格工时","Specify work per tile"));
+    if(ir.contains("tile_work"))positive(ir.at("tile_work"),fcc::tr("每格工时","Work per tile"),true);
+    if(ir.contains("inventory_recovery"))
+        ensure(positive(ir.at("inventory_recovery"),fcc::tr("在途物资回收率","Inventory recovery"),true)<=1,
+               fcc::tr("在途物资回收率超出范围","Inventory recovery out of range"));
+    if(ir.contains("production_horizon"))
+        number(ir.at("production_horizon"),1,2147483647,fcc::tr("预计连续生产秒数","Expected production duration in seconds"));
     if(stochastic)number(ir.at("risk_horizon"),1,86400,fcc::tr("库存评估秒数","Inventory assessment duration in seconds"));
     ensure(ir.contains("reliability")==ir.contains("accumulation"),fcc::tr("冷启动概率只适用于自动积累启动原料","Cold start probability applies only to automatic startup accumulation"));
     if(ir.contains("reliability")){
@@ -724,13 +746,19 @@ J prepareForm(const J& ir,const Catalog& catalog){
             protectFluid=true;
         }
     }
+    if(ir.contains("construction")){
+        settings["space_preference"]="balanced";
+        settings["tile_work"]=0.;
+        settings["inventory_recovery"]=1.;
+    }
+    if(ir.contains("construction")||ir.contains("startup")||ir.contains("accumulation"))settings["production_horizon"]=3600;
     for(auto name:controls)if(ir.contains(name))settings[name]=ir.at(name);
     if(beacons::available(ir))settings["optimize_beacons"]=ir.value("optimize_beacons",true);
     else settings.erase("optimize_beacons");
     if(!settings.contains("adjustable")&&ranges::any_of(form.at("options").at("arms"),[](const J& a){return a.contains("vectors");}))
         settings["adjustable"]=true;
     J cfg=searchSettings(ir);
-    cfg.erase("budget");
+    cfg.erase("budget");cfg.erase("reserve_trials");
     if(!cfg.contains("shape"))cfg["shape"]="auto";
     if(!cfg.contains("guide"))cfg["guide"]="off";
     settings["optimization"]=cfg;
@@ -789,6 +817,14 @@ J apply(const J& ir,const J& settings){
         ensure(ir.at("planet")==settings.at("planet"),fcc::tr("不能更改计划指定的星球","The plan specifies a fixed planet"));
     for(auto k:controls)if(k!="input_limits"&&k!="optimize_beacons"&&k!="planet")result.erase(string(k));
     result.update(settings);
+    if(result.at("planet")!=ir.at("planet")){
+        const auto worlds=ir.at("hardware").value("worlds",J::object());
+        const auto world=str(result.at("planet"));
+        if(worlds.contains(world)&&worlds.at(world).value("heating",false)){
+            if(!result.contains("heat"))result["heat"]={{"process",0.},{"heating",0.}};
+        }else if(result.contains("heat")&&result.at("heat").at("heating")==0&&result.at("heat").at("process")==0)
+            result.erase("heat");
+    }
     if(result.contains("accumulation"))
         for(auto& v:result.at("accumulation"))probability::sizeBuffer(v,probability::reliability(result));
     if(result.at("optimization").value("auto_limit",false))result["limit"]=rowLimit(result);

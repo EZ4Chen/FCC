@@ -366,7 +366,7 @@ local function native_process(tr,line,proto,quality)
       end
       heat={x=math.floor(proto.tile_width/2+socket.position[1]),y=math.floor(proto.tile_height/2+socket.position[2]),
         direction=socket.direction,minimum=thermal.min_working_temperature,maximum=thermal.max_temperature,
-        transfer=thermal.max_transfer*60}
+        specific_heat=thermal.specific_heat,gradient=thermal.min_temperature_gradient,transfer=thermal.max_transfer*60}
     end
     return {energy=1,heat=heat,ingredients={{type="fluid",name=input.name,amount=1}},
       products={{type="fluid",name=output.name,amount=input.heat_capacity/output.heat_capacity,temperature=goal}},
@@ -520,7 +520,11 @@ function Snapshot.capture(packed, force, tr, preview, benchmark)
             products[#products+1]=p
           end
           if not operation then
-            snapshot.recipes[name]={name=name,energy=definition.energy,ingredients=definition.ingredients,products=products,special_mechanics=special,
+            local u=prototypes.utility_constants
+            local refill={multiplier=recipe.overload_multiplier,extra=recipe.allow_inserter_overload,
+              factor=u.dynamic_recipe_overload_factor,minimum=u.minimum_recipe_overload_multiplier,
+              maximum=u.maximum_recipe_overload_multiplier}
+            snapshot.recipes[name]={name=name,energy=definition.energy,ingredients=definition.ingredients,products=products,special_mechanics=special,refill=refill,
               blocked_property=Snapshot.blocked_property(recipe),enabled=access.enabled[name]==true}
           end
           local perishable={}
@@ -654,7 +658,35 @@ function Snapshot.capture(packed, force, tr, preview, benchmark)
             prototype={name=proto.name,quality=machine.quality.name,type=spec.type,width=spec.width,height=spec.height,idle_power_watts=drain,
               recipe_finished=finished,circuit_reach=proto.get_max_circuit_wire_distance(quality),
               silo=silo,ejection=eject and {math.floor(proto.tile_width/2+eject[1]),math.floor(proto.tile_height/2+eject[2])} or nil,
-              fluid_ports=ports,blueprint_modules=modules,electric=proto.electric_energy_source_prototype~=nil}}
+              use_mirroring=proto.use_mirroring or nil,fluid_ports=ports,blueprint_modules=modules,electric=proto.electric_energy_source_prototype~=nil}}
+          -- Only probe the disposable evaluator, after all effects have been read.
+          -- Crafter slots can hold more than a normal stack. The generic
+          -- inventory query counts other ingredients' slots too, and insert()
+          -- can also fill fuel/module slots. Count only the recipe input.
+          if not operation and proto.type=="assembling-machine" then
+            local inv=machine.get_inventory(defines.inventory.crafter_input)
+            if inv and inv.is_empty() then
+              local limits={slots=#inv,items={}}
+              for i,v in ipairs(recipe.ingredients) do
+                if v.type=="item" then
+                  local item={name=v.name,quality=recipe.get_ingredient_quality(i,"normal").name}
+                  local size=math.max(prototypes.item[v.name].stack_size,math.ceil(v.amount))
+                  local before=0
+                  while size<=2147483647 do
+                    machine.insert{name=item.name,quality=item.quality,count=size}
+                    local n=inv.get_item_count(item)
+                    if n==before then
+                      if n>0 then limits.items[v.name]=n end
+                      break
+                    end
+                    before=n
+                    size=size*2
+                  end
+                end
+              end
+              snapshot.evaluated[here].input_inventory=limits
+            end
+          end
           for _,t in ipairs(towers) do t.destroy() end
           machine.destroy()
         end
@@ -667,6 +699,10 @@ function Snapshot.capture(packed, force, tr, preview, benchmark)
     for _,v in pairs(packed.top_floor.ingredients or {}) do
       heat=heat or v.proto.name=="custom-heat-power"
       frost=frost or v.proto.name=="custom-heating-power"
+    end
+    -- The player can select another eligible surface after capture.
+    for _,world in pairs(snapshot.hardware.worlds or {}) do
+      frost=frost or world.heating
     end
     if heat or frost then
       local loads={}

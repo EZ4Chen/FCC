@@ -5,6 +5,33 @@ namespace {
 using fcc::J;
 void check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 
+void pipePairs(const J& example){
+    fcc::Compiler compiler({});
+    fcc::Catalog catalog;
+    auto ir=compiler.prepare(example).source;
+    ir.erase("allowed_devices");
+    auto& items=ir.at("hardware").at("items");
+    auto& placing=ir.at("construction").at("placing");
+    items["a-pipe"]=items.at("pipe");
+    items["a-pipe"]["categories"]={"second"};
+    placing["a-pipe"]=placing.at("pipe");
+    for(auto id:{"a-old","b-new"}){
+        items[id]=items.at("pipe-to-ground");
+        items[id]["span"]=30;
+        placing[id]=placing.at("pipe-to-ground");
+    }
+    items["b-new"]["categories"]={"third","second"};
+    auto defaults=catalog.describe(ir).at("defaults");
+    check(defaults.at("pipes")==J{"a-pipe"}&&defaults.at("buried_pipes")==J{"b-new"},
+          "equal spans paired incompatible pipe categories");
+    ir["allowed_devices"]={{"pipes",{"pipe"}}};
+    check(catalog.describe(ir).at("defaults").at("buried_pipes")==J{"a-old"},
+          "ignored selected surface pipe");
+    ir["allowed_devices"]={{"buried_pipes",{"b-new"}}};
+    check(catalog.describe(ir).at("defaults").at("pipes")==J{"a-pipe"},
+          "ignored selected underground pipe");
+}
+
 void equipmentEligibility(const J& example){
     fcc::Compiler compiler({});
     fcc::Catalog catalog;
@@ -66,5 +93,6 @@ void equipmentEligibility(const J& example){
 int main(){
     try{
         equipmentEligibility(J::parse(fcc::resource("FCC_EXAMPLE_JSON")));
+        pipePairs(J::parse(fcc::resource("FCC_EXAMPLE_JSON")));
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

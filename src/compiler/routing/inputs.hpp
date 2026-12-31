@@ -15,7 +15,6 @@ struct InletPlan {
     Ranges stations;
     static Ranges candidates(const Problem& p){
         Ranges result;
-        if(!p.centralized)return result;
         set<string> dedicated;
         for(auto& m:p.modules)for(auto& x:m.pins)if(!x.fluid&&p.boundary.at(x.key)>eps){
             if(x.amount>=0||p.retention.contains(x.key)||p.entry(x.key).through||
@@ -36,6 +35,25 @@ struct InletPlan {
     static int count(const Problem& p,const string& key,const map<string,int>& chosen){
         auto it=chosen.find(key);
         return it==chosen.end()?minimum(p,key,p.maxTier):it->second;
+    }
+    // A terminal can consume the entire boundary from several independent
+    // contacts. This is a proposal, not a lower bound on inlet count: a
+    // single serial belt with additional hands remains in the domain.
+    static map<string,int> parallel(const Problem& p,const Module& m,map<string,int> chosen){
+        auto ranges=candidates(p);
+        for(auto& pin:m.pins){
+            auto& key=pin.key;
+            auto it=ranges.find(key);
+            if(it==ranges.end()||it->second.machines!=1||pin.amount>=0)continue;
+            double rate=0;
+            for(auto& arm:p.hw.arms)if(!arm.full&&(!m.filtered.contains(key)||arm.filters))
+                rate=max(rate,p.hw.movingRate(arm,key,p.maxTier,true));
+            double q=p.boundary.at(key);
+            if(rate<=eps||q>rate*it->second.slots+eps)continue;
+            int n=int(ceil((q-eps)/rate));
+            if(n>count(p,key,chosen))chosen[key]=n;
+        }
+        return chosen;
     }
     // Priority proposals only. The partition cursor also covers integers
     // between and beyond these breaks, including jointly changed counts.
@@ -191,11 +209,12 @@ struct InletPlan {
               const map<string,int>& chosen,const string& material={},const vector<int>& priority={},
               SiteDomain* sites=nullptr){
         require(material.empty()==priority.empty()&&(p.centralized||priority.empty()),"invalid inlet grouping");
-        require(p.centralized||chosen.empty(),"distributed feed cannot specify grouped inlets");
         set<string> local;
         for(auto& m:p.modules)for(auto& x:m.pins)
             if(!x.fluid&&x.amount>0&&p.boundary.at(x.key)>eps)local.insert(x.key);
-        if(!p.centralized&&local.empty())return;
+        // An omitted distributed count retains free grouping by the router.
+        // An explicit count binds withdrawals, never the edge spacing.
+        if(!p.centralized&&chosen.empty()&&local.empty())return;
         stations=candidates(p);
         map<string,vector<pair<int,double>>> jobs;
         for(int id:order)for(auto& x:p.module(id).pins){
@@ -209,7 +228,7 @@ struct InletPlan {
             jobs[x.key].emplace_back(id,-x.amount*load[id]);
         }
         for(auto& [key,n]:chosen)
-            require(stations.contains(key)&&n>minimum(p,key,p.maxTier)&&n<=stations.at(key).slots,"invalid grouped inlet choice");
+            require(stations.contains(key)&&n>1&&n>=minimum(p,key,p.maxTier)+int(p.centralized)&&n<=stations.at(key).slots,"invalid grouped inlet choice");
         if(!priority.empty()){
             auto it=jobs.find(material);
             require(it!=jobs.end()&&it->second.size()==priority.size(),"unknown inlet grouping");

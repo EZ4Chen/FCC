@@ -49,6 +49,7 @@ fs::path appDirectory();
 struct Preferences {
     static constexpr int defaultPort=18433,gamePort=18434,defaultWeb=18432;
     int udp=defaultPort,http=defaultWeb,historyLimit=0,idleMinutes=0;
+    int autoTrialLimit=0,eventLimit=0;
     bool animation=true,archive=true,openBrowser=true,notifications=true;
     bool autoUpdates=string_view(FCC_VERSION)==FCC_RELEASE;
     bool pixelWindow=true;

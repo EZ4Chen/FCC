@@ -1,4 +1,5 @@
 #include <fcc/model/circulation.hpp>
+#include <fcc/model/cycle_regions.hpp>
 #include <fcc/model/logistics.hpp>
 #include <fcc/model/transport_decision.hpp>
 #include <fcc/model/probability.hpp>
@@ -76,6 +77,39 @@ void cycles(){
         for(int i=0;i<2;++i)check(loops.contains(std::to_string(i))==(reach[i][i]||paired),"false or missing cycle");
         if(loops.size()==2)check((loops.at("0").component==loops.at("1").component)==paired,"merged independent cycles");
     }
+}
+void cycleRegions(){
+    auto a=step("a",{pin("x",-2),pin("y",1)});
+    auto b=step("b",{pin("y",-1),pin("z",3)});
+    auto c=step("c",{pin("z",-3),pin("x",2)});
+    a["count"]=4;b["count"]=6;c["count"]=10;
+    J ir={{"nets",{{"x",item()},{"y",item()},{"z",item()}}},{"modules",{a,b,c}}};
+    ir["nets"]["x"]["kind"]="fluid";
+    Graph g(ir);
+    auto domains=retention::cycleDomains(g,retention::circulation(g));
+    auto& d=domains.begin()->second;
+    check(domains.size()==1&&d.simple&&d.divisor==2&&d.seconds==20,"mixed cycle lost a stage");
+    check(d.materials.at("x").generated==2&&d.materials.at("z").used==3,"mixed material units");
+    auto options=retention::regions(domains,{"x"});
+    check(options.size()==4&&options[0].parts==1&&options[1].local==std::set<std::string>{"y","z"}&&
+          options[2].local.size()==3&&options[3].local.empty(),"missing shared, hybrid or local return");
+    for(auto& opt:options)check(d.admits(opt),"invalid partition proposal");
+    for(auto& op:g.steps)for(int i=0;i<op.count;++i)
+        check(d.cell(op,op.first+i,2)==int(i>=op.count/2),"unbalanced ordinal cut");
+    ir["modules"][2]["count"]=9;
+    ir["modules"][2]["ports"][1]["amount"]=1;
+    ir["nets"]["x"]["supply"]=1;
+    Graph loss(ir);
+    auto coupled=retention::cycleDomains(loss,retention::circulation(loss));
+    auto& feed=coupled.begin()->second.materials.at("x");
+    check(feed.incoming==1&&!feed.closed()&&retention::regions(coupled,{}).size()==1,
+          "coprime or externally replenished loop marked independent");
+    ir["modules"][2]["ports"][1]["amount"]=3;
+    ir["nets"]["x"]=item(0,1);
+    Graph growth(ir);
+    auto excess=retention::cycleDomains(growth,retention::circulation(growth));
+    auto& product=excess.begin()->second.materials.at("x");
+    check(product.generated-product.used==1&&product.outgoing==1&&!product.closed(),"ignored cycle export");
 }
 void connectivity(){
     J ir={{"nets",{{"a",item(2)},{"b",item(1)}}},{"modules",{
@@ -286,7 +320,7 @@ void transit(){
 }
 int main(){
     for(auto [label,test]:{std::pair{"gross ports",&grossPorts},{"margins",&margins},
-                           {"cycles",&cycles},{"connectivity",&connectivity},{"decisions",&graphDecisions},{"transit",&transit}}){
+                           {"cycles",&cycles},{"cycle regions",&cycleRegions},{"connectivity",&connectivity},{"decisions",&graphDecisions},{"transit",&transit}}){
         try{test();}
         catch(const std::exception& e){std::cerr<<label<<": "<<e.what()<<'\n';return 1;}
     }

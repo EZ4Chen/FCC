@@ -90,8 +90,8 @@ struct FluidGraph {
                 if(!boxes.contains(port.box))boxes[port.box]=node(port.key);
                 int box=boxes.at(port.box);
                 if(port.accepts&&port.emits)machines.emplace_back(box,i,&port.pipeline.value());
-                int d=port.towardMachine(mod.size,m.turn);
-                Point q=m.origin+mod.face(port.slot,m.turn),inside=q+delta[d];
+                int d=port.towardMachine(mod.size,m.turn,m.mirrored);
+                Point q=m.origin+mod.face(port.slot,m.turn,m.mirrored),inside=q+delta[d];
                 if(auto it=tiles.find(q);it!=tiles.end()){
                     auto& a=s.assets[it->second];
                     if(port.pipe&&(a.name==p.hw.pipe||a.dir==d))
@@ -109,7 +109,9 @@ struct FluidGraph {
             }
             for(auto& pin:mod.pins)if(pin.fluid){
                 int box=boxes.at(mod.socket(pin.slot).box);
-                terminals.push_back({box,i,pin.amount*m.load,pin.slot,pin.amount>0});
+                auto chosen=s.boundMouths.find({i,pin.slot});
+                int slot=chosen==s.boundMouths.end()?pin.slot:chosen->second;
+                terminals.push_back({box,i,pin.amount*m.load,slot,pin.amount>0});
             }
         }
         for(auto& c:s.circuits)if(c.fluid&&(c.input||c.output)){
@@ -248,9 +250,27 @@ struct FluidGraph {
         map<int,vector<int>> arrows;
         for(auto [a,b]:valves)arrows[root(a)].push_back(root(b));
         for(auto& t:terminals)t.node=root(t.node);
+        vector<pair<const Fill*,int>> entries;
+        for(auto& fill:s.fills)if(s.primingCount(fill.key)>1)
+            entries.emplace_back(&fill,root(pipes.at(s.circuits.at(fill.circuit).path.front())));
         // Weak components are for reporting. Reachability uses only the
         // directed graph above, even when a component balances in aggregate.
         for(auto [a,b]:valves)parent[root(a)]=root(b);
+        // Independent charges must not read the same stock. Trace from
+        // each injection point through directed sockets, not vice versa.
+        map<int,pair<int,set<int>>> primed;
+        for(auto [fill,segment]:entries){
+            int group=root(segment);
+            if(primed.contains(group))throw Blocked("shared priming header",-1,fill->key);
+            auto& [tank,reach]=primed[group];
+            tank=fill->tank+int(s.machines.size())+1;
+            vector<int> pending{segment};
+            while(!pending.empty()){
+                int at=pending.back();pending.pop_back();
+                if(reach.insert(at).second&&arrows.contains(at))
+                    for(int next:arrows.at(at))pending.push_back(next);
+            }
+        }
         struct Network {vector<Terminal> src,dst;int direct=0;};
         map<int,Network> networks;
         for(auto t:terminals){
@@ -270,6 +290,13 @@ struct FluidGraph {
             if(abs(supply-demand)>eps)throw Blocked("unbalanced fluid component",-1,key);
             if(!supply&&!demand)continue;
             report.push_back({{"key",key},{"machines",members},{"supply",supply},{"demand",demand},{"direct",net.direct}});
+            if(primed.contains(id)){
+                auto& [tank,known]=primed.at(id);
+                if(ranges::none_of(dst,[&](auto& t){return known.contains(t.node);}))
+                    throw Blocked("isolated priming header",-1,key);
+                report.back()["priming_tank"]=tank;
+                primed.erase(id);
+            }
             map<int,set<int>> reach;
             for(auto& t:src)if(!reach.contains(t.node)){
                 auto& known=reach[t.node];vector<int> queue{t.node};
@@ -309,6 +336,7 @@ struct FluidGraph {
             for(int i=0;i<int(src.size());++i)for(auto [j,q]:sent[i])if(q>1e-10)
                 flows.push_back({key,src[i].machine,dst[j].machine,q});
         }
+        if(!primed.empty())throw Blocked("unloaded priming header");
         return report;
     }
 };

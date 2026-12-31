@@ -13,7 +13,7 @@ local arm={
   get_max_circuit_wire_distance=one,get_max_energy_usage=one,
   get_inserter_rotation_speed=one,get_inserter_extension_speed=one
 }
-local c={entities={[arm.name]={prototype=arm}},recipes={},qualities={"normal"},construction={extraction={},placing={}}}
+local c={entities={[arm.name]={prototype=arm}},modules={},recipes={},qualities={"normal"},construction={extraction={},placing={}}}
 local force={recipes={},technologies={},belt_stack_size_bonus=0,inserter_stack_size_bonus=2}
 script={active_mods={}}
 c.hardware=Hardware.scan(c)
@@ -55,7 +55,7 @@ force.is_quality_unlocked=function() return false end
 force.technologies.upgrade={enabled=true,researched=false,prototype={effects={
   {type="unlock-recipe",recipe="make-arm"},{type="unlock-recipe",recipe="hidden"}}}}
 for _,id in ipairs{"make-arm","hidden","disabled"} do
-  c.recipes[id]={hidden=id=="hidden",ingredients={{type="item",name="plate",amount=1}},
+  c.recipes[id]={prototype={categories={},get_product_amount=function(_,p) return 1+p end},hidden=id=="hidden",ingredients={{type="item",name="plate",amount=1}},
     products={{type="item",name=id=="make-arm" and "arm-item" or id,amount=1}}}
   force.recipes[id]={enabled=false,productivity_bonus=0.1}
 end
@@ -94,7 +94,7 @@ assert(devices.custom.constant_signals and not devices.clock.constant_signals an
 assert(devices.custom.worlds.other and not devices.custom.worlds.home)
 
 -- An unpriced recipe and an extraction route are both legitimate sources.
-c.recipes.free={ingredients={},products={{type="item",name="alternate",amount=1}}}
+c.recipes.free={prototype={get_product_amount=one},ingredients={},products={{type="item",name="alternate",amount=1}}}
 force.recipes.free={enabled=true,productivity_bonus=0}
 c.entities[arm.name].placing[2]={name="alternate",count=2}
 c.construction.placing[arm.name]={name="arm-item",count=1}
@@ -132,3 +132,40 @@ for _,planet in ipairs{"other","home"} do
   local settings=F.settings(ctx)
   assert(settings.planet==planet and settings.allowed_devices.belts[1]==planet.."-belt")
 end
+
+
+-- Project an enabled hidden return process without treating it as a
+-- placement permission. Use the API's fractional yield and actual grades.
+local function grade(_,q) return {name=q} end
+local setup={
+  type="furnace",crafting_categories={salvage=true},module_inventory_size=2,
+  effect_receiver={uses_module_effects=true,base_effect={productivity=0.1}},
+  get_crafting_speed=function() return 2 end
+}
+local scrap={
+  prototype={categories={"salvage"},can_set_quality=true,
+    get_ingredient_quality=grade,get_product_quality=grade,
+    get_product_amount=function(_,bonus) return 0.3*(1+bonus) end},
+  hidden=true,energy=3,maximum_productivity=0.25,
+  ingredients={{type="item",name="shell",amount=1}},
+  products={{type="item",name="dust",amount=0,affected_by_quality=true}}
+}
+prototypes.item={lens={category="optics"}}
+prototypes.quality.normal={get_roll_chances=function(q,f)
+  assert(f==force and q==0.08)
+  return {normal=1-q,rare=q}
+end}
+prototypes.quality.rare.get_roll_chances=function() return {rare=1} end
+local catalog={
+  entities={mill={prototype=setup,placing={{name="mill"}}}},
+  qualities={"normal","rare"},modules={lens={normal={quality=0.04,speed=-0.125}}},
+  recipes={salvage=scrap},construction={placing={},extraction={
+    source={inputs={},outputs={["item/mill"]=1,["item/lens"]=1}}}}
+}
+force.recipes.salvage={enabled=true,productivity_bonus=0.2}
+local quote=require("scripts.construction").project(catalog,force,
+  {qualities={normal=true,rare=true},enabled={salvage=true},roll_force=force})
+local r=quote.work.recipes.salvage
+assert(quote.processes["craft/salvage"]==nil and r.grades.rare.inputs["quality/rare/shell"]==1)
+assert(#r.variants==2 and r.variants[1].seconds==1.5 and r.variants[2].seconds==2)
+assert(r.variants[2].amounts[1]==0.375 and quote.work.rolls[r.variants[2].roll].normal.rare==0.08)

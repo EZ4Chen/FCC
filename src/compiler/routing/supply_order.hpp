@@ -276,6 +276,8 @@ struct SupplyChoices {
     std::map<std::string,std::vector<SupplyOrder>> internal;
     std::map<std::string,StationPartitions> partitions;
     std::set<std::string> pendingOrders;
+    bool spatial=false;
+    int exchanges=0,walks=0;
 };
 
 // A digit counts the visited members of one capacity class. Keep individual

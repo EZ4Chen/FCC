@@ -36,12 +36,19 @@ inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
     vector<SupplyCut> cuts;
     for(int ci=0;ci<int(s.circuits.size());++ci){
         auto& c=s.circuits[ci];
-        if(c.network||c.fluid||c.opposedOutput||c.laneSupply||p.retention.contains(c.key)||c.tracks.size()+int(c.continues())<2||
+        // A paired bus has one physical traversal but two logical trees.
+        // Only propose its cuts before installation. A local splice of just
+        // one material on an already installed bus would break the peer.
+        if(c.inletOwner>=0||(!c.itinerary.empty()&&
+           (!c.path.empty()||c.tracks.size()<2||c.itinerary.size()<c.tracks.size()+2)))continue;
+        const auto& stops=c.physicalStops();
+        bool released=p.retention.contains(c.key)&&releasedTree(s,c);
+        if(c.network||c.fluid||c.opposedOutput||c.laneSupply||(p.retention.contains(c.key)&&!released)||c.tracks.size()+int(c.continues())<2||
            p.hw.belts.at(c.tier).splitter.empty())continue;
         if(ranges::any_of(c.tracks,[&](int id){
             auto& t=s.tracks[id];
-            return (t.mate>=0&&id!=c.tracks.back())||t.ordered||t.sortedStart()||t.intakeOrder||
-                   ranges::any_of(t.taps,[](auto& u){return u.machine<0;});
+            return (t.bus>=0&&c.itinerary.empty())||(t.mate>=0&&id!=c.tracks.back())||t.ordered||t.sortedStart()||t.intakeOrder||
+                   ((!released||id!=c.tracks.front())&&ranges::any_of(t.taps,[](auto& u){return u.machine<0;}));
         }))continue;
         map<Point,int> index;
         vector<int> cost{0};
@@ -51,23 +58,23 @@ inline vector<SupplyCut> supplyCuts(const Problem& p,const FactoryState& s){
         }
         map<int,const Asset*> takeoffs;
         for(auto& b:c.branches)for(int id:c.stations(b))takeoffs[id]=&s.assets[b.splitter];
-        for(int j=0;j+1<int(c.tracks.size())+int(c.continues());++j){
-            int id=c.tracks[j];
+        for(int j=0;j+1<int(stops.size())+int(c.continues());++j){
+            int id=stops[j];
             if(takeoffs.contains(id))continue;
             auto& t=s.tracks[id];
             if(t.mate>=0||(!c.input&&!j)||!t.enterOnTap||!ranges::all_of(t.taps,[](auto& u){return u.amount<0;}))continue;
             SupplyCut v{ci,id};
             v.a=c.inlet();v.heading=c.inward;
             if(j){
-                int prev=v.previous=c.tracks[j-1];
+                int prev=v.previous=stops[j-1];
                 if(auto it=takeoffs.find(prev);it!=takeoffs.end()){
                     v.heading=it->second->dir;v.a=it->second->p+delta[v.heading];
                 }else{
                     auto& before=s.tracks[prev];v.a=before.end();v.heading=before.dir;
                 }
             }
-            if(j+1<int(c.tracks.size())){
-                int next=v.next=c.tracks[j+1];
+            if(j+1<int(stops.size())){
+                int next=v.next=stops[j+1];
                 if(auto it=takeoffs.find(next);it!=takeoffs.end()){
                     v.exit=it->second->dir;v.b=it->second->p-delta[v.exit];
                 }else{
@@ -314,16 +321,18 @@ inline void reserveBranches(const Problem& p,FactoryState& s,Board& b,const Supp
     size_t assigned=0;
     for(auto& c:s.circuits){
         SupplyPlan::Regions spans;
-        for(int id:c.tracks)for(auto& [_,site]:forksAt(sites,id)){
+        for(int id:c.physicalStops())for(auto& [_,site]:forksAt(sites,id)){
             leafCut(cuts,id,site.count);
-            auto span=c.stations({id,-1,{},site.count});
-            leaves.insert(span.back());
-            s.tracks.at(span.back()).leaveOnTap=false;
+            auto [first,count]=projectLeaf(c,id,site.count);
+            auto span=c.stations({first,-1,{},count});
+            int last=*(ranges::find(c.physicalStops(),id)+site.count-1);
+            leaves.insert(last);
+            s.tracks.at(last).leaveOnTap=false;
             spans.push_back(move(span));
         }
         if(!spans.empty()&&SupplyPlan::intervals(c.tracks,spans,c.continues()).size()!=spans.size())
             throw Blocked("crossing supply branches");
-        assigned+=spans.size();
+        if(c.inletOwner<0)assigned+=spans.size();
     }
     if(assigned!=sites.size())throw Blocked("unknown supply station");
     b.reserve(p,s,&conflicts,leaves);

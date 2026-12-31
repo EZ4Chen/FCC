@@ -1,4 +1,5 @@
 #pragma once
+#include "../reuse.hpp"
 #include "assessment/timing.hpp"
 #include <fcc/language.hpp>
 
@@ -29,10 +30,15 @@ struct Component {
             dst.started[id]=src.started[i];
             dst.finished[id]=src.finished[i];
             dst.taken[id]=src.taken[i];
+            dst.direct[id]=src.direct[i];
             dst.starved[id]=src.starved[i];
             dst.withdrawn[id]=src.withdrawn[i];
         }
-        for(size_t i=0;i<meters.size();++i)dst.credits[meters[i]]=src.credits[i];
+        for(size_t i=0;i<meters.size();++i){
+            dst.credits[meters[i]]=src.credits[i];
+            dst.arrivals[meters[i]]=src.arrivals[i];
+            dst.pickups[meters[i]]=src.pickups[i];
+        }
     }
 };
 
@@ -117,6 +123,8 @@ inline Trace compose(const Plant& plant,const vector<Component>& parts,const Com
         f.taken.resize(plant.tasks.size());f.starved.resize(plant.tasks.size());
         f.withdrawn.resize(plant.tasks.size());
         f.credits.resize(plant.meters.size());
+        f.arrivals.resize(plant.meters.size());f.pickups.resize(plant.meters.size());
+        f.direct.resize(plant.tasks.size());
     }
     for(auto& part:parts){
         if(cancel.stop_requested())throw runtime_error(fcc::tr("编译已取消","Compilation cancelled"));
@@ -125,7 +133,7 @@ inline Trace compose(const Plant& plant,const vector<Component>& parts,const Com
         // schedule must match, even if both histories have the same mean.
         auto& entries=memo.entries[{p.stops.empty()?string{}:p.stops.front().key,p.stops.size()}];
         ++memo.lookups;
-        auto hit=ranges::find_if(entries,[&](auto& e){return e.phases==phases&&e.plant==p;});
+        auto hit=fcc::reuseEnabled()?ranges::find_if(entries,[&](auto& e){return e.phases==phases&&e.plant==p;}):entries.end();
         auto left=budget-out.events;
         if(hit!=entries.end()){
             // Preserve the one-installation limit on an independent replay.
@@ -134,7 +142,7 @@ inline Trace compose(const Plant& plant,const vector<Component>& parts,const Com
             out.events+=count;
             if(count<hit->trace.events){out.truncated=true;break;}
         }else{
-            auto log=p.run(phases,left,cancel);
+            auto log=p.run(phases,left,cancel,{},nullptr,&memo.stats);
             out.events+=log.events;
             if(log.truncated){out.truncated=true;break;}
             entries.push_back({p,phases,move(log)});

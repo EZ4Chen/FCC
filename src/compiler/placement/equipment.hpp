@@ -10,6 +10,135 @@ inline int beltGrade(const Problem& p,const Asset& a){
     require(p.hw.belts[grade].type(a.kind)==a.name,"physical layer does not match belt type");
     return grade;
 }
+// Keep both the old and proposed layers reserved. Rejecting the edits
+// of one material must never invalidate another material's new pairing.
+struct ServiceSpans {
+    map<tuple<int,int,int>,map<int,int>> axes;
+    bool reserve(const Asset& a,int length,int grade){
+        bool horizontal=a.dir%2;
+        auto& axis=axes[{grade,a.dir%2,horizontal?a.p.y:a.p.x}];
+        int first=horizontal?a.p.x:a.p.y;
+        auto end=a.p+delta[a.dir]*length;
+        int last=horizontal?end.x:end.y;
+        if(first>last)swap(first,last);
+        auto it=axis.upper_bound(last);
+        if(it!=axis.begin()&&prev(it)->second>=first)return false;
+        axis.emplace_hint(it,first,last);
+        return true;
+    }
+    bool index(const Problem& p,const FactoryState& s){
+        set<int> seen;
+        bool valid=true;
+        auto add=[&](int id,int,int length){
+            auto& a=s.assets.at(id);
+            if(seen.insert(id).second&&!reserve(a,length,beltGrade(p,a)))valid=false;
+        };
+        s.collection.tunnels(s.assets,add);
+        if(s.installed)for(auto& [_,pass]:s.installed->passages)for(auto& edge:pass.segments){
+            auto& a=s.assets.at(edge.from);
+            if(a.kind==1)add(edge.from,edge.to,distance(a.p,s.assets.at(edge.to).p));
+        }
+        auto scan=[&](const vector<int>& path){
+            for(size_t i=1;i<path.size();++i){
+                auto& a=s.assets[path[i-1]];
+                if(a.kind==1)add(path[i-1],path[i],distance(a.p,s.assets[path[i]].p));
+            }
+        };
+        for(auto& c:s.circuits)if(!c.fluid&&!c.network){
+            scan(c.path);
+            for(auto& b:c.branches)scan(b.path);
+        }
+        return valid;
+    }
+};
+// Only transit cells may change. Contacts, underground pairing, shared
+// lanes and control/retention paths keep their installed contracts.
+inline vector<pair<int,int>> serviceGrades(const Problem& p,const FactoryState& s){
+    vector<pair<int,int>> edits;
+    ServiceSpans spans;
+    optional<bool> indexed;
+    for(auto& c:s.circuits){
+        if(c.fluid||c.network||c.input||c.output||c.through||c.expedited||c.tier<2||
+           c.laneSupply||c.opposedOutput||!c.branches.empty()||p.retention.contains(c.key)||
+           p.perish.contains(c.key))continue;
+        map<Point,const Tap*> contacts;
+        ServiceCut cut;
+        bool eligible=true,draw=false,interleaved=false;
+        for(int id:c.tracks){
+            auto& row=s.tracks.at(id);
+            if(row.mate>=0||row.bus>=0||row.ordered||row.inletLane>=0){eligible=false;break;}
+            for(auto& u:row.taps){
+                if(u.machine<0||u.buffer>=0||u.relay>=0||u.sorted>=0||u.across>=0||
+                   p.module(u.machine).stochastic.contains(c.key)||!contacts.emplace(u.p,&u).second){
+                    eligible=false;break;
+                }
+                if(u.amount<0){
+                    draw=true;
+                    cut.extraDraw+=max(0.,peakRate(p,s,u)+u.amount);
+                }else if(draw)interleaved=true;
+            }
+            if(!eligible)break;
+        }
+        if(!eligible||!interleaved)continue;
+        // Parallel hands of one machine do not guarantee a fixed split.
+        // Charge all drops at its first hand, all draws at its last.
+        struct Group {int at=-1;double rate=0,peak=0;};
+        map<pair<int,bool>,Group> groups;
+        set<int> pinned;
+        for(int id:c.path){
+            auto it=contacts.find(s.assets[id].p);
+            if(it==contacts.end())continue;
+            auto& u=*it->second;
+            auto& g=groups[{u.machine,u.amount>0}];
+            if(g.at<0||u.amount<0)g.at=id;
+            g.rate+=u.amount;g.peak+=peakRate(p,s,u);
+            pinned.insert(id);
+        }
+        if(pinned.size()!=contacts.size())continue;
+        map<int,Group> at;
+        for(auto& [_,g]:groups)at.emplace(g.at,g);
+        auto start=edits.size();
+        bool depositing=false;
+        for(size_t i=0;i<c.path.size();++i){
+            int id=c.path[i];
+            if(auto it=at.find(id);it!=at.end()){
+                cut.pass(it->second.rate,it->second.peak);
+                depositing=it->second.rate>0;
+            }
+            auto& tile=s.assets[id];
+            if(pinned.contains(id)||tile.kind==2||tile.branchSide)continue;
+            int old=beltGrade(p,tile);
+            int grade=p.hw.tier(c.key,cut.upper());
+            if(grade>=old)continue;
+            // Do not create an exactly saturated merge after a deposit.
+            if(depositing&&p.hw.capacity(c.key,grade)<=cut.upper()+eps)continue;
+            auto& prices=tile.kind?p.hw.channels.mouth:p.hw.channels.belt;
+            if(!prices[old])continue;
+            if(!tile.kind){
+                if(prices[grade]&&prices[grade]<prices[old])edits.emplace_back(id,grade);
+                continue;
+            }
+            if(i+1==c.path.size()||pinned.contains(c.path[i+1]))continue;
+            int out=c.path[i+1];
+            auto& other=s.assets[out];
+            if(other.kind!=2||other.dir!=tile.dir||other.name!=tile.name||other.net!=tile.net)continue;
+            int length=distance(tile.p,other.p);
+            if(!indexed)indexed=spans.index(p,s);
+            if(!*indexed)continue;
+            vector<int> available;
+            for(int g=grade;g<old;++g)if(prices[g]&&prices[g]<prices[old]&&p.hw.belts[g].span>=length)
+                available.push_back(g);
+            ranges::sort(available,{},[&](int g){return pair{prices[g],-g};});
+            for(int g:available)if(spans.reserve(tile,length,g)){
+                edits.emplace_back(id,g);
+                edits.emplace_back(out,g);
+                break;
+            }
+        }
+        if(abs(cut.flow)>eps)edits.resize(start);
+    }
+    return edits;
+}
 // At equality a missed slot can never be recovered on this cut at full
 // supply. Keep the first strictly faster installed grade at a merge if
 // one is available. This is an alternative, not a feasibility condition.
@@ -36,7 +165,7 @@ inline int intakeStack(const Problem& p,const FactoryState& s,const Track& t,con
     double best=numeric_limits<double>::infinity();
     int limit=0;
     for(int n=1;n<=min(255,hand);++n){
-        if(p.hw.movingRate(a,t.key,tier,t.mate<0,n,0.,s.assets.at(u.arm).stroke.swings(a))+eps<rate)continue;
+        if(p.hw.movingRate(a,t.key,tier,t.mate<0&&t.bus<0,n,0.,s.assets.at(u.arm).stroke.swings(a))+eps<rate)continue;
         if(fmod(lot,n)!=0&&fmod(n,lot)!=0)continue;
         double error=max(n/target,target/n);
         if(error<=best){best=error;limit=n;}
@@ -49,7 +178,7 @@ inline int intakeStack(const Problem& p,const FactoryState& s,const Track& t,con
 inline int exportStack(const Problem& p,const FactoryState& s,const Track& t,const Tap& u,int tier){
     auto& arm=s.assets.at(u.arm);
     auto& a=p.hw.at(arm.name);
-    if(arm.stack||a.full||t.ordered||t.mate>=0||u.machine<0||u.buffer>=0)return arm.stack;
+    if(arm.stack||a.full||t.ordered||t.mate>=0||t.bus>=0||u.machine<0||u.buffer>=0)return arm.stack;
     auto& m=p.module(u.machine);
     if(m.stochastic.contains(t.key)||m.draw.contains(t.key)||s.paced(u.machine))return 0;
     double peak=peakRate(p,s,u);
@@ -150,9 +279,12 @@ inline vector<int> exchangeLayers(vector<TunnelRun>& runs,const Hardware& hw){
     return changed;
 }
 inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batchInputs=false,
-                              const set<string>& expedited={},const SiteChoices& choices={}){
+                              const set<string>& expedited={},const SiteChoices& choices={},map<int,string>* originals=nullptr){
     EquipmentChange changes;
     vector<int> demand(s.assets.size());
+    // A boundary belt and its loader form one interface. The carrier
+    // restoration domain contains only independently replaceable tiles.
+    set<int> interfaces;
     map<int,string> original;
     struct Pickup {int arm,belt,receiver;const string* key;};
     vector<Pickup> movingPickups;
@@ -162,14 +294,17 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
         // The link solver already sized its independent cuts. A serial
         // prefix would price a merge as two copies of the common path.
         if(c.network)continue;
-        bool timed=expedited.contains(c.key);
+        bool timed=expedited.contains(c.key)&&c.expedited;
+        // A faster carrier does not imply a faster or larger hand. Guard
+        // thresholds depend on this hand, so retain normal cost sizing.
+        bool rapidArm=timed&&(!p.retention.contains(c.key)||p.retention.at(c.key).grower.empty());
         map<Point,double> taps;
         map<Point,int> injections;
         multimap<Point,const Tap*> draws;
         map<Point,int> requiredGrade;
         bool stagedOutput=false;
         double downstream=c.output;
-        bool pureInlet=c.input>0;
+        bool pureInlet=c.input>0&&s.tracks[c.tracks.front()].inletLane<0;
         bool exporting=c.output>0&&!c.input&&!p.retention.contains(c.key)&&
             ranges::all_of(c.tracks,[&](int id){
                 return ranges::all_of(s.tracks[id].taps,[](const Tap& u){return u.amount>0;});
@@ -181,7 +316,7 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
                        p.boundary.at(c.key)>0&&c.tracks.size()==1;
         if(dedicated){
             const auto& t=s.tracks.at(c.tracks.front());
-            dedicated=t.mate<0&&!t.ordered&&ranges::all_of(t.taps,[&](auto& u){
+            dedicated=t.mate<0&&t.bus<0&&!t.ordered&&ranges::all_of(t.taps,[&](auto& u){
                 return u.amount<0&&u.machine>=0&&p.owner.at(u.machine)==p.owner.at(t.taps.front().machine);
             });
         }
@@ -225,8 +360,8 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
             bool align=dedicated&&(!timed||!p.perish.contains(c.key))&&
                        (intakes.size()==1||intakes.at(u.machine)>1)&&!track.intakeOrder&&!p.hw.at(arm.name).full;
             int lot=align?intakeStack(p,s,track,u,tier,p.hw.at(arm.name)):0;
-            if(u.buffer<0&&u.machine>=0&&track.mate<0&&!track.ordered&&!p.hw.at(arm.name).full&&
-               (timed||(u.relay<0&&u.across<0&&!track.intakeOrder))){
+            if(u.buffer<0&&u.machine>=0&&track.mate<0&&track.bus<0&&!track.ordered&&!p.hw.at(arm.name).full&&
+               (rapidArm||(u.relay<0&&u.across<0&&!track.intakeOrder))){
                 auto& old=p.hw.at(arm.name);
                 auto* best=&old;
                 double peak=peakRate(p,s,u);
@@ -248,14 +383,14 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
                     if(a.full||arm.stroke.on(old,a,arm.dir)!=arm.stroke||
                        arm.stack>a.hand||(controlled&&a.wire<old.wire)||
                        (module.filtered.contains(c.key)&&!a.filters))continue;
-                    if(!timed&&pair{!clears(a),a.cost()}>=pair{!clears(*best),best->cost()})continue;
+                    if(!rapidArm&&pair{!clears(a),a.cost()}>=pair{!clears(*best),best->cost()})continue;
                     double rate=p.hw.movingRate(a,c.key,tier,c.input&&u.amount<0,arm.stack,0.,arm.stroke.swings(a));
                     if(rate+eps<peak)continue;
                     // A cheaper arm has to carry a feasible recipe-aligned
                     // lot at this tap before it can replace the current arm.
                     int batch=align?intakeStack(p,s,track,u,tier,a):0;
                     if(lot&&!batch)continue;
-                    if(!timed||arm.stroke.swings(a)>arm.stroke.swings(*best)||
+                    if(!rapidArm||arm.stroke.swings(a)>arm.stroke.swings(*best)||
                        (arm.stroke.swings(a)==arm.stroke.swings(*best)&&a.cost()<best->cost())){
                         best=&a;lot=batch;
                     }
@@ -278,7 +413,7 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
             {
                 auto& grade=requiredGrade[u.p];
                 grade=max(1,grade);
-                bool intake=c.input>0&&s.tracks[id].mate<0&&u.amount<0;
+                bool intake=c.input>0&&s.tracks[id].mate<0&&s.tracks[id].bus<0&&u.amount<0;
                 if(u.relay>=0){
                     grade=tier;
                     stagedOutput|=u.amount>0;
@@ -299,7 +434,7 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
         // batches at a constant rate when its lane exactly matches the
         // deterministic row at full speed. Never narrow the merge itself.
         int portTier=c.tier;
-        if(!timed&&exporting&&!c.opposedOutput&&c.tracks.size()==1&&!c.path.empty()){
+        if(!timed&&exporting&&!c.opposedOutput&&c.outletPeer<0&&c.tracks.size()==1&&!c.path.empty()){
             auto& last=s.assets.at(c.path.back());
             int grade=p.hw.tier(c.key,c.output);
             if(grade<c.tier&&abs(p.hw.capacity(c.key,grade)-c.output)<=eps&&
@@ -317,7 +452,7 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
             for(int i=0;i<int(path.size());i++){
                 int id=path[i];auto& a=s.assets[id];
                 if(a.branchSide){cut.demand-=taps.at(a.p);margin=0;continue;}
-                if(tail.mate>=0&&a.p==tail.feed+delta[tail.entry])single=true;
+                if(tail.mate>=0&&tail.inletLane<0&&a.p==tail.feed+delta[tail.entry])single=true;
                 auto stop=taps.find(a.p);
                 // On an ending tile the load can stop and wait for the
                 // hand. Free-running contacts also compete with a successor.
@@ -362,11 +497,16 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
                 // Reserve the installed inlet speed all the way to the next site.
                 // A slower belt just after a chest backs a whole grab
                 // up onto the drop tile and stalls both parallel arms.
-                if(through||stagedOutput||c.opposedOutput||((c.input||c.output)&&a.p==c.boundary))grade=portTier;
+                bool boundary=(c.input||c.output)&&a.p==c.boundary;
+                if(boundary&&originals)interfaces.insert(id);
+                if(through||stagedOutput||c.opposedOutput||boundary)grade=portTier;
+                if(c.outletPeer>=0&&i+2>=int(path.size()))grade=c.tier;
                 if(auto it=requiredGrade.find(a.p);it!=requiredGrade.end())grade=max(grade,it->second);
                 if(timed)grade=max(grade,c.tier);
                 demand[id]=max(demand[id],grade);
-                if(a.kind==1){
+                // Both lane demands contribute to demand[id], but there is
+                // only one physical span to reserve and to price.
+                if(a.kind==1&&c.inletOwner<0){
                     int out=path.at(i+1);
                     auto& b=s.assets.at(out);
                     bool transit=!through&&!timed&&!stagedOutput&&!c.opposedOutput&&
@@ -389,6 +529,7 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
     for(int i=0;i<int(demand.size());i++)if(demand[i]&&s.assets[i].kind==0){
         auto& a=s.assets[i];int tier=beltGrade(p,a);
         if(tier>demand[i]){
+            if(originals&&!interfaces.contains(i))originals->emplace(i,a.name);
             a.name=p.hw.belts[demand[i]].name;
             ++changes.belts;
             changes.record(p.hw,p.hw.belts[tier].name,a.name);
@@ -456,6 +597,10 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
         if(grade!=span.grade){
             auto& a=s.assets[span.input];
             auto& b=s.assets[span.output];
+            if(originals){
+                originals->emplace(span.input,a.name);
+                originals->emplace(span.output,b.name);
+            }
             a.name=b.name=p.hw.belts[grade].tunnel;
             ++changes.pairs;
             changes.record(p.hw,p.hw.belts[span.grade].tunnel,a.name,2);
@@ -469,6 +614,7 @@ inline EquipmentChange sizeEquipment(const Problem& p,FactoryState& s,bool batch
         }
     }
     for(auto& [id,name]:original)if(name!=s.assets[id].name){
+        if(originals)originals->emplace(id,name);
         changes.record(p.hw,name,s.assets[id].name);
         ++changes.arms;
     }

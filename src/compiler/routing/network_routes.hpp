@@ -55,14 +55,14 @@ inline void indexNetwork(FactoryState& s,InstalledNetwork& installed,Circuit& c)
         require(!cells.empty(),"empty network vertex");
         c.path.insert(c.path.end(),cells.begin(),cells.end());
         if(!v.outputs())c.terminals.push_back(cells.back());
+        int side=v.items.at(c.key).lane;
+        if(side>=0)for(int tile:cells)part.lanes.emplace(tile,side);
         if(id<0){
             part.devices.emplace(cells.front(),id);
-            int side=v.items.at(c.key).lane;
-            if(side>=0)part.lanes.emplace(cells.front(),side);
         }else{
             auto& t=s.tracks[id];
             double flow=v.inputs()?net.streams.at(v.in[0]).at(c.key).rate:0.;
-            size_t next=0;
+            size_t next=t.key==c.key?0:t.taps.size();
             for(size_t i=0;i<cells.size();++i){
                 Point at=s.assets.at(cells[i]).p;
                 while(next<t.taps.size()&&t.taps[next].p==at)flow+=t.taps[next++].amount;

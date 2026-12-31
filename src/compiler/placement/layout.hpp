@@ -16,6 +16,11 @@ struct Floorplan {
 // these particular poses. Neither flow witnesses nor prices belong here.
 struct LayoutDecision {
     int depth=0,variant=0,gap=2;
+    J returnCut;
+    set<string> localCaps,freshBranches;
+    // Material, one-time seed destination, then staged pickups in order.
+    // The physical ungated tail is independent of the initial destination.
+    J returnStart;
     bool opposed=true;
     Partition partition;
     Floorplan floor;
@@ -24,6 +29,13 @@ struct LayoutDecision {
     ExternalStations external;
     InternalStations internal;
     set<string> expedited;
+    // Terminal collection is a separate cut from production grouping.
+    // Headers refer to track endpoints, never absolute board coordinates.
+    vector<vector<int>> collectors;
+    vector<pair<int,int>> outletPairs;
+    bool directionalPipes=false;
+    set<int> mirrors;
+    vector<pair<int,int>> headers;
 
     // A proposed tree has ordered downstream intervals and a port choice,
     // but no junction coordinates. One tree may admit many installations.
@@ -38,7 +50,9 @@ struct LayoutDecision {
     // Called only after establishing identical physical mappings. A
     // concrete junction is reserved later than this pre-route snapshot.
     bool sameBinding(const LayoutDecision& d)const{
-        return network==d.network&&variant==d.variant&&external==d.external&&internal==d.internal&&expedited==d.expedited&&
+        if(partition.region!=d.partition.region)return false;
+        return directionalPipes==d.directionalPipes&&outletPairs==d.outletPairs&&collectors==d.collectors&&mirrors==d.mirrors&&headers==d.headers&&
+               localCaps==d.localCaps&&freshBranches==d.freshBranches&&returnStart==d.returnStart&&returnCut==d.returnCut&&network==d.network&&variant==d.variant&&external==d.external&&internal==d.internal&&expedited==d.expedited&&
                floor.width==d.floor.width&&floor.height==d.floor.height&&floor.poses==d.floor.poses&&chains==d.chains;
     }
 

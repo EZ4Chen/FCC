@@ -98,15 +98,26 @@ int runProcess(const vector<string>& args,stop_token cancel){
     ensure(complete,fcc::tr("读取退出状态失败","Could not read the exit status"));
     return int(code);
 }
-// Keep a caller's terminal and pipes. A desktop launch owns its whole frame.
+// A console-subsystem executable inherits the shell console. Explorer
+// creates a private one instead. Never detach a caller's console or pipe.
 bool launchedFromDesktop(){
-    return !redirected(STD_OUTPUT_HANDLE)&&!GetConsoleWindow()&&!AttachConsole(ATTACH_PARENT_PROCESS);
+    DWORD self{};
+    if(redirected(STD_OUTPUT_HANDLE)||redirected(STD_INPUT_HANDLE))return false;
+    if(!GetConsoleWindow())return true;
+    if(GetConsoleProcessList(&self,1)!=1||self!=GetCurrentProcessId())return false;
+    return FreeConsole()!=FALSE;
 }
 // Only an explicit console launch or a non-interactive service needs a console.
 // Preserve redirected pipes used by command line tools and tests.
 void desktopConsole(bool open){
     if(redirected(STD_OUTPUT_HANDLE))return;
-    if(!AttachConsole(ATTACH_PARENT_PROCESS)&&open&&!GetConsoleWindow()&&AllocConsole()){
+    // The CRT already owns live stdin/stdout in an inherited console.
+    // Reopening CONIN$/CONOUT$ closes handles also used by GetStdHandle.
+    if(GetConsoleWindow()){
+        SetConsoleOutputCP(CP_UTF8);
+        return;
+    }
+    if(open&&AllocConsole()){
         SetConsoleTitleW(L"FactoryCC " FCC_VERSION);
         // Respect existing shells and terminal profiles. Only resize the
         // private classic console created for this launch.
@@ -154,6 +165,7 @@ int desktopMain(int argc,wchar_t** argv){
         auto length=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));
         ensure(length>0&&length<path.size(),tr("无法定位程序","Could not locate the application"));
         path.resize(length);
+        if(argc==2)launchedFromDesktop();
         return install(path,argc==3);
     }
     vector<string> args;
@@ -204,6 +216,10 @@ void readyBanner(const ServerOptions& opts){
 int wmain(int argc,wchar_t** argv){
     fcc::LanguageScope locale(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE
         ?fcc::Language::Chinese:fcc::Language::English);
-    try{return fcc::desktopMain(argc,argv);}
-    catch(const std::exception& e){fcc::failure(e.what());return 1;}
+    const UINT previous=GetConsoleOutputCP();
+    int result=1;
+    try{result=fcc::desktopMain(argc,argv);}
+    catch(const std::exception& e){fcc::failure(e.what());}
+    if(previous&&GetConsoleWindow()&&GetConsoleOutputCP()!=previous)SetConsoleOutputCP(previous);
+    return result;
 }

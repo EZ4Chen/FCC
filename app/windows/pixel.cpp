@@ -380,6 +380,9 @@ struct Window {
         case VK_LEFT:send(Event::ArrowLeft);break;
         case VK_RIGHT:send(Event::ArrowRight);break;
         case VK_F1:send(Event::F1);break;
+        case 'C':
+            if(GetKeyState(VK_CONTROL)<0&&GetKeyState(VK_MENU)>=0)send(Event::CtrlC);
+            break;
         case 'V':
             if(GetKeyState(VK_CONTROL)<0&&OpenClipboard(handle)){
                 wstring input;

@@ -9,7 +9,11 @@
 #include <ftxui/dom/node.hpp>
 #include <ftxui/screen/terminal.hpp>
 #include <ctime>
+#include <iostream>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace fcc {
 namespace tui {
@@ -147,9 +151,16 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
     using namespace ftxui;
     auto screen=ScreenInteractive::Fullscreen();
     screen.TrackMouse(true);
+    screen.ForceHandleCtrlC(false);
     PixelHost pixel;
     pixel.pixelFont=opts.pixel;
+#ifdef _WIN32
+    // The Windows VT host supports RGB even without TERM/COLORTERM.
+    // In a 16-colour palette hover and the resting rail both become black.
+    Terminal::SetColorSupport(Terminal::TrueColor);
+#else
     if(opts.window)Terminal::SetColorSupport(Terminal::TrueColor);
+#endif
     auto dimensions=[&]{return opts.window?pixel.size:Terminal::Size();};
     auto leave=[&]{if(opts.window)pixel.closed=true;else screen.Exit();};
     Overview panel=jobs.overview();
@@ -265,7 +276,7 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
     auto openHist=keyButton("2",[]{return tr("蓝图历史","History");},[&]{select(1);});
     auto diag=keyButton("4",[]{return tr("诊断","Logs");},[&]{select(3);});
     auto cancel=keyButton("■",[]{return tr("停止编译","Stop job");},halt);
-    auto exitButton=keyButton("Q",[]{return tr("退出","Quit");},quit);
+    auto exitButton=keyButton("Ctrl+C",[]{return tr("退出","Quit");},quit);
     auto helpButton=keyButton("F1",[]{return tr("帮助","Help");},[&]{select(4);});
     auto moveRecent=[&](int step){
         const int n=recentCount();
@@ -276,7 +287,7 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
     auto hasHttp=[&]{return web.running();};
     auto busy=[&]{return panel.running&&!panel.cancelling;};
     auto waiting=[&]{return !panel.running;};
-    auto navigationRoom=[&]{return ui.width>=(hasHttp()?72:61);};
+    auto navigationRoom=[&]{return ui.width>=(hasHttp()?72:61)+(waiting()?5:0);};
     auto shortcuts=Container::Horizontal({
         www,Maybe(off,hasHttp),
         Maybe(next,[&]{return recentCount()>0&&navigationRoom();}),
@@ -383,6 +394,8 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
     InputOption singleLine;
     singleLine.multiline=false;
     string limit=to_string(settings.historyLimit),idle=to_string(settings.idleMinutes);
+    string trials=to_string(settings.autoTrialLimit),events=to_string(settings.eventLimit);
+    auto trialField=Input(&trials,"0",singleLine),eventField=Input(&events,"0",singleLine);
     auto udpField=Input(&udp,"18433",singleLine),httpField=Input(&http,"18432",singleLine);
     auto historyField=Input(&draft.historyDir,tr("留空使用个人数据目录下的 FCC-history","Blank uses your FactoryCC data folder"),singleLine);
     auto limitField=Input(&limit,"0",singleLine),idleField=Input(&idle,"0",singleLine);
@@ -441,6 +454,8 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
             draft.http=portNumber(http);
             draft.historyLimit=nonnegativeNumber(limit);
             draft.idleMinutes=nonnegativeNumber(idle);
+            draft.autoTrialLimit=nonnegativeNumber(trials);
+            draft.eventLimit=nonnegativeNumber(events);
             ensure(!web.running()||settings.http==draft.http,tr("请先在总览关闭 HTTP 再改网页端口","Stop HTTP in Overview before changing the web port"));
             if(!draft.historyDir.empty()){
                 auto dir=historyPath(draft,{});
@@ -462,11 +477,12 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
     auto reset=button(tr("撤销更改","Undo changes"),[&]{
         draft=settings;udp=to_string(draft.udp);http=to_string(draft.http);
         limit=to_string(draft.historyLimit);idle=to_string(draft.idleMinutes);
+        trials=to_string(draft.autoTrialLimit);events=to_string(draft.eventLimit);
         setPalette(settings.theme);
         show({});
     });
     auto settingsList=Container::Vertical({udpField,httpField,idleField,launchWeb,notify,lang,palette,level,
-        animation,Container::Horizontal({automatic,checkNow}),Container::Horizontal(fontActions),archive,historyField,limitField});
+        animation,Container::Horizontal({automatic,checkNow}),Container::Horizontal(fontActions),trialField,eventField,archive,historyField,limitField});
     auto prefs=Renderer(Container::Vertical({settingsList,Container::Horizontal({save,reset,replay})}),[&]{
         checkLabel=releases.active()?tr("检查中…","Checking…"):tr("检查更新","Check now");
         langLabel=draft.locale=="auto"?tr("跟随系统","System"):draft.locale=="zh"?"中文":"English";
@@ -502,6 +518,9 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
             rows.push_back(vbox(move(service)));
             rows.push_back(vbox(move(appearance)));
         }
+        rows.push_back(line(tr("计算预算 · 0 为自动，下次任务生效","Compute limits · 0 for auto, applies to new jobs"),ice)|bold);
+        rows.push_back(setting(tr("自动试排上限","Auto trial cap"),trialField,10,tr("次，至少 8，手动搜索不受限","min 8, excludes manual search")));
+        rows.push_back(setting(tr("事件上限","Event cap"),eventField,10,tr("每次模拟，备选方案共享一份","per simulation, shared by challengers")));
         rows.push_back(line(tr("蓝图历史","Blueprint history"),ice)|bold);
         rows.push_back(archive->Render());
         rows.push_back(hbox({line(tr("  保存目录          ","  Folder            ")),historyField->Render()|flex|bgcolor(dock)}));
@@ -631,9 +650,11 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
             rows.push_back(box|borderStyled(LIGHT,stroke)|center|flex);
         }
         if(!dashboardPage&&(status.empty()||modal())){
-            auto tip=ui.width>=60?tr("1–5 页面   Tab 切换   Enter 确认   W 网页   Esc 返回   Q 退出",
-                                      "1–5 Pages  Tab Focus  Enter Select  W Web  Esc Back  Q Quit"):
-                                   tr("1–5 页面   Tab 切换   W 网页   Q 退出","1–5 Pages   Tab Focus   W Web   Q Quit");
+            auto tip=tr("1–5 页面   Tab 切换   Enter 确认   W 网页   Esc 返回   Ctrl+C 退出",
+                        "1–5 Pages  Tab Focus  Enter Select  W Web  Esc Back  Ctrl+C Quit");
+            const int room=ui.width;
+            if(string_width(tip)>room)tip=tr("1–5 页面   Tab 切换   W 网页   Ctrl+C 退出","1–5 Pages   Tab Focus   W Web   Ctrl+C Quit");
+            if(string_width(tip)>room)tip=tr("Esc 返回   Ctrl+C 退出","Esc Back   Ctrl+C Quit");
             if(tab==1)tip=tr("/ 搜索    Enter 查看双图    Esc 返回","/ Search   Enter View both diagrams   Esc Back");
             if(modal())tip=tr("Enter 确认选择    Esc 返回","Enter Select   Esc Back");
             rows.push_back(line(tip,soft));
@@ -659,6 +680,7 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
             panel=move(now);
             return true;
         }
+        if(e==Event::CtrlC){quit();return true;}
         // Do not let a focus event, resize, click or key from the launcher
         // either dismiss the intro or activate a control underneath it.
         if(animating)return true;
@@ -696,7 +718,6 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
             char c=e.character()[0];
             if(c>='1'&&c<='5'){select(c-'1');tabs[tab]->TakeFocus();return true;}
             if(c=='w'||c=='W'){browse("");return true;}
-            if(c=='q'||c=='Q'){quit();return true;}
             if(c=='/'&&tab==1){search->TakeFocus();return true;}
         }
         return false;
@@ -734,6 +755,17 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
     // Switching between the main page and a confirmation also switches the
     // focus tree: hidden actions must never intercept a click.
     Loop loop(&screen,root);
+#ifdef _WIN32
+    // Deliver Ctrl+C as an input event, so it follows the same confirmation
+    // as the exit button. Loop restores the original mode on destruction.
+    HANDLE input=GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode{};
+    ensure(GetConsoleMode(input,&mode)&&SetConsoleMode(input,mode&~ENABLE_PROCESSED_INPUT),
+           tr("无法配置终端快捷键","Could not configure terminal shortcuts"));
+    // The alternate buffer inherits the shell cursor on some Windows hosts.
+    // Home inside that buffer before the first frame and mouse hit testing.
+    std::cout<<"\033[2J\033[H"<<std::flush;
+#endif
     loop.RunOnce();
     if(animating)started=Clock::now();
     jthread updates([&](stop_token stop){

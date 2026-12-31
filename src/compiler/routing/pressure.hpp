@@ -76,7 +76,7 @@ struct PlacementPressure {
                     box.add({clamp(q.x,0,site.x-1),clamp(q.y,0,site.y-1)});
                 };
                 for(auto& tap:t.taps)pin(tap.p);
-                if(t.mate>=0)pin(t.feed);
+                if(t.mate>=0&&t.inletLane<0)pin(t.feed);
             }
         }
         Estimate result;

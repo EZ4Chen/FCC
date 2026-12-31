@@ -287,10 +287,14 @@ struct Board {
     }
     void reserveInputs(const Problem& p,FactoryState& s){
         array<vector<Circuit*>,4> ports;
-        for(auto& c:s.circuits)if(c.input)ports[c.inward].push_back(&c);
+        for(auto& c:s.circuits)if(c.input&&c.inletOwner<0)ports[c.inward].push_back(&c);
         // A pass-through fixes both ends before perpendicular taps are assigned.
         for(bool first:{true,false})for(int d=0;d<4;++d)
             if((p.repeatAxis==d%2)==first)reserveEdge(p,s,d,ports[d]);
+        for(auto& c:s.circuits)if(c.inletOwner>=0){
+            auto& src=s.circuits.at(c.inletOwner);
+            c.boundary=src.boundary;c.span=src.span;c.marker=src.marker;c.tier=src.tier;
+        }
     }
     // Connect the edge stockpile to the actual requester positions, leaving
     // the rest of the site available for production. Start with an empty
@@ -333,11 +337,54 @@ struct Board {
             for(int id:s.roboports)n=min(n,hubRange2(hw,s.assets[id].p,box));
             return n;
         };
+        // The second order prices scarce access cells before occupying a
+        // hub footprint. These are costs only, never feasibility predicates.
+        vector<int> price;
+        if(s.jointServices){
+            price.assign(n,0);
+            auto add=[&](Point q,int cost){
+                if(q.x>=0&&q.y>=0&&q.x<s.width&&q.y<s.height)price[index(q)]+=cost;
+            };
+            for(int i=0;i<int(s.machines.size());++i){
+                auto& m=p.module(i);auto& a=s.machines[i];
+                if(m.heatSocket)add(a.origin+rotateBy(*m.heatSocket,a.turn)-corner(m.dimensions,a.turn),n);
+            }
+            for(auto& t:s.tracks)if(t.dir>=0&&!t.taps.empty()){
+                add(t.start()-delta[t.dir],1);add(t.end()+delta[t.dir],1);
+            }
+            for(auto q:s.serviceStrip)add(q,1);
+        }
+        // When a bridge must go around an obstacle, moving away from a
+        // requester is legal. Search the relaxed graph by rows; recheck
+        // occupancy after each installed hub, including intermediate ones.
+        auto bridge=[&](Point goal)->optional<Point>{
+            vector<set<int>> rows(s.height);
+            deque<pair<Point,Point>> queue;
+            for(auto q:sites){
+                if(ranges::any_of(s.roboports,[&](int id){return hubLink(hw,q,s.assets[id].p);}))
+                    queue.emplace_back(q,q);
+                else rows[q.y].insert(q.x);
+            }
+            int reach=int(min(2*hw.hubRadius,double(max(s.width,s.height))));
+            while(!queue.empty()){
+                auto [q,first]=queue.front();queue.pop_front();
+                if(hubCovers(hw,q,goal))return first;
+                for(int y=max(0,q.y-reach);y<=min(s.height-1,q.y+reach);++y){
+                    auto& row=rows[y];
+                    for(auto it=row.lower_bound(q.x-reach);it!=row.end()&&*it<=q.x+reach;){
+                        Point v{*it,y};
+                        if(!hubLink(hw,v,q)|| (abs(v.x-q.x)<side&&abs(v.y-q.y)<side)){++it;continue;}
+                        queue.emplace_back(v,first);it=row.erase(it);
+                    }
+                }
+            }
+            return {};
+        };
         while(!pending.empty()){
             Point goal=*ranges::min_element(pending,{},gap);
             int before=gap(goal);
             optional<Point> chosen;
-            tuple<int,int,int> rank{1,INT_MAX,INT_MAX};
+            tuple<int,long long,int,int> rank{1,LLONG_MAX,INT_MAX,INT_MAX};
             for(Point pos:sites){
                 bool linked=s.roboports.empty()?hubCovers(hw,pos,input):ranges::any_of(s.roboports,[&](int id){
                     return hubLink(hw,pos,s.assets[id].p);
@@ -347,9 +394,14 @@ struct Board {
                 int next=hubRange2(hw,pos,goal);
                 if(!hits&&next>=before)continue;
                 int span=hits?max(next,s.roboports.empty()?hubRange2(hw,pos,input):0):next;
-                auto score=tuple{-hits,span,distance(pos,input)};
+                long long cost=0;
+                if(s.jointServices)for(int y=0;y<side;y++)for(int x=0;x<side;x++)
+                    cost+=price[index(pos+Point{x,y})];
+                auto score=tuple{-hits,cost,s.jointServices?distance(pos,input):span,
+                                 s.jointServices?span:distance(pos,input)};
                 if(score<rank){rank=score;chosen=pos;}
             }
+            if(!chosen&&!s.roboports.empty())chosen=bridge(goal);
             if(!chosen)throw Blocked("no connected coverage for startup requesters");
             Point q=*chosen;
             for(int y=0;y<side;++y)for(int x=0;x<side;++x)claim(q+Point{x,y});
@@ -516,6 +568,15 @@ struct Board {
                 for(auto q:t.manifold)claim(q,track);
                 continue;
             }
+            if(t.inletLane>=0&&t.bus<0){
+                if(t.mate>i){
+                    auto q=t.start(),end=t.lastPickup(s.tracks);
+                    int span=distance(q,end);
+                    if(q+delta[t.dir]*span!=end)throw Blocked("nonlinear shared inlet",t.group,t.key);
+                    for(int j=0;j<=span;++j)claim(q+delta[t.dir]*j,track);
+                }
+                continue;
+            }
             Point head=starts.contains(i)?t.taps.front().p:t.start();
             if(t.mate>=0){
                 claim(t.feed,track);
@@ -548,9 +609,16 @@ struct Board {
         }
         for(auto& c:s.circuits)if(c.output){
             int id=int(&c-s.circuits.data());
-            claim(c.boundary,{Reservation::Outlet,id});
+            if(c.secondOutlet)c.boundary=s.circuits.at(c.outletPeer).boundary;
+            else claim(c.boundary,{Reservation::Outlet,id});
             Reservation approach{Reservation::Approach,id};
             auto q=c.boundary-delta[c.inward];
+            if(c.outletPeer>=0){
+                if(!c.secondOutlet)claim(q,approach);
+                q=c.approach();
+                if(q.x<=0||q.y<=0||q.x>=s.width-1||q.y>=s.height-1)
+                    throw Blocked("outlet join outside body",-1,c.key);
+            }
             if(c.fluid&&p.retention.contains(c.key)){
                 Point second=q-delta[c.inward];
                 claim(q,approach);claim(second,approach);claim(second-delta[c.inward],approach);
@@ -617,11 +685,22 @@ struct Board {
             }
             if(left)throw Blocked("insufficient boundary space",-1,c.key);
         }
-        for(auto& [key,temperature]:p.primingFluids){
-            auto circuit=ranges::find(s.circuits,key,&Circuit::key);
-            require(circuit!=s.circuits.end()&&circuit->fluid&&circuit->input==0,"invalid priming network");
+        for(auto& [key,temperature]:p.primingFluids)for(int ci=0;ci<int(s.circuits.size());++ci){
+            auto circuit=s.circuits.begin()+ci;
+            if(circuit->key!=key)continue;
+            require(circuit->fluid&&circuit->input==0,"invalid priming network");
             auto& taps=s.tracks.at(circuit->tracks.front()).taps;
             int target=taps.front().p.x;
+            if(!s.region.anchor.empty()&&p.domain(s.region).materials.contains(key)){
+                vector<int> receivers;
+                for(int track:circuit->tracks)for(auto& t:s.tracks[track].taps)
+                    if(t.amount<0)receivers.push_back(t.p.x);
+                if(!receivers.empty()){
+                    auto mid=receivers.begin()+receivers.size()/2;
+                    nth_element(receivers.begin(),mid,receivers.end());
+                    target=*mid;
+                }
+            }
             int x=-1,side=p.hw.tank.size,depth=side+4;
             int input=p.hw.tank.socketX(0),outlet=p.hw.tank.socketX(8);
             for(int a=2;a+side+1<s.width;++a){
@@ -641,8 +720,8 @@ struct Board {
             int tank=s.add({x,3},p.hw.tank.name,0,0,key);
             int latch=s.add({control,1},p.hw.decider,0,0,key);
             int marker=s.add({control,0},p.hw.marker,0,0,key);
-            int threshold=p.primingCutoff(key);
-            s.fills.push_back({key,port,pump,tank,latch,marker,threshold,{x+outlet,depth-1}});
+            int threshold=s.primingLevel(p,ci);
+            s.fills.push_back({key,port,pump,tank,latch,marker,threshold,{x+outlet,depth-1},ci});
         }
         // Rigid endpoints take precedence over a movable electrical entry.
         // Reserve a complete legal footprint before committing any paths.

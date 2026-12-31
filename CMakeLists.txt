@@ -11,6 +11,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "FactoryCC requires a 64-bit toolchain.")
 endif()
 option(FCC_CUDA "Include optional CUDA routing" OFF)
+option(FCC_VULKAN "Build Vulkan compute kernels for routing" OFF)
 if(WIN32)
   include(cmake/Windows.cmake)
 elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
@@ -42,15 +43,29 @@ target_include_directories(fcc_options SYSTEM INTERFACE "${deps}")
 target_compile_definitions(fcc_options INTERFACE $<$<BOOL:${FCC_CUDA}>:FCC_CUDA>)
 
 add_library(fcc_economy STATIC src/model/economy.cpp)
-target_link_libraries(fcc_economy PUBLIC fcc_options)
+target_link_libraries(fcc_economy PUBLIC fcc_options PRIVATE highs)
 add_library(fcc_assessment STATIC src/compiler/assessment/variability.cpp src/compiler/assessment/events.cpp
-  src/compiler/assessment/timing.cpp src/compiler/assessment/dispatch.cpp
+  src/compiler/assessment/timing.cpp src/compiler/assessment/dispatch.cpp src/compiler/assessment/natural.cpp
   src/compiler/assessment/signals.cpp src/compiler/assessment/feedback.cpp)
 target_include_directories(fcc_assessment PRIVATE src/compiler)
 target_link_libraries(fcc_assessment PUBLIC fcc_options)
 # A single executable owns the engine and its matching resources.
 add_library(fcc_engine STATIC src/compiler/engine.cpp src/compiler/routing/channel.cpp
-  src/compiler/routing/flow_projection.cpp)
+  src/compiler/routing/flow_projection.cpp src/compiler/compute/device.cpp)
+if(FCC_VULKAN)
+  find_package(Vulkan REQUIRED COMPONENTS glslangValidator)
+  target_link_libraries(fcc_engine PRIVATE Vulkan::Vulkan)
+  set_source_files_properties(src/compiler/compute/device.cpp PROPERTIES COMPILE_DEFINITIONS FCC_VULKAN)
+  target_include_directories(fcc_engine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/vk")
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vk")
+  foreach(kernel outlets reverse)
+    set(shader "${CMAKE_CURRENT_SOURCE_DIR}/src/compiler/compute/${kernel}.comp")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/vk/${kernel}.inc")
+    add_custom_command(OUTPUT "${header}" COMMAND Vulkan::glslangValidator -V
+      --vn "${kernel}Code" -o "${header}" "${shader}" DEPENDS "${shader}" VERBATIM)
+    target_sources(fcc_engine PRIVATE "${header}")
+  endforeach()
+endif()
 target_include_directories(fcc_engine PRIVATE src/compiler)
 target_link_libraries(fcc_engine PRIVATE fcc_options fcc_economy fcc_assessment)
 
@@ -85,7 +100,7 @@ set(assets
   "${CMAKE_CURRENT_BINARY_DIR}/COPYING"
   "${font_dir}/LICENSE-pixel" "${font_dir}/pixel.gz"
   "${deps}/LICENSE-httplib" "${deps}/LICENSE-json" "${deps}/LICENSE-picosha2"
-  "${deps}/LICENSE-cppcodec" "${deps}/LICENSE-ftxui" "${z}/LICENSE")
+  "${deps}/LICENSE-cppcodec" "${deps}/LICENSE-ftxui" "${deps}/LICENSE-highs" "${z}/LICENSE")
 if(FCC_CUDA)
   include(cmake/Cuda.cmake)
 endif()

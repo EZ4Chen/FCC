@@ -196,6 +196,19 @@ inline map<Handoff,double> handoffFlows(const Problem& p,Eligible eligible,SiteD
     for(auto& [key,stream]:streams){
         if(stream.sources.empty()||stream.sinks.empty())continue;
         bool competing=p.competingDraw(key);
+        // Automatic completion clocks bound long-run consumption only.
+        // Do not substitute them for a strong proportional allocation,
+        // an external drain, or a receiver without a delivery obligation.
+        // Placement and replay still have to realize the actual clocks.
+        if(competing&&p.quota&&p.signalMode=="auto"&&p.boundary.at(key)==0&&
+           ranges::all_of(p.production.material(key).sinks,[&](int i){
+               auto& port=p.production.ports.at(i);
+               if(port.external())return false;
+               auto& m=p.modules.at(port.step);
+               for(int id=m.first;id<m.first+m.count;++id)if(!p.deliveryLimits.contains(id))return false;
+               return m.finished&&!m.thermal&&!m.launch&&!m.landing&&!m.laboratory;
+           })&&order.choose({"paced:"+key,stream.sources.front().id,stream.sinks.front().id},2))
+            competing=false;
         if(competing&&!fcc::rates::atMost(ranges::min(stream.sources,{},&PinRate::amount).amount,
                                            ranges::max(stream.sinks,{},&PinRate::amount).amount))continue;
         auto propose=[&](const PinRate& a,const PinRate& b,double rate){

@@ -214,7 +214,7 @@ struct BeltSpan {
         set<Point> joins;
         for(int id:c.tracks){
             auto& t=s.tracks.at(id);
-            if(t.mate>=0)joins.insert(t.feed+delta[t.entry]);
+            if(t.mate>=0||t.bus>=0)joins.insert(t.inletLane>=0?c.boundary:t.feed+delta[t.entry]);
         }
         int layers=p.hw.layers(c.key);
         auto measure=[&](const vector<int>& path,Position current){
@@ -274,7 +274,7 @@ struct BeltSpan {
         map<Point,vector<pair<const Tap*,bool>>> at;
         for(int id:c.tracks){
             auto& t=s.tracks.at(id);
-            for(auto& tap:t.taps)at[tap.p].emplace_back(&tap,c.input>0&&t.mate<0&&tap.amount<0);
+            for(auto& tap:t.taps)at[tap.p].emplace_back(&tap,c.input>0&&t.mate<0&&t.bus<0&&tap.amount<0);
         }
         map<int,int> splits;
         bool priority=!equalTakeoffs(p,s,c);
@@ -419,6 +419,9 @@ struct ProductionTiming {
             auto& node=plant.stops.at(first+port.node);
             auto& link=(input?node.put:node.take).emplace_back(store<0?max(-1,port.source):-1,port.rate,halfSwing(p,s,port.arm),1,port.arm);
             link.store=store;
+            int actuator=port.arm>=0?port.arm:net.stops.at(port.node).asset;
+            for(auto& v:s.transferLimits)if(v.nodes.front()==actuator&&v.key==key)
+                link.secondsPerUnit=v.debit/(60.*v.increment);
             if(port.arm>=0){
                 auto& asset=s.assets.at(port.arm);
                 auto& arm=p.hw.at(asset.name);
@@ -453,6 +456,12 @@ struct TransitCost {
     map<string,map<fcc::sharing::Claim,Service>> groups;
     map<string,double> priorityPressure;
     double moving=0;
+    map<string,double> pipeline;
+    map<pair<int,string>,Service> arrivals;
+    double delay(int group,const string& key)const{
+        auto it=arrivals.find({group,key});
+        return it!=arrivals.end()&&it->second.rate>0?it->second.items/it->second.rate:0.;
+    }
     map<string,DirectedSupply> supply;
     void direct(const Problem& p,const FactoryState& s,const Shipment& flow,int arm){
         double seconds=halfSwing(p,s,arm);
@@ -467,6 +476,9 @@ struct TransitCost {
     void receive(const Problem& p,const FactoryState& s,const string& key,int machine,double rate,double seconds){
         double items=rate*max(0.,seconds);
         moving+=items;
+        pipeline[key]+=items;
+        auto& received=arrivals[{machine>=0?p.owner.at(machine):-1,key}];
+        received.rate+=rate;received.items+=items;
         auto feed=p.feeds.find(key);
         if(feed==p.feeds.end()||p.retention.contains(key))return;
         fcc::sharing::Claim goal{key};
@@ -484,9 +496,11 @@ struct TransitCost {
             if(order.stations.size()>1)priorityPressure[c.key]+=order.pressure();
         }
         BeltSpan span(p,s,c);
-        auto passage=span.graph(p,s,c,timing.readers);
-        timing.passage(p,s,c.key,passage);
-        if(p.feeds.contains(c.key)&&!p.retention.contains(c.key))supply[c.key].append(passage);
+        if(p.competingItems){
+            auto passage=span.graph(p,s,c,timing.readers);
+            timing.passage(p,s,c.key,passage);
+            if(p.feeds.contains(c.key)&&!p.retention.contains(c.key))supply[c.key].append(passage);
+        }
         if(c.network){
             span.deliveries(p,s,c,[&](int machine,double rate,double seconds){
                 receive(p,s,c.key,machine,rate,seconds);

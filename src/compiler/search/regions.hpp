@@ -124,11 +124,13 @@ struct TileScope {
 // The same pole may relay unrelated colours. Keep these factor scopes
 // separate and refer to the machine behind a gate even off its bank.
 inline void installedSignalFactors(Dependencies& graph,const FactoryState& s){
-    if(s.signals.empty()&&s.meterWires.empty())return;
+    if(s.signals.empty()&&s.meterWires.empty()&&s.transferLimits.empty())return;
     fcc::signals::Conductors wires;
     int first=int(s.machines.size())+1;
     for(auto [a,b,k]:s.signals)wires.join(a,k,b,k);
     for(auto [a,i,b,j]:s.meterWires)wires.join(first+a,i,first+b,j);
+    for(auto& v:s.transferLimits)for(auto [a,i,b,j]:v.links)
+        wires.join(first+v.nodes.at(a),i,first+v.nodes.at(b),j);
     wires.resolve();
     using Role=Dependencies::Role;
     map<int,int> gates;

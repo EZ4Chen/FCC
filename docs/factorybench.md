@@ -139,3 +139,26 @@ service_test <out>/warm
 先核查静态结果，再运行动态验收。需要一次性投料的合同使用生成的 `cold` 目录。导入字符串位于 `blueprint.txt`。FB 直接读取实装机械臂、线路、供电与控制器，S1–S3 只用新记录重新分析。实验图有独立身份，不用于替换 FCC 已签名设计。没有在常规编译器中启用自动控制。
 
 见[游戏结果与严格逐窗判定](scheduling-evidence.md#s4-实装控制与交付)、[独立带塔检查](scheduling-evidence.md#插件塔与供电边界)及[公式与相位](service-bounds.md#取料控制器的连接见证)。`bench.pickup` 另测多接收者、品质、已接线臂、塔位、供电及缺证据等边界。
+
+## S5 编译后只读预测
+
+[测试入口](../tests/factorybench.py)重放已选定的设计，先写入 prediction.json，再调用 FB。生产后端、静态验流和游戏测量均不读预测。每个规划目录保留 design.json、request.json、prediction.json 及独立的 FB 记录。
+
+```powershell
+python -B tests/schedule_risk.py build/bench-run-01/circuits
+python -B tests/review_schedule.py build/bench-run-01/circuits build/bench-run-01/science
+```
+
+第一条只从设计与请求重算并打印。第二条读取已冻结的预测，按请求摘要和身份核对同目录的 FB 报告、实装端点、线网、塔效与取放记录。静态目录只能核对结构。若要实测同一设计，单独建立空目录并复制设计和请求，按原合同的启动条件将副本的 assessment.mode 设为 warm 或 cold。先保存该目录的预测，再执行 `FactoryBench.exe verify` 和复核。常规脚本的动态测量走后端单独的验收目录，不能把另一请求的报告直接覆盖到静态目录。
+
+结果中 `risk` 表示一次分取压力超过可持续上界，`no_drift_flag` 只表示没有触发该条件。缺少依据时返回 `unknown`，没有这种库存时为 `no_matching_inventory`。后两者都不计入分类准确率。见[推导与前提](service-bounds.md#s5-编译后风险筛查)。
+
+## 自然调度的逐臂对照
+
+先用 `tests/factorybench.py` 选择 `--case mixed-fraction --case mixed-saturated --map-seed 1440890840` 生成两份静态已复核的签名设计。将该次 `--work` 目录传给下面脚本的 `--source`，另选尚不存在的输出目录。使用同一构建的后端、bench_request 和 Mod，以及支持独立取料观测的 FB。
+
+```powershell
+python -B tests/natural_schedule.py --source build/natural-fp --work build/natural-fb --app build/cpu-dev/bin/Release/FactoryCC.exe --game $env:FACTORIO_EXE --fb ../FactoryBench/build/Release
+```
+
+脚本先比较周期复用和直接推进，再冻结全部预测。FB 接收蓝图和供料时钟，不接收预测序列。对照每个工况的 `forecast.json` 与 `report.json` 中的 `service_trace.pickups`。持物变化依次记录 tick、臂编号、物料、变化后件数、变化前件数。完工记录依次为 tick、实体编号、累计完工数。脚本保留正式验收失败退出码。[模型和回归数据](service-bounds.md#从空厂预测混带取料)

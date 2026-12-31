@@ -4,6 +4,36 @@
 #include "routing/port_graph.hpp"
 
 namespace physical {
+// A port rewrite owns whole, directed service intervals. Eligibility is
+// local to one station. Only obligations spanning the material stay global.
+struct StationDomain {
+    static bool accepts(const Problem& p,const Track& t){
+        auto margin=p.boundary.find(t.key);
+        return t.dir>=0&&!t.ordered&&!t.intakeOrder&&t.mate<0&&t.bus<0&&t.inletGroup<0&&
+               !t.separateInlet&&!t.separateOutlet&&t.port==retention::Port::none&&!t.taps.empty()&&
+               margin!=p.boundary.end()&&margin->second<=0&&!p.retention.contains(t.key)&&
+               !p.perish.contains(t.key)&&ranges::all_of(t.taps,[&](auto& u){
+                   return u.arm>=0&&u.machine>=0&&u.relay<0&&u.buffer<0&&u.chest<0&&
+                          u.sorted<0&&u.amount*t.taps.front().amount>0;
+               });
+    }
+    // A serial circuit is one ownership unit until it is repartitioned.
+    // Never detach an ordinary stop from a mixed tail or a delivery.
+    static vector<bool> movable(const Problem& p,const FactoryState& s,const set<string>& keys){
+        vector<bool> keep(s.tracks.size());
+        for(size_t i=0;i<keep.size();++i){
+            auto& t=s.tracks[i];
+            keep[i]=keys.contains(t.key)&&accepts(p,t);
+        }
+        for(auto& c:s.circuits){
+            if(c.network)continue;
+            if(c.fluid||c.through||c.input>0||c.output>0||
+               ranges::any_of(c.tracks,[&](int i){return !keep.at(i);}))
+                for(int i:c.tracks)keep.at(i)=false;
+        }
+        return keep;
+    }
+};
 // Nonnegative node IDs identify whole stations in one physical mapping.
 // Device i is ~i. Socket 0 is the anchor. Socket 1 is on the declared
 // side. Two arcs with the same nodes are still distinct physical links.
@@ -137,12 +167,7 @@ struct BeltNetwork {
         for(auto& [id,v]:nodes){
             if(id>=0){
                 auto& t=s.tracks[id];
-                admit(t.dir>=0&&!t.ordered&&!t.intakeOrder&&t.mate<0&&!t.separateInlet&&!t.separateOutlet&&
-                      t.port==retention::Port::none&&!t.taps.empty()&&p.boundary.at(t.key)==0&&
-                      !p.retention.contains(t.key)&&!p.perish.contains(t.key)&&
-                      ranges::all_of(t.taps,[&](auto& u){return u.arm>=0&&u.machine>=0&&u.relay<0&&
-                          u.buffer<0&&u.chest<0&&u.sorted<0&&u.amount*t.taps.front().amount>0;}),
-                      "invalid internal belt station");
+                admit(StationDomain::accepts(p,t),"invalid internal belt station");
                 admit((v.inputs()||t.rate()>0)&&(v.outputs()||t.rate()<0),"missing belt station connection");
             }else{
                 auto& d=device(id);
@@ -159,7 +184,16 @@ struct BeltNetwork {
             auto input=[&](int j)->const Stream&{return streams.at(v.in[j]);};
             if(id>=0){
                 auto& t=s.tracks[id];
-                if(v.inputs())admit(input(0).size()==1&&input(0).contains(t.key),"station material mismatch");
+                if(v.inputs()){
+                    auto& feed=input(0);
+                    admit(feed.contains(t.key),"station material mismatch");
+                    // A tap changes only its own balance. The other lane
+                    // must have a real continuation, even at zero net demand.
+                    if(feed.size()>1){
+                        admit(v.outputs()==1&&t.rate()<0,"unseparated station lanes");
+                        v.items=feed;
+                    }
+                }
                 v.items.emplace(t.key,Channel{});
                 stations[t.key].push_back(id);
             }else if(device(id).join()){
@@ -176,10 +210,12 @@ struct BeltNetwork {
                       "indistinguishable filter materials");
                 v.items=input(0);
             }else{
-                admit(input(0).size()==1,"mixed material requires a separator");
-                auto& key=input(0).begin()->first;
-                if(v.inputs()==2)admit(input(1).size()==1&&input(1).contains(key),"mixed distributor input");
-                v.items.emplace(key,Channel{});
+                if(input(0).size()>1){
+                    admit(v.inputs()==1&&v.outputs()==2,"overlapping mixed distributor inputs");
+                }
+                if(v.inputs()==2)admit(input(1).size()==1&&input(1).contains(input(0).begin()->first),
+                                       "mixed distributor input");
+                v.items=input(0);
             }
             if(id<0&&device(id).equalLoad)
                 admit(v.outputs()==2&&v.items.size()==1,"equal service requires a single-material fork");
@@ -279,7 +315,7 @@ struct BeltNetwork {
             double total=0;
             for(auto [_,q]:contributions)total+=q;
             double peak=total,arrived=total,change=0.;
-            if(id>=0)for(auto& tap:s.tracks[id].taps){
+            if(id>=0&&s.tracks[id].key==key)for(auto& tap:s.tracks[id].taps){
                 if(tap.amount>0)contributions[tap.machine]+=tap.amount;
                 else{
                     if(total<=0||!fcc::rates::atMost(-tap.amount-change,arrived))
@@ -294,7 +330,7 @@ struct BeltNetwork {
                 peak=max(peak,total);
             }
             if(id>=0){
-                v.tier=p.hw.tier(key,peak);
+                v.tier=max(v.tier,p.hw.tier(key,peak));
                 if(v.tier>p.hw.count())throw Blocked(Conflict::Capacity,"station lane capacity",-1,key);
             }
             double distributed=0;

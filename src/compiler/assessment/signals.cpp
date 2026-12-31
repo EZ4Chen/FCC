@@ -118,6 +118,11 @@ struct Audit {
     // Identify observations by physical terminal. No command, program
     // intent or result signature is used to infer electrical continuity.
     void sensors(){
+        for(auto& r:rows(layout,"transfer_limits")){
+            auto signal=material(str(r.at("item")));
+            if(r.contains("source"))hand(r.at("actuator"),signal,1);
+            else belt(r.at("actuator"),signal,0);
+        }
         for(auto& r:rows(layout,"reserves"))reader(r.at("reader"),material(str(r.at("fluid"))));
         for(auto& r:rows(layout,"retention")){
             auto signal=material(str(r.at("material")));
@@ -132,6 +137,12 @@ struct Audit {
                 for(int id:r.at("boxes"))reader(id,signal);
                 if(r.contains("belt_reader"))belt(r.at("belt_reader"),signal,2);
                 if(r.contains("growth"))hand(r.at("growth").at("arm"),signal,1);
+                for(auto& cap:rows(r,"pickup_limits")){
+                    int machine=cap.at("machine");
+                    auto& cb=p.behavior(machine);
+                    check(cb.value("read_contents",false)&&!cb.value("include_in_crafting",true),machine,"return inventory");
+                    reader(machine,signal);
+                }
             }
         }
         for(auto& r:rows(layout,"startup")){
@@ -255,6 +266,65 @@ struct Audit {
         probe.increment=inc;
         probe.phase=phase;
         ++clocks;
+    }
+    void transfers(){
+        const Signal z{"virtual","signal-Z"};
+        for(auto& r:rows(layout,"transfer_limits")){
+            int id=r.at("actuator"),cost=r.at("cost"),cap=r.at("balance"),clock=r.at("clock");
+            int inc=r.at("increment"),debit=r.at("debit");
+            auto key=str(r.at("item"));
+            auto signal=material(key);
+            check(inc>0&&debit>0&&constants.contains(clock)&&constants.at(clock)->at("count")==inc&&
+                  constants.at(clock)->value("quality","")=="normal",id,"transfer increment");
+            auto& d=logic(cap,"decider_conditions");
+            auto& pass=d.at("outputs");
+            auto& stop=d.at("else_outputs");
+            check(d.at("conditions").size()==1&&pass.size()==1&&signalOf(pass[0].at("signal"))==z&&
+                  pass[0].value("copy_count_from_input",true)&&stop.size()==1,cap,"transfer saturation");
+            check(signalOf(stop[0].at("signal"))==z&&!stop[0].value("copy_count_from_input",true)&&
+                  stop[0].at("constant")==debit,cap,"transfer cap");
+            test(cap,d.at("conditions")[0],z,"<",debit,{cost,cap,clock});
+            if(r.contains("source")){
+                int src=r.at("source"),prev=r.at("previous"),pulse=r.at("pickup"),permit=r.at("gate");
+                const Signal g{"virtual","signal-G"};
+                check(arithmetic(prev,signal,"*",signal,{id})==-1,prev,"previous hand");
+                auto& cond=gate(pulse,1,signal,true,{id,prev});
+                test(pulse,cond[0],signal,">",0,{id,prev});
+                check(arithmetic(cost,signal,"*",z,{pulse})==-debit,cost,"pickup debit");
+                auto& rule=logic(permit,"decider_conditions");
+                auto& out=rule.at("outputs");
+                check(rule.at("conditions").size()==1&&out.size()==1&&rows(rule,"else_outputs").empty()&&
+                      signalOf(out[0].at("signal"))==g&&!out[0].value("copy_count_from_input",true)&&
+                      out[0].at("constant")==-1,permit,"pickup permission");
+                test(permit,rule.at("conditions")[0],z,">",0,{cost,cap,clock});
+                auto& arm=actuator(id);
+                check(signalOf(arm.at("first_signal"))==signal&&arm.at("comparator")==">"&&
+                      signalOf(arm.at("second_signal"))==g,id,"finish current swing");
+                expect(id,g,3,{permit});
+                ++predicates;
+                bool direct=false;
+                int drops=0;
+                for(auto& path:layout.at("paths"))if(path.at("key")==key){
+                    if(path.contains("direct")&&path.at("direct")[0]==src)direct=true;
+                    for(auto& tap:path.at("taps"))if(tap[0]==src&&tap[3]>0){
+                        double expected=tap[3],actual=60.*inc/debit;
+                        check(tap[2]==id&&rates::atMost(actual,expected)&&expected-actual<expected*.0001,
+                              id,"spill allocation");
+                        ++drops;
+                    }
+                }
+                check(direct&&drops==1,id,"ambiguous spill");
+                continue;
+            }
+            check(arithmetic(cost,signal,"*",z,{id})==-debit,cost,"outlet pulse");
+            test(id,actuator(id),z,">",0,{cap});
+            auto port=ranges::find_if(layout.at("ports"),[&](auto& v){
+                return v.at("role")=="output"&&v.at("item")==key&&v.at("entity_id")==to_string(id);
+            });
+            check(port!=layout.at("ports").end(),id,"missing metered outlet");
+            double expected=port->at("required_rate"),actual=60.*inc/debit;
+            check(rates::atMost(actual,expected)&&expected-actual<expected*.0001,id,"net outlet rate");
+        }
     }
     void machinesAndTanks(const J& inputs){
         map<int,map<int,pair<Signal,int>>> thresholds;
@@ -706,6 +776,9 @@ struct Audit {
             p.feeds.push_back(move(probe));
         }
         for(auto& src:direct)if(served.at(src).size()>1){
+            if(ranges::any_of(rows(layout,"transfer_limits"),[&](auto& r){
+                return r.value("source",0)==src.second&&r.at("item")==src.first;
+            }))continue;
             check(mode!="strong",src.second,"uncontrolled shared direct output");
             ++ratedDirect;
         }
@@ -719,15 +792,26 @@ struct Audit {
         auto& count=gate(a,1,ev,true,producers);
         test(a,count.at(0),item,"=",0,{arm});
         const Signal on{"virtual","signal-check"};
-        auto& tests=gate(b,2+int(r.contains("early_above")),on);
+        bool reserve=r.contains("free_reserve");
+        auto& tests=gate(b,2+int(r.contains("early_above"))+int(reserve),on);
         test(b,tests.at(0),ev,">",r.at("period").get<int>()-1,producers);
-        if(r.contains("early_above"))test(b,tests.at(1),item,">",r.at("early_above"),boxes);
-        test(b,tests.back(),item,">",row.at(row.contains("open_above")?"open_above":"consume_above"),boxes,"or");
+        if(reserve){
+            auto visible=boxes;
+            for(int machine:r.at("machines"))visible.push_back(machine);
+            check(r.at("free_reserve")>0&&row.contains("direct_fresh"),b,"unfunded expansion");
+            test(b,tests.at(1),item,">",r.at("free_reserve").get<int>()+r.at("period").get<int>()/2-1,visible);
+        }
+        if(r.contains("early_above"))test(b,tests.at(1+int(reserve)),item,">",r.at("early_above"),boxes);
+        auto& outlets=rows(row,"outlets");
+        bool external=std::find(outlets.begin(),outlets.end(),arm)!=outlets.end();
+        int threshold=row.at(external?"open_above":"consume_above");
+        if(external)check(r.contains("early_above")&&r.at("early_above")>=threshold,b,"unguarded growth export");
+        test(b,tests.back(),item,">",threshold,boxes,"or");
         test(arm,actuator(arm),on,">",0,{b});
         auto& v=p.probes[arm];
         v.kind=Probe::Growth;
         v.pulse=item;
-        v.levels.push_back({boxes,item,row.at(row.contains("open_above")?"open_above":"consume_above"),true});
+        v.levels.push_back({boxes,item,threshold,true});
     }
     void inventory(){
         for(auto& r:rows(layout,"retention")){
@@ -757,10 +841,21 @@ struct Audit {
             auto group=[&](const char* key,string op,const char* value){
                 for(int id:rows(r,key))if(id!=pilot)test(id,actuator(id),item,op,r.at(value),boxes);
             };
+            for(auto& cap:rows(r,"pickup_limits")){
+                int id=cap.at("arm");
+                test(id,actuator(id),item,"<",cap.at("below"),{cap.at("machine")});
+            }
+            if(r.contains("withdrawal_bound"))check(r.at("open_above").get<int>()+1>=
+                r.at("minimum").get<int>()+r.at("withdrawal_bound").get<int>(),sensor,"unsafe concurrent release");
             group("outlets",">","open_above");
             group("consumers",">","consume_above");
             group("intake","<","stop_at");
             group("upstream","<","stop_at");
+            if(r.contains("refill_service")&&r.at("refill_service").contains("below")){
+                auto& refill=r.at("refill_service");
+                int id=refill.at("arm");
+                test(id,actuator(id),item,"<",refill.at("below"),{r.at("belt_reader")});
+            }
             if(r.contains("belt_reader"))boxes.push_back(r.at("belt_reader"));
             for(auto& v:rows(r,"stages")){
                 int id=v.at("arm");
@@ -844,6 +939,7 @@ struct Audit {
         machinesAndTanks(inputs);
         shares(inputs);
         distribution(entities);
+        transfers();
         inventory();
         startup();
         check(actualLogic==p.logic&&actualActuators==p.actuators,0,"unclaimed control");

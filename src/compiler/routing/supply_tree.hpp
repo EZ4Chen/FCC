@@ -297,6 +297,7 @@ inline void proposeBalanced(const Problem& p,const FactoryState& prepared,const 
         int ci=first.circuit;
         if(!seen.insert(ci).second)continue;
         auto& original=prepared.circuits[ci];
+        if(!original.itinerary.empty())continue; // only the physical order can be permuted
         auto model=withdrawalPlan(p,prepared,original);
         if(!fcc::rates::atMost(model.total,p.hw.capacity(original.key,original.tier,original.input>0)))continue;
         auto begin=domain.balanced.size();
@@ -413,6 +414,31 @@ inline BranchDomain proposeBranches(const Problem& p,const FactoryState& prepare
         size_t end=i+1;
         while(end<cuts.size()&&cuts[end-1].circuit==cuts[end].circuit&&cuts[end-1].next==cuts[end].track)++end;
         auto first=choices.size();
+        // Each unfiltered exit needs recipients on BOTH lanes. Rank a
+        // short joint interval; the lazy product retains longer intervals.
+        auto& traversal=s.circuits.at(cuts[i].circuit).itinerary;
+        if(!traversal.empty()){
+            set<string> tail;
+            size_t last=traversal.size();
+            while(last&&tail.size()<2)tail.insert(s.tracks[traversal[--last]].key);
+            for(size_t k=i;k<end;++k){
+                auto& cut=cuts[k];
+                auto& t=s.tracks[cut.track];
+                size_t j=k+1;
+                while(j<end&&s.tracks[cuts[j].track].key==t.key)++j;
+                if(j==end||ranges::find(traversal,cuts[j].track)>=traversal.begin()+last)break;
+                auto span=leafCut(cuts,cut.track,int(j-k+1));
+                auto sites=ForkGeometry{p,s,board,span,t.start(),t.heading()}.proposals();
+                for(auto& [_,site]:sites){
+                    site.count=int(j-k+1);
+                    choices.push_back({cut.potential,{site},cut.circuit,cut.track});
+                }
+                if(!sites.empty())break;
+            }
+            reverse(choices.begin()+first,choices.end());
+            i=end;
+            continue;
+        }
         planAisles(p,s,board,cuts,i,end,choices);
         if(end-i>1){
             auto a=cuts[i].a,b=cuts[end-1].b;
@@ -441,7 +467,7 @@ inline BranchDomain proposeBranches(const Problem& p,const FactoryState& prepare
         set<int> proposed;
         for(size_t i=0;i<cuts.size();++i){
             auto& cut=ranked.at((offset+i)%ranked.size());
-            if(proposed.contains(cut.circuit))continue;
+            if(proposed.contains(cut.circuit)||!s.circuits[cut.circuit].itinerary.empty())continue;
             auto& t=s.tracks[cut.track];
             auto sites=ForkGeometry{p,s,board,cut,t.start(),t.heading()}.proposals();
             if(sites.empty())continue;

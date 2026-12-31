@@ -100,6 +100,9 @@ return Locale.view(function(tr,lang)
     c.show_stacks=next(c.stacks)~=nil or next(c.layers)~=nil
     c.freshness={}
     c.reliability=f.reliability and tostring(f.reliability*100)
+    c.tile_work=tostring(f.tile_work or 0)
+    c.inventory_recovery=tostring(100*(f.inventory_recovery or 1))
+    c.production_horizon=f.production_horizon and tostring(f.production_horizon)
     c.horizon=f.risk_horizon and tostring(f.risk_horizon)
     for k,q in pairs(f.freshness or {}) do c.freshness[k]=tostring(q*100) end
     for k,q in pairs(f.input_limits or {}) do c.limits[k]=tostring(q) end
@@ -189,7 +192,7 @@ return Locale.view(function(tr,lang)
     label(parent,tr("无信号要求纯物理分配。最少信号优先减少红绿线。自动平衡抢料，强控制还会检查上游分支。原料充足时放开抓取。","None uses physical splits. Minimal reduces circuit wires. Auto balances competing demands. Strict also checks upstream branches. Inserters run freely when supply is ample."),W.DIM,w)
     select_one(parent,tr("末端限产","Output limit"),{{"off",tr("关闭","Off")},{"quota",tr("按完工脉冲限产","By completion pulses")}},f.regulation,
       {cc="setting",key="regulation"}).enabled=products and f.delivery~="chest"
-    label(parent,tr("编译器在满足生产计划的方案中，综合比较主体面积与建造采集工时。","FactoryCC weighs main area and resource gathering time among layouts that meet the plan."),W.DIM,w)
+    label(parent,tr("编译器在满足生产计划的方案中，综合比较主体面积与建造工时。","FactoryCC weighs main area and construction work among layouts that meet the plan."),W.DIM,w)
     select_one(parent,tr("搜索参数","Search settings"),{{"auto",tr("自动","Auto")},{"manual",tr("手动 · 搜索页","Manual · Search tab")}},o.mode,{cc="optimization",key="mode"})
     if o.mode=="auto" then
       select_one(parent,tr("编译强度","Search intensity"),{{"quick",tr("快速 · 32 次","Quick · 32 tries")},{"standard",tr("标准 · 128 次","Standard · 128 tries")},{"fine",tr("精细 · 256 次","Thorough · 256 tries")}},o.intensity,{cc="optimization",key="intensity"})
@@ -237,6 +240,21 @@ return Locale.view(function(tr,lang)
       holder.add{type="textfield",numeric=true,allow_decimal=true,allow_negative=false,
         text=c.reliability,tags={cc="reliability"}}.style.width=130
     end
+    if f.space_preference then
+      select_one(parent,tr("建设偏好","Construction preference"),{
+        {"resources",tr("节省资源","Save materials")},{"balanced",tr("均衡","Balanced")},
+        {"compact",tr("节省空间","Save space")},{"custom",tr("自定义地价","Custom land price")}},
+        f.space_preference,{cc="setting",key="space_preference"})
+      if f.space_preference=="custom" then
+        field(parent,tr("每格等效工时（秒）","Machine-seconds per tile")).add{type="textfield",numeric=true,
+          allow_decimal=true,allow_negative=false,text=c.tile_work,tags={cc="tile_work"}}.style.width=130
+      end
+      field(parent,tr("在途物资回收率（%）","In-transit stock recovered (%)")).add{type="textfield",numeric=true,
+        allow_decimal=true,allow_negative=false,text=c.inventory_recovery,tags={cc="inventory_recovery"}}.style.width=130
+    end
+    if f.production_horizon then
+      integer(parent,tr("预计每次连续生产时长（秒）","Expected time per run (s)"),c.production_horizon,{cc="production_horizon"})
+    end
     if f.risk_horizon then
       integer(parent,tr("持续生产库存评估时长（秒）","Inventory assessment (s)"),c.horizon,{cc="horizon"})
     end
@@ -269,7 +287,8 @@ return Locale.view(function(tr,lang)
         select_one(parent,tr("启动箱","Startup chest"),{{"manual",tr("所选缓冲箱 · 手动放入","Selected buffer chest · manual")},{"request",tr("申请箱 · 独立物流网","Requester · isolated network")}},f.startup_mode,{cc="setting",key="startup_mode"})
       end
     end
-    select_one(parent,tr("原料入口","Inlets"),{{"distributed",tr("分散输入 · 就近供货","Distributed · nearby")},{"centralized",tr("集中输入 · 同料并排","Grouped · same material")}},
+    select_one(parent,tr("原料入口","Inlets"),{{"distributed",tr("分散输入 · 就近供货","Distributed · nearby")},{"centralized",tr("集中输入 · 同料并排","Grouped · same material")},
+      {"mixed",tr("允许混料 · 左右分带","Allow mixed inlets · one item per lane")}},
       f.input_layout,{cc="setting",key="input_layout"})
     local speeds={{0,tr("按允许带组选择","From allowed belts")}}
     local seen={[0]=true}
@@ -284,6 +303,7 @@ return Locale.view(function(tr,lang)
     select_one(parent,tr("单条入口带速上限","Inlet belt speed limit"),speeds,
       f.input_speed,{cc="setting",key="input_speed"})
     label(parent,f.input_layout=="centralized" and tr("同料入口并排，同种物品按入口均分需求。同侧不同原料组之间至少留两格。","Inlets for the same item sit together and split demand evenly. Different groups on the same edge are at least two tiles apart.")
+      or f.input_layout=="mixed" and tr("允许两种原料从同一条带进入。按带子前进方向区分左右，入口标识依次列出左、右原料。","Two materials may share an inlet. Facing the direction of travel, supply the first signal on the left and the second on the right.")
       or tr("允许同种原料由多个入口供给不同机列。","Multiple inlets can feed the same material to different rows."),W.DIM,w)
     label(parent,tr("规划用量仅供参考。右栏填写每秒上限，留空不限。同料共用上限，贯通带只计本厂取用量。","Planned rates are for reference. Enter a shared limit per second on the right or leave blank for unlimited supply. Through belts count only local use."),W.DIM,w)
     for _,k in ipairs(keys(c.form.supplies)) do
@@ -575,6 +595,8 @@ return Locale.view(function(tr,lang)
     elseif a=="stack_multiplier" then c.stacks[k]=e.text~="" and e.text or nil
     elseif a=="freshness" then c.freshness[k]=e.text~="" and e.text or nil
     elseif a=="reliability" then c.reliability=e.text
+    elseif a=="tile_work" or a=="inventory_recovery" then c[a]=e.text
+    elseif a=="production_horizon" then c.production_horizon=e.text
     elseif a=="horizon" then c.horizon=e.text
     elseif a=="machines" then f.fixed_machines=value=="fixed" refresh=true
     elseif a=="optimize_beacons" then f.optimize_beacons=e.state
@@ -600,7 +622,7 @@ return Locale.view(function(tr,lang)
       f[k]=value~="" and value or nil
       if k=="planet" then select_devices(c) end
       if k=="delivery" and value=="chest" then f.regulation="off" c.accept="static" end
-      refresh=k=="delivery" or k=="input_layout" or k=="planet"
+      refresh=k=="delivery" or k=="input_layout" or k=="planet" or k=="space_preference"
     elseif a=="edge" then
       local edge=value:match("^(%a+)")
       c.rules[k]=edge and {edge=edge,through=value:sub(-1)=="+" or nil} or nil
@@ -643,6 +665,21 @@ return Locale.view(function(tr,lang)
       local percent=tonumber(c.reliability)
       if not percent or percent<=0 or percent>=100 then error(tr("冷启动成功概率须大于 0 且小于 100%。","Cold start success must be greater than 0 and below 100%."),0) end
       out.reliability=percent/100
+    end
+    if f.space_preference then
+      out.space_preference=f.space_preference
+      local percent=tonumber(c.inventory_recovery)
+      if not percent or percent<0 or percent>100 then error(tr("回收率须在 0% 到 100% 之间。","Enter a recovery rate from 0% to 100%."),0) end
+      out.inventory_recovery=percent/100
+      if f.space_preference=="custom" then
+        out.tile_work=tonumber(c.tile_work)
+        if not out.tile_work or out.tile_work<0 then error(tr("每格工时不能为负数。","Enter a nonnegative price per tile."),0) end
+      end
+    end
+    if f.production_horizon then
+      local seconds=tonumber(c.production_horizon)
+      if not seconds or seconds<1 or seconds>2147483647 or seconds%1~=0 then error(tr("连续生产时长须为 1 到 2147483647 秒的整数。","Enter 1 to 2147483647 whole seconds per run."),0) end
+      out.production_horizon=seconds
     end
     if f.risk_horizon then
       local seconds=tonumber(c.horizon)

@@ -41,7 +41,8 @@ function Catalog.start()
   c.home=surface and surface.planet and surface.planet.name
   local storms=prototypes.mod_data["factorycc-worlds"].data
   for name,p in pairs(game.planets) do
-    c.worlds[name]={heating=p.prototype.entities_require_heating,lightning=storms[name]}
+    c.worlds[name]={heating=p.prototype.entities_require_heating,lightning=storms[name],
+      freezing=p.prototype.entities_require_heating and prototypes.utility_constants.freezing_temperature or nil}
   end
   c.hardware=Hardware.scan(c)
   c.construction=Construction.scan(c)

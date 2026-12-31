@@ -96,7 +96,7 @@ function Hardware.scan(c)
         for _,v in pairs(core.connections) do ports[v.direction]=true end
         if ports[0] and ports[4] and ports[8] and ports[12] then
           put(p,k,{capacity=core.max_transfer*60,maximum=core.max_temperature,
-            gradient=core.min_temperature_gradient,radius=p.heating_radius or 0})
+            specific_heat=core.specific_heat,gradient=core.min_temperature_gradient,radius=p.heating_radius or 0})
         end
       elseif k=='transport-belt' then
         local underground=p.related_underground_belt
@@ -109,7 +109,7 @@ function Hardware.scan(c)
       elseif k=='inserter' and p.electric_energy_source_prototype then
         put(p,'arm',{pickup=loc(p.inserter_pickup_position),drop=loc(p.inserter_drop_position),
           bulk=p.bulk,hand=1+p.inserter_stack_size_bonus,
-          full=p.wait_for_full_hand,filters=p.filter_count or 0,
+          full=p.wait_for_full_hand,chase=p.inserter_chases_belt_items,filters=p.filter_count or 0,
           belt_stack=p.inserter_max_belt_stack_size,match_stack=p.grab_less_to_match_belt_stack,
           idle_watts=p.electric_energy_source_prototype.drain*60},function(q)
             return {rotation=p.get_inserter_rotation_speed(q),extension=p.get_inserter_extension_speed(q),

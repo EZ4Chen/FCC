@@ -1,4 +1,5 @@
 #include "routing/channel.hpp"
+#include "search/parallel.hpp"
 #include <fcc/cancellation.hpp>
 #include "routing/conflicts.hpp"
 #include <array>
@@ -59,6 +60,30 @@ void routingDepth(int count,int rounds,int expected,bool extended,bool stalled=f
        feedback.stalled!=stalled||feedback.jobs.size()!=jobs.size()||int(feedback.resources.size())!=count-1||
        !feedback.roundLimited||feedback.workLimited||feedback.forcedResource!=-1)
         throw runtime_error("routing extension ignored residual congestion");
+}
+void epochPrices(){
+    // One blocked interval and a neighbouring but independent corridor.
+    // Reopening the neighbour must not pin the contested route.
+    array<unsigned char,n> wall;
+    wall.fill(1);
+    for(int x=-2;x<=2;++x)wall[a+x]=0;
+    for(int y=1;y<=4;++y)wall[a+y*width]=0;
+    Request jobs[]={{a-2,1,a+2,1,1,1,-1,0,0},{a,1,a,1,1,1,-1,0,0},
+                    {a+width,2,a+4*width,2,1,1,-1,0,0}};
+    auto run=[&](ChannelMemo* memo,ChannelWork* work){
+        int stats[4]{},ends[3]{};
+        Step steps[16];
+        Congestion failure;
+        int rc=routeChannels(width,n,wall.data(),nullptr,0,jobs,3,16,5,steps,16,ends,stats,
+                             &failure,nullptr,memo,nullptr,ChannelRules(1),nullptr,{},nullptr,work);
+        return tuple{rc,stats[0],stats[1],stats[2],failure.resources,failure.contention};
+    };
+    ChannelMemo warm;
+    ChannelWork cold;
+    auto expected=run(nullptr,&cold);
+    if(run(&warm,nullptr)!=expected||!warm.work.epochReplayed||warm.work.logical()!=cold.expanded||
+       warm.work.expanded>=cold.expanded||get<1>(expected)!=16)
+        throw runtime_error("price replay changed negotiation, lost a charge or missed an independent leg");
 }
 void prefixResources(){
     // Both prefixes arrive at M facing east. S-Q-X-W-M consumes the only
@@ -300,7 +325,7 @@ void countRoutingWork(){
     run();
     auto first=memo.work.expanded;
     run();
-    if(!first||memo.work.expanded!=first||memo.work.searches!=1||memo.lookups!=2||memo.reused!=1)
+    if(!first||memo.work.logical()!=2*first||memo.work.expanded!=first||memo.work.searches!=1||memo.lookups!=2||memo.reused!=1)
         throw runtime_error("cached connection was charged as a graph search");
 }
 void channelContext(){
@@ -324,7 +349,7 @@ void localLockChange(){
     array<unsigned char,n> wall{};
     constexpr int offset=3*width+3;
     array<Request,2> jobs{{{a,1,b,1,1,1,-1,0,0},{a+offset,1,b+offset,1,1,1,-1,0,0}}};
-    array<int,2> locks{{n+a,n+a+offset}};
+    array<int,2> locks{{2*n+a,2*n+a+offset}};
     ChannelMemo memo;
     auto run=[&](){
         int ends[2]{},stats[4]{};
@@ -335,11 +360,30 @@ void localLockChange(){
             throw runtime_error("stale channel after a local edit");
     };
     run();
+    swap(locks[0],locks[1]);run();
+    if(memo.reused!=2)throw runtime_error("lock order changed identical occupancy");
+    swap(locks[0],locks[1]);
     // Only the second connection can inspect the changed tunnel.
     ++locks[1];run();
-    if(memo.reused!=1||memo.work.searches!=3)throw runtime_error("unaffected tunnel lost its route");
+    if(memo.reused!=3||memo.work.searches!=3)throw runtime_error("unaffected tunnel lost its route");
     jobs[1].end=2;run();
-    if(memo.reused!=2||memo.work.searches!=4)throw runtime_error("terminal direction not in route key");
+    if(memo.reused!=4||memo.work.searches!=4)throw runtime_error("terminal direction not in route key");
+}
+void reopenShortcut(){
+    array<unsigned char,n> wall{};
+    Request job{a,1,a+4,1,1,1,-1,0,0};
+    ChannelMemo memo;
+    ChannelRules surface(1);
+    auto run=[&](){
+        int end=0,stats[4]{};
+        Step steps[32];
+        return routeChannels(width,n,wall.data(),nullptr,0,&job,1,4,1,steps,32,&end,stats,
+                             nullptr,nullptr,&memo,nullptr,surface);
+    };
+    wall[a+2]=1;
+    if(run()<=5)throw runtime_error("missing detour");
+    wall[a+2]=0;
+    if(run()!=5||memo.reused)throw runtime_error("an unopened alternative kept a stale detour");
 }
 void limitUnresolvedWork(){
     // Distinct endpoints, overlapping routes. Every first-sweep search
@@ -359,6 +403,122 @@ void limitUnresolvedWork(){
     if(rc!=-2||!feedback.workLimited||feedback.roundLimited||feedback.forcedResource!=-1||
        feedback.rounds!=1||feedback.excess!=(count-1)*(w-2-count)||memo.work.expanded<4*cells*rounds||
        feedback.jobs.size()!=count||feedback.job!=-1)throw runtime_error("lost costly routing conflict");
+}
+void parallelPolish(){
+    // The guide favours a staircase. The tariff pass prefers one
+    // bend and must still commit in exactly the original route order.
+    constexpr int jobs=24,w=48,cells=w*200;
+    vector<unsigned char> wall(cells,1);
+    vector<int> guide(4*cells*jobs,10000);
+    vector<Request> lines;
+    for(int id=0;id<jobs;++id){
+        int start=(id*8+2)*w+5;
+        for(int y=0;y<=4;++y)for(int x=0;x<=4;++x){
+            int cell=start+y*w+x;
+            wall[cell]=0;
+            if(x==y||x==y+1)for(int h=0;h<4;++h)guide[id*4*cells+cell*4+h]=0;
+        }
+        lines.push_back({start,1,start+4+4*w,2,1,1,-1,0,0});
+    }
+    auto run=[&](int workers,bool detour){
+        physical::Team team(workers);
+        physical::ParallelWork counters;
+        physical::ParallelWork::Scope scope(counters,team);
+        ChannelRules rules(1);
+        rules.quoted=true;rules.reach=1;
+        rules.belt[1]=rules.bound[1]=100;
+        ChannelMemo memo;
+        int stats[4]{},ends[jobs]{};
+        vector<Step> steps(cells);
+        int size=routeChannels(w,cells,wall.data(),nullptr,0,lines.data(),jobs,4,57,
+            steps.data(),cells,ends,stats,nullptr,nullptr,&memo,guide.data(),rules);
+        if(size!=9*jobs||(workers>1&&(!counters.committed||!counters.negUsed)))
+            throw runtime_error("missing parallel polish work");
+        if(detour&&fcc::reuseEnabled()&&
+           (counters.reused!=jobs-1||!counters.reusedExpansions||
+            counters.reusedExpansions!=memo.work.replayed))
+            throw runtime_error("unrelated edits invalidated reverse sweep");
+        vector<long long> signature{memo.polished,memo.skipped,memo.work.logical(),memo.work.searches,memo.work.splits};
+        signature.insert(signature.end(),ends,ends+jobs);
+        for(int i=0;i<size;++i){
+            auto s=steps[i];
+            signature.insert(signature.end(),{s.cell,s.dir,s.kind,s.level});
+        }
+        return signature;
+    };
+    if(run(1,false)!=run(4,false))throw runtime_error("parallel polish changed the serial trace");
+    // Force at least two turns even after simplification, so the geometric
+    // lower bound does not skip the reverse sweep. Only the final leg can
+    // use the old revision shortcut. Every other leg needs a certificate.
+    for(auto& line:lines)wall[line.a+4]=wall[line.a+4*w]=1;
+    if(run(1,true)!=run(4,true))throw runtime_error("parallel replay changed the serial trace");
+}
+void negotiationReplay(){
+    // One congested corridor per pair. The exact reference includes
+    // accumulated prices, order changes, the prefix cache and failure job.
+    constexpr int w=128,cells=w*120;
+    vector<unsigned char> walls(cells,1);
+    vector<Request> requests;
+    for(int i=0;i<12;i++){
+        int p=(44+2*i)*w+46;
+        for(int x=0;x<=20;x++)walls[p+x]=0;
+        requests.push_back({p,1,p+20,1,1,1,-1,0,0});
+        requests.push_back({p+10,1,p+10,1,1,1,-1,0,0});
+    }
+    auto run=[&](int workers){
+        physical::Team team(workers);
+        physical::ParallelWork metrics;
+        physical::ParallelWork::Scope scope(metrics,team);
+        ChannelRules rules(1);
+        rules.reach=40;rules.span[1]=1;
+        ChannelMemo memo;
+        vector<long long> signature;
+        for(int pass=0;pass<2;pass++){
+            Congestion feedback;
+            int stats[4]{};
+            int rc=routeChannels(w,cells,walls.data(),nullptr,0,requests.data(),int(requests.size()),6,5,
+                nullptr,0,nullptr,stats,&feedback,nullptr,&memo,nullptr,rules);
+            if(rc!=-2||feedback.rounds!=6||!feedback.roundLimited)
+                throw runtime_error("negotiation did not reach expected round boundary");
+            signature.insert(signature.end(),stats,stats+4);
+            signature.insert(signature.end(),{memo.work.logical(),memo.work.searches,memo.work.splits,
+                memo.reused,feedback.excess,feedback.job});
+            signature.insert(signature.end(),feedback.contention.begin(),feedback.contention.end());
+            signature.insert(signature.end(),feedback.resources.begin(),feedback.resources.end());
+        }
+        if(!metrics.boardHits||(workers>1&&!metrics.negUsed))
+            throw runtime_error("missing repeated negotiation");
+        return signature;
+    };
+    if(run(1)!=run(4))throw runtime_error("negotiation changed the serial trace");
+}
+void terminalMasks(){
+    // The ordinary mask has no exits. A final mouth may still occupy the
+    // socket itself, or the previous cell with a step onto the socket.
+    constexpr int w=132,cells=w*110,count=16;
+    vector<unsigned char> walls(cells,1);
+    ChannelRules rules(1);
+    rules.reach=rules.span[1]=40;
+    vector<Request> requests;
+    for(int j=0;j<count;j++){
+        int p=(46+j)*w+45;
+        walls[p]=0;
+        if(j%2)walls[p+40]=0;
+        requests.push_back({p,1,p+40+j%2,1,1,1,-1,0,0});
+    }
+    physical::Team team(4);
+    physical::ParallelWork metrics;
+    physical::ParallelWork::Scope scope(metrics,team);
+    int stats[4]{},ends[count]{};
+    Step steps[4*count]{};
+    int rc=routeChannels(w,cells,walls.data(),nullptr,0,requests.data(),count,4,5,
+        steps,4*count,ends,stats,nullptr,nullptr,nullptr,nullptr,rules);
+    if(rc!=count*5/2||metrics.boards!=1)throw runtime_error("masked terminal jump lost");
+    for(int j=0,i=0;j<count;++j){
+        if(steps[i].kind!=1||steps[i+1].kind!=2||steps[i+1].cell!=requests[j].a+40||
+           steps[i+1+j%2].cell!=requests[j].b)throw runtime_error("incorrect terminal jump");
+        i+=2+j%2;
+    }
 }
 void equalCostTurns(){
     // Start with a valid staircase. With the congestion guide removed,
@@ -440,6 +600,71 @@ void manyGrades(){
     if(size!=2||steps[0].level!=rules.layers||steps[1].level!=rules.layers)
         throw runtime_error("did not route through the last available underground layer");
 }
+void facilityExchange(bool priced){
+    // The direct route is individually optimal. An optional detour frees
+    // the only shared pole position. Quoting it must not mutate the parent.
+    array<unsigned char,n> wall;
+    wall.fill(1);
+    for(int y=-2;y<=2;++y)for(int x=0;x<=6;++x)wall[a+x+y*width]=0;
+    Request job{a,1,a+6,1,1,1,-1,0,0};
+    ChannelRules rules;
+    rules.quoted=priced;rules.reach=1;rules.layers=1;
+    rules.belt[1]=rules.bound[1]=100;
+    int quotes=0;
+    QuoteRoutes assess=[&](const auto& paths,const auto&,int id){
+        ChannelQuote result;
+        if(id<0)result.pressure={{{a+3,12}}};
+        else{
+            ++quotes;
+            auto& path=paths.at(0).tiles;
+            if(path.size()<=7||id!=0)throw runtime_error("higher leg cost was not evaluated");
+            for(auto step:path)if(step.cell==a+3)throw runtime_error("critical site still occupied");
+        }
+        return result;
+    };
+    int stats[4]{},end=0;
+    array<Step,64> steps;
+    ChannelWork work;
+    int size=routeChannels(width,n,wall.data(),nullptr,0,&job,1,5,45,steps.data(),int(steps.size()),
+        &end,stats,nullptr,nullptr,nullptr,nullptr,rules,nullptr,{},nullptr,&work,assess);
+    if(size!=7||end!=size||quotes!=1||!work.serviceSearches)throw runtime_error("lost optional facility bid");
+    for(int i=0;i<size;++i)if(steps[i].cell!=a+i)throw runtime_error("changed incumbent while pricing facilities");
+}
+void jointServiceExchange(bool blocked){
+    array<unsigned char,n> wall;
+    wall.fill(1);
+    array<Request,2> jobs;
+    for(int j=0;j<2;++j){
+        int x=a+4*j*width;
+        for(int i=0;i<=6;++i){
+            wall[x+i]=0;
+            if(!blocked||!j)wall[x+i+width]=0;
+        }
+        jobs[j]={x,1,x+6,1,1,1,-1,0,0};
+    }
+    ChannelRules rules;rules.reach=1;rules.layers=1;
+    ChannelWork work;
+    int bids=0;
+    ChannelRelease opening{{0,1},{a+3,a+4*width+3}};
+    QuoteRoutes assess=[&](const auto& paths,const auto&,int key){
+        ChannelQuote q;
+        if(key<0){q.pressure.resize(2);q.releases.push_back(opening);}
+        else{
+            ++bids;
+            if(key!=2||work.active!=opening)throw runtime_error("missing joint certificate");
+            for(auto& path:paths)for(auto step:path.tiles)for(int cell:opening.cells)
+                if(step.cell==cell)throw runtime_error("incomplete release quoted");
+        }
+        return q;
+    };
+    int stats[4]{},ends[2]{};
+    array<Step,64> steps;
+    int size=routeChannels(width,n,wall.data(),nullptr,0,jobs.data(),2,5,45,steps.data(),int(steps.size()),
+        ends,stats,nullptr,nullptr,nullptr,nullptr,rules,nullptr,{},nullptr,&work,assess);
+    if(size!=14||ends[0]!=7||ends[1]!=14||bids!=int(!blocked)||!work.active.jobs.empty()||
+       work.groups!=1||work.jointSearches<2)throw runtime_error("joint negotiation changed the parent");
+    for(int i=0;i<size;++i)if(steps[i].cell!=jobs[i/7].a+i%7)throw runtime_error("partial reroute leaked");
+}
 void jointPassage(bool allow){
     // A single producer faces away from the sink. A straight pipe cuts
     // the entire direct corridor. Only the intervening tile can be freed.
@@ -490,8 +715,13 @@ int main(){
         lateDetour();
         countRoutingWork();
         localLockChange();
+        reopenShortcut();
+        epochPrices();
         limitUnresolvedWork();
         equalCostTurns();
+        parallelPolish();
+        negotiationReplay();
+        terminalMasks();
         provenMinimum();
         pricedSpans();
         manyGrades();
@@ -500,6 +730,8 @@ int main(){
         routingDepth(4,52,52,false,true);
         routingDepth(2,52,104,true,true);
         jointPassage(true);jointPassage(false);
+        facilityExchange(true);facilityExchange(false);
+        jointServiceExchange(false);jointServiceExchange(true);
         check({a,a},1,1,1,2);
         check({a,a,a,a},3,1,3,4);
         check({a,a,b,b},2,2,1,4);

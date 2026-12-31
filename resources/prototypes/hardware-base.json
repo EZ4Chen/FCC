@@ -435,6 +435,7 @@
     },
     "heat-pipe": {
       "capacity": 1000000000,
+      "specific_heat": 1000000,
       "gradient": 1,
       "kind": "heat-pipe",
       "maximum": 1000,

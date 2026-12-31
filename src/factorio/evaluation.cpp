@@ -168,6 +168,7 @@ J measurementContract(const Result& result){
         int id=stoi(str(v.at("entity_id")));
         auto k=v.value("net",str(v.at("item")));
         J p={{"entity",id},{"material",k},{"role",v.at("role")},{"edge",v.at("edge")},{"required_rate",v.at("required_rate")},{"rate",v.at("rate")}};
+        if(v.contains("lane"))p["lane"]=v.at("lane");
         if(v.contains("capacity")){
             p["capacity"]=v.at("capacity");
             p["base_speed"]=v.at("capacity").get<double>()/v.value("stack_height",1);
@@ -195,7 +196,7 @@ J measurementContract(const Result& result){
         if(path.contains("branches"))for(auto& b:path.at("branches"))
             add(b.at("splitter"),b.value("balanced",false)?"equal_split":"split");
     }
-    doc["service"]={{"input_layout",ir.value("input_layout","distributed")},{"junctions",move(junctions)}};
+    doc["service"]={{"input_layout",ir.value("input_layout","distributed")=="centralized"?"centralized":"distributed"},{"junctions",move(junctions)}};
     auto& controls=doc["controls"]=J::array();
     auto control=[&](string kind,string k,J readers,J actuators,string cmp,int threshold,J floor=nullptr){
         if(actuators.empty())return;
@@ -208,8 +209,48 @@ J measurementContract(const Result& result){
         auto k=str(v.at("material"));
         auto readers=v.value("boxes",J::array({v.at("reader")}));
         if(v.contains("pump"))control("inventory_reserve",k,readers,J::array({v.at("pump")}),">",v.at("open_above"),v.at("minimum"));
-        if(v.contains("outlets"))control("inventory_reserve",k,readers,v.at("outlets"),">",v.at("open_above"),v.at("minimum"));
-        if(v.contains("consumers"))control("priority_release",k,readers,v.at("consumers"),">",v.at("consume_above"));
+        auto growth=v.value("growth",J::object());
+        string loop=growth.value("loop_wire","red"),stock=loop=="green"?"red":"green";
+        if(v.contains("refill_service")&&v.at("refill_service").contains("below")){
+            auto& refill=v.at("refill_service");
+            control("interlock",k,J::array({v.at("belt_reader")}),J::array({refill.at("arm")}),"<",refill.at("below"));
+            controls.back()["color"]=stock;
+        }
+        for(auto name:{"outlets","consumers"})if(v.contains(name)){
+            bool external=string_view(name)=="outlets";
+            int limit=v.at(external?"open_above":"consume_above");
+            J direct=J::array();
+            for(auto& id:v.at(name)){
+                if(id!=growth.value("arm",0)){direct.push_back(id);continue;}
+                // The arm consumes a virtual enable from the decider output.
+                // Export both predicates and every real reader for independent
+                // validation of the completion counter and the stock branch.
+                J q={{"comparator",">"},{"threshold",0},{"stock",readers},{"item",signals.at(k)},
+                     {"release_above",limit},{"period",growth.at("period")},{"counter",growth.at("counter")},
+                     {"machines",growth.at("machines")}};
+                if(growth.contains("early_above"))q["early_above"]=growth.at("early_above");
+                if(growth.contains("free_reserve"))q["free_reserve"]=growth.at("free_reserve");
+                if(external)q["minimum_stock"]=v.at("minimum");
+                controls.push_back({{"id",k+"/"+to_string(controls.size())},{"kind","growth_release"},
+                    {"readers",J::array({growth.at("gate")})},{"actuators",J::array({id})},
+                    {"signal",{{"type","virtual"},{"name","signal-check"}}},{"color",stock},{"requirements",move(q)}});
+            }
+            if(!direct.empty()){
+                control(external?"inventory_reserve":"priority_release",k,readers,direct,">",limit,
+                        external?v.at("minimum"):J(nullptr));
+                controls.back()["color"]=stock;
+            }
+        }
+        for(auto& cap:v.value("pickup_limits",J::array()))
+            control("interlock",k,J::array({cap.at("machine")}),J::array({cap.at("arm")}),"<",cap.at("below"));
+        if(v.contains("stages")){
+            readers.push_back(v.at("belt_reader"));
+            for(auto& stage:v.at("stages")){
+                control("priority_release",k,readers,J::array({stage.at("arm")}),">",stage.at("above"));
+                controls.back()["color"]=loop;
+            }
+            readers=v.at("boxes");
+        }
         for(auto a:{"intake","upstream"})if(v.contains(a))control("interlock",k,readers,v.at(a),"<",v.at("stop_at"));
     }
     if(layout.contains("freshness"))for(auto& [k,v]:layout.at("freshness").items())
@@ -239,6 +280,24 @@ J measurementContract(const Result& result){
             {"signal",{{"type","virtual"},{"name","signal-X"}}},
             {"requirements",{{"threshold",-1},{"comparator",">"},{"material",k},{"part",share.at("part")},{"total",share.at("total")},
                 {"credit",share.at("credit")},{"debit",share.at("debit")},{"gate",share.at("gate")},{"watermark",share.at("watermark")}}}});
+    }
+    if(layout.contains("transfer_limits"))for(auto& r:layout.at("transfer_limits")){
+        int id=r.at("actuator");
+        if(r.contains("source")){
+            J q=r;
+            q["material"]=r.at("item");
+            q["account"]={{"type","virtual"},{"name","signal-Z"}};
+            q["cap"]=r.at("debit");
+            controls.push_back({{"kind","pickup_rate"},{"id","pickup/"+to_string(id)},{"color","red"},
+                {"readers",J::array({id})},{"actuators",J::array({id})},
+                {"signal",{{"type","virtual"},{"name","signal-G"}}},{"requirements",move(q)}});
+            continue;
+        }
+        controls.push_back({{"kind","outlet_rate"},{"id","outlet/"+to_string(id)},{"color","green"},
+            {"readers",J::array({id})},{"actuators",J::array({id})},
+            {"signal",{{"type","virtual"},{"name","signal-Z"}}},
+            {"requirements",{{"threshold",0},{"comparator",">"},{"material",r.at("item")},{"cost",r.at("cost")},
+                {"clock",r.at("clock")},{"balance",r.at("balance")},{"increment",r.at("increment")},{"debit",r.at("debit")}}}});
     }
     if(layout.contains("freshness"))for(auto& [k,v]:layout.at("freshness").items())if(v.contains("hatch"))
         for(auto& gate:v.at("hatch").value("intakes",J::array())){

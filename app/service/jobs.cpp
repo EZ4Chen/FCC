@@ -236,9 +236,11 @@ struct Jobs::State {
         // Work is private to the accepted snapshot, even when the user imports
         // another factory before this job finishes. Only publication takes the lock.
         jthread task([this,sid,job,plan,previous,mode,peer=s.peer,archive=prefs.archive,
+                      trialCap=prefs.autoTrialLimit,eventCap=prefs.eventLimit,
                       archiveRoot=folder,limit=prefs.historyLimit,options=move(options)](stop_token stop){
             LanguageScope locale(job->lang);
             Progress progress;progress.stop=stop;
+            progress.autoTrialLimit=trialCap;progress.eventLimit=eventCap;
             progress.stage=[&](string text){lock_guard lock(guard);job->stage=move(text);};
             // Search workers may finish out of order. Publish one coherent
             // snapshot per poll, independent of the order of their callbacks.

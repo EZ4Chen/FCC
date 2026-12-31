@@ -33,6 +33,9 @@ struct Progress {
     // The factory is synchronous. Most trials need only a scalar comparison.
     function<void(int,const function<shared_ptr<const SearchPreview>()>&)> reviewed{};
     function<void()> reviewing{};
+    // Local resource preferences are copied when the job is accepted.
+    // They never change the signed production or hardware contract.
+    int autoTrialLimit=0,eventLimit=0;
 };
 inline int researchTicks(string_view name){
     constexpr string_view prefix="custom-research-";

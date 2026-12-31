@@ -10,10 +10,15 @@ const map<string,string> types{{"arms","arm"},{"belts","belt"},{"poles","pole"},
     {"pipes","pipe"},{"buried_pipes","pipe-to-ground"},{"tanks","tank"}};
 // Options have already been checked against the transport geometry. Only
 // unlocked, measured entries may become defaults. User choices bypass this.
-J selection(const J& groups){
+bool pipeCompatible(const J& a,const J& b){
+    auto ca=a.value("categories",J{"default"}),cb=b.value("categories",J{"default"});
+    return ranges::any_of(ca,[&](const J& tag){return ranges::find(cb,tag)!=cb.end();});
+}
+J selection(const J& groups,const J& allowed){
     J result=J::object();
     for(auto& [category,kind]:types){
         auto& names=result[category]=J::array();
+        if(one(category,{"pipes","buried_pipes"}))continue;
         const J* best=nullptr;
         map<string,const J*> layers;
         auto rank=[&](const J& v){
@@ -32,6 +37,27 @@ J selection(const J& groups){
         }
         for(const auto& [_,belt]:layers)names.push_back(belt->at("name"));
         if(best)names.push_back(best->at("name"));
+    }
+    // Rank complete connections. Equal reach does not imply compatible
+    // sockets. A player-specified endpoint constrains the other endpoint.
+    auto eligible=[&](const char* group,const J& item){
+        if(!allowed.contains(group))return !item.contains("quality");
+        auto& names=allowed.at(group);
+        return names.is_array()&&ranges::find(names,item.at("name"))!=names.end();
+    };
+    const J *surface=nullptr,*tunnel=nullptr;
+    auto order=[](const J& a,const J& b){
+        return tuple{-b.at("span").get<int>(),str(a.at("name")),str(b.at("name"))};
+    };
+    for(auto& pipe:groups.at("pipes"))if(eligible("pipes",pipe))
+        for(auto& buried:groups.at("buried_pipes"))if(eligible("buried_pipes",buried)&&pipeCompatible(pipe,buried)){
+            if(!surface||order(pipe,buried)<order(*surface,*tunnel)){
+                surface=&pipe;tunnel=&buried;
+            }
+        }
+    if(surface){
+        result["pipes"].push_back(surface->at("name"));
+        result["buried_pipes"].push_back(tunnel->at("name"));
     }
     return result;
 }
@@ -265,7 +291,7 @@ J Catalog::describe(const J& ir,string world)const{
         if(speed>last+1.e-6){++tier;last=speed;}
         v["weight"]=tier;
     }
-    J selected=selection(groups);
+    J selected=selection(groups,ir.value("allowed_devices",J::object()));
     return {{"boundary_fluids",boundaryFluid(ir)},{"options",move(groups)},{"rejected",move(rejected)},{"defaults",move(selected)},{"fluids",wet(ir)},
             {"belt_stack_limit",catalog.value("belt_stack_limit",1)}};
 }
@@ -275,7 +301,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
     const Equipment pool(ir,world);
     const auto& items=pool.items;
     auto allowed=ir.value("allowed_devices",J::object());
-    const auto defaults=selection(groups);
+    const auto defaults=selection(groups,allowed);
     ensure(allowed.is_object(),fcc::tr("请按类别选择允许的物流设备","Select allowed transport equipment by category"));
     for(auto& [k,_]:allowed.items())ensure(types.contains(k),fcc::tr("不支持的物流设备组 ","Unsupported transport group: ")+k);
     J result=J::object();
@@ -329,10 +355,8 @@ J Catalog::resolve(const J& ir,const J& groups)const{
     }else for(auto& a:result.at("arms"))a.erase("vectors");
     if(fluids){
         auto& pipe=result.at("pipes").at(0);
-        auto connections=pipe.value("categories",J{"default"});
         for(auto k:{"buried_pipes","tanks"})for(auto& part:result.at(k)){
-            auto other=part.value("categories",J{"default"});
-            ensure(ranges::any_of(other,[&](const J& tag){return ranges::find(connections,tag)!=connections.end();}),
+            ensure(pipeCompatible(pipe,part),
                    fcc::tr("管道接口类别不匹配 ","Pipe connection category mismatch: ")+str(pipe.at("name"))+" / "+str(part.at("name")));
         }
     }
@@ -350,17 +374,7 @@ J Catalog::resolve(const J& ir,const J& groups)const{
             auto& dims=item.at("size");
             if(width?dims!=J{width,height}:dims.at(0)!=dims.at(1))continue;
             if(kind=="roboport"&&(!positive(item.at("radius"))||!positive(item.at("robots"))||!positive(item.at("watts"))))continue;
-            if(kind=="lightning-attractor"&&(!item.contains("radius")||!positive(item.at("radius"))))continue;
-            if(kind=="heat-pipe"){
-                auto valid=[&](const char* key,bool zero=false){
-                    return item.contains(key)&&item.at(key).is_number()&&isfinite(item.at(key).get<double>())&&
-                           (zero?item.at(key)>=0:item.at(key)>0);
-                };
-                if(!valid("capacity")||!valid("maximum")||!valid("gradient",true))continue;
-                if(ir.at("heat").at("heating")>0&&(!item.contains("radius")||!item.at("radius").is_number_integer()||
-                   item.at("radius")<1||item.at("radius")>16))continue;
-                if(!choice.is_null()&&choice.at("capacity")>=item.at("capacity"))continue;
-            }else if(!choice.is_null()&&rank(choice)<=rank(item))continue;
+            if(!choice.is_null()&&rank(choice)<=rank(item))continue;
             choice=item;
             choice["name"]=name;
         }
@@ -380,9 +394,45 @@ J Catalog::resolve(const J& ir,const J& groups)const{
     bool growth=ranges::any_of(rules,[](auto& q){return !q.second.grower.empty();});
     bool water=needsCharge(ir,"fluid"),box=needsCharge(ir,"item"),request=ir.value("startup_mode","manual")=="request";
     auxiliary("decider-combinator",1,2,water||(box&&request)||growth);
-    if(catalog.contains("worlds")&&catalog.at("worlds").contains(world)&&catalog.at("worlds").at(world).value("lightning",false))
-        auxiliary("lightning-attractor",1,1,true);
-    if(ir.contains("heat"))auxiliary("heat-pipe",1,1,true);
+    // Environment equipment competes on installed cost and geometry, not
+    // a single maximum range or name chosen before routing.
+    const auto surface=catalog.value("worlds",J::object()).value(world,J::object());
+    auto environmental=[&](const string& kind){
+        size_t before=result["startup"].size();
+        for(auto& [name,item]:items.items())if(item.value("kind","")==kind){
+            int side=item.at("size").at(0);
+            if(!geometry::fits(side,side)||item.at("size")!=J{side,side})continue;
+            auto add=[&](J device,const string& grade){
+                device.erase("qualities");
+                device["name"]=name;
+                if(!grade.empty()){
+                    auto key=name+"@"+grade;
+                    if(grade=="normal"||items.contains(key))return;
+                    device.update(item.at("qualities").at(grade));
+                    device["quality"]=grade;device["prototype"]=name;device["name"]=key;
+                }
+                auto valid=[&](const char* key,bool zero=false){
+                    return device.contains(key)&&device.at(key).is_number()&&isfinite(device.at(key).get<double>())&&
+                           (zero?device.at(key)>=0:device.at(key)>0);
+                };
+                if(kind=="lightning-attractor"){
+                    if(!valid("radius"))return;
+                }else{
+                    if(side!=1||!valid("capacity")||!valid("maximum")||!valid("gradient",true)||!valid("specific_heat"))return;
+                    if(surface.value("heating",false)&&(!valid("radius")||device.at("radius")<1||
+                       device.at("radius")>geometry::axisLimit))return;
+                }
+                device["weight"]=side*side;
+                result["startup"].push_back(move(device));
+            };
+            add(item,{});
+            if(item.contains("qualities"))for(auto& [grade,_]:item.at("qualities").items())add(item,grade);
+        }
+        if(result["startup"].size()==before)throw Issue(Outcome::Unsupported,"MISSING_DEVICE",
+            fcc::tr("缺少可用设备或物理参数，请重新采集 ","Missing available device or physical data. Recapture the plan: ")+kind);
+    };
+    if(surface.value("lightning",false))environmental("lightning-attractor");
+    if(ir.contains("heat"))environmental("heat-pipe");
     // Preserve the eligible buffers until the physical planner knows the
     // actual entry speed, stacks and withdrawals on each selected belt.
     if((box&&request)||water||valve||buffer){

@@ -1,6 +1,8 @@
 """Fixed-budget regression and independent replay through the player's HTTP API."""
 import argparse
 import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 
 from backend import ROOT, backend, check, digest
@@ -48,6 +50,8 @@ def measure(server, case, fixture, designs):
                 span=summary['body_span'], entities=summary['entities'], bill=bill,
                 variable_us=summary['construction']['variable_us'] if case.get('priced') else None,
                 attempts=profile['attempts'], valid=profile['valid'], unique=profile['unique_layouts'],
+                logical_expansions=profile.get('logical_route_expansions'),
+                round_limits=[r['limits'] for r in profile.get('allocation', {}).get('rounds', [])],
                 routes=profile['routes'], expansions=profile['route_expansions'], total_ms=profile['total_ms'],
                 bounded_routes=profile['bounded'], bounded_layouts=profile['proven_skips'],
                 direct=sum(bool(p.get('direct')) for p in layout.get('paths', [])),
@@ -102,6 +106,8 @@ def main():
     mode.add_argument('--replay', nargs='+', type=Path)
     parser.add_argument('--designs', type=Path)
     parser.add_argument('--capture', action='store_true', help='record history only, never used by CTest')
+    parser.add_argument('--check-reuse', action='store_true',
+                        help='compare paths, allocation and independent replay with the acceleration disabled')
     args = parser.parse_args()
     raw = (HISTORY / 'plans.json').read_bytes()
     fixture, checksum = json.loads(raw), digest(raw)
@@ -127,6 +133,21 @@ def main():
                 failures.append(name)
             print(name, row['outcome'], row.get('code', ''), 'area', row.get('area'),
                   'trials', row.get('attempts'), 'ms', row.get('total_ms'), row.get('error', ''))
+    if args.check_reuse:
+        check('FCC_TEST_DISABLE_REUSE' not in os.environ, 'First pass must have reuse enabled')
+        with patch.dict(os.environ, FCC_TEST_DISABLE_REUSE='1'), backend(args.app) as cold:
+            cold.connect()
+            for case in fixture['cases']:
+                name = case['name']
+                reference = measure(cold, case, fixture, {})
+                row = rows[name]
+                for key in ('stage', 'outcome', 'code', 'verified', 'blueprint_hash', 'bill', 'area',
+                            'attempts', 'valid', 'unique', 'round_limits', 'logical_expansions'):
+                    check(row.get(key) == reference.get(key), f'{name}: reuse changed {key}')
+                if row.get('verified'):
+                    check(row['expansions'] <= row['logical_expansions'] == reference['expansions'],
+                          f'{name}: invalid expansion accounting')
+        print('Reuse equivalence checked for', len(rows), 'plans')
     info = dict(build=server.build, commit=hello['commit'], fixture=checksum, platform=server.version.get('Platform'))
     report = dict(**info, cases=rows)
     if references:

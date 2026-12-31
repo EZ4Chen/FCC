@@ -39,7 +39,7 @@ Routes measuredRoutes(const J& ir,const J& layout){
     }
     for(auto& row:layout.at("retention"))if(row.contains("boxes")){
         auto& route=routes.at(str(row.at("material")));
-        route.boxes=row.at("capacity");
+        route.boxes+=row.at("capacity").get<double>();
         route.stop=row.value("stop_at",0.);
     }
     // Count only the slots available below the installed chest bar.
