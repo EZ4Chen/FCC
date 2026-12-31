@@ -2,30 +2,31 @@
 
 把 [Factory Planner](https://mods.factorio.com/mod/factoryplanner) 已经算好的生产计划变成可以粘贴的《异星工厂》蓝图。FCC 根据配方、设备、插件和目标产量安排机器，铺设传送带与管道，布置电杆，再检查连接与供需。你可以先在离线网页试用示例，也可以在单人游戏里直接拿取蓝图。
 
-**Windows x64 · Linux x64 · macOS arm64（开发版）** · **Factorio 2.1.22+（2.1 系列）** · **Factory Planner 2.1.19+** · **中文 / English**
+**Windows x64 · Linux x64 · macOS arm64** · **Factorio 2.1.22+（2.1 系列）** · **Factory Planner 2.1.19+** · **中文 / English**
 
 [下载后端](https://github.com/EZ4Chen/FCC/releases/latest) · [游戏 Mod](https://mods.factorio.com/mod/factorycc) · [从源码构建](#从源码构建) · [工程结构](docs/architecture.md) · [反馈问题](https://github.com/EZ4Chen/FCC/issues) · [English quick start](#english-quick-start)
 
-**[0.2.8 正式版](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.8)**　日常使用请下载正式版。**[0.2.9 开发版说明与已知问题 / Preview notes](docs/preview-0.2.9.md)**　测试时请配套更新后端和 Mod，然后重新同步 FP 规划。
+**[0.2.9 正式版](https://github.com/EZ4Chen/FCC/releases/tag/v0.2.9)** · [更新说明与已知问题 / Release notes](docs/release-0.2.9.md)　从 0.2.8 升级时请同时更新后端和 Mod，重启游戏后重新同步 FP 规划。
 
 **中英文自动切换。** 游戏跟随每位玩家的 Factorio 语言，离线网页跟随浏览器，Windows 安装器跟随显示语言，命令行手册跟随系统语言环境。中文环境显示简体中文，其他语言环境显示英文。
 
 ## 下载后端
 
-[**Windows x64 · 0.2.8 ZIP**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.8/FactoryCC-Backend-0.2.8-win-x64.zip) · [**Linux x64 · 0.2.8 tar.gz**](https://github.com/EZ4Chen/FCC/releases/download/v0.2.8/FactoryCC-Backend-0.2.8-linux-x64.tar.gz)
+[Windows x64 · ZIP](https://github.com/EZ4Chen/FCC/releases/download/v0.2.9/FactoryCC-Backend-0.2.9-win-x64.zip) · [Linux x64 · SH](https://github.com/EZ4Chen/FCC/releases/download/v0.2.9/FactoryCC-Backend-0.2.9-linux-x64.sh) · [macOS arm64 · SH](https://github.com/EZ4Chen/FCC/releases/download/v0.2.9/FactoryCC-Backend-0.2.9-macos-arm64.sh)
 
-Windows 和 Linux 共用一份 [`factorycc_0.2.8.zip`](https://mods.factorio.com/mod/factorycc)。请将后端解压到新目录。Windows 版已内置引擎，无需复制旧版 `factorycc.dll`。0.2.8 未提供 macOS 下载。
+三个平台共用一份 [`factorycc_0.2.9.zip`](https://mods.factorio.com/mod/factorycc)。Windows 请将后端解压到新目录，无需复制旧版 `factorycc.dll`。Linux 和 macOS 直接在下载目录运行对应的脚本。
 
 | 平台 | 游戏后端 | 离线网页命令 |
 | --- | --- | --- |
 | Windows x64 | 双击 `FactoryCC.exe` | `.\FactoryCC.exe --web` |
-| Linux x64，glibc 2.35 起 | 解压 `tar.gz`，运行 `./FactoryCC` | `./FactoryCC --web` |
+| Linux x64，glibc 2.35 起 | `sh FactoryCC-Backend-0.2.9-linux-x64.sh` | 同一命令加 `--web` |
+| macOS 14+，仅 Apple 芯片 | `sh FactoryCC-Backend-0.2.9-macos-arm64.sh` | 同一命令加 `--web` |
 
 Linux 和 macOS 使用 CPU。Windows 的 CUDA 构建也可在没有独立显卡的电脑上使用。在游戏的「搜索 → 粗布线」或网页的「计算」中可以关闭引导、选择 CPU 或选择 CUDA。仅在本机 NVIDIA 显卡和驱动能够加载内核时显示 CUDA 选项。CUDA 加速粗布线的批量反向距离计算，布局、详细布线和静态复核仍由 CPU 处理。小任务用 CPU 可能更快。
 
 游戏内的 Mod 由 [Factorio 模组站](https://mods.factorio.com/mod/factorycc) 单独分发。只查看产线和导出计划时可以单独使用 Mod。要在游戏中编译蓝图，还需要运行本机后端。
 
-## 0.2.9 开发版的交互终端
+## 交互终端
 
 Windows 解压后双击后端。Linux x64 和 macOS 14+（仅 Apple 芯片）分别下载对应的单文件 `.sh`，在终端运行 `sh 文件名.sh`，无需解压。开场标题收至左上角后，在顶部菜单选择「总览」，点击「开启网页」或按 W 打开本地网页。关闭 HTTP 不影响游戏连接。「设置」可更改端口、语言、配色、开场动画、浏览器、编译通知、空闲退出、日志和蓝图保存选项。后端 UDP 端口默认 18433，修改后请重启后端，在游戏中把「每位玩家 → FactoryCC 后端 UDP 端口」改成同一个数再重新连接。游戏启动参数仍使用另一个端口。
 
@@ -36,7 +37,7 @@ Windows 双击打开独立窗口，默认使用内置像素字体，拖动厂标
 「蓝图历史」可以按名称、产物、日期或版本查找，打开蓝图与生产图、复制或导出。首次保存时在个人数据目录创建 `FCC-history`，更新后端或换启动位置都能继续读取。旧开发版用户可在「设置 → 保存目录」填入原 `FCC-history` 的完整路径。`--history-dir "目录"` 只对本次运行生效。详见[终端与蓝图历史](docs/guide.md#终端与蓝图历史)。
 
 ## 一分钟试用
-
+1. 在下载目录打开终端。Windows 请先解压，再进入程序所在目录。
 1. 解压后端包，在程序所在目录打开终端。
 2. 运行上表对应的网页命令。浏览器会打开本机网页，默认地址是 [127.0.0.1:18432](http://127.0.0.1:18432/)。
 3. 点击「编译蓝图」，试用内置示例。切换到「实体布局」，按物料查看路线，勾选「电网覆盖」检查供电。
@@ -83,7 +84,7 @@ Windows 双击打开独立窗口，默认使用内置像素字体，拖动厂标
 
 **一直未响应怎么办？** 默认「离线」时可以查看规划。点击「连接后端」后若未响应，检查程序是否已启动、两端版本是否匹配（0.2.8 核对构建号，支持 API 握手的版本核对接口及功能），以及游戏是否带有 `--enable-lua-udp 18434`。本机服务使用 UDP 18433。游戏暂停时可点「刷新进度」。
 
-**网页没打开。** 用上表的 `--web` 命令启动，或在 0.2.9 开发版的交互终端按 W。浏览器未自动打开时访问 [127.0.0.1:18432](http://127.0.0.1:18432/)。修改过网页端口时请使用终端显示的地址。
+**网页没打开。** 用上表的 `--web` 命令启动，或在 交互终端按 W。浏览器未自动打开时访问 [127.0.0.1:18432](http://127.0.0.1:18432/)。修改过网页端口时请使用终端显示的地址。
 
 **如何更新或停用？** 退出游戏与后端，从 0.2.8 升级时成套更新 Mod 和后端。使用过安装器的玩家可以从新目录运行 `.\FactoryCC.exe --install` 更新已安装的文件。停用时移除仅供 FCC 使用的启动选项，再按需移除本机程序和 Mod。
 
@@ -111,20 +112,20 @@ cpack --config build/cpu-dev/CPackConfig.cmake -C Release -B build/artifacts/cpu
 
 从 `build/<预设>/dist/Release/FactoryCC-<版本标识>/` 取后端、Mod 与 `manifest.json`。开发版带六位短码，例如 `0.2.9-a13fc8`。正式版只显示发布号。完整构建号用于定位源码，API 和可用功能决定能否连接，悬停 FCC 标题或运行后端的 `--version` 可查看详情。Windows 内部测试 ZIP 附同构建的 Mod。Linux 和 macOS 的 `.sh` 只含后端，需另取同构建的 Mod。正式包按系统分发后端，Mod 另行提供。可用 `cmake -P cmake/BuildMod.cmake` 单独生成 Mod。跨系统打包见[开发与复核](CONTRIBUTING.md#共用一个-mod)。
 
-**源码归档**　[下载 0.2.8 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.8.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
+**源码归档**　[下载 0.2.9 完整源码](https://github.com/EZ4Chen/FCC/archive/refs/tags/v0.2.9.zip)，包含 C++ 后端、内嵌网页和[配套游戏 Mod](mods/factorycc)。
 
 ## English quick start
 
 FCC turns a solved Factory Planner plan into a Factorio blueprint. FCC uses your Factorio language in the game, your browser language on the web and your system locale for the bundled guide. Chinese locales use Simplified Chinese. Other locales use English.
 
-Download FactoryCC 0.2.8 for [Windows x64](https://github.com/EZ4Chen/FCC/releases/download/v0.2.8/FactoryCC-Backend-0.2.8-win-x64.zip) or [Linux x64](https://github.com/EZ4Chen/FCC/releases/download/v0.2.8/FactoryCC-Backend-0.2.8-linux-x64.tar.gz). For in-game use, install the matching [FactoryCC mod](https://mods.factorio.com/mod/factorycc) separately. Close the old backend, extract the new one into a fresh directory and update the mod. Compare the backend's `--version` output with the build ID shown when you hover over the FCC title in the game.
+Download FactoryCC 0.2.9 for [Windows x64 · ZIP](https://github.com/EZ4Chen/FCC/releases/download/v0.2.9/FactoryCC-Backend-0.2.9-win-x64.zip), [Linux x64 · SH](https://github.com/EZ4Chen/FCC/releases/download/v0.2.9/FactoryCC-Backend-0.2.9-linux-x64.sh) or [macOS arm64 · SH](https://github.com/EZ4Chen/FCC/releases/download/v0.2.9/FactoryCC-Backend-0.2.9-macos-arm64.sh). For in-game use, install the matching [FactoryCC mod](https://mods.factorio.com/mod/factorycc) separately. When upgrading from 0.2.8, replace both components, restart Factorio and sync your plan again. See the [release notes](docs/release-0.2.9.md#english).
 
-- **Offline demo** — Extract the package. Open PowerShell in the extracted folder and run `.\FactoryCC.exe --web`. Click **Compile blueprint** to compile the example and **Copy blueprint** to copy the result.
-- **0.2.9 development builds** — Launch the interactive backend and press W to open the local web app. Search accepted blueprints under **History**, then view the production graph and layout together. On Windows, double-click to open a window with a unified title bar and the built-in pixel font by default. Use `--window` for the standard font, `--pixel` for the pixel font or `--tui` for your own terminal. Use Settings to check for stable releases. Upgrade both components once for API 1. Different builds can then connect if the API matches and all required features are present. History follows your user profile across upgrades. To use an older library, select its original `FCC-history` folder in Settings. See [Terminal and blueprint history](docs/guide-en.md#terminal-and-blueprint-history).
+- **Offline demo** — On Windows, extract the package and run `.\FactoryCC.exe --web` in PowerShell. On Linux and macOS, run `sh filename.sh --web` with the downloaded filename. Click **Compile blueprint** to compile the example and **Copy blueprint** to copy the result.
+- **Interactive terminal** — Launch the interactive backend and press W to open the local web app. Search accepted blueprints under **History**, then view the production graph and layout together. On Windows, double-click to open a window with a unified title bar and the built-in pixel font by default. Use `--window` for the standard font, `--pixel` for the pixel font or `--tui` for your own terminal. Use Settings to check for stable releases. Upgrade both components once for API 1. Different builds can then connect if the API matches and all required features are present. History follows your user profile across upgrades. To use an older library, select its original `FCC-history` folder in Settings. See [Terminal and blueprint history](docs/guide-en.md#terminal-and-blueprint-history).
 - **In game** — Enable FactoryCC and Factory Planner. Add `--enable-lua-udp 18434` to Factorio’s launch options once. Press **Ctrl + Shift + F** and select **Import FP plan** to browse offline. For compilation, start the local backend, then select **Connect** in FCC. **Disconnect** releases the session and keeps the imported plan.
 - **Help** — Read the [English guide](docs/guide-en.md) or run `.\FactoryCC.exe --readme`. Use `.\FactoryCC.exe --licenses` for third-party notices.
 
-- **Platforms** — Both backends use the same mod. On Linux x64 (glibc 2.35+), extract the archive and run `./FactoryCC`. For 0.2.9 previews on Linux x64 or macOS 14+ (Apple silicon only), run `sh filename.sh` and install the shared Mod separately. See the [English guide](docs/guide-en.md) for the commands.
+- **Platforms** — All three backends use the same mod. On Linux x64 (glibc 2.35+) or macOS 14+ (Apple silicon only), run `sh filename.sh`. See the [English guide](docs/guide-en.md) for the commands.
 - **Build** — Install CMake 3.24+ and Python 3.9+ for tests. Use preset `cpu-dev` or `win-x64` on Windows with Visual Studio 2022, `linux-x64` with GCC 13+ and Ninja, or `macos-arm64` with Xcode 26 and Ninja. Only `win-x64` needs the CUDA Toolkit. Configure, build and test with the [commands above](#从源码构建).
 
 ## 许可证

@@ -2,11 +2,13 @@
 Version: 0.2.9
 Date: 2026-12-31
   Info:
-    - 内部测试版。从 0.2.8 升级时请一起更换后端和 Mod，重启游戏后重新同步规划。
-    - Preview build. When upgrading from 0.2.8, replace both the backend and the Mod, restart Factorio and sync your plan again.
+    - 从 0.2.8 升级时请一起更换后端和 Mod，重启游戏后重新同步规划。
+    - When upgrading from 0.2.8, replace both the backend and the Mod, restart Factorio and sync your plan again.
     - 修复独立进料局部布线时的出口合流错误。复杂供料仍可能增加占地或编译时间。
     - Fixed an invalid output join during local rerouting. Complex feeds may still need more space or time to compile.
   Changes:
+    - Windows x64、Linux x64 和 macOS arm64 共用一份 Mod。同步 FP 规划时保持连接，清除旧蓝图。
+    - Windows x64, Linux x64 and macOS arm64 share one mod. Syncing an FP plan keeps the connection and clears the previous blueprint.
     - 新增交互式终端、蓝图历史和连接诊断。可调整后端端口、自动搜索和事件预算上限。
     - Added an interactive terminal, blueprint history, connection diagnostics and settings for ports, automatic search and simulation budgets.
     - 可选择提前规划未解锁的设备和配方，支持两种原料分占入口传送带的左右带道。
