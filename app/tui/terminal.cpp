@@ -297,12 +297,17 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
     auto commands=Container::Horizontal({
         Maybe(helpButton,[&]{return waiting()&&(navigationRoom()||!hasHttp());}),
         Maybe(cancel,busy),Maybe(exitButton,waiting)});
-    auto hasRelease=[&]{return displayUpdates&&releases.visible()&&!panel.running;};
-    auto canDownload=[&]{return hasRelease()&&releases.available().package;};
+    auto gameMod=[&]()->string_view{return panel.game==Overview::Waiting?string_view{}:string_view(panel.gameBuild);};
+    auto backendUpdate=[&]{return releases.visible();};
+    auto modUpdate=[&]{return releases.modVisible(gameMod());};
+    auto hasRelease=[&]{return displayUpdates&&!panel.running&&(backendUpdate()||modUpdate());};
+    auto canDownload=[&]{return backendUpdate()&&releases.available().package;};
     auto notes=button(tr("更新说明","Release notes"),[&]{openBrowser(releases.available().url(false));},ice);
     auto download=button(tr("下载新版","Download"),[&]{openBrowser(releases.available().url(true));},sea);
-    auto skipVersion=button(tr("忽略此版本","Skip version"),[&]{attempt([&]{releases.ignore();www->TakeFocus();});});
-    auto releaseActions=Maybe(Container::Horizontal({notes,Maybe(download,canDownload),skipVersion}),hasRelease);
+    auto modPage=button(tr("模组站","Mod Portal"),[]{openBrowser("https://mods.factorio.com/mod/factorycc");},sea);
+    auto skipVersion=button(tr("忽略本次更新","Skip updates"),[&]{attempt([&]{releases.ignore(gameMod());www->TakeFocus();});});
+    auto releaseActions=Maybe(Container::Horizontal({Maybe(notes,backendUpdate),Maybe(download,canDownload),
+                                                    Maybe(modPage,modUpdate),skipVersion}),hasRelease);
     auto all=Make<Action>([&](Face f){
         return hbox({line(" 2 ",f.pressed?ink:ice),line(tr("查看全部 ›","View all ›"),f.foreground(soft))})|
                bgcolor(f.background(ink));
@@ -325,12 +330,19 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
             rows.push_back(dashboard::running(pixel,panel,ui.width,ui.height));
         }else{
             if(hasRelease()){
-                Elements choices{notes->Render()};
+                Elements choices,notice;
+                if(backendUpdate()){
+                    notice.push_back(line(string(tr("  ↑ 后端更新  ","  ↑ Backend update  "))+FCC_VERSION+" → "+releases.available().version,ice)|bold);
+                    choices.push_back(notes->Render());
+                }
                 if(canDownload())choices.push_back(download->Render());
+                if(modUpdate()){
+                    notice.push_back(line("  ↑ Mod  "+releases.modStatus(gameMod()),sea)|bold);
+                    choices.push_back(modPage->Render());
+                }
                 choices.push_back(skipVersion->Render());
-                rows.push_back(vbox({
-                    line(string(tr("  ↑ 发现新版本  ","  ↑ Update available  "))+FCC_VERSION+"  ->  "+releases.available().version,ice)|bold,
-                    hbox(move(choices))})|borderStyled(ROUNDED,stroke));
+                notice.push_back(hbox(move(choices)));
+                rows.push_back(vbox(move(notice))|borderStyled(ROUNDED,stroke));
             }
             rows.push_back(dashboard::welcome(pixel,panel,ui.width,opts.udpPort,settings.http,hasHttp(),ui.roomy&&!hasRelease()));
             rows.push_back(dashboard::section(tr("最近蓝图","Recent blueprints"),all->Render()));
@@ -420,7 +432,7 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
     string checkLabel;
     auto checkNow=button(&checkLabel,[&]{
         attempt([&]{
-            if(releases.start(true)){displayUpdates=true;show(tr("正在检查 GitHub 正式版…","Checking GitHub releases…"));}
+            if(releases.start(true)){displayUpdates=true;show(tr("正在检查后端和 Mod 更新…","Checking for backend and mod updates…"));}
         });
     },ice);
     auto replay=button(tr("预览启动画面","Preview intro"),preview,ice);
@@ -482,7 +494,7 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
         show({});
     });
     auto settingsList=Container::Vertical({udpField,httpField,idleField,launchWeb,notify,lang,palette,level,
-        animation,Container::Horizontal({automatic,checkNow}),Container::Horizontal(fontActions),trialField,eventField,archive,historyField,limitField});
+        animation,Container::Horizontal(fontActions),Container::Horizontal({automatic,checkNow}),trialField,eventField,archive,historyField,limitField});
     auto prefs=Renderer(Container::Vertical({settingsList,Container::Horizontal({save,reset,replay})}),[&]{
         checkLabel=releases.active()?tr("检查中…","Checking…"):tr("检查更新","Check now");
         langLabel=draft.locale=="auto"?tr("跟随系统","System"):draft.locale=="zh"?"中文":"English";
@@ -500,8 +512,7 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
             launchWeb->Render(),notify->Render()};
         Elements appearance{line(tr("终端","Terminal"),ice)|bold,
             setting(tr("界面语言","Language"),lang),setting(tr("配色主题","Color theme"),palette),
-            setting(tr("日志级别","Log level"),level),animation->Render(),
-            hbox({automatic->Render(),checkNow->Render()})};
+            setting(tr("日志级别","Log level"),level),animation->Render()};
         Elements fontRow;
         for(auto& action:fontActions)fontRow.push_back(action->Render());
         appearance.push_back(hbox(move(fontRow)));
@@ -518,6 +529,12 @@ void runTerminal(Jobs& jobs,const ServerOptions& opts,const TerminalWeb& web,con
             rows.push_back(vbox(move(service)));
             rows.push_back(vbox(move(appearance)));
         }
+        auto stamp=releases.lastCheck();
+        auto checked=line(string(tr("  上次检查  ","  Last check  "))+(stamp?when(stamp*1000):"—"),soft);
+        auto actions=hbox({automatic->Render(),checkNow->Render()});
+        rows.push_back(wide?hbox({actions,checked}):vbox({actions,checked}));
+        rows.push_back(field(tr("后端更新","Backend updates"),releases.backendStatus(),backendUpdate()?ice:soft));
+        rows.push_back(field(tr("游戏 Mod","Game mod"),releases.modStatus(gameMod()),modUpdate()?sea:soft));
         rows.push_back(line(tr("计算预算 · 0 为自动，下次任务生效","Compute limits · 0 for auto, applies to new jobs"),ice)|bold);
         rows.push_back(setting(tr("自动试排上限","Auto trial cap"),trialField,10,tr("次，至少 8，手动搜索不受限","min 8, excludes manual search")));
         rows.push_back(setting(tr("事件上限","Event cap"),eventField,10,tr("每次模拟，备选方案共享一份","per simulation, shared by challengers")));

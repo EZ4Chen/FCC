@@ -1,4 +1,11 @@
 add_test(NAME app.identity COMMAND "${CMAKE_COMMAND}" -P "${check_distribution}")
+add_executable(updates_test updates.cpp ../app/service/updates.cpp)
+target_include_directories(updates_test PRIVATE ../app)
+target_compile_definitions(updates_test PRIVATE ${fcc_update_definitions})
+target_link_libraries(updates_test PRIVATE fcc_common)
+add_dependencies(updates_test fcc_identity)
+add_test(NAME app.updates COMMAND updates_test)
+set_tests_properties(app.updates PROPERTIES TIMEOUT 10)
 if(WIN32)
   add_test(NAME app.file_version COMMAND powershell.exe -NoProfile -NonInteractive -File
     "${CMAKE_CURRENT_SOURCE_DIR}/version.ps1" -Identity "${generated}/build.json" -Distribution "${dist}")

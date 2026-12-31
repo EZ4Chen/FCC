@@ -16,7 +16,7 @@ else()
 endif()
 set(header "${CPACK_TOPLEVEL_DIRECTORY}/launcher")
 configure_file("${CMAKE_CURRENT_LIST_DIR}/launcher.sh.in" "${header}" @ONLY NEWLINE_STYLE LF)
-set(package "${CPACK_TOPLEVEL_DIRECTORY}/${CPACK_PACKAGE_FILE_NAME}.sh")
+set(package "${CPACK_TOPLEVEL_DIRECTORY}/${CPACK_PACKAGE_FILE_NAME}${CPACK_FCC_EXTENSION}")
 execute_process(COMMAND /bin/cat "${header}" "${payload}" OUTPUT_FILE "${package}"
   COMMAND_ERROR_IS_FATAL ANY)
 file(CHMOD "${package}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)

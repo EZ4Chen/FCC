@@ -43,14 +43,16 @@ Double-click FactoryCC on Windows to open a window with navigation and window co
 | Notify when compilation finishes | On | Requires desktop notification permission and, on Linux, `notify-send`. Quiet mode suppresses notifications. |
 | Color theme | Classic | Preview Amber or Green before saving. |
 | Pixel font on startup | On, Windows only | Turn this off, save and restart to use the standard font. |
-| Check daily | On for releases, off for development builds | The interactive app checks GitHub on startup or when enabled, at most once per 24 hours. |
+| Check daily | On for releases, off for development builds | The interactive app checks GitHub and the Mod Portal on startup or when enabled, at most once per 24 hours. |
 | Log level | Normal | Choose Errors only or Verbose. Verbose logs include the operation, source, outcome and elapsed time. |
 | Folder | Blank | A new folder applies to newly submitted jobs. Existing records stay in place. |
 | Keep newest | 0, unlimited | After confirmation, each successful save removes older records beyond this limit. Folders with extra files or modified blueprints or previews stay intact. |
 
 The Windows app uses the built-in **pixel font** by default. Run `FactoryCC.exe --window` for the standard font or `FactoryCC.exe --pixel` for the pixel font. These options apply only to the current launch. The pixel window loads Fusion Pixel privately for this process. On any platform, choose **Export font** in Settings or run `FactoryCC --export-font "folder"` to save the font, license and a standalone `wezterm.lua` profile. Regular terminals use their own font preferences.
 
-**Release notifications**. Choose **Check now** in Settings to query the latest stable GitHub release via the system `curl` client. No plans or blueprints are sent. Overview lets you read release notes, download an available package for your platform or skip that version. A manual check can show a skipped release again. Automatic check failures stay silent. Installation is always manual.
+**Release notifications**. Settings shows the local time of the last check and separate results for the backend and mod. **Check now** queries stable GitHub releases and the Factorio Mod Portal using the system `curl` client. No plans, blueprints or local versions are sent. Connect Factorio to compare the mod’s release number. Development suffixes do not indicate which build is newer.
+
+Overview offers release notes and the matching download when available (ZIP on Windows, `.sh` on Linux and macOS). Update the mod in Factorio. Manual checks can show skipped updates again. Failed automatic checks appear in Settings without interrupting your work. Installation is always manual.
 
 The first save creates `FCC-history` under your user data folder. Windows uses `%LOCALAPPDATA%\FactoryCC\FCC-history`, Linux uses `$XDG_STATE_HOME/FactoryCC/FCC-history` (normally `~/.local/state/FactoryCC/FCC-history`) and macOS uses `~/Library/Application Support/FactoryCC/FCC-history`. This path stays the same when you extract an upgrade or start the program elsewhere.
 
